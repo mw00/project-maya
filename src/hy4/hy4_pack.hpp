@@ -122,7 +122,7 @@ struct Pack {
         map.assign(files.size(), nullptr);
         map_bytes.assign(files.size(), 0);
         for (size_t i = 0; i < files.size(); ++i) {
-            const std::string p = files[i].size() && files[i][0] == '/' ? files[i] : model_dir + "/" + files[i];
+            const std::string p = file_path((int) i);
             size_t sz = 0;
             const uint8_t* m = mm3::os::map_file(p, sz);
             if (m == nullptr) {
@@ -247,6 +247,12 @@ struct Pack {
         return it == t.end() ? nullptr : &it->second;
     }
     const uint8_t* data(const Tensor& x) const { return map[(size_t) x.file] + x.off; }
+    std::string file_path(int idx) const {
+        if (idx < 0 || idx >= (int) files.size()) return "";
+        const std::string& fn = files[(size_t) idx];
+        const bool is_abs = !fn.empty() && (fn[0] == '/' || (fn.size() >= 2 && fn[1] == ':'));
+        return is_abs ? fn : model_dir + "/" + fn;
+    }
 };
 
 }  // namespace hy4

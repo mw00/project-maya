@@ -3995,6 +3995,329 @@ void time_rows() {
     }
 }
 
+void test_route_cape() {
+    // Own PRNG so earlier tests' shared rng sequence is unchanged.
+    std::mt19937 lrng(20261216);
+    auto lfvec = [&](size_t n, float a) {
+        std::vector<float> v(n);
+        std::uniform_real_distribution<float> dist(-a, a);
+        for (auto& x : v) x = dist(lrng);
+        return v;
+    };
+    auto ref_cape = [](const std::vector<float>& lg, const std::vector<float>& bias, int T, int K, int pool_size,
+                       float scale, std::array<uint32_t, 4>& want_mask, std::vector<int>& want_top,
+                       std::vector<double>& want_w) {
+        const int E = 128;
+        std::vector<double> anchor_s(E), blend_s(E);
+        for (int e = 0; e < E; ++e) {
+            double sum_p = 0.0;
+            for (int t = 0; t < T - 1; ++t) sum_p += 1.0 / (1.0 + std::exp(-(double) lg[(size_t) t * E + e]));
+            const double a_prob = 1.0 / (1.0 + std::exp(-(double) lg[(size_t) (T - 1) * E + e]));
+            anchor_s[e] = a_prob + (double) bias[e];
+            const double prev_mean_s = sum_p / (double) (T - 1) + (double) bias[e];
+            blend_s[e] = 0.5 * anchor_s[e] + 0.5 * prev_mean_s;
+        }
+        want_mask = {0u, 0u, 0u, 0u};
+        std::vector<bool> picked(E, false);
+        for (int step = 0; step < pool_size; ++step) {
+            const auto& sc = step < K ? anchor_s : blend_s;
+            int best_e = -1;
+            for (int e = 0; e < E; ++e) {
+                if (picked[e]) continue;
+                if (best_e < 0 || sc[e] > sc[best_e]) best_e = e;
+            }
+            picked[best_e] = true;
+            want_mask[best_e >> 5] |= (1u << (best_e & 31));
+        }
+        want_top.resize((size_t) T * K);
+        want_w.resize((size_t) T * K);
+        for (int t = 0; t < T; ++t) {
+            std::vector<std::pair<double, int>> cands;
+            cands.reserve(pool_size);
+            for (int e = 0; e < E; ++e) {
+                if (!picked[e]) continue;
+                const double s = 1.0 / (1.0 + std::exp(-(double) lg[(size_t) t * E + e])) + (double) bias[e];
+                cands.push_back({-s, e});
+            }
+            std::sort(cands.begin(), cands.end());
+            std::vector<int> pick(K);
+            for (int k = 0; k < K; ++k) pick[k] = cands[k].second;
+            std::sort(pick.begin(), pick.end());
+            double sum = 0.0;
+            for (int k = 0; k < K; ++k) sum += 1.0 / (1.0 + std::exp(-(double) lg[(size_t) t * E + pick[k]]));
+            for (int k = 0; k < K; ++k) {
+                want_top[(size_t) t * K + k] = pick[k];
+                want_w[(size_t) t * K + k] =
+                    1.0 / (1.0 + std::exp(-(double) lg[(size_t) t * E + pick[k]])) / (sum + 1e-20) * (double) scale;
+            }
+        }
+    };
+
+    // 1. Targeted exact k::route() CPU reference at E=128, K=8 with ties.
+    {
+        const int T = 64, E = 128, K = 8;
+        auto lg = lfvec((size_t) T * E, 6.0f), bias = lfvec(E, 0.2f);
+        for (int e : {3, 19, 31, 32, 63, 64, 95, 96, 111, 127}) bias[e] = 4.0f;
+        for (int t = 0; t < T; ++t)
+            for (int e : {3, 19, 31, 32, 63, 64, 95, 96, 111, 127}) lg[(size_t) t * E + e] = 1.75f;
+        float *dl = dev(lg), *db = dev(bias), *dw = dev_n<float>((size_t) T * K);
+        int* dt = dev_n<int>((size_t) T * K);
+        k::route(dl, db, T, E, K, 8.0f, dt, dw, 0);
+        const auto top = host(dt, (size_t) T * K);
+        const auto w = host(dw, (size_t) T * K);
+        bool ok = true;
+        std::vector<double> want_w((size_t) T * K);
+        for (int t = 0; t < T; ++t) {
+            std::vector<std::pair<double, int>> v(E);
+            for (int e = 0; e < E; ++e) v[e] = {-(1.0 / (1.0 + std::exp(-(double) lg[(size_t) t * E + e])) + bias[e]), e};
+            std::sort(v.begin(), v.end());
+            std::vector<int> pick(K);
+            for (int k = 0; k < K; ++k) pick[k] = v[k].second;
+            std::sort(pick.begin(), pick.end());
+            double sum = 0.0;
+            for (int k = 0; k < K; ++k) sum += 1.0 / (1.0 + std::exp(-(double) lg[(size_t) t * E + pick[k]]));
+            for (int k = 0; k < K; ++k) {
+                ok &= top[(size_t) t * K + k] == pick[k];
+                want_w[(size_t) t * K + k] =
+                    1.0 / (1.0 + std::exp(-(double) lg[(size_t) t * E + pick[k]])) / (sum + 1e-20) * 8.0;
+            }
+        }
+        expect_true("route E=128 K=8 ties picks", ok);
+        if (ok) expect("route E=128 K=8 ties weights", w, want_w, 2e-5);
+        cudaFree(dl), cudaFree(db), cudaFree(dw), cudaFree(dt);
+    }
+
+    // 2. route_cape CPU reference across boundaries (T=16, 64, 512, 4096), pool sizes (64, 96), and exact ties.
+    struct CapeCase {
+        int T;
+        int pool;
+        bool ties;
+        const char* name;
+    };
+    const CapeCase cases[] = {
+        {16, 64, false, "T=16 pool=64"},
+        {64, 64, false, "T=64 pool=64"},
+        {512, 64, false, "T=512 pool=64"},
+        {4096, 64, false, "T=4096 pool=64"},
+        {64, 96, false, "T=64 pool=96"},
+        {64, 64, true, "T=64 pool=64 exact ties"},
+    };
+    for (const auto& cs : cases) {
+        const int E = 128, K = 8;
+        auto lg = lfvec((size_t) cs.T * E, 5.0f), bias = lfvec(E, 0.2f);
+        if (cs.ties) {
+            // Exact ties across warp boundaries in anchor top-K, pool cutoff, and per-token picks.
+            for (int e = 0; e < E; ++e) bias[e] = (e < 12) ? 4.0f : (e < 80 ? 1.0f : -2.0f);
+            for (int t = 0; t < cs.T; ++t) {
+                for (int e = 0; e < 12; ++e) lg[(size_t) t * E + e] = 2.5f;
+                for (int e = 12; e < 80; ++e) lg[(size_t) t * E + e] = 0.5f;
+            }
+        }
+        std::array<uint32_t, 4> want_mask{};
+        std::vector<int> want_top;
+        std::vector<double> want_w;
+        ref_cape(lg, bias, cs.T, K, cs.pool, 8.0f, want_mask, want_top, want_w);
+
+        float *dl = dev(lg), *db = dev(bias), *dw = dev_n<float>((size_t) cs.T * K);
+        int* dt = dev_n<int>((size_t) cs.T * K);
+        uint32_t* dmask = dev_n<uint32_t>(4);
+        k::route_cape(dl, db, cs.T, E, K, 8.0f, cs.pool, dmask, dt, dw, 0);
+        const auto got_mask = host(dmask, 4);
+        const auto got_top = host(dt, (size_t) cs.T * K);
+        const auto got_w = host(dw, (size_t) cs.T * K);
+
+        // Also compare anchor row (T - 1) against exact k::route() to confirm anchor top-K retention.
+        int* dt_ex = dev_n<int>(K);
+        float* dw_ex = dev_n<float>(K);
+        k::route(dl + (size_t) (cs.T - 1) * E, db, 1, E, K, 8.0f, dt_ex, dw_ex, 0);
+        const auto anc_top = host(dt_ex, K);
+        const auto anc_w = host(dw_ex, K);
+
+        bool mask_ok = true;
+        for (int i = 0; i < 4; ++i) mask_ok &= got_mask[i] == want_mask[i];
+        bool anchor_ok = true;
+        for (int k = 0; k < K; ++k) {
+            const int ae = anc_top[k];
+            anchor_ok &= ((got_mask[ae >> 5] >> (ae & 31)) & 1u) != 0u;
+            anchor_ok &= got_top[(size_t) (cs.T - 1) * K + k] == ae;
+            anchor_ok &= std::fabs(got_w[(size_t) (cs.T - 1) * K + k] - anc_w[k]) <= 1e-6f;
+        }
+        bool inv_ok = got_top == want_top;
+        for (int t = 0; t < cs.T; ++t) {
+            for (int k = 0; k < K; ++k) {
+                const int e = got_top[(size_t) t * K + k];
+                inv_ok &= e >= 0 && e < E && (((got_mask[e >> 5] >> (e & 31)) & 1u) != 0u);
+                if (k > 0) inv_ok &= got_top[(size_t) t * K + k - 1] < e;
+            }
+        }
+        char label[96];
+        std::snprintf(label, sizeof label, "route_cape %s: pool mask & anchor retention", cs.name);
+        expect_true(label, mask_ok && anchor_ok);
+        std::snprintf(label, sizeof label, "route_cape %s: picks & invariants", cs.name);
+        expect_true(label, inv_ok);
+        if (inv_ok) {
+            std::snprintf(label, sizeof label, "route_cape %s: weights", cs.name);
+            expect(label, got_w, want_w, 2e-5);
+        }
+        cudaFree(dl), cudaFree(db), cudaFree(dw), cudaFree(dt), cudaFree(dmask), cudaFree(dt_ex), cudaFree(dw_ex);
+    }
+
+    // 2b. NaN resilience: NaN scores rank deterministically below finite scores with no lane disagreement, OOB read, or NaN weight.
+    {
+        const int T = 16, E = 128, K = 8, pool = 9;
+        const float qnan = NAN;
+        std::vector<float> lg((size_t) T * E, 0.0f), bias(E, 0.0f);
+        for (int e = 0; e < 8; ++e) bias[e] = 2.0f;
+        bias[8] = 1.0f;
+        // Row 0 has NaNs in all 8 anchor-biased experts (0..7) while expert 8 is finite; row T-1 is finite so pool = {0..8}.
+        for (int e = 0; e < 8; ++e) lg[e] = qnan;
+        float *dl = dev(lg), *db = dev(bias), *dw = dev_n<float>((size_t) T * K);
+        int* dt = dev_n<int>((size_t) T * K);
+        uint32_t* dmask = dev_n<uint32_t>(4);
+        k::route_cape(dl, db, T, E, K, 8.0f, pool, dmask, dt, dw, 0);
+        const auto gm = host(dmask, 4);
+        const auto gt = host(dt, (size_t) T * K);
+        const auto gw = host(dw, (size_t) T * K);
+        const bool pool_ok = gm[0] == 0x1ffu && gm[1] == 0u && gm[2] == 0u && gm[3] == 0u;
+        // Row 0 must pick finite expert 8 plus the 7 lowest NaN experts (0..6), sorted ascending: {0,1,2,3,4,5,6,8}.
+        const std::vector<int> want_r0 = {0, 1, 2, 3, 4, 5, 6, 8};
+        bool r0_ok = true;
+        for (int k = 0; k < K; ++k) {
+            r0_ok &= gt[k] == want_r0[k];
+            r0_ok &= std::isfinite(gw[k]);
+            const float want_w = (gt[k] == 8) ? 8.0f : 0.0f;
+            r0_ok &= std::fabs(gw[k] - want_w) <= 1e-5f;
+        }
+        bool all_valid = true;
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < K; ++k) {
+                const int e = gt[(size_t) t * K + k];
+                all_valid &= e >= 0 && e < 9 && std::isfinite(gw[(size_t) t * K + k]);
+                if (k > 0) all_valid &= gt[(size_t) t * K + k - 1] < e;
+            }
+        }
+        expect_true("route_cape: NaN scores rank below finite (no OOB read, distinct picks, finite weights)",
+                    pool_ok && r0_ok && all_valid);
+        cudaFree(dl), cudaFree(db), cudaFree(dw), cudaFree(dt), cudaFree(dmask);
+    }
+
+    // 3. Exact fallback parity (bit-identical to k::route) for unsupported T, E, K, pool_size, or null mask.
+    {
+        struct FbCase {
+            int T, E, K, pool;
+            bool null_mask;
+            const char* name;
+        };
+        const FbCase fbs[] = {
+            {1, 128, 8, 64, false, "T=1"},
+            {15, 128, 8, 64, false, "T=15"},
+            {4097, 128, 8, 64, false, "T=4097"},
+            {64, 384, 8, 64, false, "E=384"},
+            {64, 128, 4, 64, false, "K=4"},
+            {64, 128, 8, 0, false, "pool=0"},
+            {64, 128, 8, 8, false, "pool=K"},
+            {64, 128, 8, 128, false, "pool=E"},
+            {64, 128, 8, 64, true, "null mask"},
+        };
+        bool all_fb = true;
+        for (const auto& fb : fbs) {
+            auto lg = lfvec((size_t) fb.T * fb.E, 5.0f), bias = lfvec(fb.E, 0.2f);
+            float *dl = dev(lg), *db = dev(bias);
+            float *w1 = dev_n<float>((size_t) fb.T * fb.K), *w2 = dev_n<float>((size_t) fb.T * fb.K);
+            int *t1 = dev_n<int>((size_t) fb.T * fb.K), *t2 = dev_n<int>((size_t) fb.T * fb.K);
+            uint32_t* dmask = fb.null_mask ? nullptr : dev_n<uint32_t>(4);
+            k::route(dl, db, fb.T, fb.E, fb.K, 8.0f, t1, w1, 0);
+            k::route_cape(dl, db, fb.T, fb.E, fb.K, 8.0f, fb.pool, dmask, t2, w2, 0);
+            const auto ht1 = host(t1, (size_t) fb.T * fb.K), ht2 = host(t2, (size_t) fb.T * fb.K);
+            const auto hw1 = host(w1, (size_t) fb.T * fb.K), hw2 = host(w2, (size_t) fb.T * fb.K);
+            const bool same = ht1 == ht2 && std::memcmp(hw1.data(), hw2.data(), hw1.size() * sizeof(float)) == 0;
+            if (!same) std::printf("  route_cape fallback mismatch: %s\n", fb.name);
+            all_fb &= same;
+            cudaFree(dl), cudaFree(db), cudaFree(w1), cudaFree(w2), cudaFree(t1), cudaFree(t2);
+            if (dmask) cudaFree(dmask);
+        }
+        expect_true("route_cape: bit-exact fallback to k::route (T=1/15/4097, E/K/pool/null)", all_fb);
+    }
+
+    // 4. Concurrent stream isolation with distinct caller-owned device masks.
+    {
+        const int T = 64, E = 128, K = 8, pool = 64;
+        std::vector<float> lg1((size_t) T * E, -6.0f), lg2((size_t) T * E, -6.0f), bias(E, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            for (int e = 0; e < 64; ++e) lg1[(size_t) t * E + e] = 4.0f + 0.01f * (float) ((e + t) & 31);
+            for (int e = 64; e < 128; ++e) lg2[(size_t) t * E + e] = 4.0f + 0.01f * (float) ((e + t) & 31);
+        }
+        float *dl1 = dev(lg1), *dl2 = dev(lg2), *db = dev(bias);
+        float *dw1 = dev_n<float>((size_t) T * K), *dw2 = dev_n<float>((size_t) T * K);
+        int *dt1 = dev_n<int>((size_t) T * K), *dt2 = dev_n<int>((size_t) T * K);
+        uint32_t *dm1 = dev_n<uint32_t>(4), *dm2 = dev_n<uint32_t>(4);
+        cudaStream_t s1 = nullptr, s2 = nullptr;
+        CU(cudaStreamCreate(&s1));
+        CU(cudaStreamCreate(&s2));
+        bool iso_ok = true;
+        for (int rep = 0; rep < 8; ++rep) {
+            k::route_cape(dl1, db, T, E, K, 8.0f, pool, dm1, dt1, dw1, s1);
+            k::route_cape(dl2, db, T, E, K, 8.0f, pool, dm2, dt2, dw2, s2);
+            CU(cudaStreamSynchronize(s1));
+            CU(cudaStreamSynchronize(s2));
+            const auto m1 = host(dm1, 4), m2 = host(dm2, 4);
+            const auto t1 = host(dt1, (size_t) T * K), t2 = host(dt2, (size_t) T * K);
+            iso_ok &= m1[0] == 0xffffffffu && m1[1] == 0xffffffffu && m1[2] == 0u && m1[3] == 0u;
+            iso_ok &= m2[0] == 0u && m2[1] == 0u && m2[2] == 0xffffffffu && m2[3] == 0xffffffffu;
+            for (int v : t1) iso_ok &= v >= 0 && v < 64;
+            for (int v : t2) iso_ok &= v >= 64 && v < 128;
+        }
+        expect_true("route_cape: overlapping-stream disjoint caller-owned masks", iso_ok);
+        CU(cudaStreamDestroy(s1));
+        CU(cudaStreamDestroy(s2));
+        cudaFree(dl1), cudaFree(dl2), cudaFree(db), cudaFree(dw1), cudaFree(dw2);
+        cudaFree(dt1), cudaFree(dt2), cudaFree(dm1), cudaFree(dm2);
+    }
+
+#ifndef MAYA_USE_SYCL
+    // 5. Graph capture & replay: pool_mask is recomputed inside the captured graph when input logits change.
+    {
+        const int T = 64, E = 128, K = 8, pool = 64;
+        std::vector<float> lg_lo((size_t) T * E, -6.0f), lg_hi((size_t) T * E, -6.0f), bias(E, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            for (int e = 0; e < 64; ++e) lg_lo[(size_t) t * E + e] = 4.0f + 0.01f * (float) (e & 15);
+            for (int e = 64; e < 128; ++e) lg_hi[(size_t) t * E + e] = 4.0f + 0.01f * (float) (e & 15);
+        }
+        float *dl = dev(lg_lo), *db = dev(bias), *dw = dev_n<float>((size_t) T * K);
+        int* dt = dev_n<int>((size_t) T * K);
+        uint32_t* dm = dev_n<uint32_t>(4);
+        cudaStream_t sg = nullptr;
+        CU(cudaStreamCreate(&sg));
+        cudaGraph_t graph{};
+        cudaGraphExec_t exec{};
+        CU(cudaStreamBeginCapture(sg, cudaStreamCaptureModeThreadLocal));
+        k::route_cape(dl, db, T, E, K, 8.0f, pool, dm, dt, dw, sg);
+        CU(cudaStreamEndCapture(sg, &graph));
+        CU(cudaGraphInstantiate(&exec, graph, 0));
+        bool graph_ok = true;
+        CU(cudaGraphLaunch(exec, sg));
+        CU(cudaStreamSynchronize(sg));
+        auto gm = host(dm, 4);
+        auto gt = host(dt, (size_t) T * K);
+        graph_ok &= gm[0] == 0xffffffffu && gm[1] == 0xffffffffu && gm[2] == 0u && gm[3] == 0u;
+        for (int v : gt) graph_ok &= v >= 0 && v < 64;
+
+        CU(cudaMemcpy(dl, lg_hi.data(), lg_hi.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CU(cudaGraphLaunch(exec, sg));
+        CU(cudaStreamSynchronize(sg));
+        gm = host(dm, 4);
+        gt = host(dt, (size_t) T * K);
+        graph_ok &= gm[0] == 0u && gm[1] == 0u && gm[2] == 0xffffffffu && gm[3] == 0xffffffffu;
+        for (int v : gt) graph_ok &= v >= 64 && v < 128;
+        expect_true("route_cape: CUDA graph capture & dynamic mask replay", graph_ok);
+        CU(cudaGraphExecDestroy(exec));
+        CU(cudaGraphDestroy(graph));
+        CU(cudaStreamDestroy(sg));
+        cudaFree(dl), cudaFree(db), cudaFree(dw), cudaFree(dt), cudaFree(dm);
+    }
+#endif
+}
+
 int main() {
     int dev_count = 0;
     CU(cudaGetDeviceCount(&dev_count));
@@ -4007,6 +4330,11 @@ int main() {
     }
     if (getenv("IK2_TEST_WINDOW_ONLY")) {   // (the exact window's checks alone: a GPU without the tensor-core kernels)
         test_window_exact(p.major >= 7);   // (Volta and Turing: their own tensor-core kernels)
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (getenv("IK2_TEST_CAPE_ONLY")) {
+        test_route_cape();
         std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
         return g_fail ? 1 : 0;
     }
@@ -4055,6 +4383,69 @@ int main() {
     test_window_exact(p.major >= 7);   // (Volta and Turing: their own tensor-core kernels)
     test_window_launches();
     test_project_res();   // (last: it draws no numbers from the shared rng the earlier checks use)
+    test_route_cape();    // (own PRNG: leaves every earlier check's rng sequence untouched)
+    {
+        // CASE decode expert skipping: own PRNG so earlier checks' rng sequence is untouched.
+        std::mt19937 crng(20261221);
+        const int E = 128, K = 8;
+        std::uniform_real_distribution<float> ldist(-4.0f, 4.0f), sdist(0.1f, 3.0f);
+        std::vector<float> lg(E), bias(E), sgt(E), sut(E), sdt(E);
+        std::vector<const uint8_t*> tab(E);
+        for (int e = 0; e < E; ++e) {
+            lg[e] = ldist(crng);
+            bias[e] = ldist(crng) * 0.1f;
+            sgt[e] = sdist(crng);
+            sut[e] = sdist(crng);
+            sdt[e] = (e & 1 ? -1.0f : 1.0f) * sdist(crng);
+            tab[e] = (const uint8_t*) (uintptr_t) (0x10000u + (uintptr_t) e * 64u);
+        }
+        float *dl = dev(lg), *db = dev(bias), *dsg = dev(sgt), *dsu = dev(sut), *dsd = dev(sdt);
+        const uint8_t** dtab = dev(tab);
+        int *t0 = dev_n<int>(K), *t2 = dev_n<int>(K), *tc = dev_n<int>(K);
+        int *tk = dev_n<int>(K), *iv = dev_n<int>(K);
+        float *w0 = dev_n<float>(K), *w2 = dev_n<float>(K), *wc = dev_n<float>(K);
+        float *g = dev_n<float>(K), *u = dev_n<float>(K), *wt0 = dev_n<float>(K), *wt2 = dev_n<float>(K), *wtc = dev_n<float>(K);
+        const uint8_t **b0 = dev_n<const uint8_t*>(K), **b2 = dev_n<const uint8_t*>(K), **bc = dev_n<const uint8_t*>(K);
+        std::vector<uint32_t> zheat(E, 0u);
+        uint32_t* dheat = dev(zheat);
+
+        k::route_token(dl, db, E, K, 8.0f, dtab, dsg, dsu, dsd, t0, w0, b0, tk, iv, g, u, wt0, 0, nullptr, 0, nullptr, nullptr, 0, 0);
+        k::route_token(dl, db, E, K, 8.0f, dtab, dsg, dsu, dsd, t2, w2, b2, tk, iv, g, u, wt2, 0, nullptr, 0, nullptr, dheat, 0, 2);
+        k::route_token(dl, db, E, K, 8.0f, dtab, dsg, dsu, dsd, tc, wc, bc, tk, iv, g, u, wtc, 0, nullptr, 0, nullptr, nullptr, 0, 12);
+
+        const auto ht0 = host(t0, K), ht2 = host(t2, K), htc = host(tc, K);
+        const auto hw0 = host(w0, K), hw2 = host(w2, K), hwc = host(wc, K);
+        const auto hwt0 = host(wt0, K), hwt2 = host(wt2, K), hwtc = host(wtc, K);
+        const auto hb0 = host(b0, K), hb2 = host(b2, K), hbc = host(bc, K);
+        const auto hheat = host(dheat, E);
+
+        // Compute exact reference 2 lowest sigmoid(logit_e) * |sd_t[e]| among ht0.
+        std::vector<std::pair<double, int>> sal(K);
+        for (int k = 0; k < K; ++k) {
+            const int e = ht0[k];
+            const double sl = 1.0 / (1.0 + std::exp(-(double) lg[e]));
+            sal[k] = {sl * std::fabs((double) sdt[e]), k};
+        }
+        std::sort(sal.begin(), sal.end());
+        bool ok2 = (ht0 == ht2);
+        for (int k = 0; k < K; ++k) {
+            const bool want_skip = (k == sal[0].second || k == sal[1].second);
+            const int e = ht0[k];
+            if (want_skip) {
+                ok2 &= (hw2[k] == 0.0f && hwt2[k] == 0.0f && (uintptr_t) hb2[k] == 1u && hheat[e] == 0u);
+            } else {
+                ok2 &= (hw2[k] == hw0[k] && hwt2[k] == hwt0[k] && hb2[k] == hb0[k] && hheat[e] == 1u);
+            }
+        }
+        int kept_clamp = 0;
+        for (int k = 0; k < K; ++k) if ((uintptr_t) hbc[k] > 1u && hwc[k] != 0.0f) ++kept_clamp;
+        expect_true("route_token: IK2_CASE_SKIP=2 drops 2 lowest-contribution slots without renormalizing and clamps >=K to K-1",
+                    ok2 && ht0 == htc && kept_clamp == 1);
+
+        for (int* q : {t0, t2, tc, tk, iv}) cudaFree(q);
+        for (float* q : {dl, db, dsg, dsu, dsd, w0, w2, wc, g, u, wt0, wt2, wtc}) cudaFree(q);
+        cudaFree(dtab), cudaFree(b0), cudaFree(b2), cudaFree(bc), cudaFree(dheat);
+    }
 #ifdef MAYA_USE_SYCL
     test_xe_q8();   // (after the others: their random data as before)
     test_xe_attn();

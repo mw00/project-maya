@@ -67,6 +67,13 @@ Over the window from `--warmup` to `--duration` (a request counts when it ends i
 | `vram_hit_per_request`, `vram_hit`, `ram_fetch`, `promo` | Maya with experts in RAM: the routed experts found in VRAM per request (median), and the tiers' readings over the run (VRAM hit, RAM-tier experts fetched over PCIe a token, promotions a token) |
 
 The run's JSON keeps every request's times, sizes and the server's records, for anything the summary does not show.
+A reply needs a `finish_reason` or some text or reasoning followed by `[DONE]`. Empty and cut-short streams count
+towards `errors`. So does an explicit stream error, even if followed by `[DONE]`.
+
+All turns and background checks in flight at the end share one `--drain` timeout (default 120 seconds). A request
+still pending then gets `t_done: null` and a drain error. Its time in the window contributes to `in_flight`.
+Only successful replies ending in the window contribute to throughput and latency. Any request error, including
+during warm-up or drain, makes `run` exit with status 1.
 
 ## Reading the results
 

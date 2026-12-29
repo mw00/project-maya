@@ -254,6 +254,9 @@ class Qwen4moeParallel(unittest.TestCase):
             self.assertEqual([x for x in f[2:] if x not in ("stop", "pause", f"multi={n}")], [],
                              f"READY flags besides stop / pause / multi={n}: {e['ready']!r}")
             self.assertEqual(e["info"].get("engine_kind"), "qwen4moe")
+            self.assertEqual(e["info"].get("spec"), "none")
+            self.assertEqual(e["info"].get("mtp"), "0")
+            self.assertEqual(e["info"].get("lookup"), "0")
 
     def test_02_one_two_four(self):
         """1, 2 and 4 conversations at once: each writes the tokens it writes alone; the lines carry their rid."""

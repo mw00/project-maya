@@ -21,6 +21,7 @@
 #include <initializer_list>
 #include <limits>
 #include <new>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1156,6 +1157,74 @@ void test_edges() {
     CHECK(dist_of(s, l).size() == 5);
 }
 
+// sample_top on a row's top list draws what sample() draws on the row itself (the GPU verify step's lists)
+void test_top_list() {
+    std::mt19937 g(1234);
+    for (const int32_t V : { 300, 5000, 70001 }) {
+        std::vector<float>          row((size_t) V);
+        std::vector<q4::top_logit>  all((size_t) V);
+        for (const int32_t k : { 1, 2, 7, 20, 32 }) {
+            for (const float tp : { 1.0f, 0.95f, 0.5f, 0.0f }) {
+                for (const float mp : { 0.0f, 0.05f }) {
+                    for (const float temp : { 0.3f, 1.0f, 2.5f }) {
+                        q4::sampling_params sp;
+                        sp.temperature = temp;
+                        sp.top_k       = k;
+                        sp.top_p       = tp;
+                        sp.min_p       = mp;
+                        q4::sampler a(V), b(V);
+                        a.reset(sp, 77 + (uint64_t) k);
+                        b.reset(sp, 77 + (uint64_t) k);
+                        CHECK(b.top_need() == k);
+                        for (int it = 0; it < 12; ++it) {
+                            // a coarse grid of values gives ties at the cut; some -0 and +0
+                            std::uniform_int_distribution<int> q(-40, 12);
+                            for (int32_t i = 0; i < V; ++i) {
+                                const int r = q(g);
+                                row[(size_t) i] = r == 0 ? ((i & 1) ? -0.0f : 0.0f) : (float) r * 0.37f;
+                            }
+                            for (int32_t i = 0; i < V; ++i) {
+                                all[(size_t) i] = q4::top_logit{ row[(size_t) i], i };
+                            }
+                            std::partial_sort(all.begin(), all.begin() + k, all.end(),
+                                              [](const q4::top_logit & x, const q4::top_logit & y) {
+                                                  return x.v > y.v || (x.v == y.v && x.id < y.id);
+                                              });
+                            const int32_t ta = a.sample(row.data());
+                            const int32_t tb = b.sample_top(all.data(), (size_t) k);
+                            CHECK(ta == tb);
+                            CHECK(a.draws() == b.draws());
+                            a.accept(ta);
+                            b.accept(tb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // the requests that need the whole row
+    q4::sampling_params sp;
+    q4::sampler         s(1000);
+    s.reset(sp, 1);
+    CHECK(s.top_need() == 0);  // greedy
+    sp.temperature = 1.0f;
+    s.reset(sp, 1);
+    CHECK(s.top_need() == 0);  // no top_k
+    sp.top_k = 1000;
+    s.reset(sp, 1);
+    CHECK(s.top_need() == 0);  // the whole vocabulary
+    sp.top_k = 20;
+    s.reset(sp, 1);
+    CHECK(s.top_need() == 20);
+    sp.logit_bias = { { 3, 1.0f } };
+    s.reset(sp, 1);
+    CHECK(s.top_need() == 0);  // a bias
+    sp.logit_bias.clear();
+    sp.repeat_penalty = 1.1f;
+    s.reset(sp, 1);
+    CHECK(s.top_need() == 0);  // penalties
+}
+
 void test_no_alloc() {
     const int32_t      V = 4096;
     std::vector<float> l((size_t) V);
@@ -1285,6 +1354,7 @@ int main() {
     test_logprobs();
     test_statistics();
     test_edges();
+    test_top_list();
     test_no_alloc();
     test_speed();
     if (g_fail) {

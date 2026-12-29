@@ -12,16 +12,21 @@
 
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
-#include <memory>
-#include <stdexcept>
-#include <string>
-#include <unordered_map>
-#include <vector>
+// The Metal compiler (src/qwen4moe/metal/) reads only the type ids and q4_i8g128_row_bytes: the kernels name types by
+// these ids, and the rest of the reader is host code.
+#if !defined(__METAL_VERSION__)
+#    include <cstddef>
+#    include <cstdint>
+#    include <memory>
+#    include <stdexcept>
+#    include <string>
+#    include <unordered_map>
+#    include <vector>
+#endif
 
 namespace q4 {
 
+#if !defined(__METAL_VERSION__)
 // Every load or format problem is thrown as q4::error with a message meant for the user.
 struct error : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -35,6 +40,8 @@ enum class gv : uint32_t {
 
 const char * gv_name(gv t);
 
+#endif  // !__METAL_VERSION__
+
 // ggml tensor type ids, numbered as in GGUF files. Only the layout facts live here (block size, block bytes);
 // the dequantisers are in q4_quant.
 enum ggml_type_id : uint32_t {
@@ -44,8 +51,13 @@ enum ggml_type_id : uint32_t {
     T_IQ4_XS = 23, T_I8 = 24, T_I16 = 25, T_I32 = 26, T_I64 = 27, T_F64 = 28, T_IQ1_M = 29, T_BF16 = 30,
     T_TQ1_0 = 34, T_TQ2_0 = 35, T_MXFP4 = 39, T_NVFP4 = 40, T_Q1_0 = 41, T_Q2_0 = 42, T_F8_E4M3 = 43,
     T_COUNT = 44,
+    // Engine-internal tensor type ids for FITQ 1.0 views and load-time dense INT8 (outside ggml's 0..T_COUNT-1 range).
+    T_FITQ       = 0x120,
+    T_FITQ_TABLE = 0x121,
+    T_I8G128     = 0x122,
 };
 
+#if !defined(__METAL_VERSION__)
 struct type_info {
     const char * name;
     int64_t      block;  // elements per block
@@ -74,15 +86,23 @@ struct gguf_kv {
     std::vector<std::string> strs;  // string array
 };
 
+struct fitq_tensor_desc;
+struct fitq_table_desc;
+struct fitq_backing {
+    virtual ~fitq_backing() = default;
+};
+
 struct gguf_tensor {
-    std::string     name;
-    uint32_t        n_dims = 0;
-    int64_t         ne[4]  = {1, 1, 1, 1};  // ggml order: ne[0] is the contiguous dimension
-    uint32_t        type   = 0;             // ggml type id
-    uint64_t        offset = 0;             // offset in its part's data section
-    uint32_t        part   = 0;             // which file holds it: an index for gguf_model_file::part_path()
-    const uint8_t * data   = nullptr;       // mapped bytes
-    uint64_t        nbytes = 0;
+    std::string              name;
+    uint32_t                 n_dims = 0;
+    int64_t                  ne[4]  = {1, 1, 1, 1};  // ggml order: ne[0] is the contiguous dimension
+    uint32_t                 type   = 0;             // ggml type id (or T_FITQ / T_FITQ_TABLE)
+    uint64_t                 offset = 0;             // offset in its part's data section
+    uint32_t                 part   = 0;             // which file holds it: an index for gguf_model_file::part_path()
+    const uint8_t *          data   = nullptr;       // mapped bytes
+    uint64_t                 nbytes = 0;
+    const fitq_tensor_desc * fq     = nullptr;       // non-null when type == T_FITQ
+    const fitq_table_desc *  fqt    = nullptr;       // non-null when type == T_FITQ_TABLE
 
     int64_t nelements() const { return ne[0] * ne[1] * ne[2] * ne[3]; }
     int64_t nrows() const { return ne[1] * ne[2] * ne[3]; }
@@ -112,6 +132,8 @@ public:
     static std::unique_ptr<gguf_model_file> open(const std::vector<std::string> & paths);
     // Opens one file on its own: split keys are not followed (a part of a split model reads as that part alone).
     static std::unique_ptr<gguf_model_file> open_file(const std::string & path);
+    // Opens a FITQ 1.0 model folder or .fitq file and exposes it through the standard gguf_model_file view.
+    static std::unique_ptr<gguf_model_file> open_fitq(const std::string & path);
     ~gguf_model_file();
 
     gguf_model_file(const gguf_model_file &) = delete;
@@ -119,7 +141,7 @@ public:
 
     uint32_t            version() const { return version_; }
     const std::string & path() const { return path_; }
-    size_t              n_parts() const { return parts_.size(); }  // files read (a skipped part is not one)
+    size_t              n_parts() const { return part_paths_.size(); }  // files read (a skipped part is not one)
     const std::string & part_path(size_t i) const { return part_paths_.at(i); }
     size_t              n_skipped() const { return n_skipped_; }  // numbered parts skipped for a given PLE table
     // what the loader did beyond reading one file (an extra file, a replaced table, a skipped part), one line each
@@ -154,11 +176,14 @@ public:
     bool get_key_or_arr(const std::string & key, std::vector<uint32_t> & out, size_t n) const;
     bool get_key_or_arr(const std::string & key, std::vector<float> & out, size_t n) const;
 
+    bool                is_fitq() const { return fitq_ != nullptr; }
+
     const std::vector<gguf_tensor> & tensors() const { return tensors_; }
     const gguf_tensor *              tensor(const std::string & name) const;
 
 private:
-    gguf_model_file() = default;
+    gguf_model_file();
+    friend struct fitq_view_builder;
 
     std::string                                  path_;
     uint32_t                                     version_    = 0;
@@ -172,11 +197,21 @@ private:
     std::unordered_map<std::string, size_t>      kv_index_;
     std::vector<gguf_tensor>                     tensors_;
     std::unordered_map<std::string, size_t>      tensor_index_;
+    std::unique_ptr<fitq_backing>                fitq_;
 };
 
 // The names of the regular files in a directory (UTF-8 on every OS), sorted; empty when it cannot be read.
 std::vector<std::string> list_files(const std::string & dir);
 // whether a regular file exists at path
 bool file_exists(const std::string & path);
+#endif  // !__METAL_VERSION__
 
 }  // namespace q4
+
+// Row stride in bytes for T_I8G128: n_in signed int8 codes followed by (n_in / 128) float scales, padded to 16 B.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline constexpr uint64_t q4_i8g128_row_bytes(int64_t n_in) {
+    return (((uint64_t) n_in + (uint64_t) (n_in / 128) * 4ull) + 15ull) & ~15ull;
+}

@@ -2508,6 +2508,8 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
                              "(%.2f a token) | picks %.2f\n",
                      ph_begin / rounds, ph_dwait / rounds, ph_push / rounds, ph_push / std::max<int64_t>(1, ph_pushed),
                      ph_end / rounds);
+    // No silent success after a helper failure; verify windows have no following fast_boundary.
+    if (!helper_chain_ok(err)) return false;
     return true;
 }
 

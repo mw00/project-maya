@@ -23,6 +23,11 @@ import zlib
 MAX_STREAM = 64 << 20          # the most one stream may decompress to (a zip bomb inside a PDF stops here)
 DEADLINE_S = 20.0              # one PDF is never worth holding the request worker longer than this
 MAX_FORM_DEPTH = 8             # form XObjects that draw forms that draw forms...
+MAX_PAGE_OPS = 200_000       # operators one page may draw (a form fan-out is 8^8: the budget stops it)
+MAX_PAGE_TEXT = 8 << 20        # characters of text one page may produce
+MAX_CONTENT = 16 << 20         # bytes of content streams one page's /Contents may add up to
+MAX_CMAP = 1 << 18             # codes a ToUnicode CMap may map
+MAX_CMAP_RANGE = 1 << 20       # codes all its bfranges may expand to
 
 
 class PdfError(ValueError):
@@ -56,7 +61,23 @@ WS = b" \t\r\n\f\x00"
 DELIM = b"()<>[]{}/%"
 _SKIP = re.compile(rb"(?:[ \t\r\n\f\x00]+|%[^\r\n]*)*")
 _REGULAR = re.compile(rb"[^ \t\r\n\f\x00()<>\[\]{}/%]+")
-_NUM = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)$")
+def _is_num(w: bytes) -> bool:
+    """A PDF number, read in one pass: the old regex backtracked for ~100 s on one long run of digits."""
+    i, n = 0, len(w)
+    if i < n and w[i] in b"+-":
+        i += 1
+    digits = 0
+    while i < n and 0x30 <= w[i] <= 0x39:
+        i += 1
+        digits += 1
+    if i < n and w[i] == 0x2E:
+        i += 1
+        while i < n and 0x30 <= w[i] <= 0x39:
+            i += 1
+            digits += 1
+    return digits > 0 and i == n
+
+
 _ESC = {ord("n"): b"\n", ord("r"): b"\r", ord("t"): b"\t", ord("b"): b"\b", ord("f"): b"\f",
         ord("("): b"(", ord(")"): b")", ord("\\"): b"\\"}
 
@@ -149,7 +170,7 @@ class Lexer:
             return Op(c.decode("latin-1"))
         word = m.group(0)
         self.pos = m.end()
-        if _NUM.match(word):
+        if _is_num(word):
             try:
                 return int(word) if b"." not in word else float(word)
             except ValueError:
@@ -204,6 +225,13 @@ class Lexer:
 def _png_unpredict(data: bytes, columns: int, colors: int, bpc: int) -> bytes:
     bpp = max(1, colors * bpc // 8)
     row = (columns * colors * bpc + 7) // 8
+    if columns < 1 or columns > (1 << 24) or colors < 1 or bpc < 1 or row > MAX_STREAM:
+        # (the row is the stream's own claim, taken at face value before: a <1KB PDF naming
+        #  Columns 3000000000 allocated a 3 GB bytearray per row - twice - and the request's
+        #  OOM killed the serve.  A page wider than 16M columns is no page.  Colors or
+        #  BitsPerComponent below 1 made row negative and bytearray(row) raised a bare
+        #  ValueError out of the PdfError contract)
+        raise PdfError("a PNG predictor row out of bounds")
     out, prev, i = bytearray(), bytearray(row), 0
     while i + 1 < len(data):
         ft, cur = data[i], bytearray(data[i + 1:i + 1 + row].ljust(row, b"\0"))
@@ -233,11 +261,13 @@ def _lzw(data: bytes, early: int = 1) -> bytes:
     n = len(data)
     while True:
         while nbits < bits and pos < n:
-            buf, nbits, pos = (buf << 8) | data[pos], nbits + 8, pos + 1
+            buf = ((buf << 8) | data[pos]) & ((1 << (nbits + 8)) - 1)   # (nbits+8 bits kept: no growing bignum)
+            nbits, pos = nbits + 8, pos + 1
         if nbits < bits:
             break
         code = (buf >> (nbits - bits)) & ((1 << bits) - 1)
         nbits -= bits
+        buf &= (1 << nbits) - 1
         if code == 256:
             table, bits, prev = table[:258], 9, None
             continue
@@ -247,7 +277,8 @@ def _lzw(data: bytes, early: int = 1) -> bytes:
             entry = table[code] if code < len(table) else b""
         else:
             entry = table[code] if code < len(table) else prev + prev[:1]
-            table.append(prev + entry[:1])
+            if len(table) < 4096:                      # (codes are 12 bits: entries past 4095 are never read)
+                table.append(prev + entry[:1])
         out += entry
         if len(out) > MAX_STREAM:
             raise PdfError("a stream decompresses to more than 64 MB")
@@ -281,7 +312,10 @@ def _a85(data: bytes) -> bytes:
     end = data.find(b"~>")
     if end >= 0:
         data = data[:end]
-    return base64.a85decode(data)
+    try:
+        return base64.a85decode(data)
+    except ValueError as e:   # (a malformed A85 stream raised a bare ValueError out of the module's
+        raise PdfError(f"a malformed A85 stream ({e})")   #  PdfError contract)
 
 
 def _as_list(v) -> list:
@@ -308,13 +342,22 @@ class Document:
 
     def _scan(self) -> None:
         data, trailers = self.data, []
-        for m in _OBJ.finditer(data):
+        pos, seen = 0, 0
+        while True:                                     # (cursor: an object body is read once, never rescanned)
+            m = _OBJ.search(data, pos)
+            if m is None:
+                break
+            seen += 1
+            if seen % 64 == 0:
+                self.check_time()
             num = int(m.group(1))
             lx = Lexer(data, m.end())
             try:
                 v = lx.value()
             except (EOFError, RecursionError, IndexError, ValueError):
+                pos = m.end()
                 continue
+            end = max(m.end(), lx.pos)
             if isinstance(v, dict):
                 lx.skip()
                 if data.startswith(b"stream", lx.pos):
@@ -323,25 +366,40 @@ class Document:
                         start += 2
                     elif data[start:start + 1] in (b"\n", b"\r"):
                         start += 1
-                    length, end = v.get("Length"), -1
+                    length, stop = v.get("Length"), -1
                     if type(length) is int and 0 <= length <= len(data) - start:
                         if data[start + length:start + length + 30].lstrip(WS).startswith(b"endstream"):
-                            end = start + length
-                    if end < 0:
-                        end = data.find(b"endstream", start)
-                        if end < 0:
+                            stop = start + length
+                    if stop < 0:
+                        stop = data.find(b"endstream", start)
+                        if stop < 0:
+                            pos = end
                             continue
-                        while end > start and data[end - 1] in b"\r\n":
-                            end -= 1
-                    v = Stream(v, data[start:end])
+                        while stop > start and data[stop - 1] in b"\r\n":
+                            stop -= 1
+                    end = max(stop, min(len(data), stop + 9))  # (an "n g obj" inside stream bytes is not an object)
+                    v = Stream(v, data[start:stop])
                     if v.dict.get("Type") == "XRef":
                         trailers.append(v.dict)
             self.objects[num] = v
-        for m in re.finditer(rb"trailer\s*<<", data):
+            pos = end
+        tpat, pos, nt = re.compile(rb"trailer\s*<<"), 0, 0
+        while True:
+            m = tpat.search(data, pos)
+            if m is None:
+                break
+            nt += 1
+            if nt % 32 == 0:
+                self.check_time()
+            lx = Lexer(data, m.end() - 2)
             try:
-                t = Lexer(data, m.end() - 2).value()
-            except (EOFError, RecursionError, IndexError, ValueError):
+                t = lx.value()
+            except RecursionError:                       # (trailer<< * 20000: stop instead of unwinding slowly)
+                break
+            except (EOFError, IndexError, ValueError):
+                pos = max(m.end(), lx.pos)
                 continue
+            pos = max(m.end(), lx.pos)
             if isinstance(t, dict):
                 trailers.append(t)
         if any("Encrypt" in t for t in trailers):
@@ -368,21 +426,35 @@ class Document:
             v, depth = self.objects.get(v[0]), depth + 1
         return v
 
+    def _int_param(self, v, default: int) -> int:
+        """A DecodeParms number; a non-number is a plain PdfError (it escaped as TypeError/ValueError)."""
+        v = self.get(v)
+        if v is None:
+            return default
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise PdfError("a stream parameter that is not a number")
+        return int(v) or default
+
     def decode(self, s: Stream, keep_image: bool = False) -> bytes:
         """A stream's bytes through its filters.  keep_image: stop before DCT/JPX/CCITT/JBIG2 (the picture codecs)."""
         data = s.raw
         filters = [self.get(f) for f in _as_list(self.get(s.dict.get("Filter")))]
         parms = [self.get(p) for p in _as_list(self.get(s.dict.get("DecodeParms") or s.dict.get("DP")))]
         for k, f in enumerate(filters):
+            self.check_time()
             p = parms[k] if k < len(parms) and isinstance(parms[k], dict) else {}
             if f in ("FlateDecode", "Fl"):
                 data = _inflate(data)
             elif f in ("LZWDecode", "LZW"):
-                data = _lzw(data, int(self.get(p.get("EarlyChange", 1)) or 0))
+                data = _lzw(data, self._int_param(p.get("EarlyChange", 1), 0))
             elif f in ("ASCII85Decode", "A85"):
                 data = _a85(data)
             elif f in ("ASCIIHexDecode", "AHx"):
-                data = Lexer(b"<" + data.split(b">")[0] + b">").token()
+                end = data.find(b">")
+                h = re.sub(rb"[^0-9A-Fa-f]", b"", data[:end] if end >= 0 else data)
+                if len(h) % 2:
+                    h += b"0"
+                data = bytes.fromhex(h.decode("ascii"))
             elif f in ("RunLengthDecode", "RL"):
                 out, i = bytearray(), 0
                 while i < len(data) and data[i] != 128:
@@ -393,16 +465,19 @@ class Document:
                     else:
                         out += data[i + 1:i + 2] * (257 - n)
                         i += 2
+                    if len(out) > MAX_STREAM:   # (a cap as _inflate/_lzw's: without it a run-length
+                        raise PdfError("a stream that inflates past the cap")  #  stream of 2-byte runs
+                        #  grew 64 MB into gigabytes - one request's OOM killed the serve)
                 data = bytes(out)
             elif keep_image and f in ("DCTDecode", "DCT", "JPXDecode", "CCITTFaxDecode", "CCF", "JBIG2Decode"):
                 return data
             else:
                 raise PdfError(f"a stream filter Maya does not read: {f}")
-            pred = int(self.get(p.get("Predictor", 1)) or 1) if f in ("FlateDecode", "Fl", "LZWDecode", "LZW") else 1
+            pred = self._int_param(p.get("Predictor", 1), 1) if f in ("FlateDecode", "Fl", "LZWDecode", "LZW") else 1
             if pred >= 10:
-                data = _png_unpredict(data, int(self.get(p.get("Columns", 1)) or 1),
-                                      int(self.get(p.get("Colors", 1)) or 1),
-                                      int(self.get(p.get("BitsPerComponent", 8)) or 8))
+                data = _png_unpredict(data, self._int_param(p.get("Columns", 1), 1),
+                                      self._int_param(p.get("Colors", 1), 1),
+                                      self._int_param(p.get("BitsPerComponent", 8), 8))
         return data
 
     def pages(self) -> list[tuple[dict, dict]]:
@@ -438,14 +513,22 @@ class Document:
         return out
 
     def contents(self, page: dict) -> bytes:
-        parts = []
+        parts, total, cache = [], 0, {}
         for c in _as_list(self.get(page.get("Contents"))):
             c = self.get(c)
             if isinstance(c, Stream):
-                try:
-                    parts.append(self.decode(c))
-                except PdfError:
+                self.check_time()
+                key = id(c)
+                if key not in cache:
+                    try:
+                        cache[key] = self.decode(c)
+                    except PdfError:
+                        cache[key] = None
+                part = cache[key]
+                if part is None or total + len(part) > MAX_CONTENT:
                     continue
+                parts.append(part)
+                total += len(part)
         return b"\n".join(parts)
 
 
@@ -472,6 +555,13 @@ _ACCENTS = {"acute": "\u0301", "grave": "\u0300", "circumflex": "\u0302", "diere
             "ring": "\u030a", "cedilla": "\u0327", "caron": "\u030c"}
 
 
+def _chr(code: int) -> str:
+    try:
+        return chr(code)
+    except (ValueError, OverflowError):
+        return "\ufffd"
+
+
 def glyph_text(name: str) -> str:
     import unicodedata
     if name in _GLYPHS:
@@ -480,10 +570,10 @@ def glyph_text(name: str) -> str:
         return name
     m = re.fullmatch(r"uni([0-9A-Fa-f]{4})+", name)
     if m:
-        return "".join(chr(int(name[k:k + 4], 16)) for k in range(3, len(name), 4))
+        return "".join(_chr(int(name[k:k + 4], 16)) for k in range(3, len(name), 4))
     m = re.fullmatch(r"u([0-9A-Fa-f]{4,6})", name)
     if m:
-        return chr(int(m.group(1), 16))
+        return _chr(int(m.group(1), 16))
     base = name.split(".")[0].split("_")[0]
     if base != name:
         return glyph_text(base) if base else ""
@@ -500,10 +590,11 @@ _BASE = {"WinAnsiEncoding": "cp1252", "MacRomanEncoding": "mac_roman", "Standard
          "PDFDocEncoding": "latin-1"}
 
 
-def _cmap(data: bytes) -> tuple[dict[bytes, str], set[int]]:
+def _cmap(data: bytes, check=None) -> tuple[dict[bytes, str], set[int]]:
     """A ToUnicode CMap: code bytes -> text, and the code lengths its codespace ranges use."""
     out: dict[bytes, str] = {}
     widths: set[int] = set()
+    seen = 0
 
     def text(b: bytes) -> str:
         try:
@@ -511,25 +602,58 @@ def _cmap(data: bytes) -> tuple[dict[bytes, str], set[int]]:
         except Exception:
             return ""
 
-    for block in re.findall(rb"begincodespacerange(.*?)endcodespacerange", data, re.S):
+    def tick() -> None:
+        nonlocal seen
+        seen += 1
+        if seen % 1024 == 0 and check is not None:
+            check()
+
+    def blocks(begin: bytes, end: bytes):        # (cursor scan: the old non-greedy regex was quadratic when unterminated)
+        at = 0
+        while True:
+            s = data.find(begin, at)
+            if s < 0:
+                return
+            e = data.find(end, s + len(begin))
+            if e < 0:
+                return
+            yield data[s + len(begin):e]
+            at = e + len(end)
+
+    for block in blocks(b"begincodespacerange", b"endcodespacerange"):
+        tick()
         for lo in re.findall(rb"<([0-9A-Fa-f]+)>\s*<[0-9A-Fa-f]+>", block):
-            widths.add(len(lo) // 2)
-    for block in re.findall(rb"beginbfchar(.*?)endbfchar", data, re.S):
+            if len(lo) >= 2 and len(lo) % 2 == 0:
+                widths.add(len(lo) // 2)
+    for block in blocks(b"beginbfchar", b"endbfchar"):
+        tick()
         for src, dst in re.findall(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]*)>", block):
-            out[bytes.fromhex(src.decode())] = text(bytes.fromhex(dst.decode() if len(dst) % 2 == 0 else
-                                                                     dst.decode() + "0"))
-    for block in re.findall(rb"beginbfrange(.*?)endbfrange", data, re.S):
+            if not src or len(src) % 2 or len(out) >= MAX_CMAP:
+                raise PdfError("a malformed or oversized ToUnicode CMap")
+            try:
+                key = bytes.fromhex(src.decode())
+                val = bytes.fromhex(dst.decode() if len(dst) % 2 == 0 else dst.decode() + "0")
+            except ValueError:
+                raise PdfError("a malformed ToUnicode CMap") from None
+            out[key] = text(val)
+            tick()
+    total = 0
+    for block in blocks(b"beginbfrange", b"endbfrange"):
+        tick()
         lx = Lexer(block)
         while True:
             try:
                 lo, hi, dst = lx.token(), lx.token(), lx.value()
             except (EOFError, RecursionError, IndexError, ValueError):
                 break
-            if not isinstance(lo, bytes) or not isinstance(hi, bytes) or len(lo) != len(hi):
+            if not isinstance(lo, bytes) or not isinstance(hi, bytes) or len(lo) != len(hi) or not lo:
                 continue
             a, b = int.from_bytes(lo, "big"), int.from_bytes(hi, "big")
             if b - a > 65535 or b < a:
                 continue
+            total += b - a + 1
+            if total > MAX_CMAP_RANGE or len(out) + (b - a + 1) > MAX_CMAP:
+                raise PdfError("a ToUnicode CMap maps too many codes")
             for k in range(a, b + 1):
                 code = k.to_bytes(len(lo), "big")
                 if isinstance(dst, list):
@@ -537,9 +661,13 @@ def _cmap(data: bytes) -> tuple[dict[bytes, str], set[int]]:
                         out[code] = text(dst[k - a])
                 elif isinstance(dst, bytes) and dst:
                     v = int.from_bytes(dst, "big") + (k - a)
-                    out[code] = text(v.to_bytes(len(dst), "big"))
+                    try:
+                        out[code] = text(v.to_bytes(len(dst), "big"))
+                    except OverflowError:
+                        raise PdfError("a bfrange whose values do not fit its width") from None
+                tick()
     if not widths:
-        widths = {len(k) for k in out} or {1}
+        widths = {len(k) for k in out if len(k)} or {1}
     return out, widths
 
 
@@ -553,7 +681,7 @@ class Font:
         tu = doc.get(font.get("ToUnicode"))
         if isinstance(tu, Stream):
             try:
-                self.cmap, self.widths = _cmap(doc.decode(tu))
+                self.cmap, self.widths = _cmap(doc.decode(tu), doc.check_time)
             except PdfError:
                 pass
         self.codec, self.diff = "cp1252", {}
@@ -564,7 +692,8 @@ class Font:
         if isinstance(enc, Name):
             self.codec = _BASE.get(enc, "cp1252")
         elif isinstance(enc, dict):
-            self.codec = _BASE.get(doc.get(enc.get("BaseEncoding")) or "", "cp1252")
+            base = doc.get(enc.get("BaseEncoding"))
+            self.codec = _BASE.get(base, "cp1252") if isinstance(base, str) else "cp1252"
             code = 0
             for d in _as_list(doc.get(enc.get("Differences"))):
                 if type(d) is int:
@@ -575,7 +704,8 @@ class Font:
 
     def text(self, raw: bytes) -> str:
         if self.cmap:
-            out, i, lens = [], 0, sorted(self.widths, reverse=True)
+            out, i = [], 0
+            lens = sorted((n for n in self.widths if n > 0), reverse=True) or [1]
             while i < len(raw):
                 for n in lens:
                     hit = self.cmap.get(raw[i:i + n])
@@ -589,7 +719,7 @@ class Font:
                         out.append(self.diff[c] if c in self.diff else bytes([c]).decode(self.codec, "replace"))
                         i += 1
                     else:
-                        i += lens[-1]
+                        i += lens[-1]           # (always forward: a zero-width map used to hang here)
             return "".join(out)
         if self.utf16:
             return raw[:len(raw) // 2 * 2].decode("utf-16-be", "replace")
@@ -633,8 +763,12 @@ class _Page:
     def __init__(self, doc: Document):
         self.doc, self.out, self.fonts = doc, [], {}
         self.images: list[Stream] = []
+        self.chars, self.budget = 0, MAX_PAGE_OPS
 
     def font(self, res: dict, name) -> Font:
+        if not isinstance(name, str):
+            return Font(self.doc, None)
+        res = res if isinstance(res, dict) else {}
         fonts = self.doc.get(res.get("Font")) or {}
         ref = fonts.get(name) if isinstance(fonts, dict) else None
         key = ref if isinstance(ref, Ref) else (id(fonts), name)
@@ -643,7 +777,9 @@ class _Page:
         return self.fonts[key]
 
     def emit(self, s: str) -> None:
-        if s:
+        if s and self.chars < MAX_PAGE_TEXT:
+            s = s[:MAX_PAGE_TEXT - self.chars]
+            self.chars += len(s)
             self.out.append(s)
 
     def newline(self) -> None:
@@ -655,11 +791,14 @@ class _Page:
             self.out.append(" ")
 
     def run(self, data: bytes, res: dict, depth: int = 0, text: bool = True) -> None:
-        font, y, n = Font(self.doc, None), None, 0
+        res = res if isinstance(res, dict) else {}
+        font, y = Font(self.doc, None), None
         xobjs = self.doc.get(res.get("XObject")) or {}
         for op, a in _ops(data):
-            n += 1
-            if n % 4096 == 0:
+            self.budget -= 1
+            if self.budget <= 0:
+                raise PdfError("a page draws too many operations")
+            if self.budget % 1024 == 0:
                 self.doc.check_time()
             if not text and op != "Do":
                 continue
@@ -691,7 +830,7 @@ class _Page:
                 self.newline()
             elif op == "ET":
                 self.space()
-            elif op == "Do" and a and isinstance(xobjs, dict):
+            elif op == "Do" and a and isinstance(xobjs, dict) and isinstance(a[0], str):
                 x = self.doc.get(xobjs.get(a[0]))
                 if not isinstance(x, Stream):
                     continue
@@ -749,6 +888,7 @@ def picture(doc: Document, img: Stream) -> tuple[str, bytes] | None:
     if isinstance(cs, list) and cs and cs[0] == "ICCBased":
         icc = doc.get(cs[1]) if len(cs) > 1 else None
         n = doc.get(icc.dict.get("N")) if isinstance(icc, Stream) else 3
+        n = n if type(n) is int else 3
         cs = Name({1: "DeviceGray", 3: "DeviceRGB"}.get(n, ""))
     if isinstance(cs, list) and cs and cs[0] in ("Indexed", "I") and len(cs) >= 4 and bpc == 8:
         base, lookup = doc.get(cs[1]), doc.get(cs[3])

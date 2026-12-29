@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -68,6 +69,17 @@ inline std::vector<MarkAt> mark_plan(const std::vector<int64_t>& asked, int64_t 
         out.erase(it == out.end() ? out.begin() : it);
     }
     return out;
+}
+
+// A scheduled piece can carry a short stretch past the tail mark without
+// changing its endpoint. The mark must be strictly before the last token
+// of the read, and the part before it must already fill a prompt chunk.
+inline bool batch_tail_in_piece(size_t before_mark, size_t piece_rows, size_t remaining,
+                                size_t feed_unit, size_t chunk) {
+    constexpr size_t max_tail_rows = 512;
+    return chunk > 0 && before_mark >= chunk && before_mark < piece_rows &&
+           piece_rows < remaining && piece_rows <= feed_unit &&
+           piece_rows - before_mark >= 2 && piece_rows - before_mark <= max_tail_rows;
 }
 
 // The tail point's cost on this PC (the server's tail=<pos>, MAYA_DS4_RESTORE_TAIL; #668).  The read stops there, so
@@ -134,6 +146,16 @@ inline int mark_victim(const std::vector<MarkUse>& v) {
         if (b >= 0) return b;
     }
     return -1;
+}
+
+// Whether a serve prompt's final token runs in its own 1-token decode window after checkpoint 1
+// (MAYA_DS4_LAST_WINDOW / DS4_LAST_WINDOW), so cold prefills and warm prefix-reused runs evaluate token P-1 on the
+// exact same decode path instead of mixing chunked FP16 prefill with 1-token decode (#1743 follow-up).
+// Explicit env wins (0/1); otherwise auto-enabled under --repeatable or MAYA_DS4_LANE_PARITY=1.
+inline bool last_window_enabled(const char* env_last_window, bool repeatable, const char* env_lane_parity) {
+    if (env_last_window != nullptr && env_last_window[0] != '\0') return std::atoi(env_last_window) != 0;
+    if (repeatable) return true;
+    return env_lane_parity != nullptr && env_lane_parity[0] != '\0' && std::atoi(env_lane_parity) != 0;
 }
 
 }  // namespace maya::ds4

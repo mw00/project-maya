@@ -430,11 +430,24 @@ class _Api(unittest.TestCase):
             self.assertEqual(W.tok.decode(ids), prompt)
             self.assertEqual(ids, self.ids(prompt))
         want = CONTEXT - SLACK - len(ids) if max_new is None else max_new
+        if self._THINK_AUTO in keys:
+            keys = keys.replace(self._THINK_AUTO, self.thinking(max_new=want))
         self.assertEqual(rec["line"], f"GEN {want}{keys} {','.join(map(str, ids))}")
 
-    @staticmethod
-    def thinking(budget: int = BUDGET) -> str:
-        return f" think_budget={budget} think_end={W.think_end} think_end_also={W.call_open}"
+    _THINK_AUTO = "\x00THINK\x00"
+
+    @classmethod
+    def thinking(cls, budget: int | None = None, *, max_new: int | None = None, rec: dict | None = None) -> str:
+        if budget is not None:
+            return f" think_budget={budget} think_end={W.think_end} think_end_also={W.call_open}"
+        if max_new is None and rec is None:
+            return cls._THINK_AUTO
+        want = max_new if max_new is not None else CONTEXT - SLACK - len(rec["ids"])
+        hard, soft = server.Service.lowered_think_budget(BUDGET, want, reserve_answer=True)
+        out = f" think_budget={hard} think_end={W.think_end} think_end_also={W.call_open}"
+        if soft is not None:
+            out += f" think_soft={soft}{server.think_stop_tables(W.tok)}"
+        return out
 
     # ---- HTTP
     def call(self, method: str, path: str, body=None):
@@ -711,7 +724,7 @@ class ChatCompletions(_Api):
                                           presence_penalty=0.5, frequency_penalty=0.25, repetition_penalty=1.1,
                                           logit_bias={str(bang[0]): -100}))
         keys = (" temperature=0.7 top_p=0.9 top_k=20 min_p=0.05 penalty_repeat=1.1 penalty_freq=0.25 "
-                "penalty_present=0.5 penalty_last_n=64 seed=7" + self.thinking() + f" logit_bias={bang[0]}:-100")
+                "penalty_present=0.5 penalty_last_n=64 seed=7" + self.thinking(rec=rec) + f" logit_bias={bang[0]}:-100")
         self.check_gen(rec, keys, golden="basic-user")
         self.assertEqual(rec["keys"], dict(k.split("=", 1) for k in keys.split()))
         self.assertNotIn(bang[0], written(rec))
@@ -1077,14 +1090,10 @@ class LoopGuard(_Api):
         self.assertEqual(out["choices"][0]["finish_reason"], "stop")
         self.assertEqual(out["usage"]["completion_tokens"], len(kept) + more)
 
-    @unittest.expectedFailure
     def test_the_figures_after_a_loop_are_the_requests(self):
         """The usage and timings of a request the loop guard called the engine twice for: its prompt as the first
-        call read it (cached_tokens: that call's reused) and the decode time of both calls.  Expected failure: the
-        answer ends at its <|im_end|> before the server merges its calls' DONE lines, and own_prompt_figures takes
-        the second call's reused less the kept tokens - right for an engine that keeps what it wrote, but a
-        recurrent one (Qwen4) went back to its restore point at the first prompt's end: 12 cached tokens of a
-        49-token prompt read from 0, and predicted_ms only the last call's (shared code: Service._sliced)."""
+        call read it (cached_tokens: that call's reused) and the decode time of both calls, merged by
+        Service._sliced (merge_calls) even when the second call ends at <|im_end|>."""
         self.answer(self.loop + END, "Done." + END)
         out, (first, second) = self.ask()
         self.assertEqual(out["usage"]["prompt_tokens_details"]["cached_tokens"], first["reused"])

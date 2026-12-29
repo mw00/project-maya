@@ -8,10 +8,11 @@
 
 namespace {
 
-constexpr int q4s_qsa_pool_nt  = 64;
-constexpr int q4s_qsa_score_nt = 256;
-constexpr int q4s_qsa_topk_nt  = 512;
-constexpr int q4s_qsa_b8_bt    = 8;
+constexpr int q4s_qsa_pool_nt      = 64;
+constexpr int q4s_qsa_score_nt     = 256;
+constexpr int q4s_qsa_topk_nt      = 512;
+constexpr int q4s_qsa_topk_fast_nt = 256;
+constexpr int q4s_qsa_b8_bt        = 8;
 
 struct q4s_qsa_b8_args {
     q4a_qsa_sel a;
@@ -113,6 +114,7 @@ template <int NT> class q4s_k_qsa_tail;
 template <int NT> class q4s_k_qsa_score;
 template <int NT> class q4s_k_qsa_score_b8;
 template <int NT> class q4s_k_qsa_topk;
+template <int NT> class q4s_k_qsa_topk_fast;
 
 void q4s_qsa_pool(sycl::queue & q, const q4a_qsa_pool & a, int pools_cap) {
     const uint64_t lds = q4k_qsa_pool_check(a, pools_cap);
@@ -126,26 +128,35 @@ void q4s_qsa_pool(sycl::queue & q, const q4a_qsa_pool & a, int pools_cap) {
                 });
         });
     }
+    const size_t tail_gx = (size_t) ((a.seq.T_cap + 3) / 4);
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc l(q4s_lds_size((size_t) (lds / 2)), h);
-        h.parallel_for<q4s_k_qsa_tail<q4s_qsa_pool_nt>>(q4s_range(1, 1, 1, q4s_qsa_pool_nt),
-                                                        [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_qsa_pool_nt) {
-                                                            q4k_qsa_tail<q4s_qsa_pool_nt>(q4_item(ndi),
-                                                                                          q4s_lds_ptr(l), a);
-                                                        });
+        h.parallel_for<q4s_k_qsa_tail<q4s_qsa_pool_nt>>(
+            q4s_range(tail_gx > 0u ? tail_gx : 1u, 1, 1, q4s_qsa_pool_nt),
+            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_qsa_pool_nt) {
+                q4k_qsa_tail<q4s_qsa_pool_nt>(q4_item(ndi), q4s_lds_ptr(l), a);
+            });
     });
 }
 
-void q4s_qsa_select(sycl::queue & q, const q4a_qsa_sel & a0, int max_pools, int ta) {
-    const uint64_t lds    = q4k_qsa_sel_check(a0, max_pools, ta);
+namespace {
+
+void q4s_qsa_select_impl(sycl::queue & q, const q4a_qsa_sel & a0, int max_pools, int ta, float * score_buf,
+                         bool fast_topk) {
+    const uint64_t lds    = q4k_qsa_sel_check(a0, max_pools, q4a_attn_ta);
     const bool     use_b8 = (a0.kv.kv_type == q4a_kv_q8_0 && a0.idim == 128 && a0.ih == 4);
     const size_t   gx     = (size_t) (q4a_kpool_pad(max_pools) / 64);
     const size_t   gx_b8  = (size_t) ((q4a_kpool_pad(max_pools) + 15) / 16);
     const size_t   lds_b8 = (size_t) q4s_qsa_b8_bt * 512u * sizeof(float) + (size_t) q4s_qsa_b8_bt * sizeof(int32_t) + 64u;
+    const size_t   tk_lds = q4k_qsa_topk_fast_lds();
+    const bool     use_ft =
+        fast_topk && ((size_t) q.get_device().get_info<sycl::info::device::local_mem_size>() >= tk_lds);
+    float * const sb = score_buf != nullptr ? score_buf : a0.score;
     for (int t0 = 0; t0 < a0.seq.T_cap; t0 += ta) {
         q4a_qsa_sel a = a0;
         const int   n = a0.seq.T_cap - t0 < ta ? a0.seq.T_cap - t0 : ta;
         a.t0          = t0;
+        a.score       = sb;
         if (use_b8) {
             q4s_qsa_b8_args ba{a, n};
             const size_t    gy = (size_t) ((n + q4s_qsa_b8_bt - 1) / q4s_qsa_b8_bt);
@@ -166,14 +177,38 @@ void q4s_qsa_select(sycl::queue & q, const q4a_qsa_sel & a0, int max_pools, int 
                     });
             });
         }
-        q.submit([&](sycl::handler & h) {
-            q4s_lds_acc l(q4s_lds_size((size_t) q4k_topk_lds), h);
-            h.parallel_for<q4s_k_qsa_topk<q4s_qsa_topk_nt>>(
-                q4s_range((size_t) n, 1, 1, q4s_qsa_topk_nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_qsa_topk_nt) {
-                    q4k_qsa_topk<q4s_qsa_topk_nt>(q4_item(ndi), q4s_lds_ptr(l), a);
-                });
-        });
+        if (use_ft) {
+            q.submit([&](sycl::handler & h) {
+                q4s_lds_acc l(q4s_lds_size(tk_lds), h);
+                h.parallel_for<q4s_k_qsa_topk_fast<q4s_qsa_topk_fast_nt>>(
+                    q4s_range((size_t) n, 1, 1, q4s_qsa_topk_fast_nt),
+                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_qsa_topk_fast_nt) {
+                        q4k_qsa_topk_fast<q4s_qsa_topk_fast_nt>(q4_item(ndi), q4s_lds_ptr(l), a);
+                    });
+            });
+        } else {
+            q.submit([&](sycl::handler & h) {
+                q4s_lds_acc l(q4s_lds_size((size_t) q4k_topk_lds), h);
+                h.parallel_for<q4s_k_qsa_topk<q4s_qsa_topk_nt>>(
+                    q4s_range((size_t) n, 1, 1, q4s_qsa_topk_nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_qsa_topk_nt) {
+                        q4k_qsa_topk<q4s_qsa_topk_nt>(q4_item(ndi), q4s_lds_ptr(l), a);
+                    });
+            });
+        }
     }
+}
+
+}  // namespace
+
+void q4s_qsa_select(sycl::queue & q, const q4a_qsa_sel & a0, int max_pools, int ta) {
+    (void) q4k_qsa_sel_check(a0, max_pools, ta);
+    q4s_qsa_select_impl(q, a0, max_pools, ta, nullptr, false);
+}
+
+void q4s_qsa_select_pf(sycl::queue & q, const q4a_qsa_sel & a0, int max_pools, float * score_buf, int ta_buf) {
+    const int ta = (score_buf != nullptr && ta_buf >= q4a_attn_ta) ? (ta_buf & ~7) : q4a_attn_ta;
+    q4s_qsa_select_impl(q, a0, max_pools, ta > 0 ? ta : q4a_attn_ta,
+                        (score_buf != nullptr && ta_buf >= q4a_attn_ta) ? score_buf : nullptr, true);
 }
 
 void q4s_qsa_check(sycl::queue & q) {
@@ -182,4 +217,5 @@ void q4s_qsa_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_qsa_score<q4s_qsa_score_nt>>(q, q4s_qsa_score_nt, "q4k_qsa_score<256>");
     q4s_check_kernel<q4s_k_qsa_score_b8<q4s_qsa_score_nt>>(q, q4s_qsa_score_nt, "q4s_qsa_score_b8<256>");
     q4s_check_kernel<q4s_k_qsa_topk<q4s_qsa_topk_nt>>(q, q4s_qsa_topk_nt, "q4k_qsa_topk<512>");
+    q4s_check_kernel<q4s_k_qsa_topk_fast<q4s_qsa_topk_fast_nt>>(q, q4s_qsa_topk_fast_nt, "q4k_qsa_topk_fast<256>");
 }

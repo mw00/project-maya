@@ -5,6 +5,7 @@ already (a failed start being retried with the old context)."""
 
 from __future__ import annotations
 
+import threading
 import unittest
 from types import SimpleNamespace
 
@@ -38,7 +39,7 @@ class FakeEngine:
 
 class RestartWith(unittest.TestCase):
     def run_with(self, eng, n=4096):
-        Service._restart_with(SimpleNamespace(engine=eng), n)  # type: ignore[arg-type]
+        Service._restart_with(SimpleNamespace(engine=eng, _engine_start=threading.Lock()), n)  # type: ignore[arg-type]
         return eng.calls
 
     def test_close_runs_before_the_restart(self):

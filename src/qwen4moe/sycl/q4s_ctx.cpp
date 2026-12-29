@@ -15,9 +15,153 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <string>
+#if defined(__linux__)
+#    include <dlfcn.h>
+#endif
 
 namespace {
+
+#if defined(__linux__)
+bool is_wsl2_linux() {
+    static const bool v = [] {
+        auto has_wsl2 = [](const char * path) {
+            std::ifstream f(path);
+            std::string   s;
+            if (!f || !std::getline(f, s)) {
+                return false;
+            }
+            for (char & c : s) {
+                if (c >= 'A' && c <= 'Z') {
+                    c = (char) (c - 'A' + 'a');
+                }
+            }
+            return s.find("microsoft-standard") != std::string::npos || s.find("wsl2") != std::string::npos;
+        };
+        return has_wsl2("/proc/sys/kernel/osrelease") || has_wsl2("/proc/version");
+    }();
+    return v;
+}
+
+void wsl2_sycl_env_init() {
+    // On WSL2 Level Zero V2, immediate command lists stall SYCL command graphs and add per-launch overhead;
+    // batched command lists (UR_L0_USE_IMMEDIATE_COMMANDLISTS=0) match Windows graph and launch behaviour.
+    // Keeping copies on the compute engine (UR_L0_USE_COPY_ENGINE=0) avoids cross-engine /dev/dxg handoffs
+    // between CCS and the blitter engine on every per-layer D2D/D2H copy and expert swap.
+    if (is_wsl2_linux()) {
+        if (std::getenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS") == nullptr) {
+            ::setenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "0", 0);
+        }
+        if (std::getenv("UR_L0_USE_COPY_ENGINE") == nullptr) {
+            ::setenv("UR_L0_USE_COPY_ENGINE", "0", 0);
+        }
+    }
+}
+
+// Query live WDDM dedicated VRAM budget on WSL2 via Microsoft's libdxcore.so (zero link dependency).
+// Matches Windows's ext_intel_free_memory so WSL2 adapts dynamically to Windows host VRAM usage without
+// overcommitting GDDR6 into shared system RAM or wasting VRAM on a quiet desktop.
+uint64_t wsl2_dxcore_free_vram(uint64_t total) {
+    struct dx_guid {
+        uint32_t d1;
+        uint16_t d2, d3;
+        uint8_t  d4[8];
+    };
+    struct dx_unk_vtbl {
+        int32_t (*query_interface)(void *, const dx_guid *, void **);
+        uint32_t (*add_ref)(void *);
+        uint32_t (*release)(void *);
+    };
+    struct dx_fac_vtbl {
+        dx_unk_vtbl base;
+        int32_t (*create_list)(void *, uint32_t, const dx_guid *, const dx_guid *, void **);
+    };
+    struct dx_list_vtbl {
+        dx_unk_vtbl base;
+        int32_t (*get_adapter)(void *, uint32_t, const dx_guid *, void **);
+        uint32_t (*get_count)(void *);
+    };
+    struct dx_ad_vtbl {
+        dx_unk_vtbl base;
+        uint8_t (*is_valid)(void *);
+        uint8_t (*is_attr_supported)(void *, const dx_guid *);
+        uint8_t (*is_prop_supported)(void *, uint32_t);
+        int32_t (*get_prop)(void *, uint32_t, size_t, void *);
+        int32_t (*get_prop_size)(void *, uint32_t, size_t *);
+        uint8_t (*is_state_supported)(void *, uint32_t);
+        int32_t (*query_state)(void *, uint32_t, size_t, const void *, size_t, void *);
+    };
+    struct dx_obj {
+        void * vtbl;
+    };
+    struct dx_budget_in {
+        uint32_t node;
+        uint32_t seg;
+    };
+    struct dx_budget_out {
+        uint64_t budget, usage, avail_res, cur_res;
+    };
+
+    void * h = ::dlopen("/usr/lib/wsl/lib/libdxcore.so", RTLD_LAZY);
+    if (h == nullptr) {
+        return 0;
+    }
+    using create_fn_t = int32_t (*)(const dx_guid *, void **);
+    auto create_fn    = reinterpret_cast<create_fn_t>(::dlsym(h, "DXCoreCreateAdapterFactory"));
+    if (create_fn == nullptr) {
+        ::dlclose(h);
+        return 0;
+    }
+    const dx_guid iid_factory  = {0x78ee5945u, 0xc36eu, 0x4b13u, {0xa6, 0x69, 0x00, 0x5d, 0xd1, 0x1c, 0x0f, 0x06}};
+    const dx_guid iid_list     = {0x526c7776u, 0x40e9u, 0x459bu, {0xb7, 0x11, 0xf3, 0x2a, 0xd7, 0x6d, 0xfc, 0x28}};
+    const dx_guid iid_adapter  = {0xf0db4c7fu, 0xfe5au, 0x42a2u, {0xbd, 0x62, 0xf2, 0xa6, 0xcf, 0x6f, 0xc8, 0x3e}};
+    const dx_guid attr_compute = {0x248e2800u, 0xa793u, 0x4724u, {0xab, 0xaa, 0x23, 0xa6, 0xde, 0x1b, 0xe0, 0x90}};
+
+    uint64_t best_free = 0;
+    uint64_t best_diff = UINT64_MAX;
+    void *   fac_p     = nullptr;
+    if (create_fn(&iid_factory, &fac_p) >= 0 && fac_p != nullptr) {
+        auto * fac = static_cast<dx_obj *>(fac_p);
+        auto * fvt = static_cast<dx_fac_vtbl *>(fac->vtbl);
+        void * lst_p = nullptr;
+        if (fvt->create_list(fac, 1u, &attr_compute, &iid_list, &lst_p) >= 0 && lst_p != nullptr) {
+            auto *         lst = static_cast<dx_obj *>(lst_p);
+            auto *         lvt = static_cast<dx_list_vtbl *>(lst->vtbl);
+            const uint32_t n   = lvt->get_count(lst);
+            for (uint32_t i = 0; i < n; ++i) {
+                void * ad_p = nullptr;
+                if (lvt->get_adapter(lst, i, &iid_adapter, &ad_p) < 0 || ad_p == nullptr) {
+                    continue;
+                }
+                auto *   ad    = static_cast<dx_obj *>(ad_p);
+                auto *   avt   = static_cast<dx_ad_vtbl *>(ad->vtbl);
+                uint8_t  is_hw = 0, is_igpu = 0;
+                uint64_t ded = 0;
+                avt->get_prop(ad, 7u, sizeof(ded), &ded);       // DedicatedAdapterMemory
+                avt->get_prop(ad, 11u, sizeof(is_hw), &is_hw);  // IsHardware
+                avt->get_prop(ad, 12u, sizeof(is_igpu), &is_igpu);
+                if (is_hw != 0 && is_igpu == 0 && ded > (4ull << 30)) {
+                    const dx_budget_in bi{0u, 0u};
+                    dx_budget_out      bo{};
+                    if (avt->query_state(ad, 1u, sizeof(bi), &bi, sizeof(bo), &bo) >= 0 && bo.budget > bo.usage) {
+                        const uint64_t diff = ded > total ? (ded - total) : (total - ded);
+                        if (diff < best_diff) {
+                            best_diff = diff;
+                            best_free = bo.budget - bo.usage;
+                        }
+                    }
+                }
+                avt->base.release(ad);
+            }
+            lvt->base.release(lst);
+        }
+        fvt->base.release(fac);
+    }
+    ::dlclose(h);
+    return best_free;
+}
+#endif
 
 [[noreturn]] void ctx_fail(const std::string & what) {
     throw q4::error("q4s_ctx: " + what);
@@ -75,17 +219,38 @@ std::string arch_name(const sycl::device & d) {
 }
 
 // free device memory where the runtime reports it (Level Zero: aspect ext_intel_free_memory, which may need
-// ZES_ENABLE_SYSMAN=1); else the total, as the CUDA/HIP contexts cannot do better on an integrated GPU either
-uint64_t free_memory(const sycl::device & d, uint64_t total) {
+// ZES_ENABLE_SYSMAN=1); else the total, as the CUDA/HIP contexts cannot do better on an integrated GPU either.
+// On WSL2 discrete GPUs, /dev/dxg does not report Windows host VRAM usage through ext_intel_free_memory; reserve a
+// modest WDDM desktop headroom so WSL2 does not overcommit GDDR6 into shared system memory when Windows apps are open.
+uint64_t free_memory(const sycl::device & d, uint64_t total, bool is_integrated) {
 #if defined(SYCL_EXT_INTEL_DEVICE_INFO) && SYCL_EXT_INTEL_DEVICE_INFO >= 5
     if (d.has(sycl::aspect::ext_intel_free_memory)) {
         try {
-            return (uint64_t) d.get_info<sycl::ext::intel::info::device::free_memory>();
+            const uint64_t f = (uint64_t) d.get_info<sycl::ext::intel::info::device::free_memory>();
+            if (f > 0) {
+                return f;
+            }
         } catch (const sycl::exception &) {
         }
     }
 #else
     (void) d;
+#endif
+#if defined(__linux__)
+    if (is_wsl2_linux() && !is_integrated && total > (4ull << 30)) {
+        const uint64_t dx_free = wsl2_dxcore_free_vram(total);
+        if (dx_free > (1ull << 30)) {
+            // Reserve a small WSL2 Level Zero runtime margin inside the live WDDM budget so GDDR6 is never
+            // evicted to shared system RAM when Windows apps (DWM/browser) share the adapter.
+            const uint64_t rt_pad = 192ull << 20;
+            const uint64_t capped = std::min(dx_free, total);
+            return capped > rt_pad ? capped - rt_pad : capped;
+        }
+        const uint64_t wddm_pad = std::min<uint64_t>(1024ull << 20, total / 12);
+        return total > wddm_pad ? total - wddm_pad : total;
+    }
+#else
+    (void) is_integrated;
 #endif
     return total;
 }
@@ -94,8 +259,9 @@ uint64_t free_memory(const sycl::device & d, uint64_t total) {
 // individual EUs/XVEs (e.g. 160 XVEs on Arc B580 = 20 Xe-cores x 8, 512 EUs on Arc A770 = 32 Xe-cores x 16).
 // Normalizing to Xe-cores (subslices) makes the >80-unit scaling threshold uniform across CUDA, HIP, and SYCL
 // so Arc B580 (20 Xe-cores) and Arc A770 (32 Xe-cores) stay untouched under MAYA_Q4_GPU_SCALE=auto.
-int compute_units(const sycl::device & d, const std::string & arch) {
+int compute_units(const sycl::device & d, const std::string & arch, int & out_raw) {
     const int raw = (int) d.get_info<sycl::info::device::max_compute_units>();
+    out_raw       = raw;
     if (!d.is_gpu()) {
         return raw;
     }
@@ -176,7 +342,9 @@ struct q4s_ops_base::impl {
     };
 #endif
 
-    static constexpr size_t k_bounce = (size_t) 8 << 20;  // the staging buffer of copy_peer without peer access
+    static constexpr size_t k_bounce   = (size_t) 8 << 20;  // staging buffer of copy_peer without peer access
+    static constexpr size_t k_h2d_ring = (size_t) 8 << 20;  // async pinned ring for pageable H2D copies
+    static constexpr size_t k_d2h_buf  = (size_t) 8 << 20;  // pinned staging buffer for pageable D2H copies
 
     std::unique_ptr<sycl::context> ctx;
     std::vector<dev_ctx>           devs;
@@ -192,6 +360,10 @@ struct q4s_ops_base::impl {
     std::vector<uint8_t>           peer;  // [src * n + dst]: src's queue may write dst's memory (peer access on)
     bool                           stage_all = false;
     void *                         bounce    = nullptr;  // host USM, k_bounce bytes, made at the first staged copy
+    uint8_t *                      h2d_ring  = nullptr;  // host USM ring for async pageable H2D
+    size_t                         h2d_pos   = 0;
+    uint8_t *                      d2h_buf   = nullptr;  // host USM buffer for pageable D2H
+    std::vector<std::pair<uintptr_t, uintptr_t>> usm_ranges;  // sorted/tracked USM allocations to avoid driver queries
     std::shared_ptr<async_errors>  async     = std::make_shared<async_errors>();
 
     ~impl() {
@@ -199,10 +371,12 @@ struct q4s_ops_base::impl {
         rec_graph.reset();
         graphs.clear();
 #endif
-        if (bounce != nullptr && ctx) {
-            try {
-                sycl::free(bounce, *ctx);
-            } catch (...) {
+        for (void * p : {bounce, (void *) h2d_ring, (void *) d2h_buf}) {
+            if (p != nullptr && ctx) {
+                try {
+                    sycl::free(p, *ctx);
+                } catch (...) {
+                }
             }
         }
     }
@@ -238,8 +412,32 @@ struct q4s_ops_base::impl {
         return evs[(size_t) ev];
     }
 
+    void track_usm(void * p, size_t n) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        usm_ranges.emplace_back(a, a + n);
+    }
+
+    void untrack_usm(void * p) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        for (size_t i = 0; i < usm_ranges.size(); ++i) {
+            if (usm_ranges[i].first == a) {
+                usm_ranges[i] = usm_ranges.back();
+                usm_ranges.pop_back();
+                return;
+            }
+        }
+    }
+
     // memory that is not USM of this context: pageable host memory (a copy into or out of it is synchronous)
-    bool pageable(const void * p) const { return sycl::get_pointer_type(p, *ctx) == sycl::usm::alloc::unknown; }
+    bool pageable(const void * p) const {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        for (const auto & r : usm_ranges) {
+            if (a >= r.first && a < r.second) {
+                return false;
+            }
+        }
+        return sycl::get_pointer_type(p, *ctx) == sycl::usm::alloc::unknown;
+    }
 
     // copy_peer copies from src into dst's memory on src's queue: peer access is on, or both are CPU devices (their
     // device memory is host memory)
@@ -324,11 +522,12 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
         di.name          = d.d.get_info<sycl::info::device::name>();
         di.arch          = arch_name(d.d);
         di.warp          = Q4_SYCL_SG;
-        di.n_cu          = compute_units(d.d, di.arch);
+        int raw_units    = 0;
+        di.n_cu          = compute_units(d.d, di.arch, raw_units);
         di.mem_total     = d.d.get_info<sycl::info::device::global_mem_size>();
-        di.mem_free      = free_memory(d.d, di.mem_total);
-        di.max_alloc     = d.d.get_info<sycl::info::device::max_mem_alloc_size>();
         di.integrated    = integrated(d.d);
+        di.mem_free      = free_memory(d.d, di.mem_total, di.integrated);
+        di.max_alloc     = d.d.get_info<sycl::info::device::max_mem_alloc_size>();
 #if defined(SYCL_EXT_ONEAPI_GRAPH)
         const char * prof_env = std::getenv("Q4_PROF");
         const bool   prof_on  = prof_env != nullptr && std::atoi(prof_env) != 0;
@@ -345,11 +544,13 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
             q4_gpu_caps c{};
             c.hw_n_cu        = di.n_cu;
             c.n_cu           = di.n_cu;
+            c.hw_n_sub_units = (raw_units > di.n_cu) ? raw_units : 0;
             c.warp           = di.warp;
             c.smem_per_block = (size_t) di.lds_max;
             c.smem_per_sm    = (size_t) di.smem_per_sm;
             c.smem_optin     = (size_t) di.smem_optin;
             c.l2_bytes       = (size_t) di.l2_bytes;
+            c.llc_bytes      = (size_t) di.l2_bytes;
             di.caps          = q4_gpu_caps_finalize(c);
         }
 
@@ -407,6 +608,9 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
 }
 
 q4s_ops_base::q4s_ops_base(const std::vector<int> & devices) : p_(new impl) {
+#if defined(__linux__)
+    wsl2_sycl_env_init();
+#endif
     try {
         // Prefer the Level Zero platform when a GPU is available on it (supports SYCL command graphs, peer access,
         // free_memory queries, and lower submission overhead than OpenCL); else the first platform with a GPU, else
@@ -492,7 +696,7 @@ int q4s_ops_base::n_devices() const {
 q4_dev_info q4s_ops_base::info(int dev) const {
     p_->check_dev(dev);
     q4_dev_info di = p_->devs[(size_t) dev].info;
-    di.mem_free    = free_memory(p_->devs[(size_t) dev].d, di.mem_total);
+    di.mem_free    = free_memory(p_->devs[(size_t) dev].d, di.mem_total, di.integrated);
     return di;
 }
 
@@ -514,6 +718,7 @@ void * q4s_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
                  (kind == q4_mem::device ? "device" : kind == q4_mem::host_pinned ? "pinned" : "mapped") +
                  " memory on device " + std::to_string(dev) + " (" + p_->devs[(size_t) dev].info.name + ")");
     }
+    p_->track_usm(p, n);
     return p;
 }
 
@@ -523,6 +728,7 @@ void q4s_ops_base::release(int dev, void * p, q4_mem kind) {
         return;
     }
     p_->check_dev(dev);
+    p_->untrack_usm(p);
     // sycl::free does not wait for queued work that still uses p (cudaFree and hipFree do): every queue first, since
     // host memory serves every device and a peer copy on another device's queue writes into this one's memory. The
     // memory is freed even when a wait reports an error.
@@ -557,8 +763,53 @@ void q4s_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_
     }
     sycl::queue & q = p_->q(l);
     try {
+        const bool dst_pg = p_->pageable(dst);
+        const bool src_pg = p_->pageable(src);
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+        const bool recording = (bool) p_->rec_graph;
+#else
+        const bool recording = false;
+#endif
+        if (!recording && src_pg && !dst_pg && n <= (size_t) (2u << 20)) {
+            // Stage pageable H2D through a persistent pinned host USM ring so the caller may reuse `src` immediately
+            // without a full GPU queue flush on every small upload (table updates, CPU-lane row uploads, step records).
+            if (p_->h2d_ring == nullptr) {
+                p_->h2d_ring = static_cast<uint8_t *>(sycl::malloc_host(impl::k_h2d_ring, *p_->ctx));
+            }
+            if (p_->h2d_ring != nullptr) {
+                const size_t na = (n + 255u) & ~(size_t) 255u;
+                if (p_->h2d_pos + na > impl::k_h2d_ring) {
+                    for (impl::dev_ctx & dc : p_->devs) {
+                        for (auto & qx : dc.q) {
+                            if (qx) {
+                                qx->wait_and_throw();
+                            }
+                        }
+                    }
+                    p_->h2d_pos = 0;
+                }
+                uint8_t * slot = p_->h2d_ring + p_->h2d_pos;
+                p_->h2d_pos += na;
+                std::memcpy(slot, src, n);
+                q.memcpy(dst, slot, n);
+                p_->check_async();
+                return;
+            }
+        }
+        if (!recording && !src_pg && dst_pg && n <= impl::k_d2h_buf) {
+            // Stage pageable D2H through a persistent pinned host USM buffer to avoid per-copy driver page pinning.
+            if (p_->d2h_buf == nullptr) {
+                p_->d2h_buf = static_cast<uint8_t *>(sycl::malloc_host(impl::k_d2h_buf, *p_->ctx));
+            }
+            if (p_->d2h_buf != nullptr) {
+                q.memcpy(p_->d2h_buf, src, n).wait_and_throw();
+                std::memcpy(dst, p_->d2h_buf, n);
+                p_->check_async();
+                return;
+            }
+        }
         sycl::event e = q.memcpy(dst, src, n);  // wait_and_throw is not a const member
-        if (p_->pageable(dst) || p_->pageable(src)) {
+        if (dst_pg || src_pg) {
             // q4_dev.h: the source may be reused, and the destination read, as soon as the call returns (the SYCL
             // runtime copies pageable memory asynchronously in both directions)
             e.wait_and_throw();

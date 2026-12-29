@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
+#include "ds4_pdl.cuh"   // (raw_launch / the graphs hook: the lane's pulls journal like every launch)
+
 namespace maya::ds4::pcie {
 
 /// A request's pull (host-mapped, a ring of them by seq): `seq` once src is set; src[i] the device address of pick i's
@@ -147,14 +149,16 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
 inline void stream_fetch(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vram, size_t stride, const Mats& m,
                          bool copy, unsigned long long* plan, unsigned long long* plan2, int k, int blocks,
                          cudaStream_t s) {
-    stream_fetch_kernel<<<blocks, 256, 0, s>>>(p, seq, dflag, vram, stride, m, copy ? 1 : 0, plan, plan2, k, nullptr,
-                                                0);
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p - the pull's ring slot - and its seq)
+    raw_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0, plan, plan2, k,
+               (unsigned long long*) nullptr, 0);
 }
 // (a verify window of T tokens) the streamed experts pulled as above, then their entries' slots into its plan
 inline void stream_fetch_win(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vram, size_t stride, const Mats& m,
                              bool copy, unsigned long long* wplan, int T, int blocks, cudaStream_t s) {
-    stream_fetch_kernel<<<blocks, 256, 0, s>>>(p, seq, dflag, vram, stride, m, copy ? 1 : 0, nullptr, nullptr, kSlots,
-                                                wplan, T * 8);
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p - the pull's ring slot - and its seq)
+    raw_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0,
+               (unsigned long long*) nullptr, (unsigned long long*) nullptr, kSlots, wplan, T * 8);
 }
 
 }  // namespace maya::ds4::pcie

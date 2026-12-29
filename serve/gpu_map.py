@@ -43,6 +43,22 @@ def pci_key(s: str | None) -> str | None:
         return None
 
 
+def with_helper(report: list[dict], helper: dict | None, cards, pids: set) -> list[dict]:
+    """Put a separate engine's card in the lead's device namespace. Both engines can call their card 0."""
+    if helper is None:
+        # Older helpers have no VRAM line. Show the live card without counting context bytes as experts.
+        matches = [c for c in cards or [] if c.get("pci") and pids.intersection(c.get("procs") or {})]
+        if len(matches) != 1:
+            return report
+        helper = {"pci": matches[0]["pci"]}
+    # A lead that already forwards this PCI address owns its breakdown. Keep those rows together,
+    # but never let merge() add them to a different card with the same backend-local ordinal.
+    lead = [r for r in report if r.get("pci") != helper["pci"]]
+    remote = [r for r in report if r.get("pci") == helper["pci"]] or [helper]
+    dev = max((r["dev"] for r in lead), default=-1) + 1
+    return lead + [dict(r, dev=dev) for r in remote]
+
+
 def merge(lines: list[dict]) -> list[dict]:
     """One entry a device: two parts of a split on one card add up (the device's own figures are taken once)."""
     by: dict[int, dict] = {}
@@ -110,8 +126,12 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
             other = sum(held) if None not in held else max(0, used - own - (enc or 0))
             rest = max(0, used - engine - (enc or 0) - other)
         else:                                            # (it can't: what the parts did not explain at the start -
-            rest = max(0, start - engine - (vision if lent else 0))   # other programs then among it)
-            other = max(0, used - engine - rest - (vision - inside))
+            if start < engine:                           # an APU whose start total was the small carve-out, not GTT
+                rest = max(0, used - engine - (vision - inside))
+                other = 0
+            else:
+                rest = max(0, start - engine - (vision if lent else 0))   # other programs then among it)
+                other = max(0, used - engine - rest - (vision - inside))
         parts.update(vision=vision, rest=rest, other=other)
         over = sum(parts.values()) - total               # (never wider than the card: what NVML rounds, trimmed)
         for key in ("other", "rest"):
@@ -123,6 +143,8 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
                     "window": r.get("window", 0), "drafter": r.get("drafter", 0), "tail": r.get("tail", 0),
                     "borrow": r.get("borrow", 0), "lendable": r.get("vision", 0), "vision_lent": lent,
                     "vision_own": inside,
+                    "integrated": bool(r.get("integrated") or (card or {}).get("integrated")),
+                    "vram_dedicated": (card or {}).get("vram_dedicated"),
                     "slots": r.get("slots", 0), "layers": r.get("layers"), "ctx": r.get("ctx", 0),
                     "tp_n": r.get("tp_n", 0),
                     "kv_ram": r.get("kv_ram", 0), "measured": "nvml" if own is not None else "start"})

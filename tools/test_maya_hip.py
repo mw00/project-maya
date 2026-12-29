@@ -51,11 +51,112 @@ class HipSetupTests(unittest.TestCase):
         self.a = SimpleNamespace(backend="hip", gpu=0, gpus=None, no_vision=False, env=[],
                                  port=8099, host=None, api_key=None, gguf_dir=None)
 
+    def test_layout_calibration_isolates_learned_files_and_saves_only_the_winner(self):
+        cfg = self.root / "config.json"
+        pack = self.root / "pack"
+        pack.mkdir()
+        (pack / "expert-profile.bin").write_bytes(b"old")
+        (pack / "lane-times.txt").write_text("old")
+        cfg.write_text(json.dumps({
+            "backend": "hip", "gpu": [2], "tokenizer": str(pack), "exe": "maya-ds4", "cwd": str(self.root),
+            "args": ["--pack", str(pack), "--max-context", "65536", "--reserve-mib", "1536"],
+            "env": {maya.VRAM_RESERVE_SETUP: "0", "KEEP": "1"}, "installer": {"family": "deepseek"}}))
+        cards = [self.gpus[0], dict(index=2, arch="gfx1151", integrated=True, vram_gb=96)]
+        seen = []
+
+        def measure(start, chats, prompts, warm, label, say):
+            args, env, cwd, log = start
+            seen.append(env["HIP_VISIBLE_DEVICES"])
+            self.assertEqual(env["MAYA_DS4_LAYOUT_PROBE"], "1")
+            self.assertEqual(args[args.index("--reserve-mib") + 1], "1536")
+            prof = Path(args[args.index("--expert-profile") + 1])
+            self.assertEqual(prof.parent, log.parent)
+            self.assertEqual(prof.read_bytes(), b"old")
+            prof.write_bytes(b"new")
+            lane = Path(env["DS4_LANE_CAL"])
+            self.assertEqual(lane.parent, log.parent)
+            lane.write_text("new")
+            faster = env.get("DS4_HELPER") == "1"
+            lines = ["INFO helper_gpu=1 helper_slots=100", "helper prompt path ready"] if faster else []
+            return {"engine_lines": lines, "reused": 0, "reads": {2048: [80 if faster else 70]},
+                    "answers": [{"produced": 256, "decode_ms": 5000 if faster else 8000}]}
+
+        with (patch.object(maya, "busy_skip", return_value=False),
+              patch.object(maya.CAL4, "load_tokenizer"), patch.object(maya, "bench_prompt_text", return_value="doc"),
+              patch.object(maya.MB, "plan_prompts", return_value=({2048: [[1]]}, [2])),
+              patch.object(maya.MB, "run_session", side_effect=measure), patch.object(maya, "say")):
+            maya.ds4_layout_step(cfg, cards)
+        self.assertEqual(seen, ["2", "0", "0,2", "0,2", "2", "0,2"])
+        self.assertEqual((pack / "expert-profile.bin").read_bytes(), b"old")
+        self.assertEqual((pack / "lane-times.txt").read_text(), "old")
+        chosen = json.loads(cfg.read_text())
+        self.assertEqual(chosen["gpu"], [0, 2])
+        self.assertEqual(chosen["env"]["DS4_HELPER"], "1")
+        self.assertEqual(chosen["env"]["KEEP"], "1")
+        self.assertNotIn("DS4_LANE_CAL", chosen["env"])
+        self.assertNotIn("MAYA_DS4_LAYOUT_PROBE", chosen["env"])
+        self.assertEqual(chosen["installer"]["ds4_layout"]["kind"], "helper")
+
     def test_selects_larger_supported_discrete_card(self):
         self.a.gpu = None
-        pc = maya.check_pc(self.a)
-        self.assertEqual(pc["gpus"], [self.gpus[1]])
+        # Two supported AMD cards: recommends both together (larger first); picking option 1 selects the larger card alone.
+        with patch.object(maya, "choose", return_value=0) as ch:
+            pc = maya.check_pc(self.a)
+        self.assertEqual(pc["gpus"], [self.gpus[1], self.gpus[0]])
+        self.assertEqual(ch.call_args.args[0], "Which GPUs?")
         self.assertEqual(maya.EXE, self.root / "build-hip/maya")
+        with patch.object(maya, "choose", return_value=1):
+            pc = maya.check_pc(self.a)
+        self.assertEqual(pc["gpus"], [self.gpus[1]])
+
+    def test_ds4_calibration_builds_for_all_gpus_and_respects_overrides(self):
+        self.a.ds4_calibrate_layout = True
+        self.a.gpu = None
+        self.a.yes = True
+        for gb in (1, 96, 128):
+            apu = dict(index=3, arch="gfx1151", integrated=True, name="Processor", vram_gb=gb)
+            for cards in ([apu], [*self.gpus[:2], apu], self.gpus[:2]):
+                with patch.object(maya.S, "amd_gpus", return_value=cards), patch.object(maya, "ds4_tensile_paths"):
+                    pc = maya.check_hip_pc(self.a, ds4=True, layout_eligible=True)
+                self.assertEqual("ds4_layout" in pc, len(cards) == 3)
+                if "ds4_layout" in pc:
+                    self.assertEqual(pc["gpus"], [apu])
+                    self.assertEqual(pc["archs"], sorted(g["arch"] for g in cards))
+        with patch.object(maya.S, "amd_gpus", return_value=[*self.gpus[:2], apu]):
+            self.assertNotIn("ds4_layout", maya.check_hip_pc(self.a, ds4=True))
+            self.a.gpu = 1
+            pc = maya.check_hip_pc(self.a, ds4=True, layout_eligible=True)
+            self.assertNotIn("ds4_layout", pc)
+            self.assertEqual(pc["gpus"], [self.gpus[1]])
+
+    def test_choose_hip_gpus_discrete_and_apu_pair(self):
+        # Sun layout: 0 = Gorgon Halo (gfx1151 APU), 1 = RX 7900 XTX (gfx1100 24 GB)
+        sun = [
+            {"index": 0, "arch": "gfx1151", "vendor": "amd", "name": "AMD Radeon 8065S", "vram_gb": 0.5},
+            {"index": 1, "arch": "gfx1100", "vendor": "amd", "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0},
+        ]
+        a = SimpleNamespace(backend="hip", gpu=None, gpus=None, no_vision=False, env=[],
+                            port=8099, host=None, api_key=None, gguf_dir=None, yes=True, check=False,
+                            ik2_quant=maya.Q.IK2_SMALL_QUANT)
+        with patch.object(maya.S, "amd_gpus", return_value=sun), patch.object(maya, "say"):
+            # Inkling 2 Small recommends discrete + APU split [1, 0]
+            pc_small = maya.check_pc(a, "ik2")
+            self.assertEqual([g["index"] for g in pc_small["gpus"]], [1, 0])
+            # Inkling 2 Mini stays 1-GPU on AMD, recommending the 24 GB discrete card [1]
+            a.ik2_quant = maya.Q.IK2_QUANT
+            pc_mini = maya.check_pc(a, "ik2")
+            self.assertEqual([g["index"] for g in pc_mini["gpus"]], [1])
+            # General multi-GPU family (e.g. Hy4/GLM) also recommends [1, 0]
+            a.ik2_quant = None
+            pc_hy4 = maya.check_pc(a, "hy4")
+            self.assertEqual([g["index"] for g in pc_hy4["gpus"]], [1, 0])
+            # DeepSeek beside a discrete card recommends the unified-memory APU alone [0], offering [1, 0] and [1]
+            asked = []
+            with patch.object(maya, "choose", side_effect=lambda t, i, rows, d, y: asked.append(rows) or d):
+                pc_ds4 = maya.check_pc(a, "deepseek", gguf=True, ds4_quant="1214-maya-xs")
+            self.assertEqual([g["index"] for g in pc_ds4["gpus"]], [0])
+            self.assertEqual(asked[0][0][1], "recommended")
+            self.assertIn("together (layer split)", asked[0][1][0])
 
     def test_versioned_llvm_slot_is_found(self) -> None:
         """Gentoo's versioned LLVM slots count as ROCm's compiler."""
@@ -89,6 +190,29 @@ class HipSetupTests(unittest.TestCase):
             _, _, _, env = maya.hip_toolchain({"rocm": str(self.rocm)})
         self.assertEqual(env["HIP_DEVICE_LIB_PATH"], str(bitcode))
 
+        # The image build uses the engine's toolchain. Only an incomplete build needs a fresh configure.
+        vb = self.root / "build-vision"
+        vb.mkdir()
+        with patch.dict(os.environ), patch.object(maya, "run"), patch.object(maya, "pick_cmake", return_value="cmake"), \
+                patch.object(maya, "VBUILD", vb), patch.object(maya, "VEXE", vb / "maya-vision"), \
+                patch.object(maya, "VSTAMP", self.root / "vision-stamp.json"), \
+                patch.object(maya, "copy_hip_dlls") as copy_dlls, \
+                patch.object(maya, "cmake_steps", return_value=0) as build:
+            os.environ.pop("HIP_DEVICE_LIB_PATH", None)
+            maya.compile_vision(pc, {}, self.root, "test")
+            conf, _, env = build.call_args.args[:3]
+            self.assertIn(f"-DCMAKE_HIP_COMPILER={clang.resolve().as_posix()}", conf)
+            self.assertEqual(env["HIP_DEVICE_LIB_PATH"], str(bitcode.resolve()))
+            self.assertEqual(env["ROCM_PATH"], pc["rocm"])
+            self.assertNotIn("--fresh", conf)
+            (vb / "CMakeCache.txt").write_text("MAYA_VISION_HIP:BOOL=ON\nCMAKE_HIP_FLAGS_RELEASE:STRING=\n")
+            maya.compile_vision(pc, {}, self.root, "test")
+            self.assertIn("--fresh", build.call_args.args[0])
+            maya.VEXE.touch()
+            self.assertTrue(maya.compile_vision(pc, {}, self.root, "test"))
+            self.assertNotIn("--fresh", build.call_args.args[0])
+            copy_dlls.assert_not_called()
+
     def test_rocm6_refused_unless_allowed(self) -> None:
         with patch.object(maya, "tool_version", return_value=(6, 4)):
             with self.assertRaises(SystemExit):
@@ -111,6 +235,21 @@ class HipSetupTests(unittest.TestCase):
         pc = maya.check_pc(self.a)
         self.assertEqual(pc["gpus"], [self.gpus[3]])
         self.assertEqual(pc["archs"], ["gfx1030"])     # no WMMA arch: no rocWMMA needed (ROCm 7 has none)
+
+    def test_rx6700xt_and_rx9060xt_selected_and_warned(self):
+        rx6700 = {"index": 3, "arch": "gfx1031", "vendor": "amd", "name": "AMD Radeon RX 6700 XT", "vram_gb": 12}
+        rx9060_8 = {"index": 4, "arch": "gfx1200", "vendor": "amd", "name": "AMD Radeon RX 9060 XT", "vram_gb": 8}
+        rx9060_16 = {"index": 5, "arch": "gfx1200", "vendor": "amd", "name": "AMD Radeon RX 9060 XT", "vram_gb": 16}
+        self.gpus.extend([rx6700, rx9060_8, rx9060_16])
+        for card, want_warn in ((rx6700, "RDNA 2"), (rx9060_8, "RDNA 4"), (rx9060_16, "RDNA 4")):
+            self.a.gpu = card["index"]
+            warns = []
+            with patch.object(maya, "warn", side_effect=warns.append):
+                pc = maya.check_pc(self.a)
+            self.assertEqual(pc["gpus"], [card])
+            self.assertEqual(pc["archs"], [card["arch"]])
+            self.assertTrue(any(want_warn in w and "not been validated" in w for w in warns), (card, warns))
+            self.assertEqual(self.first_run_backend([], [card]), "hip", card)
 
     def test_rejects_unsupported_card_and_bad_gpu_lists(self):
         self.a.gpu = 2
@@ -352,8 +491,19 @@ class HipSetupTests(unittest.TestCase):
         self.assertIn("-DMAYA_ENABLE_CUDA=OFF", conf)
         self.assertIn("-DMAYA_PREFILL_MMQ=ON", conf)
         self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1100", conf)     # the chosen card's (#255)
+        self.assertIn("-DQ4_HIP_ARCHITECTURES=gfx1100", conf)        # qwen4moe targets only the chosen card(s) (#1614)
         self.assertEqual(env["ROCM_PATH"], str(self.rocm))
         self.assertEqual(meta["backend"], "hip")
+
+    def test_hip_build_passes_q4_hip_architectures_for_multiple_archs(self):
+        pc = dict(maya.check_pc(self.a), archs=["gfx1100", "gfx1151"])
+        maya.BUILD.mkdir()
+        with patch.object(maya, "pick_cmake", return_value="cmake"), \
+                patch.object(maya, "cmake_steps", return_value=None) as build:
+            maya.compile_engine_hip(pc, self.root / "llama", "source-sha", target="maya-qwen4moe")
+        conf = build.call_args.args[0]
+        self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1100;gfx1151", conf)
+        self.assertIn("-DQ4_HIP_ARCHITECTURES=gfx1100;gfx1151", conf)
 
     def test_refresh_compiles_a_target_the_new_source_has_not_built(self):
         # #664: after a git pull, starting GLM compiled build-hip/maya and stamped the new source with targets
@@ -791,6 +941,119 @@ class HipSetupTests(unittest.TestCase):
                     patch.object(maya.shutil, "which", return_value=None):
                 self.assertEqual(maya.installed_hip_info(), str(Path(d) / "AMD/ROCm/7.2/bin/hipInfo.exe"))
 
+    def test_amd_drm_cards_reads_sysfs_vendor_and_driver(self):
+        with tempfile.TemporaryDirectory() as d:
+            drm = Path(d) / "drm"
+            drv_amd = Path(d) / "drivers/amdgpu"
+            drv_rad = Path(d) / "drivers/radeon"
+            drv_amd.mkdir(parents=True)
+            drv_rad.mkdir(parents=True)
+            # AMD card with known PCI id (744c -> gfx1100) and amdgpu driver
+            c0 = drm / "card0/device"
+            c0.mkdir(parents=True)
+            (c0 / "vendor").write_text("0x1002\n")
+            (c0 / "device").write_text("0x744c\n")
+            (c0 / "driver").symlink_to(drv_amd)
+            # AMD card with unknown PCI id and legacy radeon driver
+            c1 = drm / "card1/device"
+            c1.mkdir(parents=True)
+            (c1 / "vendor").write_text("0x1002\n")
+            (c1 / "device").write_text("0x67df\n")
+            (c1 / "driver").symlink_to(drv_rad)
+            # Intel card: ignored
+            c2 = drm / "card2/device"
+            c2.mkdir(parents=True)
+            (c2 / "vendor").write_text("0x8086\n")
+            (c2 / "device").write_text("0xe20b\n")
+            # AMD APU with known PCI id (1586 -> gfx1151, not in AMD_NAMES) and amdgpu driver
+            c3 = drm / "card3/device"
+            c3.mkdir(parents=True)
+            (c3 / "vendor").write_text("0x1002\n")
+            (c3 / "device").write_text("0x1586\n")
+            (c3 / "driver").symlink_to(drv_amd)
+            # RX 6700 XT (73df -> gfx1031) and RX 9060 XT (7590 -> gfx1200)
+            c4 = drm / "card4/device"
+            c4.mkdir(parents=True)
+            (c4 / "vendor").write_text("0x1002\n")
+            (c4 / "device").write_text("0x73df\n")
+            (c4 / "driver").symlink_to(drv_amd)
+            c5 = drm / "card5/device"
+            c5.mkdir(parents=True)
+            (c5 / "vendor").write_text("0x1002\n")
+            (c5 / "device").write_text("0x7590\n")
+            (c5 / "driver").symlink_to(drv_amd)
+            # Connector symlink directory (card0-DP-1): ignored
+            (drm / "card0-DP-1/device").mkdir(parents=True)
+            cards = maya.S.amd_drm_cards(drm)
+        self.assertEqual([(c["card"], c["device"], c["arch"], c["driver"], c["name"]) for c in cards],
+                         [("card0", "744c", "gfx1100", "amdgpu", "AMD Radeon RX 7900 series (gfx1100)"),
+                          ("card1", "67df", "", "radeon", "AMD GPU (1002:67df)"),
+                          ("card3", "1586", "gfx1151", "amdgpu", "AMD Radeon (gfx1151)"),
+                          ("card4", "73df", "gfx1031", "amdgpu", "AMD Radeon RX 6700 XT (gfx1031)"),
+                          ("card5", "7590", "gfx1200", "amdgpu", "AMD Radeon RX 9060 XT (gfx1200)")])
+
+    def test_check_pc_reports_unsupported_amd_gpu(self):
+        # An AMD-only Linux PC whose card is not in HIP_ARCHS falls back to backend="cuda" in first_run_backend();
+        # check_pc must name the detected AMD card and say it is not supported by Maya's HIP build.
+        rx7800 = {"index": 0, "arch": "gfx1101", "vendor": "amd", "name": "AMD Radeon RX 7800 XT", "vram_gb": 16}
+        a = SimpleNamespace(backend="cuda", gpu=None, gpus=None, no_vision=False, env=[], check=False, yes=True)
+        for family in ("qwen", "hy4"):
+            with self.subTest(family=family), \
+                    patch.object(maya.S, "gpus", return_value=[]), \
+                    patch.object(maya.S, "amd_gpus", return_value=[rx7800]), \
+                    patch.object(maya, "fail", side_effect=SystemExit(1)) as stop:
+                with self.assertRaises(SystemExit):
+                    maya.check_pc(a, family)
+            msg, hint = stop.call_args.args[:2]
+            self.assertIn("no NVIDIA GPU found", msg)
+            self.assertIn("gfx1101", msg)
+            self.assertIn("not supported by Maya's HIP build", msg)
+            self.assertIn("docs/AMD_MAYA.md", hint)
+
+    def test_check_pc_reports_supported_amd_gpu_when_backend_is_cuda(self):
+        a = SimpleNamespace(backend="cuda", gpu=None, gpus=None, no_vision=False, env=[], check=False, yes=True)
+        with patch.object(maya.S, "gpus", return_value=[]), \
+                patch.object(maya.S, "amd_gpus", return_value=[self.gpus[0]]), \
+                patch.object(maya, "fail", side_effect=SystemExit(1)) as stop:
+            with self.assertRaises(SystemExit):
+                maya.check_pc(a, "hy4")
+        msg, hint = stop.call_args.args[:2]
+        self.assertIn("supported AMD GPU is present", msg)
+        self.assertIn("gfx1100", msg)
+        self.assertIn("--backend hip", hint)
+
+    def test_check_pc_and_hip_report_missing_kfd_when_drm_lists_amd_gpu(self):
+        drm_card = [{"card": "card1", "device": "744c", "arch": "gfx1100", "driver": "amdgpu",
+                     "name": "AMD Radeon RX 7900 series (gfx1100)"}]
+        for backend in ("cuda", "hip"):
+            a = SimpleNamespace(backend=backend, gpu=None, gpus=None, no_vision=False, env=[], check=False, yes=True)
+            with self.subTest(backend=backend), \
+                    patch.object(maya.S, "gpus", return_value=[]), \
+                    patch.object(maya.S, "amd_gpus", return_value=[]), \
+                    patch.object(maya.S, "amd_drm_cards", return_value=drm_card), \
+                    patch.object(maya, "fail", side_effect=SystemExit(1)) as stop:
+                with self.assertRaises(SystemExit):
+                    maya.check_pc(a, "hy4")
+            msg, hint = stop.call_args.args[:2]
+            self.assertIn("/sys/class/drm", msg)
+            self.assertIn("/sys/class/kfd/kfd/topology/nodes", msg)
+            self.assertIn("CONFIG_HSA_AMD", hint)
+
+    def test_existing_cpu_config_runs_first_run_backend_on_amd_pc(self):
+        # A saved CPU-only Qwen4 config must not pin subsequent setups on an AMD PC to backend="cuda".
+        cpu_cfg = self.root / "maya-qwen4-ud-iq1_s.json"
+        cpu_cfg.write_text(json.dumps({"backend": "cpu", "exe": str(self.root / "build-cpu/maya-qwen4moe")}))
+        with patch.object(maya, "configs", return_value=[cpu_cfg]), \
+                patch.dict(os.environ, MAYA_SH="1"), \
+                patch.object(sys, "argv", ["maya.py", "--check", "--model", "hy4-flash-maya-xs"]), \
+                patch.object(maya.S, "gpus", return_value=[]), \
+                patch.object(maya.S, "amd_gpus", return_value=[self.gpus[0]]), \
+                patch.object(maya, "apple_silicon", return_value=False), \
+                patch.object(maya, "check_pc", return_value={"backend": "hip", "gpus": [self.gpus[0]]}) as check, \
+                patch.object(maya, "hy4_fit_step", return_value=None):
+            self.assertEqual(maya.main(), 0)
+        self.assertEqual(check.call_args.args[0].backend, "hip")
+
 
 class ConfigsTests(unittest.TestCase):
     def test_dashboard_settings_beside_a_config_are_not_a_config(self):
@@ -839,8 +1102,13 @@ class WindowsDetectionTests(unittest.TestCase):
         self.assertAlmostEqual(g["vram_gb"], 96.0)
         rows = json.dumps([{"DriverDesc": "AMD Radeon(TM) 8065S Graphics", "MatchingDeviceId": "pci\\ven_1002&dev_9999"},
                            {"DriverDesc": "AMD Radeon RX 9070 XT", "MatchingDeviceId": "pci\\ven_1002&dev_7550"},
+                           {"DriverDesc": "AMD Radeon RX 9060 XT", "MatchingDeviceId": "pci\\ven_1002&dev_7590"},
+                           {"DriverDesc": "AMD Radeon RX 6700 XT", "MatchingDeviceId": "pci\\ven_1002&dev_73df"},
+                           {"DriverDesc": "AMD Radeon RX 6750 XT", "MatchingDeviceId": "pci\\ven_1002&dev_9998"},
+                           {"DriverDesc": "AMD Radeon RX 9060", "MatchingDeviceId": "pci\\ven_1002&dev_9997"},
                            {"DriverDesc": "AMD Radeon(TM) Graphics", "MatchingDeviceId": "pci\\ven_1002&dev_164e"}])
-        self.assertEqual([g["arch"] for g in maya.S.parse_display_adapters(rows)], ["gfx1151", "gfx1201", "unknown"])
+        self.assertEqual([g["arch"] for g in maya.S.parse_display_adapters(rows)],
+                         ["gfx1151", "gfx1201", "gfx1200", "gfx1031", "gfx1031", "gfx1200", "unknown"])
         self.assertEqual(maya.S.parse_display_adapters(""), [])
         self.assertEqual(maya.S.parse_display_adapters("not json"), [])
 
@@ -911,10 +1179,12 @@ class WindowsHipSetupTests(unittest.TestCase):
         releases = {str(nvcc): "Cuda compilation tools, release 13.4, V13.4.159\n",
                     str(nvcc12): "Cuda compilation tools, release 12.8, V12.8.93\n"}
 
-        def only_2026(cmd):        # nvcc --version answers; vswhere finds VS 2026 only, never the 2019/2022 range
+        def only_2026(cmd):        # nvcc --version answers; vswhere finds VS 2026 only, never 2019/2022
             if cmd[1:] == ["--version"]:
                 return releases.get(cmd[0], "")
-            return "" if "[16.0,18.0)" in cmd else str(vs)
+            if "-format" in cmd:
+                return json.dumps([{"installationPath": str(vs), "installationVersion": "18.0.12345.0"}])
+            return str(vs) if "[18.0,)" in cmd else ""
         with patch.dict(os.environ, {"ProgramFiles(x86)": str(pf)}), patch.object(maya.S, "out", side_effect=only_2026):
             self.assertIsNone(FIND_VCVARS())                         # CUDA, no toolkit given: 2019/2022 only
             self.assertIsNone(FIND_VCVARS(nvcc=str(nvcc12)))          # CUDA 12.8: its release stops at VS 2022
@@ -943,6 +1213,15 @@ class WindowsHipSetupTests(unittest.TestCase):
             pc = maya.check_pc(self.a)
         self.assertIn(f"rocm[libraries,devel,device-gfx1151]=={maya.THEROCK_VERSION}", pip.call_args.args[0])
         self.assertEqual(pc["gpus"], [self.apu])
+        for arch, name, vram in (("gfx1031", "AMD Radeon RX 6700 XT", 12), ("gfx1200", "AMD Radeon RX 9060 XT", 16)):
+            card = {"index": 0, "arch": arch, "vendor": "amd", "name": name, "vram_gb": vram, "driver": "windows"}
+            with patch.object(maya.S, "amd_gpus", return_value=[card]), \
+                    patch.object(maya, "windows_rocm", return_value=(self.rocm, self.rocm / "bin")), \
+                    patch.object(maya, "rocm_devices_missing", side_effect=[[arch], []]), \
+                    patch.object(maya, "run") as pip_card, patch.object(sys, "base_prefix", "/somewhere/else"):
+                pc_card = maya.check_pc(self.a)
+            self.assertIn(f"rocm[libraries,devel,device-{arch}]=={maya.THEROCK_VERSION}", pip_card.call_args.args[0])
+            self.assertEqual(pc_card["archs"], [arch])
         self.a.check = True                                       # --check installs nothing: it says so
         with patch.object(maya, "windows_rocm", return_value=(self.rocm, self.rocm / "bin")), \
                 patch.object(maya, "rocm_devices_missing", return_value=["gfx1151"]), \
@@ -1040,7 +1319,8 @@ class WindowsHipSetupTests(unittest.TestCase):
                      f"-DCMAKE_HIP_COMPILER={root}/lib/llvm/bin/clang++.exe",
                      f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
                      "-DMAYA_ENABLE_HIP=ON", "-DMAYA_ENABLE_CUDA=OFF", "-DMAYA_PREFILL_MMQ=ON",
-                     "-DMAYA_PORTABLE=ON", "-DCMAKE_HIP_ARCHITECTURES=gfx1151"):
+                     "-DMAYA_PORTABLE=ON", "-DCMAKE_HIP_ARCHITECTURES=gfx1151",
+                     "-DQ4_HIP_ARCHITECTURES=gfx1151"):
             self.assertIn(want, conf)
         if " " not in root:
             self.assertIn(f"-DCMAKE_HIP_FLAGS=--rocm-path={root} --rocm-device-lib-path={root}/lib/llvm/amdgcn/bitcode",
@@ -1183,6 +1463,125 @@ class VisionBackendSwitch(unittest.TestCase):
         conf = steps[0][0]
         self.assertIn("-DMAYA_VISION_CUDA=ON", conf)
         self.assertIn("-DMAYA_VISION_HIP=OFF", conf)
+
+
+class LinuxRocmTensileTests(unittest.TestCase):
+    """Linux ROCm rocBLAS Tensile library pre-flight check in check_hip_pc."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.rocm = self.root / "rocm"
+        (self.rocm / "llvm/bin").mkdir(parents=True)
+        (self.rocm / "llvm/bin/clang++").touch()
+        (self.rocm / "lib").mkdir()
+        (self.rocm / "lib/libhipblas.so").touch()
+
+    def test_subdir_and_flat_layouts(self):
+        lib = self.rocm / "lib/rocblas/library"
+        (lib / "gfx1151").mkdir(parents=True)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ROCBLAS_TENSILE_LIBPATH", None)
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1151"]), ([], lib))
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1151", "gfx1100"]), (["gfx1100"], lib))
+            (lib / "TensileLibrary_lazy_GFX1100.dat").touch()
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1151", "gfx1100"]), ([], lib))
+
+    def test_missing_dir_or_generic_dir_does_not_flag(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ROCBLAS_TENSILE_LIBPATH", None)
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1100"]), ([], None))
+            lib = self.rocm / "lib/rocblas/library"
+            lib.mkdir(parents=True)
+            (lib / "TensileLibrary.dat").touch()
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1100"]), ([], None))
+            # An explicit ROCBLAS_TENSILE_LIBPATH pointing at a nonexistent folder must be flagged.
+            bad = self.root / "no-such-rocblas-dir"
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1151"], str(bad)), (["gfx1151"], bad))
+
+    def test_distro_and_core_subpaths_and_env_override(self):
+        distro = self.rocm / "lib/x86_64-linux-gnu/rocblas/library"
+        distro.mkdir(parents=True)
+        (distro / "Kernels.so-000-gfx1201.hsaco").touch()
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ROCBLAS_TENSILE_LIBPATH", None)
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1201", "gfx1100"]), (["gfx1100"], distro))
+        overlay = self.root / "overlay"
+        overlay.mkdir()
+        (overlay / "Kernels.so-000-gfx1100.hsaco").touch()
+        (overlay / "gfx1201").mkdir()
+        with patch.dict(os.environ, {"ROCBLAS_TENSILE_LIBPATH": str(overlay)}):
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1201", "gfx1100"]), ([], overlay))
+
+    def test_check_hip_pc_warns_when_chosen_arch_lacks_tensile(self):
+        lib = self.rocm / "core-7.14/lib/rocblas/library"
+        (lib / "gfx1151").mkdir(parents=True)
+        overlay = self.root / "overlay"
+        overlay.mkdir()
+        (overlay / "TensileLibrary_gfx1100.dat").touch()
+        (overlay / "gfx1151").mkdir()
+        gpus = [
+            {"index": 0, "arch": "gfx1151", "vendor": "amd", "name": "Radeon 8065S", "vram_gb": 160},
+            {"index": 1, "arch": "gfx1100", "vendor": "amd", "name": "RX 7900 XTX", "vram_gb": 24},
+        ]
+        warns = []
+        a = SimpleNamespace(backend="hip", gpu=None, gpus="0,1", no_vision=False, env=[],
+                            port=8099, host=None, api_key=None, gguf_dir=None, check=True, yes=True)
+        env = {"ROCM_PATH": str(self.rocm), "MAYA_SH": "1"}
+        with patch.object(maya, "ROOT", self.root), patch.object(maya, "WIN", False), \
+                patch.object(maya.sys, "platform", "linux"), \
+                patch.dict(os.environ, env, clear=False), \
+                patch.object(maya.S, "amd_gpus", return_value=gpus), \
+                patch.object(maya.S, "is_wsl", return_value=False), \
+                patch.object(maya.S, "cpu_info", return_value=("test CPU", True, True)), \
+                patch.object(maya, "mem_gb", return_value=(192, 128)), \
+                patch.object(maya, "tool_version", return_value=(7, 14)), \
+                patch.object(maya.shutil, "which", return_value="/usr/bin/c++"), \
+                patch.object(maya, "warn", side_effect=warns.append):
+            os.environ.pop("ROCBLAS_TENSILE_LIBPATH", None)
+            maya.check_hip_pc(a)
+            self.assertTrue(any("gfx1100" in w and "ROCBLAS_TENSILE_LIBPATH" in w for w in warns), warns)
+            warns.clear()
+            a.env = [f"ROCBLAS_TENSILE_LIBPATH={overlay}"]
+            maya.check_hip_pc(a)
+            self.assertFalse(any("ROCBLAS_TENSILE_LIBPATH" in w for w in warns), warns)
+
+    def test_ds4_nested_tensile_default_and_overlay(self):
+        a = SimpleNamespace(env=["OTHER=1"])
+        overlay = self.root / "overlay"
+        for root in [self.rocm / "lib/hipblaslt/library", overlay]:
+            (root / "gfx1200").mkdir(parents=True)
+            (root / "gfx1200/TensileLibrary_lazy_gfx1200.dat.zlib").write_bytes(b"compressed")
+            (root / "TensileLibrary_lazy_gfx1151.dat").write_bytes(b"flat")
+        a.env.append(f"ROCBLAS_TENSILE_LIBPATH={overlay}")
+        with patch.object(Path, "home", return_value=self.root), patch.dict(os.environ, {}, clear=True):
+            maya.ds4_tensile_paths(a, self.rocm, ["gfx1200", "gfx1151"])
+        env = maya.parse_env(a.env)
+        self.assertEqual(env["OTHER"], "1")
+        for k in ["ROCBLAS_TENSILE_LIBPATH", "HIPBLASLT_TENSILE_LIBPATH"]:
+            path = Path(env[k])
+            self.assertEqual((path / "TensileLibrary_lazy_gfx1200.dat.zlib").read_bytes(), b"compressed")
+            self.assertEqual((path / "TensileLibrary_lazy_gfx1151.dat").read_bytes(), b"flat")
+        (overlay / "gfx1200/TensileLibrary_lazy_gfx1151.dat").write_bytes(b"different")
+        with self.assertRaises(ValueError):
+            maya.rocm_tensile_flat_dir(overlay, self.root / "bad")
+
+    def test_rocm_tensile_flat_dir(self):
+        nested = self.root / "hipblaslt_nested"
+        (nested / "gfx1100").mkdir(parents=True)
+        (nested / "gfx1151").mkdir(parents=True)
+        (nested / "gfx1100" / "TensileLibrary_lazy_gfx1100.dat").write_bytes(b"1100")
+        (nested / "gfx1151" / "TensileLibrary_lazy_gfx1151.dat").write_bytes(b"1151")
+        out = self.root / "flat_out"
+        flat = maya.rocm_tensile_flat_dir(nested, out, ["gfx1100", "gfx1151"])
+        self.assertEqual(flat, out)
+        self.assertTrue((out / "TensileLibrary_lazy_gfx1100.dat").is_symlink())
+        self.assertTrue((out / "TensileLibrary_lazy_gfx1151.dat").is_symlink())
+        # Already-flat dir returns None (no-op)
+        self.assertIsNone(maya.rocm_tensile_flat_dir(out, self.root / "flat_out2", ["gfx1100"]))
+        # Missing dir returns None
+        self.assertIsNone(maya.rocm_tensile_flat_dir(self.root / "no_such_dir", self.root / "flat_out3"))
 
 
 if __name__ == "__main__":

@@ -360,6 +360,68 @@ Q4_DEV void q4k_moevf_down_cu(const q4_item & it, unsigned char * lds, const q4a
         g.y[(int64_t) t * g.ldy + r] = o;
     }
 }
+
+// Parallel-8-expert MoE down projection (1 row per 128-thread CTA: 8 x 16-lane groups, 1 group per expert).
+// Thread 0 accumulates sm[0..7] in exact j=0..7 order (bit-identical to q4k_moevf_down_cu).
+template <int NT, uint32_t TYPE, int P>
+Q4_DEV void q4k_moevf_down_k8(const q4_item & it, unsigned char * lds, const q4a_moevf & g) {
+    using D = q4d<TYPE>;
+    using Q = q4fq<TYPE>;
+    static_assert(NT == 128, "q4k_moevf_down_k8: NT is 128");
+    static_assert(Q::ok, "q4k_moevf_down_k8: integer decoder required");
+    const q4a_mm & a     = g.mm;
+    const int      t     = it.by();
+    const int      r     = it.bx();
+    const int      j     = q4_group16(it);
+    const int      l     = q4_lane16(it);
+    const int      n     = a.w.n_in;
+    const int      n_out = a.w.n_out;
+    float *        sm    = reinterpret_cast<float *>(lds);
+    if (r < n_out && t < a.T && j < g.k_il) {
+        const uint64_t  rb   = a.w.row_bytes;
+        const int       nb   = n / 32;
+        const int       xoff = P * (n / 4);
+        const int64_t   s0   = (int64_t) t * g.k0;
+        const int       e    = g.sel[s0 + j] >= 0 ? g.sel[s0 + j] : 0;
+        const uint8_t * base = q4d_expert(a.w, e);
+        float           s    = 0.0f;
+        if (base == nullptr) {
+            if (l == 0 && g.lane != nullptr) {
+                s = g.lane[(int64_t) (s0 + j) * g.ldlane + r];
+            }
+        } else {
+            const uint8_t * row = base + (uint64_t) r * rb;
+            const float *   xr  = g.src + (int64_t) (s0 + j) * g.ldq;
+            const float *   ds  = xr + xoff;
+            float           acc = 0.0f;
+            for (int u = l; u < nb; u += 16) {
+                const int e0 = 32 * u;
+                int       c[8];
+                float     sc[Q::NS];
+                float     off = 0.0f;
+                Q::run(row + (uint64_t) (e0 / D::QK) * (uint32_t) D::BYTES, e0 % D::QK, c, sc, off);
+                const int * q  = (const int *) xr + 8 * P * u;
+                const float wv = q4f_unit_dot<Q, P>(c, sc, off, q, Q::OFF ? ds[nb + u] : 0.0f);
+                acc            = q4_fma(ds[u], wv, acc);
+            }
+            s = q4_sum16(it, acc);
+        }
+        if (l == 0) {
+            sm[j] = s;
+        }
+    }
+    q4_sync(it);
+    if (it.tid() == 0 && r < n_out && t < a.T) {
+        float v = 0.0f;
+        for (int jj = 0; jj < g.k_il; ++jj) {
+            v = q4_fma(g.wts[(int64_t) t * g.lwt + jj], sm[jj], v);
+        }
+        if (g.sh != nullptr) {
+            v = v + g.sh[(int64_t) t * g.ldsh + r];
+        }
+        g.y[(int64_t) t * g.ldy + r] = v;
+    }
+}
 #endif
 
 Q4_DEV float q4m_q4k_blk_dot(const uint8_t * b, bool aligned4, int lane, int s0_idx, int s1_idx, float l0, float l1,

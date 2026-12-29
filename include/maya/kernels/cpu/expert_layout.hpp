@@ -43,6 +43,10 @@ struct ExpertLayout {
 bool cpu_avx512_ok();
 /// AVX2 + FMA, with the OS saving the YMM state (the AVX2 kernels' gate).
 bool cpu_avx2_ok();
+/// AVX, SSE4.1 and SSSE3 with the OS saving the YMM state, but not cpu_avx2_ok() (Sandy / Ivy Bridge): the gate of
+/// the 128-bit expert rows (iq_avx1.hpp), which reproduce ggml-cpu's __AVX__ dots - on such a CPU the ones its build
+/// runs.  Probed in a file compiled without AVX, so asking is safe everywhere.
+bool cpu_avx1_ok();
 /// AVX-512 F, BW, VL and DQ with the OS saving the state: what iq_avx512.cpp's kernels need to run (no VNNI or
 /// VBMI).  The engine still picks them only where cpu_avx512_ok() (faster than AVX-2 there); tests run them on any
 /// such CPU.  MAYA_FORCE_AVX2=1 answers no.

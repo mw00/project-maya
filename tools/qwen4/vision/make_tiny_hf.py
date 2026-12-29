@@ -50,8 +50,10 @@ import sys
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))
-import make_tiny_gguf as T  # noqa: E402  (the seeded generator: fnv1a64, bell)
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from tools.qwen4 import make_tiny_gguf as T  # noqa: E402  (the seeded generator: fnv1a64, bell)
 
 GENERATOR = "tools/qwen4/vision/make_tiny_hf.py"
 GENERATOR_VERSION = 1

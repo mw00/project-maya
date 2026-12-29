@@ -758,33 +758,54 @@ static std::vector<std::pair<int, double>> build_target_dist(const float* logits
         lg = pen_buf.data();
     }
 
-    int best_id = 0;
-    float best_v = lg[0];
-    for (int i = 1; i < V; ++i) {
-        if (lg[i] > best_v) {
-            best_v = lg[i];
-            best_id = i;
-        }
-    }
-    if (r.temperature <= 0.0f) return {{best_id, 1.0}};
-
-    const float inv_t = 1.0f / r.temperature;
-    const float cut = best_v - 40.0f * r.temperature;
-    std::vector<std::pair<int, float>> cands;
-    cands.reserve(256);
-    for (int i = 0; i < V; ++i) {
-        if (lg[i] >= cut) cands.push_back({i, lg[i]});
-    }
-    if (cands.empty()) return {{best_id, 1.0}};
-
     auto cmp_desc = [](const std::pair<int, float>& a, const std::pair<int, float>& b) {
         return a.second > b.second || (a.second == b.second && a.first < b.first);
     };
-    if (r.top_k > 0 && (int) cands.size() > r.top_k) {
-        std::nth_element(cands.begin(), cands.begin() + r.top_k, cands.end(), cmp_desc);
-        cands.resize((size_t) r.top_k);
+    const float inv_t = r.temperature > 0.0f ? 1.0f / r.temperature : 0.0f;
+    std::vector<std::pair<int, float>> cands;
+    int best_id = 0;
+    if (r.temperature > 0.0f && r.top_k > 0 && r.top_k < V) {
+        // top_k set: keep the k best in a small heap (its front the worst kept) in one pass, rather than listing every
+        // logit within 40/T of the best (at T = 1 nearly the whole vocabulary, ~3 ms a row on the CPU) and selecting.
+        // The same order (value, then id) picks the same k, and the cut below drops the same ones: the same dist.
+        cands.reserve((size_t) r.top_k);
+        for (int i = 0; i < r.top_k; ++i) cands.push_back({i, lg[i]});
+        std::make_heap(cands.begin(), cands.end(), cmp_desc);
+        float worst = cands.front().second;
+        for (int i = r.top_k; i < V; ++i) {
+            if (lg[i] > worst) {   // (an equal value has a higher id, so it ranks below every kept one)
+                std::pop_heap(cands.begin(), cands.end(), cmp_desc);
+                cands.back() = {i, lg[i]};
+                std::push_heap(cands.begin(), cands.end(), cmp_desc);
+                worst = cands.front().second;
+            }
+        }
+        std::sort(cands.begin(), cands.end(), cmp_desc);
+        const float cut = cands[0].second - 40.0f * r.temperature;
+        while (cands.back().second < cut) cands.pop_back();
+    } else {
+        float best_v = lg[0];
+        for (int i = 1; i < V; ++i) {
+            if (lg[i] > best_v) {
+                best_v = lg[i];
+                best_id = i;
+            }
+        }
+        if (r.temperature <= 0.0f) return {{best_id, 1.0}};
+
+        const float cut = best_v - 40.0f * r.temperature;
+        cands.reserve(256);
+        for (int i = 0; i < V; ++i) {
+            if (lg[i] >= cut) cands.push_back({i, lg[i]});
+        }
+        if (cands.empty()) return {{best_id, 1.0}};
+        if (r.top_k > 0 && (int) cands.size() > r.top_k) {
+            std::nth_element(cands.begin(), cands.begin() + r.top_k, cands.end(), cmp_desc);
+            cands.resize((size_t) r.top_k);
+        }
+        std::sort(cands.begin(), cands.end(), cmp_desc);
     }
-    std::sort(cands.begin(), cands.end(), cmp_desc);
+    best_id = cands[0].first;
 
     std::vector<std::pair<int, double>> dist;
     dist.reserve(cands.size());
@@ -1600,7 +1621,24 @@ int main(int argc, char** argv) {
         } else if (a == "--vision") {
             const std::string v = val("--vision");
             if (v == "off" || v == "0") opt.mmproj_path.clear();
-        } else if (a == "--reserve-gb") opt.reserve_gb = std::atof(val("--reserve-gb").c_str());
+        } else if (a == "--reserve-gb") {
+            const std::string v = val("--reserve-gb");
+            std::vector<double> vals;
+            size_t              at = 0;
+            while (true) {
+                const size_t      comma = v.find(',', at);
+                const std::string one   = v.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                char*             end   = nullptr;
+                const double      g     = one.empty() ? -1.0 : std::strtod(one.c_str(), &end);
+                if (one.empty() || end != one.c_str() + one.size() || !(g >= 0.0) || g > 1024.0)
+                    throw std::runtime_error("--reserve-gb needs a number of GB, 0 or more, or one value per GPU (e.g. 8,0)");
+                vals.push_back(g);
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+            opt.reserve_gb      = vals.size() == 1 ? vals[0] : 0.0;
+            opt.reserve_gb_each = vals.size() > 1 ? vals : std::vector<double>();
+        }
         else if (a == "--ram-cap-gib") opt.ram_cap_gib = std::atof(val("--ram-cap-gib").c_str());
         else if (a == "--repeatable") opt.repeatable = true;
         else if (a == "--lane-parity") opt.lane_parity = true;

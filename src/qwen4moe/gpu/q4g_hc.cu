@@ -36,6 +36,11 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_combine_entry(cons
     q4k_hc_combine<NT>(q4_item(), lds, a);
 }
 
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_mix_gate_entry(const q4a_hc_mix_gate a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_mix_gate<NT>(q4_item(), lds, a);
+}
+
 #if defined(Q4_HCA)
 template <int NT, uint32_t TYPE>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_b_entry(const q4a_hc_mix a) {
@@ -83,6 +88,9 @@ void q4g_hc_up_mix(q4g_stream_t s, const q4a_hc_mix & a) {
         break;
         Q4_WTYPES(Q4_CASE)
 #undef Q4_CASE
+        case q4::T_I8G128:
+            k = &q4k_hc_up_mix_entry<q4g_hc_mix_nt, q4::T_I8G128>;
+            break;
         default:
             throw q4::error("q4g_hc_up_mix: no decoder for type " + std::to_string(a.w_up.type));
     }
@@ -97,6 +105,17 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_combine4_entry(const q4a_hc_combine 
     q4k_hc_combine4<NT>(q4_item(), a);
 }
 #endif
+
+void q4g_hc_mix_gate(q4g_stream_t s, const q4a_hc_mix_gate & a) {
+    if (a.T <= 0 || a.n_embd <= 0 || a.hc <= 0) {
+        return;
+    }
+    const int64_t  tot = (int64_t) a.T * a.n_embd;
+    const unsigned gx  = (unsigned) ((tot + q4g_hc_mix_nt - 1) / q4g_hc_mix_nt);
+    auto *         k   = &q4k_hc_mix_gate_entry<q4g_hc_mix_nt>;
+    Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4g_hc_mix_nt), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
 
 void q4g_hc_combine(q4g_stream_t s, const q4a_hc_combine & a, bool prompt_fast) {
     q4a_check_hc_combine(a);
@@ -135,4 +154,5 @@ void q4g_hc_check() {
 #    undef Q4_CASE_B
 #endif
     q4g_check_kernel(&q4k_hc_combine_entry<q4g_hc_combine_nt>, q4g_hc_combine_nt, "q4k_hc_combine<256>");
+    q4g_check_kernel(&q4k_hc_mix_gate_entry<q4g_hc_mix_nt>, q4g_hc_mix_nt, "q4k_hc_mix_gate<256>");
 }

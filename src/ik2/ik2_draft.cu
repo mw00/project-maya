@@ -419,6 +419,10 @@ struct Drafter {
     const int8_t* head_q8 = nullptr;      // the target's head as planar Q8_0 (set_head_q8): the base logits through it
     const uint16_t* head_q8d = nullptr;
     bool head_tiles = true;               // its product on the tensor cores (q8_tile: sm_80 on), else mv_q8p_cols
+#ifdef MAYA_USE_HIP
+    const uint8_t* head_raw = nullptr;    // the target's quantized head blocks (e.g. Q6_K): zero-copy base logits
+    int head_raw_type = 0;
+#endif
     int* shortlist = nullptr;
     float* shortlist_scores = nullptr;
     cublasHandle_t blas;
@@ -444,7 +448,20 @@ struct Drafter {
     int sub_n = 0;
     int* sub_ids = nullptr;          // device [sub_n]: the token of each row
     uint16_t* sub_head = nullptr;    // device FP16 [sub_n][C]
+    int8_t* sub_q8 = nullptr;        // (a planar Q8_0 head: those rows' int8 [sub_n][C] and scales [sub_n][C / 32])
+    uint16_t* sub_q8d = nullptr;
     std::vector<int> sub_h;
+    // (IK2_DRAFT_VOCAB_DYN: the last dyn_n rows hold the context's tokens outside the list - the prompt's and the model's
+    //  own picks (note_tokens), the oldest out first: their head rows, fold columns and biases made as they come.  An
+    //  empty row's bias is -65504, never a draft.  A planar Q8_0 head with the int8 fold only)
+    int dyn_n = 0, dyn_next = 0;
+    std::vector<char> present;      // host: the tokens in the rows
+    std::vector<int> slot_tok;      // host [dyn_n]
+    const int8_t* full_q8 = nullptr;
+    const uint16_t* full_q8d = nullptr;
+    int full_rows = 0;              // (the whole head's rows: a token past them is never a row)
+    float *fold_hc = nullptr, *fold_hb = nullptr;   // device: hidden_out [C][R] and its bias [C], F32 (the fold's)
+    int* dyn_pairs = nullptr;       // device [2 dyn_n]: (row, token)
     // a step's launches as a recorded CUDA graph, one a draft count (a GGUF drafter - no cuBLAS call in it): the
     // block's position and anchor go through par (pinned par_h copied in by the graph), the attention reads them there
     int* par = nullptr;     // device [8]: P, anchor, the noise's salt (2), the bits of 1 / temperature
@@ -577,6 +594,10 @@ void gemm_bf(Drafter* d, const uint16_t* W, int N, int K, const uint16_t* X, int
 #ifdef MAYA_USE_HIP   // (AMD: the BLAS's kernels for 8 rows read the weights at a fifth of the bus - the drafter's
                         //  block on a kernel of ours, the weights read once; the drafts only, never an answer)
     if (k::gemm_bf16_cols(W, N, K, X, T, Y, ldy, d->s)) return;
+    if (!k::hip_blas_ok()) {
+        k::rdna_gemm_bf16(W, N, K, X, T, Y, ldy, d->s);
+        return;
+    }
 #endif
     const float one = 1.0f, zero = 0.0f;
     cb(cublasGemmEx(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
@@ -586,6 +607,10 @@ void gemm_bf(Drafter* d, const uint16_t* W, int N, int K, const uint16_t* X, int
 void gemm_h(Drafter* d, const uint16_t* W, int N, int K, const void* X, int T, float* Y, int ldy) {
 #ifdef MAYA_USE_HIP   // (AMD: no FP16-in F32-out product in the BLAS - the kernel of gemm_bf, reading FP16; drafts only)
     if (k::gemm_f16_cols(W, N, K, (const uint16_t*) X, T, Y, ldy, d->s)) return;
+    if (!k::hip_blas_ok()) {
+        k::rdna_gemm_f16(W, N, K, (const uint16_t*) X, T, Y, ldy, 0.0f, d->s);
+        return;
+    }
 #endif
     const float one = 1.0f, zero = 0.0f;
     cb(cublasGemmEx(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &one, W, CUDA_R_16F, K, X, CUDA_R_16F, K, &zero, Y,
@@ -923,9 +948,70 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
 }
 
 namespace {
-// the fold, the head's rows a chunk at a time as F32 from lm_f16 (FP16 [n_rows][C]) or from planar Q8_0 (q8, q8d)
-void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint16_t* q8d, int n_rows) {
+// rows ids [n] of a planar Q8_0 matrix (q [rows][C] int8, qd [rows][C / 32] FP16) into sq / sqd
+__global__ void gather_q8p_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ qd, const int* __restrict__ ids,
+                                  int C, int8_t* __restrict__ sq, uint16_t* __restrict__ sqd) {
+    const int r = blockIdx.x, src = ids[r];
+    for (int i = threadIdx.x; i < C; i += blockDim.x) sq[(size_t) r * C + i] = q[(size_t) src * C + i];
+    for (int i = threadIdx.x; i < C / 32; i += blockDim.x) sqd[(size_t) r * (C / 32) + i] = qd[(size_t) src * (C / 32) + i];
+}
+// note_tokens' rows: (row, token) pairs - the token's head row, its fold column (the load's: the row's F32 values
+// (q8p_f32_kernel's) times hidden_out, rounded to FP16, then to int8 at the fold's scale of each r) and its bias
+__global__ void vocab_activate_kernel(const int* __restrict__ pairs, const int8_t* __restrict__ q8,
+                                      const uint16_t* __restrict__ q8d, const float* __restrict__ hc,
+                                      const float* __restrict__ hb, const float* __restrict__ sc, int C, int R, int ld,
+                                      int8_t* sub_q8, uint16_t* sub_q8d, int8_t* fold_q, uint16_t* fold_b, int* sub_ids) {
+    MAYA_SHARED_DYN(float, lm);   // [C]
+    const int s = pairs[2 * blockIdx.x], t = pairs[2 * blockIdx.x + 1];
+    for (int i = threadIdx.x; i < C; i += blockDim.x) {
+        const int8_t v = q8[(size_t) t * C + i];
+        sub_q8[(size_t) s * C + i] = v;
+        lm[i] = __half2float(__float2half_rn(__half2float(__ushort_as_half(q8d[(size_t) t * (C / 32) + i / 32])) * (float) v));
+    }
+    for (int i = threadIdx.x; i < C / 32; i += blockDim.x) sub_q8d[(size_t) s * (C / 32) + i] = q8d[(size_t) t * (C / 32) + i];
+    __syncthreads();
+    for (int r = threadIdx.x; r < R; r += blockDim.x) {
+        float a = 0.0f;
+        for (int c = 0; c < C; ++c) a = fmaf(lm[c], hc[(size_t) c * R + r], a);
+        const float w = __half2float(__float2half_rn(a));
+        fold_q[(size_t) r * ld + s] = (int8_t) lrintf(fmaxf(-127.0f, fminf(127.0f, w / sc[r])));
+    }
+    if (threadIdx.x < 32) {
+        float b = 0.0f;
+        for (int c = threadIdx.x; c < C; c += 32) b = fmaf(lm[c], hb[c], b);
+        for (int o = 16; o > 0; o >>= 1) b += __shfl_xor_sync(0xffffffffu, b, o);
+        if (threadIdx.x == 0) fold_b[s] = __half_as_ushort(__float2half_rn(b)), sub_ids[s] = t;
+    }
+}
+// rows s0 .. s0 + gridDim.x - 1 emptied: no head row, no fold, the bias -65504 (FP16's lowest) - never a draft
+__global__ void vocab_clear_kernel(int s0, int C, int R, int ld, int8_t* sub_q8, uint16_t* sub_q8d, int8_t* fold_q,
+                                   uint16_t* fold_b) {
+    const int s = s0 + blockIdx.x;
+    for (int i = threadIdx.x; i < C; i += blockDim.x) sub_q8[(size_t) s * C + i] = 0;
+    for (int i = threadIdx.x; i < C / 32; i += blockDim.x) sub_q8d[(size_t) s * (C / 32) + i] = 0;
+    for (int r = threadIdx.x; r < R; r += blockDim.x) fold_q[(size_t) r * ld + s] = 0;
+    if (threadIdx.x == 0) fold_b[s] = 0xFBFFu;
+}
+// the fold, the head's rows a chunk at a time as F32 from lm_f16 (FP16 [n_rows][C]), planar Q8_0, or raw blocks
+void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint16_t* q8d, int raw_type,
+               const uint8_t* raw, int n_rows) {
     const int C = d->C, R = d->R;
+    if (!d->sub_h.empty() && !lm_f16 && q8 && C % 32 == 0 && (int) d->sub_h.size() < n_rows) {
+        // (a planar Q8_0 head - an EXL3 head's decode, a GGUF's Q8_0: the draft vocabulary's rows of it, the fold and
+        //  the step's base logits over those; set_head_q8 then takes them)
+        Track kept(&d->mem);
+        d->sub_n = (int) d->sub_h.size();
+        d->sub_ids = dalloc<int>(d->sub_n);
+        d->sub_q8 = dalloc<int8_t>((size_t) d->sub_n * C);
+        d->sub_q8d = dalloc<uint16_t>((size_t) d->sub_n * (C / 32));
+        cu(cudaMemcpy(d->sub_ids, d->sub_h.data(), (size_t) d->sub_n * sizeof(int), cudaMemcpyHostToDevice), "vocab");
+        MAYA_LAUNCH((unsigned) d->sub_n, 256, d->s, gather_q8p_kernel)(q8, q8d, d->sub_ids, C, d->sub_q8, d->sub_q8d);
+        d->full_q8 = q8, d->full_q8d = q8d, d->full_rows = n_rows;   // (note_tokens' rows come from the whole head)
+        cu(cudaStreamSynchronize(d->s), "vocab");
+        d->vram += (size_t) d->sub_n * (C + C / 16);
+        q8 = d->sub_q8, q8d = d->sub_q8d, n_rows = d->sub_n;
+    }
+    if (lm_f16) d->dyn_n = 0;   // (the context's rows: a planar Q8_0 head's only - the FP16 head keeps the list's copies)
     if (!d->sub_h.empty() && lm_f16 && (int) d->sub_h.size() < n_rows) {   // (the draft vocabulary's rows of the head)
         Track kept(&d->mem);
         d->sub_n = (int) d->sub_h.size();
@@ -958,6 +1044,8 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
     cu(cudaMemcpy(dhb, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice), "fold");
     const int chunk = std::min(kFoldChunk, std::max(1, n_rows));
     float* dlm = dalloc<float>((size_t) chunk * C);
+    uint16_t* dlm16 = raw ? dalloc<uint16_t>((size_t) chunk * C) : nullptr;
+    const size_t raw_rb = raw ? (size_t) C / k::block_values(raw_type) * k::block_bytes(raw_type) : 0;
     float* dfw = dalloc<float>((size_t) R * chunk);
     float* dfb = dalloc<float>(chunk);
     {
@@ -972,14 +1060,22 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
         const size_t elems = (size_t) m * C;
         if (lm_f16)
             MAYA_LAUNCH((unsigned) ((elems + 255) / 256), 256, d->s, f16_to_f32_kernel)(lm_f16 + (size_t) r0 * C, elems, dlm);
-        else
+        else if (raw) {
+            k::decode_f16(raw_type, raw + (size_t) r0 * raw_rb, elems, dlm16, d->s);
+            MAYA_LAUNCH((unsigned) ((elems + 255) / 256), 256, d->s, f16_to_f32_kernel)(dlm16, elems, dlm);
+        } else
             MAYA_LAUNCH((unsigned) ((elems + 255) / 256), 256, d->s, q8p_f32_kernel)(q8 + (size_t) r0 * C,
                                                                                q8d + (size_t) r0 * C / 32, elems, dlm);
-        cb(cublasSgemm(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, R, C, &one, dlm, C, dht, C, &zero, dfw, m), "fold w");
 #ifdef MAYA_USE_HIP
+        if (!k::hip_blas_ok()) {
+            k::rdna_gemm_f32_nt(dlm, C, dht, C, m, R, C, dfw, m, d->s);
+        } else {
+            cb(cublasSgemm(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, R, C, &one, dlm, C, dht, C, &zero, dfw, m), "fold w");
+        }
         MAYA_LAUNCH((unsigned) m, kFoldGemvThreads, d->s, fold_gemv_kernel)(dlm, C, dhb, dfb);
         cu(cudaGetLastError(), "fold b");
 #else
+        cb(cublasSgemm(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, R, C, &one, dlm, C, dht, C, &zero, dfw, m), "fold w");
         cb(cublasSgemv(d->blas, CUBLAS_OP_T, C, m, &one, dlm, C, dhb, 1, &zero, dfb, 1), "fold b");
 #endif
         if (d->shortlist)
@@ -990,7 +1086,21 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
         k::to_f16(dfb, (size_t) m, d->fold_b + r0, d->s);
     }
     cu(cudaStreamSynchronize(d->s), "fold");
-    cudaFree(dht), cudaFree(dhb), cudaFree(dlm), cudaFree(dfw), cudaFree(dfb);
+    if (dlm16) cudaFree(dlm16);
+    cudaFree(dht), cudaFree(dlm), cudaFree(dfw), cudaFree(dfb);
+    if (d->dyn_n > 0 && d->full_q8) {   // (note_tokens: hidden_out as [C][R], coalesced over r, and its bias kept)
+        std::vector<float> hc((size_t) C * R);
+        for (int c = 0; c < C; ++c)
+            for (int r = 0; r < R; ++r) hc[(size_t) c * R + r] = bf(d->hout_w[(size_t) c * R + r]);
+        Track kept(&d->mem);
+        d->fold_hc = dalloc<float>(hc.size());
+        cu(cudaMemcpy(d->fold_hc, hc.data(), hc.size() * sizeof(float), cudaMemcpyHostToDevice), "fold (context rows)");
+        d->fold_hb = dhb;
+        d->mem.push_back(dhb);
+        d->dyn_pairs = dalloc<int>(2 * (size_t) d->dyn_n);
+    } else {
+        cudaFree(dhb);
+    }
     d->vram += ((size_t) R + 1) * n_rows * 2 + (size_t) (kBlock - 1) * n_rows * 4;
     const bool want_i8 = !(getenv("IK2_DRAFT_FOLD") && std::string(getenv("IK2_DRAFT_FOLD")) == "f16");
     if (want_i8 && !d->shortlist && n_rows % 8 == 0) {
@@ -1025,11 +1135,30 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
         d->fold_w = nullptr;
         d->vram -= (size_t) R * n_rows;
     }
+    if (d->dyn_n > 0 && d->full_q8 && d->fold_q && d->sub_q8 && d->dyn_n < d->sub_n) {
+        const int s0 = d->sub_n - d->dyn_n;
+        MAYA_LAUNCH((unsigned) d->dyn_n, 256, d->s, vocab_clear_kernel)(s0, C, R, n_rows, d->sub_q8, d->sub_q8d, d->fold_q,
+                                                                    d->fold_b);
+        cu(cudaStreamSynchronize(d->s), "vocab (context rows)");
+        d->present.assign(1, 0);
+        for (int i = 0; i < s0; ++i) {
+            const int t = d->sub_h[i];
+            if (t >= (int) d->present.size()) d->present.resize((size_t) t + 1, 0);
+            d->present[t] = 1;
+        }
+        d->slot_tok.assign(d->dyn_n, -1);
+        d->vram += (size_t) C * R * 4 + (size_t) C * 4;
+    } else {
+        d->dyn_n = 0;
+    }
 }
 }  // namespace
 
-void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) { fold_impl(d, lm_f16, nullptr, nullptr, n_rows); }
-void fold_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d, int n_rows) { fold_impl(d, nullptr, q8, q8d, n_rows); }
+void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) { fold_impl(d, lm_f16, nullptr, nullptr, 0, nullptr, n_rows); }
+void fold_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d, int n_rows) { fold_impl(d, nullptr, q8, q8d, 0, nullptr, n_rows); }
+#ifdef MAYA_USE_HIP
+void fold_raw(Drafter* d, int type, const uint8_t* raw, int n_rows) { fold_impl(d, nullptr, nullptr, nullptr, type, raw, n_rows); }
+#endif
 
 void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos0) {
     const int C = d->C, KD = d->KV * 128;
@@ -1152,13 +1281,20 @@ void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, cons
     k::add(d->x, d->res, TC, d->res, d->s);
     k::rms(d->res, d->norm, T, C, d->eps, d->h, d->s);   // the draft hidden, rows 1 .. 7 used
     // base logits of rows 1 .. 7 through the target's head
-    k::to_f16(d->h + C, (size_t) proposals * C, (uint16_t*) d->x16, d->s);
-    if (d->head_q8 && !d->head_tiles)
-        k::mv_q8p_cols(d->head_q8, d->head_q8d, n_rows, C, d->h + C, C, proposals, d->base, n_rows, d->s);
-    else if (d->head_q8)
-        k::q8_tile(d->head_q8, d->head_q8d, n_rows, C, (const uint16_t*) d->x16, proposals, d->base, n_rows, d->s);
-    else
-        gemm_h(d, lm_f16, n_rows, C, d->x16, proposals, d->base, n_rows);
+#ifdef MAYA_USE_HIP
+    if (d->head_raw) {
+        k::mv_blocks_rows(d->head_raw_type, d->head_raw, n_rows, C, d->h + C, C, proposals, d->base, n_rows, d->s);
+    } else
+#endif
+    {
+        k::to_f16(d->h + C, (size_t) proposals * C, (uint16_t*) d->x16, d->s);
+        if (d->head_q8 && !d->head_tiles)
+            k::mv_q8p_cols(d->head_q8, d->head_q8d, n_rows, C, d->h + C, C, proposals, d->base, n_rows, d->s);
+        else if (d->head_q8)
+            k::q8_tile(d->head_q8, d->head_q8d, n_rows, C, (const uint16_t*) d->x16, proposals, d->base, n_rows, d->s);
+        else
+            gemm_h(d, lm_f16, n_rows, C, d->x16, proposals, d->base, n_rows);
+    }
     const int shortlist_n = (n_vocab + 31) / 32;
     if (d->shortlist)
         MAYA_LAUNCH(dim3((n_vocab + 127) / 128, proposals), 128, d->s, draft_shortlist)(
@@ -1191,7 +1327,12 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
     // (IK2_DRAFT_GRAPH=0: its launches one by one.  A drafter of ~75 short launches a step: queueing them took the
     //  host 0.75 ms of a 2.7 ms step, the GPU waiting in between; recorded, a step is its kernels' 2.1 ms)
     static const bool graph_on = !(getenv("IK2_DRAFT_GRAPH") && !atoi(getenv("IK2_DRAFT_GRAPH")));
-    const bool can = graph_on && d->q8 && d->head_q8 && d->head_tiles && !d->shortlist && proposals >= 1 &&
+#ifdef MAYA_USE_HIP
+    const bool head_graph_ok = (d->head_q8 != nullptr) || (d->head_raw != nullptr);
+#else
+    const bool head_graph_ok = d->head_q8 && d->head_tiles;
+#endif
+    const bool can = graph_on && d->q8 && head_graph_ok && !d->shortlist && proposals >= 1 &&
                      proposals < kBlock && (2 * d->R + 2 * d->C) % 256 == 0 &&
                      (!d->graph_anchor || (d->graph_anchor == anchor_h && d->graph_rows == n_rows &&
                                            d->graph_vocab == n_vocab)) &&
@@ -1235,6 +1376,40 @@ size_t bytes(const Drafter* d) { return d->vram; }
 bool matrices_q8(const Drafter* d) { return d->q8; }
 bool gives_conf(const Drafter* d) { return d->want_conf && d->fold_q && !d->shortlist; }
 void set_vocab(Drafter* d, const int* ids, int n) { d->sub_h.assign(ids, ids + n / 32 * 32); }
+void set_vocab_dyn(Drafter* d, int rows) {
+    rows = rows / 32 * 32;
+    if (d->sub_h.empty() || rows <= 0) return;
+    const int n = (int) d->sub_h.size();
+    for (int i = 0; i < rows; ++i) d->sub_h.push_back(d->sub_h[i % n]);   // (placeholders until fold_impl empties them)
+    d->dyn_n = rows;
+}
+int vocab_dyn(const Drafter* d) { return d->dyn_n; }
+void note_tokens(Drafter* d, const int* ids, int n) {
+    if (!d || d->dyn_n <= 0 || !d->fold_hc || n <= 0) return;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(d->s, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return;
+    const int s0 = d->sub_n - d->dyn_n;
+    std::vector<int> pairs;
+    for (int i = 0; i < n; ++i) {
+        const int t = ids[i];
+        if (t < 0 || t >= d->full_rows) continue;
+        if (t >= (int) d->present.size()) d->present.resize((size_t) t + 1, 0);
+        if (d->present[t]) continue;
+        const int slot = d->dyn_next;
+        d->dyn_next = (d->dyn_next + 1) % d->dyn_n;
+        if (d->slot_tok[slot] >= 0) d->present[d->slot_tok[slot]] = 0;
+        d->slot_tok[slot] = t, d->present[t] = 1;
+        pairs.push_back(s0 + slot), pairs.push_back(t);
+    }
+    if (pairs.empty()) return;
+    // (more new tokens than rows: the last dyn_n - each row once among them)
+    const size_t keep = std::min(pairs.size(), (size_t) 2 * d->dyn_n);
+    const int* p = pairs.data() + (pairs.size() - keep);
+    cu(cudaMemcpyAsync(d->dyn_pairs, p, keep * sizeof(int), cudaMemcpyHostToDevice, d->s), "vocab (context rows)");
+    MAYA_LAUNCH_DYN((unsigned) (keep / 2), 256, (size_t) d->C * sizeof(float), d->s, vocab_activate_kernel)(
+        d->dyn_pairs, d->full_q8, d->full_q8d, d->fold_hc, d->fold_hb, d->fold_sc, d->C, d->R, d->sub_n, d->sub_q8,
+        d->sub_q8d, d->fold_q, d->fold_b, d->sub_ids);
+}
 int vocab_size(const Drafter* d) { return d->sub_n; }
 bool context_fp8(const Drafter* d) { return d->kv8; }
 void destroy(Drafter* d) {
@@ -1251,6 +1426,7 @@ void destroy(Drafter* d) {
 }
 void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
     d->head_q8 = q8, d->head_q8d = q8d;
+    if (d->sub_q8) d->head_q8 = d->sub_q8, d->head_q8d = d->sub_q8d;   // (the draft vocabulary's rows: fold_q8's)
     int dev = 0, major = 0;
     cu(cudaGetDevice(&dev), "cudaGetDevice");
     cu(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cudaDeviceGetAttribute");
@@ -1260,6 +1436,12 @@ void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
     d->head_tiles = major >= 8;   // (no mma.sync m16n8k16 before Ampere)
 #endif
 }
+#ifdef MAYA_USE_HIP
+void set_head_raw(Drafter* d, int type, const uint8_t* raw) {
+    d->head_raw = raw;
+    d->head_raw_type = type;
+}
+#endif
 
 namespace {
 // save_context / load_context: each layer's K then V rows of positions pos - w .. pos - 1 (w = min(pos, cap)), in

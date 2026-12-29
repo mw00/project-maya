@@ -29,11 +29,15 @@ inline bool device_ok() {
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
         cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-        const size_t need = std::max(pdsa::score_smem(true), pdsa::select_smem());
-        cap[dev] = major >= 8 && (size_t) optin >= need ? 1 : 2;
+        const bool half_ok = maya::core::glm_prompt_dsa_half_allowed(std::getenv("MAYA_GLM_PROMPT_DSA_HALF"));
+        const size_t full_need = std::max(pdsa::score_smem(false), pdsa::select_smem());
+        const size_t half_need = std::max(pdsa::score_smem(true), pdsa::select_smem());
+        const size_t need = half_ok ? half_need : full_need;
+        cap[dev] = maya::core::glm_prompt_dsa_device_ok(major, (size_t) optin, full_need, half_need, half_ok) ? 1 : 2;
         if (cap[dev] == 2 && major >= 8)
             std::fprintf(stderr, "glm prefill: prompt DSA indexer: GPU %d (sm_%d%d) allows %d B of shared memory a block, "
-                         "it needs %zu; dsa_score + dsa_select stay there\n", dev, major, minor, optin, need);
+                         "it needs %zu%s; dsa_score + dsa_select stay there\n", dev, major, minor, optin, need,
+                         !half_ok ? " (MAYA_GLM_PROMPT_DSA_HALF=0)" : "");
     }
     return cap[dev] == 1;
 }

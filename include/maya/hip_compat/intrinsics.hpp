@@ -27,11 +27,11 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
     // RDNA2 has no sudot4 (that is gfx11+), but it has the plain signed v_dot4_i32_i8 (dot1-insts): the same
     // signed x signed byte products accumulated modulo 2^32, no clamp. CDNA1 gfx908 (MI100) has the same builtin.
     return __builtin_amdgcn_sdot4(a, b, c, false);
-#elif (defined(__gfx908__) || defined(__gfx906__) || defined(__gfx942__) || defined(__gfx950__)) && \
+#elif (defined(__gfx908__) || defined(__gfx906__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__gfx950__)) && \
     __has_builtin(__builtin_amdgcn_sdot4)
     // (gfx906, Vega 20: the same v_dot4_i32_i8, dot1-insts)
-    // CDNA1 (MI100), CDNA3 (MI300X / MI325X) and CDNA4 (MI350X / MI355X): v_dot4_i32_i8, the same signed dot4 the wave64
-    // compat layer relies on.
+    // CDNA1 (MI100), CDNA2 (MI200 / MI210), CDNA3 (MI300X / MI325X) and CDNA4 (MI350X / MI355X): v_dot4_i32_i8, the same
+    // signed dot4 the wave64 compat layer relies on.
     return __builtin_amdgcn_sdot4(a, b, c, false);
 #elif defined(__gfx1012__) && !defined(MAYA_GFX1012_PORTABLE_DOT)
     // RDNA1 has no native signed dot4. SDWA selects and sign-extends byte
@@ -183,8 +183,15 @@ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
 #ifdef MAYA_HIP_WAVE64
 #define __syncwarp(...) (::maya::hip_compat::syncwarp(__VA_ARGS__))
 // AMD's sleep instruction counts ~64 clocks per unit (~40 ns at 1.7 GHz); the synchronization loops use it as a
-// backoff hint, so a spin loop only needs "back off a little" — scale the unit to the requested nanoseconds.
-#define __nanosleep(ns) __builtin_amdgcn_s_sleep((ns) >= 400u ? 8u : 1u)
+// backoff hint, so a spin loop only needs "back off a little" - scale the unit to the requested nanoseconds.
+// __builtin_amdgcn_s_sleep requires a compile-time constant integer operand, so branch on runtime ns values.
+#define __nanosleep(ns) do {                         \
+    if (static_cast<unsigned int>(ns) >= 400u) {     \
+        __builtin_amdgcn_s_sleep(8);                 \
+    } else {                                         \
+        __builtin_amdgcn_s_sleep(1);                 \
+    }                                                \
+} while (0)
 #else
 #if HIP_VERSION_MAJOR < 7
 #define __syncwarp(...) (::maya::hip_compat::syncwarp(__VA_ARGS__))

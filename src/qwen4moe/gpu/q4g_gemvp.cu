@@ -21,6 +21,22 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvm_entry(const q4a_gemvf a, const q4
     q4k_gemvm<NT, TYPE, TC, P>(q4_item(), lds, a, b, c, s0, s1);
 }
 
+#if defined(Q4_GPU_CUDA)
+template <int NT, uint32_t TYPE, int P, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvm_direct_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c, int s0,
+                                                            int s1) {
+    const q4_item it;
+    const int     bx = it.bx();
+    if (bx < s0) {
+        q4k_gemvf_direct<NT, TYPE, P, TC>(it, a, 0);
+    } else if (bx < s0 + s1) {
+        q4k_gemvf_direct<NT, TYPE, P, TC>(it, b, s0);
+    } else {
+        q4k_gemvf_direct<NT, TYPE, P, TC>(it, c, s0 + s1);
+    }
+}
+#endif
+
 namespace {
 
 template <uint32_t TYPE, int P>
@@ -53,6 +69,49 @@ void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec, int scale
         throw q4::error("q4g_gemv_multi: the projections must share one type, n_in, T and the input rows, with a "
                         "plain epilogue and distinct outputs");
     }
+#if defined(Q4_GPU_CUDA)
+    if (a[0].T >= 1 && a[0].T <= 4 && (a[0].w.n_in % 256) == 0 &&
+        (a[0].w.type == q4::T_Q4_K || a[0].w.type == q4::T_Q5_K || a[0].w.type == q4::T_Q6_K ||
+         a[0].w.type == q4::T_Q8_0)) {
+        int total_rows = 0;
+        int sp[3]      = {0, 0, 0};
+        for (int i = 0; i < n; ++i) {
+            q4f_check(a[i], prec, "gemv_multi");
+            total_rows += a[i].w.n_out;
+            sp[i] = (a[i].w.n_out + 3) / 4;
+        }
+        if (total_rows >= 1024) {
+            const unsigned grid = (unsigned) (sp[0] + sp[1] + sp[2]);
+            const int      tc   = q4_gemv_tc(a[0].T);
+            const q4a_mm   b2   = n == 3 ? a[2] : q4a_mm{};
+            void (*k)(const q4a_mm, const q4a_mm, const q4a_mm, int, int) = nullptr;
+#define Q4_MDIRECT_PICK(T)                                                                                  \
+    case q4::T_##T:                                                                                         \
+        if (tc == 1) {                                                                                      \
+            k = prec == 2 ? &q4k_gemvm_direct_entry<64, q4::T_##T, 2, 1>                                    \
+                          : &q4k_gemvm_direct_entry<64, q4::T_##T, 1, 1>;                                   \
+        } else if (tc == 2) {                                                                               \
+            k = prec == 2 ? &q4k_gemvm_direct_entry<64, q4::T_##T, 2, 2>                                    \
+                          : &q4k_gemvm_direct_entry<64, q4::T_##T, 1, 2>;                                   \
+        } else {                                                                                            \
+            k = prec == 2 ? &q4k_gemvm_direct_entry<64, q4::T_##T, 2, 4>                                    \
+                          : &q4k_gemvm_direct_entry<64, q4::T_##T, 1, 4>;                                   \
+        }                                                                                                   \
+        break;
+            switch (a[0].w.type) {
+                Q4_MDIRECT_PICK(Q4_K)
+                Q4_MDIRECT_PICK(Q5_K)
+                Q4_MDIRECT_PICK(Q6_K)
+                Q4_MDIRECT_PICK(Q8_0)
+                default: break;
+            }
+#undef Q4_MDIRECT_PICK
+            Q4_LAUNCH(k, dim3(grid), dim3(64u), 0u, s, a[0], a[1], b2, sp[0], sp[1]);
+            Q4G_CHECK(Q4G(GetLastError)());
+            return;
+        }
+    }
+#endif
     q4f_plan p[3] = {};
     q4a_gemvf g[3] = {};
     int       lds = 0, split[3] = {0, 0, 0}, grid = 0;
@@ -97,4 +156,18 @@ void q4g_gemv_multi_check() {
     Q4_WFFLOATS(Q4_CASE)
 #undef Q4_CASE
 #undef Q4_CHECK_TC
+#if defined(Q4_GPU_CUDA)
+#define Q4_CHECK_MDIRECT(T, P, TC)                                                                               \
+    q4g_check_kernel(&q4k_gemvm_direct_entry<64, q4::T_##T, P, TC>, 64,                                          \
+                     "q4k_gemvm_direct<64, " #T ", " #P ", " #TC ">");
+#define Q4_CHECK_MDIRECT_T(T)                                                                                    \
+    Q4_CHECK_MDIRECT(T, 1, 1) Q4_CHECK_MDIRECT(T, 1, 2) Q4_CHECK_MDIRECT(T, 1, 4)                                \
+    Q4_CHECK_MDIRECT(T, 2, 1) Q4_CHECK_MDIRECT(T, 2, 2) Q4_CHECK_MDIRECT(T, 2, 4)
+    Q4_CHECK_MDIRECT_T(Q4_K)
+    Q4_CHECK_MDIRECT_T(Q5_K)
+    Q4_CHECK_MDIRECT_T(Q6_K)
+    Q4_CHECK_MDIRECT_T(Q8_0)
+#undef Q4_CHECK_MDIRECT_T
+#undef Q4_CHECK_MDIRECT
+#endif
 }

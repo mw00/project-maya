@@ -169,6 +169,8 @@ class NoModel(unittest.TestCase):
                      "--model", "--max-context", "--version", "--help", "--licence", "--license"):
             self.assertIn(flag, text, f"--help does not name {flag}")
         self.assertIn("usage:", text, f"--help has no usage line: {text[:200]!r}")
+        notice = "Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya"
+        self.assertIn(notice, text.splitlines(), f"--help is missing the Attribution Notice line: {text[-200:]!r}")
         rc2, out2, _ = run(["-h"])
         self.assertEqual((rc2, out2), (rc, text), "-h is not --help")
 

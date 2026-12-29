@@ -198,7 +198,7 @@ class Reading(Base):
         _, arc = setup_config(self.root, self.models, backend="intel")
         arc["args"] += ["--mmproj", str(self.model / "mmproj-F16.gguf")]
         self.assertEqual((M.choices(arc)["images"], M.settings_of(arc)["images"]), (False, False))
-        with self.assertRaisesRegex(ValueError, "text only"):
+        with self.assertRaisesRegex(ValueError, "vision projector"):
             M.apply(arc, {"images": True})
 
     def test_the_contexts_offered(self):
@@ -221,6 +221,33 @@ class Writing(Base):
         _, cfg = setup_config(self.root, self.models)
         self.assertEqual(M.apply(cfg, {})["args"], cfg["args"])
         self.assertEqual(M.apply(cfg, M.shown_settings(cfg))["args"], cfg["args"])
+
+    def test_custom_cache_survives_unrelated_settings(self):
+        quant_files(self.model)
+        _, cfg = setup_config(self.root, self.models)
+        a = cfg["args"]
+        with self.assertRaises(ValueError):
+            M.apply(cfg, {"kv": "custom"})
+        for fmt in ("f32", "q4_0", "q4", "k8v4", *(f"kvarn{i}" for i in range(2, 9))):
+            a[a.index("--kv") + 1] = fmt
+            self.assertEqual(M.shown_settings(cfg)["kv"], "custom")
+            self.assertEqual(M.apply(cfg, {})["args"], a)
+        legacy = dict(cfg, args=list(a) + ["--kv-streaming", "off", "--kv-resident", "4096"])
+        legacy["args"][legacy["args"].index("--kv") + 1] = "q8"
+        self.assertEqual(M.shown_settings(legacy)["kv"], "q8")
+        self.assertNotIn("custom", M.choices(legacy)["kv"])
+        a[a.index("--kv") + 1] = "kvarn6"
+        a += ["-v", "kvarn4", "--kv-tail", "128"]
+        shown = M.shown_settings(cfg)
+        self.assertEqual(shown["kv"], "custom")
+        self.assertIn("custom", M.choices(cfg)["kv"])
+        self.assertEqual(M.apply(cfg, shown)["args"], a)
+        self.assertEqual(M.apply(cfg, {"context": 65536})["args"], M.set_flag(a, "--max-context", 65536))
+        reset = M.apply(cfg, {"kv": "q8"})["args"]
+        self.assertEqual(reset.count("--kv"), 1)
+        self.assertEqual(M.flag(reset, "--kv"), "q8")
+        self.assertNotIn("-v", reset)
+        self.assertNotIn("--kv-tail", reset)
 
     def test_only_the_engines_own_flags(self):
         quant_files(self.model)
@@ -255,11 +282,15 @@ class Writing(Base):
     def test_what_it_does_not_have_yet(self):
         quant_files(self.model)
         _, cfg = setup_config(self.root, self.models)
-        with self.assertRaisesRegex(ValueError, "one request at a time"):
-            M.apply(cfg, {"parallel": 2})
-        with self.assertRaisesRegex(ValueError, "text only"):
-            M.apply(cfg, {"images": True})
+        with self.assertRaisesRegex(ValueError, "vision projector"):
+            M.apply(cfg, {"images": True})                                 # (set up without --mmproj: the setup adds it)
         M.apply(cfg, {"parallel": 1, "images": False})                     # (what it is: fine)
+        par = M.apply(cfg, {"parallel": 2})                                # (--parallel: the engine's own - offered now)
+        self.assertEqual((M.flag(par["args"], "--parallel"), M.settings_of(par)["parallel"]), ("2", 2))
+        self.assertEqual(M.flag(M.apply(par, {"parallel": 1})["args"], "--parallel"), "1")
+        self.assertEqual(M.apply(cfg, {"parallel": 1}), cfg)               # (one answer: nothing written)
+        with self.assertRaisesRegex(ValueError, "Answers at once"):
+            M.apply(cfg, {"parallel": 9})
         with self.assertRaisesRegex(ValueError, "KV cache: Q8 \\(int8, the default\\) or F16"):
             M.apply(cfg, {"kv": "fp8"})
         for key, bad in (("reserve_gb", 65), ("prefill_chunk", 8), ("cpu_threads", 0)):
@@ -388,7 +419,8 @@ class Catalog(unittest.TestCase):
         self.assertEqual(set(self.cat("hip", ())), set(c))
         self.assertEqual(set(self.cat("intel", ())), set(c))
         self.assertEqual(set(self.cat(platform="win32")), set(c))
-        self.assertEqual(self.cat(ccs=(61,)), {})                           # (Pascal: before V100)
+        self.assertEqual(set(self.cat(ccs=(61,))), set(c))                  # (#1685: Pascal-only supported)
+        self.assertEqual(self.cat(ccs=(52,)), {})                           # (Maxwell: before Pascal)
         self.assertEqual(self.cat("metal", ()), {})
         self.assertEqual(self.cat(platform="darwin"), {})
         self.assertEqual(self.cat(rows={}), {})                             # (no manifest yet: no row)
@@ -433,18 +465,24 @@ class Catalog(unittest.TestCase):
             self.assertEqual(model_pull._qwen4_downloads(), {})
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
-    def test_the_26_offered_quants_of_the_manifest_in_the_tree(self):
-        got = model_pull._qwen4_downloads()             # (tools/qwen4/download.json: 22 unsloth + 4 ISTA-DASLab)
+    def test_the_27_offered_quants_of_the_manifest_in_the_tree(self):
+        got = model_pull._qwen4_downloads()             # (tools/qwen4/download.json: 1 FITQ + 22 unsloth + 4 ISTA-DASLab)
         self.assertEqual(list(got), [n.lower() for n in S.OFFERED])
-        c = self.cat(rows=got)
-        self.assertEqual(len(c), 26)
+        with mock.patch.object(model_pull, "_qwen4_fitq_runs", return_value=(True, "")):
+            c = self.cat(rows=got)
+        self.assertEqual(len(c), 27)
+        self.assertEqual(next(iter(c)), "qwen4-fitq-4.0bpw")
+        self.assertTrue(c["qwen4-fitq-4.0bpw"]["top"])
+        self.assertTrue(c["qwen4-fitq-4.0bpw"]["recommended"])
+        self.assertEqual(c["qwen4-fitq-4.0bpw"]["by"], "peasantsmith")
+        self.assertEqual(c["qwen4-fitq-4.0bpw"]["size_gb"], 30.2)
         self.assertEqual(c["qwen4-ud-q4_k_xl"]["size_gb"], 36.2)
         self.assertEqual(c["qwen4-ud-q8_k_xl"]["name"], "Qwen4-35B-A3B · UD-Q8_K_XL")   # (the largest offered)
         self.assertEqual(c["qwen4-gsq-rco-iq2_s"]["by"], "ISTA-DASLab")
         self.assertEqual(c["qwen4-gsq-rco-iq2_s"]["size_gb"], 35.1)
         self.assertEqual(c["qwen4-gsq-rco-iq3_s"]["by"], "ISTA-DASLab")
         self.assertEqual(c["qwen4-gsq-rco-iq3_s"]["size_gb"], 38.4)
-        self.assertEqual([r["by"] for r in c.values()], ["unsloth"] * 22 + ["ISTA-DASLab"] * 4)
+        self.assertEqual([r["by"] for r in c.values()], ["peasantsmith"] + ["unsloth"] * 22 + ["ISTA-DASLab"] * 4)
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
     def test_bf16_is_not_offered_but_its_files_still_load(self):

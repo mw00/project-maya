@@ -83,6 +83,11 @@ struct Options {
     bool ep_prefill = false;         // opt-in multi-GPU EP prefill relay
     double expert_vram_gib = -1.0;   // < 0: free VRAM minus headroom per GPU
     double reserve_gb = 0.0;         // extra VRAM held free per GPU (also used for 8/12/16 GB emulation)
+    std::vector<double> reserve_gb_each;   // --reserve-gb A,B,...: one value per GPU, in GPU order (empty: reserve_gb on every GPU)
+    // extra VRAM GPU i keeps free (--reserve-gb: one value for every GPU, or one per GPU in order)
+    double reserve_of(size_t i) const {
+        return reserve_gb_each.empty() ? reserve_gb : (i < reserve_gb_each.size() ? reserve_gb_each[i] : reserve_gb);
+    }
     double pin_ram_gib = -1.0;       // < 0: derive from host available RAM; 0: off; > 0: explicit cap in GiB
     double ram_cap_gib = -1.0;       // < 0: auto (avail - 8 GiB); >= 0: cap RAM expert tier (remainder goes to NVMe SSD)
     std::vector<int> gpus = {0};     // CUDA device ordinals (layer split when size > 1)
@@ -308,6 +313,7 @@ private:
         cudaStream_t s = nullptr;
         cudaStream_t s_copy = nullptr;
         cudaStream_t s_d2h = nullptr;
+        cudaStream_t s_xfer = nullptr;
         cublasHandle_t blas = nullptr;
         cudaEvent_t ev_xfer = nullptr;
         cudaEvent_t ev_route = nullptr;
@@ -448,10 +454,10 @@ private:
     MtpWeights mtp_;
     bool any_host_unpinned_ = false;
     std::vector<std::string> vocab_tokens_;
-    unsigned long long cpu_lane_picks_ = 0;
-    unsigned long long cpu_admitted_ = 0;
-    mutable unsigned long long ram_fetch_picks_ = 0;
-    mutable unsigned long long ssd_fetch_picks_ = 0;
+    std::atomic<unsigned long long> cpu_lane_picks_{0};
+    std::atomic<unsigned long long> cpu_admitted_{0};
+    mutable std::atomic<unsigned long long> ram_fetch_picks_{0};
+    mutable std::atomic<unsigned long long> ssd_fetch_picks_{0};
     unsigned long long graph_captures_ = 0;
     unsigned long long launches_per_tok_ = 0;
     int tok_promo_budget_ = 0;
@@ -482,7 +488,7 @@ private:
     std::vector<VlendSaved> vlend_saved_;
     std::thread warmup_thread_;
     std::atomic<bool> warmup_done_{true};
-    std::string last_kernel_;
+    std::atomic<const char*> last_kernel_{""};
 
     void* dev_alloc(Gpu& g, size_t bytes);
     void kv_reuse_begin(int pos0, int n);   // a prompt's kept K/V tiles: sized from free VRAM (or none)

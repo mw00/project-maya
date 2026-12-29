@@ -29,7 +29,7 @@ int mv_cols(const Mat&) { return 1; }
 bool prepare(cudaStream_t) { return true; }
 bool mixed_supported(const ExpertLayout&) { return false; }
 void moe_gate_up(const MoeArgs&, const float*, float*, cudaStream_t) { refused("moe_gate_up"); }
-void moe_down(const MoeArgs&, const float*, const float*, float*, cudaStream_t) { refused("moe_down"); }
+void moe_down(const MoeArgs&, const float*, const float*, float*, cudaStream_t, cudaEvent_t) { refused("moe_down"); }
 bool win_experts(const WinArgs&, cudaStream_t) {
     refused("win_experts");
     return false;
@@ -46,6 +46,9 @@ void reconstruct_inner_rows(const Mat&, uint16_t*, cudaStream_t) { refused("reco
 void rows_rot_f16(const float*, int, const int*, int, int, const uint16_t*, uint16_t*, cudaStream_t) {
     refused("rows_rot_f16");
 }
+void rows_rot_f16_from_f16(const uint16_t*, int, int, int, const uint16_t*, uint16_t*, cudaStream_t) {
+    refused("rows_rot_f16_from_f16");
+}
 void rows_rot_f16_pair(const float*, int, const int*, int, int, const uint16_t*, const uint16_t*, uint16_t*, uint16_t*,
                        cudaStream_t) {
     refused("rows_rot_f16_pair");
@@ -54,7 +57,18 @@ void rows_rot_swiglu_rot_f16(const float*, int, int, int, const uint16_t*, const
                              uint16_t*, cudaStream_t) {
     refused("rows_rot_swiglu_rot_f16");
 }
+void rows_rot_swiglu_rot_f16_from_f16(const uint16_t*, int, int, int, const uint16_t*, const uint16_t*,
+                                      const uint16_t*, float, uint16_t*, cudaStream_t) {
+    refused("rows_rot_swiglu_rot_f16_from_f16");
+}
+void rows_rot_swiglu_rot_f16_2buf(const uint16_t*, const uint16_t*, int, int, const uint16_t*, const uint16_t*,
+                                  const uint16_t*, float, uint16_t*, cudaStream_t) {
+    refused("rows_rot_swiglu_rot_f16_2buf");
+}
 void rows_rot_out(float*, int, int, int, const uint16_t*, cudaStream_t) { refused("rows_rot_out"); }
+void rows_rot_out_f16_to_f32(const uint16_t*, int, float*, int, int, int, const uint16_t*, cudaStream_t) {
+    refused("rows_rot_out_f16_to_f32");
+}
 void reconstruct_inner(const Mat&, uint16_t*, cudaStream_t) { refused("reconstruct_inner"); }
 // Not an EXL3 kernel, though exl3.hpp declares it: the prompt path's gather of one expert's rows for its FP16
 // products (out[r][c] = FP16(x[idx ? idx[r] : r][c]), rounded to nearest) - every expert takes it on Intel.

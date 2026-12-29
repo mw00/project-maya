@@ -31,6 +31,8 @@
 
 #if defined(Q4_GPU_SYCL)
 #    include "../../../src/qwen4moe/sycl/q4s_hc.cpp"
+#elif defined(Q4_TEST_METAL)  // tests/qwen4moe/metal/test_hc_metal.cpp: the Metal launchers
+#    include "metal/q4t_metal.h"
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_hc.cu"
 #endif

@@ -137,10 +137,15 @@ def fnv1a(text: str) -> str:
 
 
 def model_key(path) -> str:
-    """A model file's part of the key: `name.gguf:<bytes>` with ' ', '=' and '|' as '_' (q4_cal.cpp's cal_model_key)."""
+    """A model file's part of the key: `name.gguf:<bytes>` with ' ', '=' and '|' as '_' (q4_cal.cpp's cal_model_key).
+    A model named by its folder (FITQ: the folder holds one *.fitq file) is keyed on that file."""
     p = Path(path)
     try:
-        size = p.stat().st_size
+        if p.is_dir():
+            found = [f for f in p.iterdir() if f.suffix == ".fitq" and f.is_file()]
+            if len(found) == 1:
+                p = found[0]
+        size = p.stat().st_size if p.is_file() else 0
     except OSError:
         size = 0
     return f"{slug(p.name)}:{int(size)}"

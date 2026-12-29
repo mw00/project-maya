@@ -62,7 +62,8 @@ void kda_rec(const float* q, const float* k, const float* v, const float* g1_raw
 /// output gate.  kv_split 4 or 8 (0: 4).  Equal to kda_rec up to float summation order.
 void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_bias, const float* ssm_a,
                    float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
-                   float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split = 0);
+                   float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split = 0,
+                   void* wy_scratch = nullptr, size_t wy_scratch_bytes = 0);
 
 /// DSA after the first projections, per token t at position p0 + t: q_a norm (-> qr F32 + FP16), kv_a norm into the
 /// latent cache, the indexer key's layer norm and the compressor gate into their caches.
@@ -121,6 +122,18 @@ bool mla_mfma_supported();
 /// n_head x (kv_lora + 2) floats.  False (nothing launched) off Volta, for other shapes, or with MAYA_GLM_MLA_V70=0.
 bool mla_decode_v70(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head, int kv_lora,
                     float scale, float* ctx, float* part, int part_cap, cudaStream_t s, bool lat_q8 = false);
+/// glmf::mla_rows_ok's Volta tier: this device runs mla_attend_rows_v70 (sm_70/sm_72, kv_lora 512).  Honors the same
+/// opt-outs as mla_decode_v70 (MAYA_GLM_MLA_V70=0 keeps the rows per-row).
+bool mla_rows_v70_ok(int kv_lora);
+/// The batched rows' attention on Volta's tensor cores (mla_attn_v70_kernel's arithmetic with the row axis of glmf's
+/// mla_split_mma_kernel): row t's q_abs at q_abs + t * q_stride, its latents at lat[t] and its n_sel[t] cells at
+/// cells[t], its ctx at ctx + t * ctx_stride, the partials in the caller's `part` (mla_rows_part_floats() a token,
+/// room for part_tokens tokens: launches of min(part_tokens, 8) tokens).  A row's splits are its own 16 slots (not
+/// mla_decode_v70's SM-count target), so its sums match mla()'s to rounding, not bit for bit.  False (nothing
+/// launched) off Volta, for other shapes, or where mla_rows_v70_ok refuses.
+bool mla_attend_rows_v70(const float* q_abs, int64_t q_stride, const uint16_t* const* lat, const int* const* cells,
+                         const int* n_sel, int T, int n_head, int qk_nope, int kv_lora, float* ctx, int64_t ctx_stride,
+                         float* part, int part_tokens, cudaStream_t s, bool lat_q8 = false);
 /// Absorbed MLA attention per token and head over the token's cells: ctx[t][h] = softmax(q_abs[t][h] . lat_c *
 /// scale) . lat_c.  kv_lora 512, n_head % 16 == 0.
 void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,

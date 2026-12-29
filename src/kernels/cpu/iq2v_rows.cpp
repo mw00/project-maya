@@ -19,7 +19,10 @@
 // its three vector ports are the limit); 2 AVX2 + AVX-VNNI, shifted indices, scales by vpshufb, vpdpwssd (Zen 5's
 // best AVX2 form); 3 AVX-512 (F BW VL DQ VBMI BITALG VNNI): a pair of chunks a zmm, the fields by vpmultishiftqb, the
 // sign bytes by vpermi2b from ksigns_iq2xs, a pair's 64 sign bits one vpshufbitqmb, q8 negated under that mask, the
-// scales one vpermb a pair (the zmm's two halves - one chunk each - added at the block's end: ggml's lanes).
+// scales one vpermb a pair (the zmm's two halves - one chunk each - added at the block's end: ggml's lanes);
+// 4 AVX2 without AVX-VNNI, one 32-bit load a chunk for its four indices and the grid's four entries by scalar loads
+// built with vmovq/vpinsrq/vinserti128 (a2g; Zen 3's best: tab4's four byte loads, four broadcast loads and three
+// blends cost more there, and 256-bit integer ops are two uops).
 // Every form gives the same bits (own_check against ggml-cpu's dot, and the lane's own test), so the choice is time only.
 
 #include "maya/kernels/cpu/iq2v_rows.hpp"
@@ -143,13 +146,20 @@ constexpr Tabs kT{};
 #define IQ2A_NS a2
 #define IQ2A_ATTR IQX_TARGET("avx2,fma")
 #define IQ2A_VNNI 0
+#define IQ2A_GR 0
 #include "iq2v_avx2.inc"
 #if defined(IQ2V_AVXVNNI)
 #define IQ2A_NS a2v
 #define IQ2A_ATTR IQX_TARGET("avx2,fma,avxvnni")
 #define IQ2A_VNNI 1
+#define IQ2A_GR 0
 #include "iq2v_avx2.inc"
 #endif
+#define IQ2A_NS a2g
+#define IQ2A_ATTR IQX_TARGET("avx2,fma")
+#define IQ2A_VNNI 0
+#define IQ2A_GR 1
+#include "iq2v_avx2.inc"
 #endif
 
 // ---- the AVX-512 form (3)
@@ -163,7 +173,7 @@ IQ2V_Z IQ2V_FI void prepz(const uint8_t* qs, __m512i fld, __m512i ks0, __m512i k
 }
 template <int NT>
 IQ2V_Z void rowsz(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
-    const __m512i fld = _mm512_load_si512(kT.fld), ctlb = _mm512_load_si512(kT.bit);
+    const __m512i fld = _mm512_load_si512(kT.fld);
     const __m512i ks0 = _mm512_loadu_si512(ksigns_iq2xs), ks1 = _mm512_loadu_si512(ksigns_iq2xs + 64);
     const __m512i one = _mm512_set1_epi64(1), zero = _mm512_setzero_si512();
     const __mmask64 mw = 0x5555555555555555ull;
@@ -173,22 +183,30 @@ IQ2V_Z void rowsz(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* 
     constexpr size_t BB = sizeof(block_iq2_xxs);
     __m512i nS, nSC;
     prepz(blk + 2, fld, ks0, ks1, one, nS, nSC);
+    __m256i nM = _mm512_cvtepi64_epi32(nS);
     __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     int i = 0, r = 0;
     for (long long b = 0; b < nbt; ++b, blk += BB) {
-        const __m512i S = nS, SC = nSC;
+        const __m128i mlo = _mm256_castsi256_si128(nM);
+        const __m128i mhi = _mm256_extracti128_si256(nM, 1);
+        const __mmask64 negs[4] = {
+            _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(mlo)),
+            _cvtu64_mask64((uint64_t) _mm_extract_epi64(mlo, 1)),
+            _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(mhi)),
+            _cvtu64_mask64((uint64_t) _mm_extract_epi64(mhi, 1)),
+        };
+        const __m512i SC = nSC;
         const uint8_t* qs = blk + 2;
         prepz(b + 1 < nbt ? qs + BB : qs, fld, ks0, ks1, one, nS, nSC);
+        nM = _mm512_cvtepi64_epi32(nS);
         __m512i acc[NT];
         for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
         for (int p = 0; p < 4; ++p) {
             const uint8_t* q = qs + 16 * p;
             const __m512i g = _mm512_inserti64x4(_mm512_castsi256_si512(tab4(iq2xxs_grid, q[0], q[1], q[2], q[3])),
                                                  tab4(iq2xxs_grid, q[8], q[9], q[10], q[11]), 1);
-            const __m512i Sp = _mm512_permutexvar_epi64(
-                _mm512_set_epi64(2 * p + 1, 2 * p + 1, 2 * p + 1, 2 * p + 1, 2 * p, 2 * p, 2 * p, 2 * p), S);
-            const __mmask64 neg = _mm512_bitshuffle_epi64_mask(Sp, ctlb);
+            const __mmask64 neg = negs[p];
             const __m512i cv = _mm512_maskz_permutexvar_epi8(mw, _mm512_load_si512(kT.sc[p]), SC);
             for (int t = 0; t < NT; ++t) {
                 const __m512i q8 = _mm512_loadu_si512(y[t][i].qs + 64 * p);
@@ -302,16 +320,18 @@ namespace {
 #define IQ2V_ZROWS(f) f<NT>(w, rb, nb, y, o, r0, r1)
 #endif
 
-// rows [r0, r1) of form v for nt tokens, 4 a pass (act: Q8_K rows of n values): v 1-3 IQ2_XXS's forms, 11-13 IQ2_S's
+// rows [r0, r1) of form v for nt tokens, 4 a pass (act: Q8_K rows of n values): v 1-4 IQ2_XXS's forms, 11-14 IQ2_S's
 template <int NT>
 void pass(int v, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0, int r1) {
     if (v >= 11) {   // (IQ2_S: 10 + its form)
+        if (v == 14) return a2g::rows2s<NT, 0>(w, rb, nb, y, o, r0, r1);
         if (v == 13) return IQ2V_ZROWS(rowszs);
 #if defined(IQ2V_AVXVNNI)
         if (v == 12) return a2v::rows2s<NT>(w, rb, nb, y, o, r0, r1);
 #endif
         return a2::rows2s<NT>(w, rb, nb, y, o, r0, r1);
     }
+    if (v == 4) return a2g::rows2<NT, 0, 1>(w, rb, nb, y, o, r0, r1);
     if (v == 3) return IQ2V_ZROWS(rowsz);
 #if defined(IQ2V_AVXVNNI)
     if (v == 2) return a2v::rows2<NT, 0, 0>(w, rb, nb, y, o, r0, r1);

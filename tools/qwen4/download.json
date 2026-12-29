@@ -10,7 +10,10 @@
  "files": {
   "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf": [
    9752076384,
-   "83f6df72874c45d9340bb44a4de493a20484422035cb1c9b25cbf36d807a9a96"
+   [
+    "83f6df72874c45d9340bb44a4de493a20484422035cb1c9b25cbf36d807a9a96",
+    "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee"
+   ]
   ],
   "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf": [
    11520258240,
@@ -18,7 +21,10 @@
   ],
   "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf": [
    10825818208,
-   "0e9808d380980e82a8bee74e3c5df7d009b0c2534d9649f277a6cb22d1e3a7bf"
+   [
+    "0e9808d380980e82a8bee74e3c5df7d009b0c2534d9649f277a6cb22d1e3a7bf",
+    "0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe"
+   ]
   ],
   "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf": [
    11520258240,
@@ -26,7 +32,10 @@
   ],
   "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf": [
    11876524128,
-   "514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295"
+   [
+    "514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295",
+    "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b"
+   ]
   ],
   "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf": [
    11520258240,
@@ -34,7 +43,10 @@
   ],
   "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf": [
    12954108000,
-   "cce1a248ac223b741c02c8acb73d50686ce45b9fd2f6ee803a97900217272569"
+   [
+    "cce1a248ac223b741c02c8acb73d50686ce45b9fd2f6ee803a97900217272569",
+    "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155"
+   ]
   ],
   "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf": [
    11520258240,
@@ -42,7 +54,10 @@
   ],
   "UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf": [
    14020075616,
-   "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc"
+   [
+    "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc",
+    "b3564a9210e118b22a3062d741ab28a8e1038f6a94ae9b8e0ae3217cb368f8c4"
+   ]
   ],
   "UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf": [
    11520258240,
@@ -50,7 +65,10 @@
   ],
   "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf": [
    15092736096,
-   "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38"
+   [
+    "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38",
+    "8d1e8959bfc6d8311ddb67caf71b3334fccff0d74550abccf89b92babd1327cd"
+   ]
   ],
   "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf": [
    11520258240,
@@ -58,7 +76,10 @@
   ],
   "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf": [
    16161538144,
-   "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a"
+   [
+    "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a",
+    "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"
+   ]
   ],
   "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf": [
    11520258240,
@@ -66,7 +87,10 @@
   ],
   "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf": [
    17214963808,
-   "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"
+   [
+    "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb",
+    "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30"
+   ]
   ],
   "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf": [
    11520258240,
@@ -74,7 +98,10 @@
   ],
   "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf": [
    18288935008,
-   "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74"
+   [
+    "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74",
+    "f90fbe8b2910dab37fb5302320f68282c760370834011f3b914f07641f02380b"
+   ]
   ],
   "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf": [
    11520258240,
@@ -82,7 +109,10 @@
   ],
   "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf": [
    19360743520,
-   "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967"
+   [
+    "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967",
+    "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810"
+   ]
   ],
   "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf": [
    11520258240,
@@ -90,7 +120,10 @@
   ],
   "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": [
    20516282464,
-   "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"
+   [
+    "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",
+    "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"
+   ]
   ],
   "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf": [
    11520258240,
@@ -98,7 +131,10 @@
   ],
   "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf": [
    21581766752,
-   "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b"
+   [
+    "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b",
+    "4bf992f33edca0846495fd2ca4cf2ebd1bebca039447bebeb0d990d816b6d119"
+   ]
   ],
   "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf": [
    11520258240,
@@ -106,7 +142,10 @@
   ],
   "UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf": [
    22655508576,
-   "2c7ff82385a3c49321cc38c45f9f69b637d896237ee9d8111c3dbe7b6c5e79df"
+   [
+    "2c7ff82385a3c49321cc38c45f9f69b637d896237ee9d8111c3dbe7b6c5e79df",
+    "abc32169ddeeec56f2a246a9372d2456ffe03073b5ef0fd901a9f38fe77f3080"
+   ]
   ],
   "UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf": [
    11520258240,
@@ -114,7 +153,10 @@
   ],
   "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": [
    23664328800,
-   "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"
+   [
+    "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76",
+    "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+   ]
   ],
   "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf": [
    11520258240,
@@ -122,7 +164,10 @@
   ],
   "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": [
    24719106144,
-   "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+   [
+    "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+    "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+   ]
   ],
   "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": [
    11520258240,
@@ -130,7 +175,10 @@
   ],
   "UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf": [
    25898205792,
-   "391a4f7bd7ed026dd346092b8f7270d653ac6356c347c3179540bc75be68288f"
+   [
+    "391a4f7bd7ed026dd346092b8f7270d653ac6356c347c3179540bc75be68288f",
+    "e65c5fe755ffb60147fd533a185d310a0a25d09237537dd8081a0d8595401f46"
+   ]
   ],
   "UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00002-of-00002.gguf": [
    15360344256,
@@ -138,7 +186,10 @@
   ],
   "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf": [
    27017822816,
-   "413a0f1842e227860408ab126e40f484a9651b46710dc0d08f4383e8c5112d6e"
+   [
+    "413a0f1842e227860408ab126e40f484a9651b46710dc0d08f4383e8c5112d6e",
+    "c771c1adb2327a9948a272853e727b2e416a2e8f05b1f2dd4dfc73a9cb05db5d"
+   ]
   ],
   "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf": [
    15360344256,
@@ -146,7 +197,10 @@
   ],
   "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": [
    27838636640,
-   "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"
+   [
+    "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a",
+    "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3"
+   ]
   ],
   "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf": [
    15360344256,
@@ -154,7 +208,10 @@
   ],
   "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf": [
    29186981984,
-   "51a62faf719e54096d462a20aa7cb8061213bc5a875c6ba59697461ad3cf52f4"
+   [
+    "51a62faf719e54096d462a20aa7cb8061213bc5a875c6ba59697461ad3cf52f4",
+    "7a514ffeccea084e8e3713aac9b63f0df1d14c39b2aa806b845ae2645d4d550a"
+   ]
   ],
   "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf": [
    21760487616,
@@ -162,7 +219,10 @@
   ],
   "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": [
    30450999392,
-   "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"
+   [
+    "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",
+    "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33"
+   ]
   ],
   "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf": [
    21760487616,
@@ -170,7 +230,10 @@
   ],
   "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf": [
    38232743776,
-   "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8"
+   [
+    "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8",
+    "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04"
+   ]
   ],
   "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf": [
    21760487616,
@@ -178,7 +241,10 @@
   ],
   "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf": [
    40530169952,
-   "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"
+   [
+    "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7",
+    "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"
+   ]
   ],
   "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf": [
    21760487616,
@@ -206,7 +272,10 @@
   ],
   "BF16/Qwen4-35B-A3B-BF16-00002-of-00003.gguf": [
    35736365888,
-   "9a246475f213489e57de82cea4838838f71d82c18dd084ac237107172d21d61f"
+   [
+    "9a246475f213489e57de82cea4838838f71d82c18dd084ac237107172d21d61f",
+    "abb6e4ca93dbed61788cddb2d27e2c9d1f8b75997a86637c54a234b05d79bbb4"
+   ]
   ],
   "BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf": [
    40960917696,
@@ -283,7 +352,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf": [
      9752076384,
-     "83f6df72874c45d9340bb44a4de493a20484422035cb1c9b25cbf36d807a9a96"
+     [
+      "83f6df72874c45d9340bb44a4de493a20484422035cb1c9b25cbf36d807a9a96",
+      "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee"
+     ]
     ],
     "Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf": [
      11520258240,
@@ -321,7 +393,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf": [
      10825818208,
-     "0e9808d380980e82a8bee74e3c5df7d009b0c2534d9649f277a6cb22d1e3a7bf"
+     [
+      "0e9808d380980e82a8bee74e3c5df7d009b0c2534d9649f277a6cb22d1e3a7bf",
+      "0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe"
+     ]
     ],
     "Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf": [
      11520258240,
@@ -359,7 +434,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf": [
      11876524128,
-     "514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295"
+     [
+      "514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295",
+      "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b"
+     ]
     ],
     "Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf": [
      11520258240,
@@ -397,7 +475,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf": [
      12954108000,
-     "cce1a248ac223b741c02c8acb73d50686ce45b9fd2f6ee803a97900217272569"
+     [
+      "cce1a248ac223b741c02c8acb73d50686ce45b9fd2f6ee803a97900217272569",
+      "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155"
+     ]
     ],
     "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf": [
      11520258240,
@@ -435,7 +516,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf": [
      14020075616,
-     "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc"
+     [
+      "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc",
+      "b3564a9210e118b22a3062d741ab28a8e1038f6a94ae9b8e0ae3217cb368f8c4"
+     ]
     ],
     "Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf": [
      11520258240,
@@ -473,7 +557,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf": [
      15092736096,
-     "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38"
+     [
+      "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38",
+      "8d1e8959bfc6d8311ddb67caf71b3334fccff0d74550abccf89b92babd1327cd"
+     ]
     ],
     "Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf": [
      11520258240,
@@ -511,7 +598,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf": [
      16161538144,
-     "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a"
+     [
+      "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a",
+      "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"
+     ]
     ],
     "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf": [
      11520258240,
@@ -549,7 +639,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf": [
      17214963808,
-     "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"
+     [
+      "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb",
+      "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30"
+     ]
     ],
     "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf": [
      11520258240,
@@ -587,7 +680,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf": [
      18288935008,
-     "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74"
+     [
+      "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74",
+      "f90fbe8b2910dab37fb5302320f68282c760370834011f3b914f07641f02380b"
+     ]
     ],
     "Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf": [
      11520258240,
@@ -625,7 +721,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf": [
      19360743520,
-     "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967"
+     [
+      "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967",
+      "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810"
+     ]
     ],
     "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf": [
      11520258240,
@@ -663,7 +762,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": [
      20516282464,
-     "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"
+     [
+      "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",
+      "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"
+     ]
     ],
     "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf": [
      11520258240,
@@ -701,7 +803,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf": [
      21581766752,
-     "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b"
+     [
+      "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b",
+      "4bf992f33edca0846495fd2ca4cf2ebd1bebca039447bebeb0d990d816b6d119"
+     ]
     ],
     "Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf": [
      11520258240,
@@ -739,7 +844,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf": [
      22655508576,
-     "2c7ff82385a3c49321cc38c45f9f69b637d896237ee9d8111c3dbe7b6c5e79df"
+     [
+      "2c7ff82385a3c49321cc38c45f9f69b637d896237ee9d8111c3dbe7b6c5e79df",
+      "abc32169ddeeec56f2a246a9372d2456ffe03073b5ef0fd901a9f38fe77f3080"
+     ]
     ],
     "Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf": [
      11520258240,
@@ -777,7 +885,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": [
      23664328800,
-     "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"
+     [
+      "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76",
+      "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+     ]
     ],
     "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf": [
      11520258240,
@@ -815,7 +926,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": [
      24719106144,
-     "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+     [
+      "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+      "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+     ]
     ],
     "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": [
      11520258240,
@@ -853,7 +967,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf": [
      25898205792,
-     "391a4f7bd7ed026dd346092b8f7270d653ac6356c347c3179540bc75be68288f"
+     [
+      "391a4f7bd7ed026dd346092b8f7270d653ac6356c347c3179540bc75be68288f",
+      "e65c5fe755ffb60147fd533a185d310a0a25d09237537dd8081a0d8595401f46"
+     ]
     ],
     "Qwen4-35B-A3B-UD-Q5_K_S-00002-of-00002.gguf": [
      15360344256,
@@ -891,7 +1008,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf": [
      27017822816,
-     "413a0f1842e227860408ab126e40f484a9651b46710dc0d08f4383e8c5112d6e"
+     [
+      "413a0f1842e227860408ab126e40f484a9651b46710dc0d08f4383e8c5112d6e",
+      "c771c1adb2327a9948a272853e727b2e416a2e8f05b1f2dd4dfc73a9cb05db5d"
+     ]
     ],
     "Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf": [
      15360344256,
@@ -929,7 +1049,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": [
      27838636640,
-     "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"
+     [
+      "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a",
+      "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3"
+     ]
     ],
     "Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf": [
      15360344256,
@@ -967,7 +1090,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf": [
      29186981984,
-     "51a62faf719e54096d462a20aa7cb8061213bc5a875c6ba59697461ad3cf52f4"
+     [
+      "51a62faf719e54096d462a20aa7cb8061213bc5a875c6ba59697461ad3cf52f4",
+      "7a514ffeccea084e8e3713aac9b63f0df1d14c39b2aa806b845ae2645d4d550a"
+     ]
     ],
     "Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf": [
      21760487616,
@@ -1005,7 +1131,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": [
      30450999392,
-     "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"
+     [
+      "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",
+      "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33"
+     ]
     ],
     "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf": [
      21760487616,
@@ -1043,7 +1172,10 @@
    "files": {
     "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf": [
      38232743776,
-     "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8"
+     [
+      "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8",
+      "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04"
+     ]
     ],
     "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf": [
      21760487616,
@@ -1081,7 +1213,10 @@
    "files": {
     "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf": [
      40530169952,
-     "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"
+     [
+      "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7",
+      "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"
+     ]
     ],
     "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf": [
      21760487616,
@@ -1271,7 +1406,10 @@
     ],
     "Qwen4-35B-A3B-BF16-00002-of-00003.gguf": [
      35736365888,
-     "9a246475f213489e57de82cea4838838f71d82c18dd084ac237107172d21d61f"
+     [
+      "9a246475f213489e57de82cea4838838f71d82c18dd084ac237107172d21d61f",
+      "abb6e4ca93dbed61788cddb2d27e2c9d1f8b75997a86637c54a234b05d79bbb4"
+     ]
     ],
     "Qwen4-35B-A3B-BF16-00003-of-00003.gguf": [
      40960917696,
@@ -1568,6 +1706,70 @@
     8640,
     "28156156464ab26aa6f9227dbba90ee750f6ed7b81a040d0a89894deb388d1de"
    ]
+  }
+ },
+ "fitq": {
+  "_": "Qwen4-35B-A3B in FITQ 1.0 (a trellis quant format: one model.fitq file per model folder, its tokenizer files beside it), from Project Maya's own repo at the pinned revision. model.fitq holds the whole model: the trunk, its MTP drafting layer and the n-gram table (a 4-bit packed table read lazily from the mapped file, on the host), so a FITQ quant needs no --ple and no --mtp file; pictures use the same mmproj file as the GGUF quants (\"vision\" / \"side\"). Sizes and sha256: model.fitq the Hub's lfs.sha256; the small files the sha256 of the bytes at this revision, the same ones model.fitq's header lists in meta.source_files (the engine checks them at load). Only the files the engine and the setup read are listed: the repo's Python files, tiktoken.model, vocab.json, merges.txt and the processor configs are not downloaded (the engine runs no Python from a model folder). \"bytes\": the file's bytes by role, from its header alone (tools/qwen4/fitq_table.py), which sum to its size; the fit planner's row is tools/qwen4/fitq_table.json. \"memory_gb\": everything the engine places but the n-gram table (MTP layer included, the token embedding as the Q8_0 rows it becomes at load); \"vram_gb\": that less the token embedding (kept on the host); \"dense_gb\": that less the routed experts (the MTP layer's too). The DFlash2 drafter in the same repo is not offered (the file's own MTP layer drafts).",
+  "repo": "peasantsmith/Qwen4-35B-A3B-FITQ",
+  "revision": "8f084fb1dfc024bfffc2cb22fef8618a7b4f9eef",
+  "license": "Apache 2.0 (the LICENSE file in the model folder)",
+  "quants": {
+   "FITQ-4.0bpw": {
+    "key": "fitq-4.0bpw",
+    "by": "peasantsmith",
+    "format": "fitq",
+    "folder": "Qwen4-35B-A3B-FITQ-4.0bpw",
+    "about": "FITQ 4.0 bpw: routed experts in trellis codes t3-t6 (t3 5275, t3p5 2936, t4 6569, t5 5681, t6 19 matrices), attention and DeltaNet t6 or 8-bit rows, shared expert, router and norms BF16, head 8-bit rows, token embedding int8 rows (Q8_0 at load), MTP layer t4; n-gram table t4 packed rows inside model.fitq",
+    "expert_bits": 3.888,
+    "memory_gb": 19.2,
+    "vram_gb": 18.7,
+    "dense_gb": 2.6,
+    "files": {
+     "model.fitq": [
+      30174578560,
+      "ef91c387f3003f36cdcaab18b8b9fbcbb5e8ffcf02da825b2d0b9f2c6a135955"
+     ],
+     "config.json": [
+      3831,
+      "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+     ],
+     "generation_config.json": [
+      201,
+      "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+     ],
+     "tokenizer.json": [
+      13305274,
+      "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+     ],
+     "tokenizer_config.json": [
+      8645,
+      "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+     ],
+     "chat_template.jinja": [
+      11897,
+      "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+     ],
+     "LICENSE": [
+      11544,
+      "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+     ]
+    },
+    "model": "model.fitq",
+    "ngram": "model.fitq",
+    "ngram_type": "FITQ-t4",
+    "bytes": {
+     "routed_experts": 15653545984,
+     "trunk_rest": 2018534656,
+     "token_embd": 509056000,
+     "output": 517461248,
+     "mtp_experts": 404340992,
+     "mtp_rest": 46516624,
+     "table": 10560236824,
+     "vision": 449308352,
+     "header": 15570944,
+     "padding": 6936
+    }
+   }
   }
  },
  "_total": "60 files, 1052165497568 bytes (1052.17 GB) at the pinned revisions"

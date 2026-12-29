@@ -23,6 +23,12 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_moevf_down_cu_entry(const q4a_moevf g) 
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_moevf_down_cu<NT, TYPE, P>(q4_item(), lds, g);
 }
+
+template <int NT, uint32_t TYPE, int P>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_moevf_down_k8_entry(const q4a_moevf g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_moevf_down_k8<NT, TYPE, P>(q4_item(), lds, g);
+}
 #endif
 
 void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up, int prec) {
@@ -88,6 +94,24 @@ bool q4g_moef_down_cu_supported(uint32_t type, uint64_t row_bytes, bool wide) {
 void q4g_moef_down_cu(q4g_stream_t s, const q4a_moevf & g, int prec) {
 #if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
     q4f_moe_check(g, prec, "moevf_down", false);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (g.k_il == 8 && (g.mm.w.type == q4::T_Q6_K || g.mm.w.type == q4::T_Q5_K || g.mm.w.type == q4::T_Q4_K ||
+                        g.mm.w.type == q4::T_Q8_0)) {
+        void (*k8)(const q4a_moevf) = nullptr;
+        switch (g.mm.w.type) {
+            case q4::T_Q4_K: k8 = prec == 2 ? &q4k_moevf_down_k8_entry<128, q4::T_Q4_K, 2> : &q4k_moevf_down_k8_entry<128, q4::T_Q4_K, 1>; break;
+            case q4::T_Q5_K: k8 = prec == 2 ? &q4k_moevf_down_k8_entry<128, q4::T_Q5_K, 2> : &q4k_moevf_down_k8_entry<128, q4::T_Q5_K, 1>; break;
+            case q4::T_Q6_K: k8 = prec == 2 ? &q4k_moevf_down_k8_entry<128, q4::T_Q6_K, 2> : &q4k_moevf_down_k8_entry<128, q4::T_Q6_K, 1>; break;
+            case q4::T_Q8_0: k8 = prec == 2 ? &q4k_moevf_down_k8_entry<128, q4::T_Q8_0, 2> : &q4k_moevf_down_k8_entry<128, q4::T_Q8_0, 1>; break;
+            default: break;
+        }
+        if (k8 != nullptr) {
+            Q4_LAUNCH(k8, dim3((unsigned) g.mm.w.n_out, (unsigned) g.mm.T, 1u), dim3(128u), 8u * sizeof(float), s, g);
+            Q4G_CHECK(Q4G(GetLastError)());
+            return;
+        }
+    }
+#endif
     const unsigned gx = (unsigned) ((g.mm.w.n_out + 3) / 4);
     const unsigned gy = (unsigned) g.mm.T;
     void (*k)(const q4a_moevf) = nullptr;

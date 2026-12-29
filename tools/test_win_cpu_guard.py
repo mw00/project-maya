@@ -38,6 +38,11 @@ class GuardNote(unittest.TestCase):
     def test_avx512_cpu_built_avx2_is_said(self):
         self.assertIn("without AVX512", maya.cpu_guard_note(AVX2, ["avx", "avx2", "fma", "avx512"], BD))
 
+    def test_portable_avx2_build_on_avx512_cpu_skips_smart_app_control_warning(self):
+        self.assertIsNone(maya.cpu_guard_note(AVX2, ["avx", "avx2", "fma", "f16c", "avx512"], BD, portable=True))
+        # A broken AVX-only build on an AVX2 CPU still warns even when portable=True.
+        self.assertIn("without AVX2", maya.cpu_guard_note(AVX_ONLY, ["avx", "avx2", "fma", "f16c"], BD, portable=True))
+
     def test_last_configure_counts(self):
         self.assertIsNone(maya.cpu_guard_note(AVX_ONLY + AVX2, ["avx", "avx2", "fma"], BD))
 
@@ -82,6 +87,14 @@ class CMakeWiring(unittest.TestCase):
         self.assertLess(txt.index("set(GGML_NATIVE ON CACHE BOOL"), i)
         self.assertLess(i, txt.index("maya_win_cpu_guard_check()"))
 
+    def test_portable_honors_win_cpu_features_avx512(self):
+        txt = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        p = txt.index("elseif(MAYA_PORTABLE)")
+        e = txt.index("set(GGML_NATIVE ON CACHE BOOL", p)
+        block = txt[p:e]
+        self.assertIn("MAYA_WIN_CPU_FEATURES", block)
+        self.assertIn("set(GGML_AVX512 ON CACHE BOOL", block)
+
     def test_guard_writes_findsimd_cache_names(self):
         g = (ROOT / "cmake" / "win_cpu_guard.cmake").read_text(encoding="utf-8")
         self.assertIn('set(${_t}_FOUND TRUE CACHE BOOL "${_t} support" FORCE)', g)
@@ -92,7 +105,7 @@ class CMakeWiring(unittest.TestCase):
 class Injection(unittest.TestCase):
     """cmake_steps on Windows: the CPU's features go into the configure line, and an AVX-only log is said."""
 
-    def steps(self, feats, log_text):
+    def steps(self, feats, log_text, extra_conf=()):
         import tempfile
         tmp = Path(tempfile.mkdtemp())
         logp = tmp / "build-engine.log"
@@ -120,9 +133,17 @@ class Injection(unittest.TestCase):
                 patch.object(S, "vcvars_args", return_value=("", None)), \
                 patch.object(maya, "vs_env", side_effect=lambda e: e), patch.object(S, "BuildLog", Log), \
                 patch.object(maya, "warn", side_effect=warned.append):
-            stopped = maya.cmake_steps(["cmake", "-S", "src", "-B", str(tmp / "b")], ["cmake", "--build", "b"],
-                                       {}, "x.bat")
+            stopped = maya.cmake_steps(["cmake", *extra_conf, "-S", "src", "-B", str(tmp / "b")],
+                                       ["cmake", "--build", "b"], {}, "x.bat")
         return stopped, (tmp / "x.bat").read_text(encoding="utf-8"), warned
+
+    def test_portable_hip_avx512_passes_features_without_false_warning(self):
+        stopped, bat, warned = self.steps(["avx", "avx2", "fma", "f16c", "avx512"], AVX2,
+                                          extra_conf=("-DMAYA_PORTABLE=ON",))
+        self.assertIsNone(stopped)
+        self.assertIn("-DMAYA_PORTABLE=ON", bat)
+        self.assertIn("-DMAYA_WIN_CPU_FEATURES=avx,avx2,fma,f16c,avx512", bat)
+        self.assertEqual(warned, [])
 
     def test_features_in_the_configure_line(self):
         stopped, bat, warned = self.steps(["avx", "avx2", "fma", "f16c"], AVX2)
@@ -139,6 +160,57 @@ class Injection(unittest.TestCase):
         _, bat, warned = self.steps([], AVX_ONLY)
         self.assertNotIn("MAYA_WIN_CPU_FEATURES", bat)
         self.assertEqual(warned, [])
+
+
+class StaleMsvcCache(unittest.TestCase):
+    """#1367: a CMakeCache.txt pinning cl.exe from a different Visual Studio install or toolset is cleared before
+    reconfiguring so INCLUDE/LIB and cl.exe never come from two VS installations."""
+
+    VS2022 = r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+    VS2026_CL = "C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/VC/Tools/MSVC/14.51.35615/bin/Hostx64/x64/cl.exe"
+    VS2022_CL = "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe"
+    VS2022_1452_CL = "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.52.36000/bin/Hostx64/x64/cl.exe"
+
+    def _make_build(self, cxx_compiler: str) -> Path:
+        import shutil
+        import tempfile
+        b = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, b, True)
+        (b / "CMakeCache.txt").write_text(
+            f"CMAKE_CXX_COMPILER:FILEPATH={cxx_compiler}\n"
+            f"CMAKE_C_COMPILER:FILEPATH={cxx_compiler}\n",
+            encoding="utf-8",
+        )
+        (b / "CMakeFiles").mkdir()
+        (b / "CMakeFiles" / "stamp.txt").write_text("stale", encoding="utf-8")
+        return b
+
+    def test_mismatched_vs_install_is_cleared(self):
+        b = self._make_build(self.VS2026_CL)
+        self.assertIsNotNone(maya.stale_msvc_cache(b, self.VS2022))
+        with patch.object(maya, "say"):
+            cleared = maya.clear_stale_msvc_cache(b, self.VS2022)
+        self.assertTrue(cleared)
+        self.assertFalse((b / "CMakeCache.txt").exists())
+        self.assertFalse((b / "CMakeFiles").exists())
+
+    def test_matching_vs_install_is_kept(self):
+        b = self._make_build(self.VS2022_CL)
+        self.assertIsNone(maya.stale_msvc_cache(b, self.VS2022))
+        self.assertFalse(maya.clear_stale_msvc_cache(b, self.VS2022))
+        self.assertTrue((b / "CMakeCache.txt").exists())
+        self.assertTrue((b / "CMakeFiles").exists())
+
+    def test_mismatched_vcvars_ver_toolset_is_cleared(self):
+        b = self._make_build(self.VS2022_1452_CL)
+        self.assertIsNotNone(maya.stale_msvc_cache(b, self.VS2022, " -vcvars_ver=14.44"))
+        self.assertIsNone(maya.stale_msvc_cache(b, self.VS2022, " -vcvars_ver=14.52"))
+
+    def test_non_msvc_or_explicit_compiler_is_untouched(self):
+        b_clang = self._make_build("C:/Program Files/AMD/ROCm/7.2/lib/llvm/bin/clang++.exe")
+        self.assertIsNone(maya.stale_msvc_cache(b_clang, self.VS2022))
+        b_vs = self._make_build(self.VS2026_CL)
+        self.assertIsNone(maya.stale_msvc_cache(b_vs, self.VS2022, "", ["-DCMAKE_CXX_COMPILER=clang++.exe"]))
 
 
 if __name__ == "__main__":

@@ -20,16 +20,19 @@ struct Card {
     double vram, dense, kv, vis;   // (vis: the largest picture's room; a smaller one's: 0.25 * vis + 0.75 * vis * n / kMax)
     std::string tried;
     double room(long long n) const { return n >= kMax ? vis : 0.25 * vis + 0.75 * vis * (double) n / (double) kMax; }
-    bool operator()(bool q8, double r) {
-        tried += q8 ? 'q' : 'f';
+    bool operator()(hy4::kv_quant::KvFmt fmt, double r) {
+        const bool q8 = fmt == hy4::kv_quant::KvFmt::Q8;
+        const bool b4 = fmt == hy4::kv_quant::KvFmt::NVFP4 || fmt == hy4::kv_quant::KvFmt::RQ4;
+        tried += q8 ? 'q' : b4 ? '4' : 'f';
         tried += r == 0 ? '-' : r >= vis ? 'V' : 'v';
-        return dense + (q8 ? 0.58 * kv : kv) + r <= vram;
+        return dense + (q8 ? 0.58 * kv : b4 ? 0.40 * kv : kv) + r <= vram;
     }
 };
 
 // (n_min == kMax: no smaller picture - the order of the six steps alone)
+hy4::kv_quant::KvFmt fmt_of(int kv) { return kv == 1 ? hy4::kv_quant::KvFmt::Q8 : hy4::kv_quant::KvFmt::F16; }
 hy4::KvPick pick(Card& c, int kv, bool vision, bool vision_auto, long long n_min = kMax) {
-    return hy4::kv_pick(c, kv == 1, kv < 0, vision, vision_auto, kMax, n_min, [&](long long n) { return c.room(n); });
+    return hy4::kv_pick(c, fmt_of(kv), kv < 0, vision, vision_auto, kMax, n_min, [&](long long n) { return c.room(n); });
 }
 
 }  // namespace
@@ -118,6 +121,25 @@ int main() {
         CHECK(r.fits && r.q8 && !r.vision);
         CHECK(e.tried == "qVq-");
     }
+    // explicit 4-bit rows: only that format is tried; auto never chooses 4-bit even where only it fits
+    {
+        static_assert(!hy4::kAuto4BitEnabled, "auto must not silently choose 4-bit rows");
+        using F = hy4::kv_quant::KvFmt;
+        Card c{7.3, 6.0, 2.0, 0.0, ""};
+        const hy4::KvPick p = hy4::kv_pick(c, F::NVFP4, false, false, true, kMax, kMax,
+                                            [&](long long n) { return c.room(n); });
+        CHECK(p.fits && p.fmt == F::NVFP4 && !p.q8);
+        CHECK(c.tried == "4-");
+        Card d{7.3, 6.0, 2.0, 0.0, ""};
+        const hy4::KvPick q = hy4::kv_pick(d, F::RQ4, false, false, true, kMax, kMax,
+                                            [&](long long n) { return d.room(n); });
+        CHECK(q.fits && q.fmt == F::RQ4 && !q.q8);
+        CHECK(d.tried == "4-");
+        Card e{6.9, 6.0, 2.0, 0.0, ""};   // (F16 8.0, Q8 7.16, 4-bit 6.8: auto still stops at Q8)
+        const hy4::KvPick r = pick(e, -1, false, true);
+        CHECK(!r.fits);
+        CHECK(e.tried == "f-q-");
+    }
     // fits no way: no start (the plan's error), with pictures not asked for by name their room given up first
     {
         Card c{7.0, 6.0, 2.0, 0.8, ""};
@@ -132,7 +154,7 @@ int main() {
         CHECK(hy4::vision_keep(0.8, 0.9) == 0.0 && hy4::vision_keep(0.8, 0.8) == 0.0);
         CHECK(hy4::vision_keep(0.75, 0.5) == 0.25 && hy4::vision_keep(0.8, 0.0) == 0.8);
         auto lent = [](Card& c, double lend, int kv, bool vision_auto) {
-            return hy4::kv_pick(c, kv == 1, kv < 0, true, vision_auto, kMax, 1024,
+            return hy4::kv_pick(c, fmt_of(kv), kv < 0, true, vision_auto, kMax, 1024,
                                 [&](long long n) { return hy4::vision_keep(c.room(n), lend); });
         };
         Card a{7.0, 6.0, 1.0, 0.8, ""};   // (no room for a picture beside F16 rows: before, pictures off - 8-bit rows)
@@ -200,6 +222,21 @@ int main() {
         CHECK(hy4::mtp_block_bytes(bf16, 0, 0) == bf16 * 0.56);
         CHECK(hy4::mtp_block_bytes(bf16, 0, 1.8e9) == bf16 * 0.56 - 1.8e9);
         CHECK(hy4::mtp_block_bytes(q + cache, q, 1e12) == q);
+        // Start-up log line (#1295): distinguish pure BF16, pre-quantized Q3_K, and mixed blocks
+        CHECK(hy4::mtp_load_info(20, 0, false, "BF16", 2.9) ==
+              "INFO the MTP block (drafts): its BF16 matrices rounded to Q8_0 in 2.9 s");
+        CHECK(hy4::mtp_load_info(17, 0, true, "BF16", 19.4) ==
+              "INFO the MTP block (drafts): its BF16 matrices rounded to Q8_0, its routed experts to Q4_K (HY4_MTP_Q4K) in 19.4 s");
+        CHECK(hy4::mtp_load_info(0, 20, false, "Q3_K", 1.5) ==
+              "INFO the MTP block (drafts): loaded as quantized (routed experts Q3_K, no BF16 tensors rounded) in 1.5 s");
+        CHECK(hy4::mtp_load_info(0, 20, false, "", 1.5) ==
+              "INFO the MTP block (drafts): loaded as quantized (no BF16 tensors rounded) in 1.5 s");
+        CHECK(hy4::mtp_load_info(3, 17, false, "Q3_K", 1.8) ==
+              "INFO the MTP block (drafts): its 3 remaining BF16 tensors rounded to Q8_0 (17 quantized kept) in 1.8 s");
+        CHECK(hy4::mtp_load_info(1, 19, false, "Q3_K", 1.6) ==
+              "INFO the MTP block (drafts): its 1 remaining BF16 tensor rounded to Q8_0 (19 quantized kept) in 1.6 s");
+        CHECK(hy4::mtp_load_info(0, 17, true, "BF16", 17.2) ==
+              "INFO the MTP block (drafts): its remaining BF16 routed experts rounded to Q4_K (HY4_MTP_Q4K) (17 quantized kept) in 17.2 s");
     }
     {   // three roomy cards: 4096, tensor parallel, the pass on its own scratch - asked for the base, then the largest
         Rig r{32.0, 17.0, 4.6, 0.83, 1.15, 3, 1 << 30, 1 << 30, ""};
@@ -408,6 +445,18 @@ int main() {
         const std::vector<int> short_map = {0, 1};   // (past a map's end: not held there)
         CHECK(hy4::experts_held(8, {&short_map}) == 2);
         CHECK(hy4::experts_held(0, {&all}) == 0);
+    }
+    // explicit --chunk OOM diagnostic (#2279)
+    {
+        const std::string e_chunk = hy4::chunk_oom_error(57600, true, 262144, false);
+        CHECK(e_chunk.find("--chunk 57600") != std::string::npos);
+        CHECK(e_chunk.find("omit --chunk for auto") != std::string::npos);
+        const std::string e_both = hy4::chunk_oom_error(4096, false, 262144, true);
+        CHECK(e_both.find("--chunk") != std::string::npos);
+        CHECK(e_both.find("--max-context") != std::string::npos);
+        const std::string e_auto = hy4::chunk_oom_error(0, false, 262144, false);
+        CHECK(e_auto.find("--chunk") == std::string::npos);
+        CHECK(e_auto.find("--max-context smaller") != std::string::npos);
     }
     std::puts("hy4_plan_test: ok");
     return 0;

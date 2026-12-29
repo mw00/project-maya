@@ -17,6 +17,7 @@
 
 #include "q4_cpu.h"
 
+#include "q4_fitq.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
 #include "q4_quant.h"
@@ -798,6 +799,46 @@ void fill_generic(kernel_table & t) {
 
     t.quant[(int) act_format::q8_32]  = quant_q8_32_generic;
     t.quant[(int) act_format::q8_256] = quant_q8_256_generic;
+    t.fitq_strip                      = [](int8_t code, const uint8_t * strip_data, int64_t K, const int8_t * a_q,
+                      const int32_t * xsum, int64_t nt, int32_t * acc_out) {
+        (void) xsum;
+        std::memset(acc_out, 0, (size_t) (nt * 16) * sizeof(int32_t));
+        if (code < 0) {
+            for (int64_t t = 0; t < nt; ++t) {
+                const int8_t * aq = a_q + t * K;
+                for (int64_t r = 0; r < 16; ++r) {
+                    const uint8_t * u = strip_data + (size_t) r * (size_t) K;
+                    int32_t         s = 0;
+                    for (int64_t c = 0; c < K; ++c) {
+                        s += (int32_t) u[c] * (int32_t) aq[c];
+                    }
+                    acc_out[t * 16 + r] = s;
+                }
+            }
+            return;
+        }
+        const fitq_code_info * ci      = fitq_code_spec(code);
+        const int64_t          tiles_k = K / 16;
+        const size_t           tstride = (size_t) ci->W * 4;
+        uint32_t               wbuf[48];
+        uint8_t                qtile[256];
+        for (int64_t tc = 0; tc < tiles_k; ++tc) {
+            std::memcpy(wbuf, strip_data + (size_t) tc * tstride, tstride);
+            fitq_decode_tile_u8(code, wbuf, qtile);
+            for (int64_t t = 0; t < nt; ++t) {
+                const int8_t * aq = a_q + t * K + tc * 16;
+                int32_t *      ao = acc_out + t * 16;
+                for (int64_t r = 0; r < 16; ++r) {
+                    const uint8_t * qr = qtile + r * 16;
+                    int32_t         s  = ao[r];
+                    for (int64_t c = 0; c < 16; ++c) {
+                        s += (int32_t) qr[c] * (int32_t) aq[c];
+                    }
+                    ao[r] = s;
+                }
+            }
+        }
+    };
 }
 
 const uint32_t k_lane_types[] = {wt::F32,    wt::F16,    wt::BF16,    wt::Q8_0,   wt::Q5_1,    wt::IQ4_NL,
@@ -817,6 +858,9 @@ void overlay(lane & L, const kernel_table & isa_t) {
         if (isa_t.quant[f] != nullptr) {
             L.k.quant[f] = isa_t.quant[f];
         }
+    }
+    if (isa_t.fitq_strip != nullptr) {
+        L.k.fitq_strip = isa_t.fitq_strip;
     }
 }
 
@@ -1125,7 +1169,7 @@ std::string describe(const lane & ln, const model * m) {
     if (m != nullptr) {
         std::vector<uint32_t> seen;
         for (const gguf_tensor & t : m->file().tensors()) {
-            if (t.n_dims >= 2 && !has_kernels(t.type) &&
+            if (t.n_dims >= 2 && t.type != T_FITQ && t.type != T_FITQ_TABLE && !has_kernels(t.type) &&
                 std::find(seen.begin(), seen.end(), t.type) == seen.end()) {
                 seen.push_back(t.type);
             }
@@ -1259,9 +1303,423 @@ void matvec(const lane & ln, thread_pool * pool, const wmat_view & w, const floa
     matmul(ln, pool, w, x, w.n_in, 1, y, w.n_out);
 }
 
+void fitq_strip(const lane & ln, int8_t code, const uint8_t * strip_data, int64_t K, const int8_t * a_q,
+                const int32_t * xsum, int64_t nt, int32_t * acc) {
+    if (nt <= 0 || K <= 0 || (K & 15) != 0) {
+        return;
+    }
+    ln.k.fitq_strip(code, strip_data, K, a_q, xsum, nt, acc);
+}
+
+namespace {
+
+void quant_fitq_a8_rows(const float * x, int64_t xs, int64_t T, int64_t K, int32_t rot_in, const uint32_t * in_signs,
+                        const int32_t * in_perm, std::vector<int8_t> & a_q, std::vector<float> & amax_v,
+                        std::vector<int32_t> & xsum_v, thread_pool * pool) {
+    a_q.resize((size_t) (T * K));
+    amax_v.resize((size_t) T);
+    xsum_v.resize((size_t) T);
+    auto body = [&](int64_t t0, int64_t t1) {
+        std::vector<float> xrot((size_t) K);
+        for (int64_t t = t0; t < t1; ++t) {
+            fitq_rotate_in_f32(x + t * xs, xrot.data(), K, rot_in, in_signs, in_perm);
+            float amax = 1e-8f;
+            for (int64_t j = 0; j < K; ++j) {
+                const float a = std::fabs(xrot[(size_t) j]);
+                if (a > amax) {
+                    amax = a;
+                }
+            }
+            const float inv  = 127.0f / amax;
+            int8_t *    dst  = a_q.data() + t * K;
+            int32_t     xsum = 0;
+            for (int64_t j = 0; j < K; ++j) {
+                float v = std::nearbyint(xrot[(size_t) j] * inv);
+                if (v > 127.0f) {
+                    v = 127.0f;
+                } else if (v < -127.0f) {
+                    v = -127.0f;
+                }
+                const int8_t qi = (int8_t) (int32_t) v;
+                dst[j]          = qi;
+                xsum += (int32_t) qi;
+            }
+            amax_v[(size_t) t] = amax;
+            xsum_v[(size_t) t] = xsum;
+        }
+    };
+    if (pool != nullptr && pool->size() > 1 && T > 1 && T * K >= 32768) {
+        pool->parallel_for(T, body, 1);
+    } else {
+        body(0, T);
+    }
+}
+
+void fitq_run_block_a8(const lane & ln, const fitq_matrix_desc & m, int64_t lb, int32_t blk_rows, const int8_t * a_q,
+                       const float * amax_v, const int32_t * xsum_v, int64_t T, float * y, int64_t ys) {
+    const int64_t          K        = m.n_in;
+    const int64_t          tiles_k  = K / 16;
+    const bool             is_plain = (m.code == FITQ_PLAIN8);
+    const fitq_code_info * ci       = is_plain ? nullptr : fitq_code_spec(m.code);
+    const uint64_t         row_str  = is_plain ? (uint64_t) K * 16ull : (uint64_t) tiles_k * (uint64_t) ci->W * 4ull;
+    const int64_t          sb       = m.rows_map != nullptr ? (int64_t) m.rows_map[lb] : lb;
+    const int64_t          raw_r0   = sb * blk_rows;
+    const int64_t          log_r0   = lb * blk_rows;
+    const int64_t          c256     = (int64_t) m.centre256;
+    const float            unit     = is_plain ? 1.0f : m.unit;
+
+    std::vector<int32_t> acc((size_t) (T * 16));
+    std::vector<float>   yblk((size_t) (T * blk_rows));
+
+    for (int64_t r_off = 0; r_off < blk_rows; r_off += 16) {
+        const int64_t   raw_row   = raw_r0 + r_off;
+        const uint8_t * strip_ptr = m.streams + (uint64_t) (raw_row / 16) * row_str;
+        ln.k.fitq_strip(m.code, strip_ptr, K, a_q, xsum_v, T, acc.data());
+        for (int64_t t = 0; t < T; ++t) {
+            const float   sx = amax_v[(size_t) t] * (1.0f / 127.0f);
+            const int64_t xs = (int64_t) xsum_v[(size_t) t];
+            float *       yt = yblk.data() + t * blk_rows + r_off;
+            for (int64_t rr = 0; rr < 16; ++rr) {
+                const int64_t num = 256LL * (int64_t) acc[(size_t) (t * 16 + rr)] - c256 * xs;
+                const float   sr  = k_fp16(m.s_row[raw_row + rr]);
+                yt[rr]            = (((float) num * (1.0f / 256.0f)) * sx) * (unit * sr);
+            }
+        }
+    }
+    for (int64_t t = 0; t < T; ++t) {
+        float * yt = yblk.data() + t * blk_rows;
+        fitq_rotate_out_inv_f32(yt, blk_rows, m.rot_out, m.out_signs, raw_r0);
+        std::memcpy(y + t * ys + log_r0, yt, (size_t) blk_rows * sizeof(float));
+    }
+}
+
+void fitq_matmul_prequant(const lane & ln, thread_pool * pool, const fitq_matrix_desc & m, const int8_t * a_q,
+                          const float * amax_v, const int32_t * xsum_v, int64_t T, float * y, int64_t ys) {
+    const int32_t blk_rows = m.rows_map != nullptr ? m.row_block : std::max<int32_t>(m.rot_out, 16);
+    const int64_t n_blocks = m.n_out / blk_rows;
+    auto          body     = [&](int64_t b0, int64_t b1) {
+        for (int64_t lb = b0; lb < b1; ++lb) {
+            fitq_run_block_a8(ln, m, lb, blk_rows, a_q, amax_v, xsum_v, T, y, ys);
+        }
+    };
+    if (pool != nullptr && pool->size() > 1 && n_blocks > 1) {
+        pool->parallel_for(n_blocks, body, 1);
+    } else {
+        body(0, n_blocks);
+    }
+}
+
+void moe_ffn_fitq(const lane & ln, thread_pool * pool, const moe_weights & mw, const float * x, int64_t xs, int64_t N,
+                  const int32_t * ids, const float * wts, int k, int k_use, float * out, int64_t os) {
+    const int64_t D      = mw.n_embd;
+    const int64_t F      = mw.n_ff;
+    const int64_t E      = mw.n_expert;
+    const bool    merged = mw.gate_up != nullptr;
+    const bool    shared = mw.sh_down.data != nullptr || mw.sh_down.fq != nullptr;
+    const bool    sgate  = shared && (mw.sh_gate_inp.data != nullptr || mw.sh_gate_inp.fq != nullptr);
+    const int64_t Fs     = shared ? mw.n_ff_sh : 0;
+
+    for (int64_t t = 0; t < N; ++t) {
+        for (int j = 0; j < k_use; ++j) {
+            const int32_t e = ids[t * k + j];
+            if (e < 0 || e >= E) {
+                fail("moe_ffn: expert id " + std::to_string(e) + " is outside 0.." + std::to_string(E - 1));
+            }
+        }
+    }
+
+    const int64_t        S = N * k_use;
+    std::vector<int64_t> cnt((size_t) E, 0), off((size_t) E + 1, 0), order((size_t) S), pos((size_t) S);
+    for (int64_t t = 0; t < N; ++t) {
+        for (int j = 0; j < k_use; ++j) {
+            ++cnt[(size_t) ids[t * k + j]];
+        }
+    }
+    for (int64_t e = 0; e < E; ++e) {
+        off[(size_t) e + 1] = off[(size_t) e] + cnt[(size_t) e];
+    }
+    std::vector<int64_t> fill(off.begin(), off.end() - 1);
+    for (int64_t t = 0; t < N; ++t) {
+        for (int j = 0; j < k_use; ++j) {
+            const int64_t g                 = fill[(size_t) ids[t * k + j]]++;
+            order[(size_t) g]               = t;
+            pos[(size_t) (t * k_use + j)]   = g;
+        }
+    }
+    std::vector<int64_t> eorder;
+    for (int64_t e = 0; e < E; ++e) {
+        if (cnt[(size_t) e] > 0) {
+            eorder.push_back(e);
+        }
+    }
+    std::stable_sort(eorder.begin(), eorder.end(), [&](int64_t a, int64_t b) { return cnt[(size_t) a] > cnt[(size_t) b]; });
+
+    // Check whether all active routed gate_up experts share one FITQ input rotation (true for all Qwen4 FITQ layers).
+    bool             shared_gu_rot = merged && !eorder.empty();
+    const uint32_t * gu_signs      = nullptr;
+    int32_t          gu_rot_in     = 0;
+    if (shared_gu_rot) {
+        for (size_t idx = 0; idx < eorder.size(); ++idx) {
+            const wmat_view & v = mw.gate_up[eorder[idx]];
+            if (v.type != T_FITQ || v.fq == nullptr || v.fq->rot_in <= 1 || v.fq->in_perm != nullptr) {
+                shared_gu_rot = false;
+                break;
+            }
+            if (idx == 0) {
+                gu_signs  = v.fq->in_signs;
+                gu_rot_in = v.fq->rot_in;
+            } else if (v.fq->in_signs != gu_signs || v.fq->rot_in != gu_rot_in) {
+                shared_gu_rot = false;
+                break;
+            }
+        }
+    }
+
+    std::vector<float> gu((size_t) (S * 2 * F));
+    if (shared_gu_rot) {
+        // Rotate & quantize the N input tokens ONCE, then gather into grouped expert order.
+        std::vector<int8_t>  tok_q;
+        std::vector<float>   tok_amax;
+        std::vector<int32_t> tok_xsum;
+        quant_fitq_a8_rows(x, xs, N, D, gu_rot_in, gu_signs, nullptr, tok_q, tok_amax, tok_xsum, pool);
+
+        std::vector<int8_t>  grp_q((size_t) (S * D));
+        std::vector<float>   grp_amax((size_t) S);
+        std::vector<int32_t> grp_xsum((size_t) S);
+        for (int64_t g = 0; g < S; ++g) {
+            const int64_t t = order[(size_t) g];
+            std::memcpy(grp_q.data() + g * D, tok_q.data() + t * D, (size_t) D);
+            grp_amax[(size_t) g] = tok_amax[(size_t) t];
+            grp_xsum[(size_t) g] = tok_xsum[(size_t) t];
+        }
+
+        struct fitem {
+            const fitq_matrix_desc * fq;
+            int64_t                  lb;
+            int32_t                  blk_rows;
+            int64_t                  g0;
+            int64_t                  nt;
+            float *                  y;
+        };
+        std::vector<fitem> fitems;
+        for (int64_t e : eorder) {
+            const fitq_matrix_desc * fq = mw.gate_up[e].fq;
+            const int32_t            br = fq->rows_map != nullptr ? fq->row_block : std::max<int32_t>(fq->rot_out, 16);
+            const int64_t            nb = fq->n_out / br;
+            const int64_t            g0 = off[(size_t) e];
+            const int64_t            nt = cnt[(size_t) e];
+            for (int64_t lb = 0; lb < nb; ++lb) {
+                fitems.push_back({fq, lb, br, g0, nt, gu.data() + g0 * 2 * F});
+            }
+        }
+        auto run_gu = [&](int64_t i0, int64_t i1) {
+            for (int64_t i = i0; i < i1; ++i) {
+                const fitem & it = fitems[(size_t) i];
+                fitq_run_block_a8(ln, *it.fq, it.lb, it.blk_rows, grp_q.data() + it.g0 * D,
+                                  grp_amax.data() + it.g0, grp_xsum.data() + it.g0, it.nt, it.y, 2 * F);
+            }
+        };
+        if (pool != nullptr && pool->size() > 1 && fitems.size() > 1) {
+            pool->parallel_for((int64_t) fitems.size(), run_gu, 1);
+        } else {
+            run_gu(0, (int64_t) fitems.size());
+        }
+    } else {
+        std::vector<float> gx;
+        for (int64_t e : eorder) {
+            const int64_t g0 = off[(size_t) e];
+            const int64_t nt = cnt[(size_t) e];
+            gx.resize((size_t) (nt * D));
+            for (int64_t r = 0; r < nt; ++r) {
+                std::memcpy(gx.data() + r * D, x + order[(size_t) (g0 + r)] * xs, (size_t) D * sizeof(float));
+            }
+            if (merged) {
+                matmul(ln, pool, mw.gate_up[e], gx.data(), D, nt, gu.data() + g0 * 2 * F, 2 * F);
+            } else {
+                matmul(ln, pool, mw.gate[e], gx.data(), D, nt, gu.data() + g0 * 2 * F, 2 * F);
+                matmul(ln, pool, mw.up[e], gx.data(), D, nt, gu.data() + g0 * 2 * F + F, 2 * F);
+            }
+        }
+    }
+
+    // SwiGLU on routed experts
+    std::vector<float> act((size_t) (S * F));
+    for (int64_t r = 0; r < S; ++r) {
+        const float * gt = gu.data() + r * 2 * F;
+        float *       a  = act.data() + r * F;
+        for (int64_t i = 0; i < F; ++i) {
+            a[i] = op_silu(gt[i]) * gt[F + i];
+        }
+    }
+
+    // Down projection per active expert
+    std::vector<float> dn((size_t) (S * D));
+    bool               all_down_fitq = !eorder.empty();
+    for (int64_t e : eorder) {
+        const wmat_view & v = mw.down[e];
+        if (v.type != T_FITQ || v.fq == nullptr || v.fq->rot_in <= 1) {
+            all_down_fitq = false;
+            break;
+        }
+    }
+    if (all_down_fitq) {
+        std::vector<int8_t>  dn_q((size_t) (S * F));
+        std::vector<float>   dn_amax((size_t) S);
+        std::vector<int32_t> dn_xsum((size_t) S);
+        // Each down expert has its own in_signs: quantize all active experts' slots in parallel over experts.
+        auto quant_dn = [&](int64_t ei0, int64_t ei1) {
+            std::vector<float> xrot((size_t) F);
+            for (int64_t ei = ei0; ei < ei1; ++ei) {
+                const int64_t            e  = eorder[(size_t) ei];
+                const fitq_matrix_desc * fq = mw.down[e].fq;
+                const int64_t            g0 = off[(size_t) e];
+                const int64_t            nt = cnt[(size_t) e];
+                for (int64_t r = 0; r < nt; ++r) {
+                    const int64_t g = g0 + r;
+                    fitq_rotate_in_f32(act.data() + g * F, xrot.data(), F, fq->rot_in, fq->in_signs, fq->in_perm);
+                    float amax = 1e-8f;
+                    for (int64_t j = 0; j < F; ++j) {
+                        const float a = std::fabs(xrot[(size_t) j]);
+                        if (a > amax) amax = a;
+                    }
+                    const float inv  = 127.0f / amax;
+                    int8_t *    dst  = dn_q.data() + g * F;
+                    int32_t     xsum = 0;
+                    for (int64_t j = 0; j < F; ++j) {
+                        float v = std::nearbyint(xrot[(size_t) j] * inv);
+                        if (v > 127.0f) v = 127.0f;
+                        else if (v < -127.0f) v = -127.0f;
+                        const int8_t qi = (int8_t) (int32_t) v;
+                        dst[j]          = qi;
+                        xsum += (int32_t) qi;
+                    }
+                    dn_amax[(size_t) g] = amax;
+                    dn_xsum[(size_t) g] = xsum;
+                }
+            }
+        };
+        if (pool != nullptr && pool->size() > 1 && eorder.size() > 1) {
+            pool->parallel_for((int64_t) eorder.size(), quant_dn, 1);
+        } else {
+            quant_dn(0, (int64_t) eorder.size());
+        }
+
+        struct ditem {
+            const fitq_matrix_desc * fq;
+            int64_t                  lb;
+            int32_t                  blk_rows;
+            int64_t                  g0;
+            int64_t                  nt;
+        };
+        std::vector<ditem> ditems;
+        for (int64_t e : eorder) {
+            const fitq_matrix_desc * fq = mw.down[e].fq;
+            const int32_t            br = fq->rows_map != nullptr ? fq->row_block : std::max<int32_t>(fq->rot_out, 16);
+            const int64_t            nb = fq->n_out / br;
+            const int64_t            g0 = off[(size_t) e];
+            const int64_t            nt = cnt[(size_t) e];
+            for (int64_t lb = 0; lb < nb; ++lb) {
+                ditems.push_back({fq, lb, br, g0, nt});
+            }
+        }
+        auto run_dn = [&](int64_t i0, int64_t i1) {
+            for (int64_t i = i0; i < i1; ++i) {
+                const ditem & it = ditems[(size_t) i];
+                fitq_run_block_a8(ln, *it.fq, it.lb, it.blk_rows, dn_q.data() + it.g0 * F,
+                                  dn_amax.data() + it.g0, dn_xsum.data() + it.g0, it.nt, dn.data() + it.g0 * D, D);
+            }
+        };
+        if (pool != nullptr && pool->size() > 1 && ditems.size() > 1) {
+            pool->parallel_for((int64_t) ditems.size(), run_dn, 1);
+        } else {
+            run_dn(0, (int64_t) ditems.size());
+        }
+    } else {
+        for (int64_t e : eorder) {
+            const int64_t g0 = off[(size_t) e];
+            const int64_t nt = cnt[(size_t) e];
+            matmul(ln, pool, mw.down[e], act.data() + g0 * F, F, nt, dn.data() + g0 * D, D);
+        }
+    }
+
+    // Shared expert (may be exact BF16 or T_FITQ)
+    std::vector<float> shdn, sg;
+    if (shared) {
+        std::vector<float> sh_gt((size_t) (N * Fs)), sh_up((size_t) (N * Fs));
+        matmul(ln, pool, mw.sh_gate, x, xs, N, sh_gt.data(), Fs);
+        matmul(ln, pool, mw.sh_up, x, xs, N, sh_up.data(), Fs);
+        for (int64_t i = 0; i < N * Fs; ++i) {
+            sh_gt[(size_t) i] = op_silu(sh_gt[(size_t) i]) * sh_up[(size_t) i];
+        }
+        shdn.resize((size_t) (N * D));
+        matmul(ln, pool, mw.sh_down, sh_gt.data(), Fs, N, shdn.data(), D);
+        if (sgate) {
+            sg.resize((size_t) N);
+            matmul(ln, pool, mw.sh_gate_inp, x, xs, N, sg.data(), 1);
+            for (float & v : sg) {
+                v = op_sigmoid(v);
+            }
+        }
+    }
+
+    // Weighted slot sum + gated shared expert
+    for (int64_t t = 0; t < N; ++t) {
+        float *       o  = out + t * os;
+        const float * d0 = dn.data() + pos[(size_t) (t * k_use)] * D;
+        const float   w0 = wts[t * k];
+        for (int64_t i = 0; i < D; ++i) {
+            o[i] = d0[i] * w0;
+        }
+        for (int j = 1; j < k_use; ++j) {
+            const float * dj = dn.data() + pos[(size_t) (t * k_use + j)] * D;
+            const float   wj = wts[t * k + j];
+            for (int64_t i = 0; i < D; ++i) {
+                o[i] = o[i] + dj[i] * wj;
+            }
+        }
+        if (!shared) {
+            for (int64_t i = 0; i < D; ++i) {
+                o[i] = o[i] + 0.0f;
+            }
+        } else {
+            const float * sh = shdn.data() + t * D;
+            const float   gs = sgate ? sg[(size_t) t] : 1.0f;
+            for (int64_t i = 0; i < D; ++i) {
+                o[i] = o[i] + sh[i] * gs;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void fitq_matmul(const lane & ln, thread_pool * pool, const fitq_matrix_desc & m, const float * x, int64_t xs,
+                 int64_t T, float * y, int64_t ys) {
+    if (T <= 0 || m.n_out <= 0) {
+        return;
+    }
+    if (m.rot_in <= 1) {
+        // Per FITQ 1.0 §9.2, unrotated-input matrices use the FP32 route.
+        fitq_matmul_f32(pool, m, x, xs, T, y, ys);
+        return;
+    }
+    std::vector<int8_t>  a_q;
+    std::vector<float>   amax_v;
+    std::vector<int32_t> xsum_v;
+    quant_fitq_a8_rows(x, xs, T, m.n_in, m.rot_in, m.in_signs, m.in_perm, a_q, amax_v, xsum_v, pool);
+    fitq_matmul_prequant(ln, pool, m, a_q.data(), amax_v.data(), xsum_v.data(), T, y, ys);
+}
+
 void matmul(const lane & ln, thread_pool * pool, const wmat_view & w, const float * x, int64_t xs, int64_t T,
             float * y, int64_t ys) {
     if (T <= 0 || w.n_out <= 0) {
+        return;
+    }
+    if (w.type == T_FITQ) {
+        if (w.fq == nullptr) {
+            fail("matmul: T_FITQ view has null descriptor");
+        }
+        fitq_matmul(ln, pool, *w.fq, x, xs, T, y, ys);
         return;
     }
     check_view(w, "matmul");
@@ -1276,11 +1734,29 @@ void moe_ffn(const lane & ln, thread_pool * pool, const moe_weights & mw, const 
     if (N <= 0) {
         return;
     }
-    const int64_t D = mw.n_embd, F = mw.n_ff, E = mw.n_expert;
+    const int64_t D      = mw.n_embd;
+    const int64_t F      = mw.n_ff;
+    const int64_t E      = mw.n_expert;
     const bool    merged = mw.gate_up != nullptr;
     if (k <= 0 || k_use <= 0 || k_use > k || D <= 0 || F <= 0 || E <= 0 || mw.down == nullptr ||
         (!merged && (mw.gate == nullptr || mw.up == nullptr))) {
         fail("moe_ffn: the expert weights or the slot counts are incomplete");
+    }
+    bool any_fitq = (mw.sh_gate.type == T_FITQ || mw.sh_up.type == T_FITQ || mw.sh_down.type == T_FITQ ||
+                     mw.sh_gate_inp.type == T_FITQ);
+    if (!any_fitq) {
+        for (int64_t e = 0; e < E; ++e) {
+            if ((merged && mw.gate_up[e].type == T_FITQ) ||
+                (!merged && (mw.gate[e].type == T_FITQ || mw.up[e].type == T_FITQ)) ||
+                mw.down[e].type == T_FITQ) {
+                any_fitq = true;
+                break;
+            }
+        }
+    }
+    if (any_fitq) {
+        moe_ffn_fitq(ln, pool, mw, x, xs, N, ids, wts, k, k_use, out, os);
+        return;
     }
     const bool    shared = mw.sh_down.data != nullptr;
     const bool    sgate  = shared && mw.sh_gate_inp.data != nullptr;

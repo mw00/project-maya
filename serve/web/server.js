@@ -101,6 +101,34 @@ export function speculationView(m, now = Date.now() / 1000) {
           short: `${fmt(pct, 0)}%`, detail: offered != null && offered > 0 ? `${fmt(acc)} of ${fmt(offered)} drafted` : ""};
 }
 
+// The requests in the engine now, one bar each (live.requests: the server's per-request live figures): each its own
+// state and numbers - reading its prompt, writing with its phase, or waiting for its turn (queued, or between fair
+// slices).  The server's single live fields follow the latest request, so when several answers run at once (--parallel)
+// they switched between them (reading, writing, reading: in and out); a row per request keeps each bar still.  [] from
+// an older server, or when nothing runs: the caller shows the one status as before.
+export function liveRows(live = {}) {
+  const rows = Array.isArray(live.requests) ? live.requests : [];
+  const took = (s) => (s == null ? "" : s < 90 ? ` · ${fmt(s, s < 10 ? 1 : 0)} s` : ` · ${fmt(Math.floor(s / 60))} min ${fmt(s % 60)} s`);
+  return rows.map((r, i) => {
+    let label, tone = "accent", ptone = "accent", detail = "", pct = null;
+    if (r.state === "reading") {
+      label = "Reading"; tone = ptone = "info";
+      if (r.prompt_total) {
+        pct = (100 * (r.prompt_read || 0)) / r.prompt_total;
+        detail = `${fmt(r.prompt_read || 0)} / ${fmt(r.prompt_total)} prompt tokens`;
+      } else detail = `${fmt(r.prompt_tokens || 0)} prompt tokens`;
+    } else if (r.state === "generating") {
+      const phase = r.phase && r.phase !== "reading the prompt" ? r.phase : "";
+      label = phase ? phase[0].toUpperCase() + phase.slice(1) : "Writing";
+      pct = r.max_tokens ? Math.min(100, (100 * (r.generated || 0)) / r.max_tokens) : null;
+      detail = `${fmt(r.generated || 0)} tokens${r.tok_s != null ? ` · ${fmt(r.tok_s, 1)} tok/s` : ""}${took(r.elapsed_s)}`;
+    } else {                                          // (queued: waiting for its turn, or a fair slice)
+      label = "Waiting"; tone = "muted"; detail = `for its turn${took(r.elapsed_s)}`;
+    }
+    return {id: r.id != null ? r.id : i, state: r.state, label, tone, ptone, pct, detail};
+  });
+}
+
 // "Where the experts live": the experts in VRAM, in RAM and on the SSD only, each with its bytes (the engine's
 // vram_gb / ram_gb / disk_gb; a count alone when an engine reports no bytes)
 export function tierShares(n, eng = {}) {
@@ -109,13 +137,25 @@ export function tierShares(n, eng = {}) {
     return {vu, ru: total - vu, total, disk: 0, vramGb: null, ramGb: null, diskGb: null};
   }
   const ds4 = eng.engine_kind === "ds4";
-  const vu = n.vram_used || 0, ru = n.ram_used || 0;
+  // Qwen4 and NemoChonk GPU placement comes from INFO until the corresponding STAT counts arrive.
+  const q4Gpu = eng.engine_kind === "qwen4moe" && !qwen4moeOnCpu(eng);
+  const ncGpu = eng.engine_kind === "nemochonk" && !nemochonkOnCpu(eng) && +eng.experts > 0 &&
+                (eng.expert_slots != null || eng.ram_slots != null);
+  const infoInit = q4Gpu || ncGpu;
+  const q4VramInit = infoInit && n.vram_used == null;
+  const q4RamInit = infoInit && n.ram_used == null;
+  const vu = q4VramInit ? (+(eng.vram_slots ?? eng.expert_slots) || 0) : (n.vram_used || 0);
+  const ru = q4RamInit ? (+eng.ram_slots || 0) : (n.ram_used || 0);
   const total = (ds4 ? vu + (n.cpu_n != null ? n.cpu_n : +eng.cpu_experts || 0) : eng.experts) || Math.max(1, vu + ru);
   const disk = Math.max(0, total - vu - ru);
   const gbOf = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
+  const numOf = (x) => (x != null && x !== "" && Number.isFinite(+x) ? +x : null);
   // (maya-ling names the SSD's bytes ssd_gb)
-  return {vu, ru, total, disk, vramGb: gbOf(n.vram_gb), ramGb: gbOf(n.ram_gb),
-          diskGb: gbOf(eng.engine_kind === "ling" ? n.ssd_gb : n.disk_gb)};
+  return {vu, ru, total, disk,
+          vramGb: gbOf(n.vram_gb) ?? (q4VramInit ? numOf(eng.vram_gb) : null),
+          ramGb: gbOf(n.ram_gb) ?? (q4RamInit ? numOf(eng.ram_gb) : null),
+          diskGb: gbOf(eng.engine_kind === "ling" ? n.ssd_gb : n.disk_gb) ??
+                  (q4VramInit && q4RamInit ? numOf(eng.disk_gb) : null)};
 }
 
 // ------------------------------------------------------------------ MCP servers (GET /mcp)
@@ -142,9 +182,24 @@ export const GLM_KV_BYTES = 12288;   // GLM's attention cache per token (KV stre
 // position for its cell and a quarter of a pooled key (src/qwen4moe/q4_backend_cpu.cpp: 47,376); f16 / q8: a GPU backend's, estimated with the MTP
 // layer's cache and the pooled keys, until the server sends the engine's own (the Models page's m.qwen4moe_kv_bytes)
 export const QWEN4MOE_KV_BYTES = {cpu: 47376, f16: 26048, q8: 15488};  // cpu: q4_backend_cpu.cpp kv_per_input (MTP off)
-// maya-qwen4moe computing on the CPU: its INFO's backend= (q4_serve.cpp: the backend's own name; a build from before
-// that key, or one that says nothing, reads as the CPU)
+// NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): 8 sparse-MQA attention layers + 1 MTP layer = 9 layers, each
+// 1 KV head x 256 (K + V) + 128-wide indexer key.  cpu: FP32 in RAM; f16 / q8: VRAM
+export const NEMOCHONK_KV_BYTES = {cpu: 23040, f16: 11520, q8: 6120};
+// Include every active slot in the estimate. Auto caps the F16 cache at 512K,
+// reserves enough for Q8 at the full length, and keeps the index keys in F16.
+export function nemochonkKvPerToken(kv, parallel, mtp, n) {
+  const layers = mtp ? 9 : 8;
+  const row = kv === "auto" && n > 524288 ? 256 + Math.max(1024 * 524288 / n, 544)
+    : (NEMOCHONK_KV_BYTES[kv === "f32" ? "cpu" : kv] || NEMOCHONK_KV_BYTES.f16) / 9;
+  return row * layers * Math.max(1, +parallel || 1);
+}
+export function nemochonkLiveKv(eng, n) {
+  const mtp = eng.mtp != null ? +eng.mtp > 0 : ["mtp", "mtp+lookup"].includes(eng.spec);
+  return nemochonkKvPerToken(nemochonkOnCpu(eng) ? "cpu" : eng.kv, eng.parallel, mtp, n);
+}
+// maya-qwen4moe / maya-nemochonk computing on the CPU: INFO's backend=
 export const qwen4moeOnCpu = (eng) => !!eng && eng.engine_kind === "qwen4moe" && String(eng.backend || "cpu").toLowerCase() === "cpu";
+export const nemochonkOnCpu = (eng) => !!eng && eng.engine_kind === "nemochonk" && String(eng.backend || "cpu").toLowerCase() === "cpu";
 export const CTX_STOPS = [4096, 8192, 16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576];
 export async function loadCtxInfo() {
   try {
@@ -172,7 +227,15 @@ export function ctxEstimate(n) {
     return {ram: true, gb: est, delta: est - c.kv_ram_gb, free: c.ram_free_gb != null ? +c.ram_free_gb : null};
   }
   // (... without its RAM count, scaling its fixed VRAM window by the context would mislead)
-  if (!c || !c.kv_gb || !c.kv_ctx || c.kv_resident) return null;
+  if (!c || c.kv_resident) return null;
+  if (!c.kv_gb || !c.kv_ctx) {
+    const eng = S.metrics?.engine;
+    if (eng?.engine_kind !== "nemochonk" || !c.context) return null;
+    // Packed caches and rolling tails need the engine's measured allocation.
+    if (!nemochonkOnCpu(eng) && !["auto", "f16", "q8"].includes(eng.kv)) return null;
+    const gb = (size) => nemochonkLiveKv(eng, size) * size / 2 ** 30;
+    return {gb: gb(n), delta: gb(n) - gb(c.context), vram: nemochonkOnCpu(eng) ? null : +c.vram_gb || null};
+  }
   const perTok = c.kv_gb / c.kv_ctx;
   const est = perTok * n, now = perTok * c.context;
   const expertGb = c.vram_gb && c.vram_slots ? +c.vram_gb / c.vram_slots : null;
@@ -220,8 +283,9 @@ export async function confirmContext(n, chatTokens) {
                  "<li>Requests from other apps get a “try again” until the model is back.</li>" +
                  "<li>If the new size does not fit, the current one comes back by itself.</li>" +
                  (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"];
-  const q4cpu = qwen4moeOnCpu(S.metrics && S.metrics.engine);   // (maya-qwen4moe on the CPU: its cache in RAM, not pinned)
-  if (q4cpu) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e && !e.ram ? e.gb : (QWEN4MOE_KV_BYTES.cpu * n) / 2 ** 30, 1))} GB of RAM for the context, computed on the CPU.</p>`);
+  const eng = S.metrics && S.metrics.engine;
+  const cpuKv = qwen4moeOnCpu(eng) ? QWEN4MOE_KV_BYTES.cpu : nemochonkOnCpu(eng) ? nemochonkLiveKv(eng, n) : 0;
+  if (cpuKv) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e && !e.ram ? e.gb : (cpuKv * n) / 2 ** 30, 1))} GB of RAM for the context, computed on the CPU.</p>`);
   else if (e && e.ram) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of RAM, kept pinned for the context.</p>`);
   else if (e) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of GPU memory` +
                     (e.experts ? `, ${esc(fmt(Math.abs(e.experts)))} ${e.experts > 0 ? "fewer" : "more"} experts in VRAM than now.` : ".") + "</p>");
@@ -373,16 +437,28 @@ export async function loadUpdate(force = false) {
   return S.update;
 }
 export async function startUpdate() {
-  const v = S.update && S.update.latest && S.update.latest.version;
-  if (!v) return;
+  const u = S.update;
+  const offer = u && u.offer;
+  const v = (offer && offer.version) || (u && u.latest && u.latest.version);
+  if (!v || !offer || u.error || !u.can_update) return;
+  const safeRepo = offer.repo && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(offer.repo) ? offer.repo : "";
+  const src = safeRepo ? ` from <b>${safeRepo}</b>` : "";
   const ok = await confirmDialog(`Update Project Maya to v${v}?`,
-    "<p>Only Maya's code is updated: <b>the model is not downloaded again</b>, and its files, your settings and the " +
+    `<p>Only Maya's code is updated${src}: <b>the model is not downloaded again</b>, and its files, your settings and the ` +
     "chats in this browser stay.</p><p>Maya finishes the answer it is writing, downloads the new code (git), compiles " +
     "only the engine files that changed (usually a few minutes; the terminal shows the progress) and loads the model " +
     "again. Apps using the API are asked to try again meanwhile.</p>", `Update to v${v}`);
   if (!ok) return;
   try {
-    await api("api/update", {method: "POST", body: {}});
+    await api("api/update", {method: "POST", body: {
+      version: offer.version,
+      tag: offer.tag,
+      repo: offer.repo,
+      transport: offer.transport,
+      verified: !!offer.verified,
+      verified_repo: offer.verified_repo ?? null,
+      token: offer.token,
+    }});
   } catch (e) {
     toast("error", "The update did not start", e.message, 9000);
     loadUpdate();

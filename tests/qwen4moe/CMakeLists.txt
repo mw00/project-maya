@@ -1,8 +1,11 @@
 # Project Maya - qwen4moe
 #
 # Standalone build of the qwen4moe engine and its tests, without the rest of Maya:
+#   python3 tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all --check tests/qwen4moe/tiny_manifest.json
 #   cmake -S tests/qwen4moe -B build-q4 -G Ninja -DCMAKE_BUILD_TYPE=Release
 #   cmake --build build-q4 && ctest --test-dir build-q4 --output-on-failure
+# The first line makes the tiny models the tests read (bench/qwen4moe, as CI does before its CPU tests; it needs
+# numpy); without them their model parts skip with a note.
 # The full Maya build includes cmake/qwen4moe.cmake from the top-level CMakeLists.txt instead.
 
 cmake_minimum_required(VERSION 3.21)

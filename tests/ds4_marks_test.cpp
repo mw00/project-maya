@@ -168,6 +168,20 @@ int main() {
         assert(v.size() == 2 && v[0].pos == 100 && v[1].pos == 200);
     }
 
+
+    // A bounded piece may batch past the tail point and keep its original endpoint.
+    using maya::ds4::batch_tail_in_piece;
+    assert(batch_tail_in_piece(15882, 16384, 16394, 262144, 8192));
+    assert(batch_tail_in_piece(8192, 8194, 9000, 8194, 8192));
+    assert(batch_tail_in_piece(8192, 8704, 9000, 9000, 8192));
+    assert(!batch_tail_in_piece(8192, 8705, 9000, 9000, 8192));
+    assert(!batch_tail_in_piece(8192, 8193, 9000, 9000, 8192));
+    assert(!batch_tail_in_piece(8192, 8192, 9000, 9000, 8192));
+    assert(!batch_tail_in_piece(8192, 8194, 8194, 9000, 8192));
+    assert(!batch_tail_in_piece(8192, 8194, 9000, 8193, 8192));
+    assert(!batch_tail_in_piece(8191, 8194, 9000, 9000, 8192));
+    assert(!batch_tail_in_piece(8192, 8194, 9000, 9000, 0));
+
     // mark_victim: the least recently used that is not a shared start, else the least recently used
     assert(mark_victim({}) == -1);
     assert(mark_victim({{10, false, 5}, {20, false, 3}, {30, false, 9}}) == 1);
@@ -286,6 +300,19 @@ int main() {
         TailCost cheap;
         assert(cheap.add(10000.0, 20000, 450.0, 512) && cheap.add(10000.0, 20000, 460.0, 512));
         assert(cheap.measured() && !cheap.costly());
+    }
+    {   // last_window_enabled (#1743 follow-up): explicit 0/1 wins; else --repeatable or MAYA_DS4_LANE_PARITY=1
+        using maya::ds4::last_window_enabled;
+        assert(!last_window_enabled(nullptr, false, nullptr));
+        assert(!last_window_enabled("", false, ""));
+        assert(!last_window_enabled("0", false, nullptr));
+        assert(!last_window_enabled("0", true, "1"));
+        assert(last_window_enabled("1", false, nullptr));
+        assert(last_window_enabled("1", false, "0"));
+        assert(last_window_enabled(nullptr, true, nullptr));
+        assert(last_window_enabled("", true, "0"));
+        assert(last_window_enabled(nullptr, false, "1"));
+        assert(!last_window_enabled(nullptr, false, "0"));
     }
     std::printf("ds4_marks_test: ok\n");
     return 0;

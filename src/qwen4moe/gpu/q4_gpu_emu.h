@@ -663,6 +663,7 @@ enum hipError_t : int {
     hipErrorInvalidHandle            = 400,
     hipErrorNotReady                 = 600,
     hipErrorPeerAccessAlreadyEnabled = 704,
+    hipErrorPeerAccessNotEnabled     = 705,
     hipErrorLaunchFailure            = 719,
     hipErrorStreamCaptureUnsupported = 900,
     hipErrorStreamCaptureInvalidated = 901,
@@ -807,6 +808,7 @@ inline const char * hipGetErrorName(hipError_t e) {
         case hipErrorIllegalState: return "hipErrorIllegalState";
         case hipErrorNotReady: return "hipErrorNotReady";
         case hipErrorPeerAccessAlreadyEnabled: return "hipErrorPeerAccessAlreadyEnabled";
+        case hipErrorPeerAccessNotEnabled: return "hipErrorPeerAccessNotEnabled";
         case hipErrorLaunchFailure: return "hipErrorLaunchFailure";
         case hipErrorStreamCaptureUnsupported: return "hipErrorStreamCaptureUnsupported";
         case hipErrorStreamCaptureInvalidated: return "hipErrorStreamCaptureInvalidated";
@@ -825,6 +827,7 @@ inline const char * hipGetErrorString(hipError_t e) {
         case hipErrorIllegalState: return "operation not permitted in this state";
         case hipErrorNotReady: return "device not ready";
         case hipErrorPeerAccessAlreadyEnabled: return "peer access is already enabled";
+        case hipErrorPeerAccessNotEnabled: return "peer access has not been enabled";
         case hipErrorLaunchFailure: return "kernel failed (q4emu: see q4emu::last_message())";
         case hipErrorStreamCaptureUnsupported: return "operation not permitted when stream is capturing";
         case hipErrorStreamCaptureInvalidated: return "operation failed due to a previous error during capture";
@@ -894,6 +897,10 @@ inline hipError_t hipDeviceCanAccessPeer(int * can, int d, int peer) {
 }
 
 inline hipError_t hipDeviceEnablePeerAccess(int peer, unsigned) {
+    const bool ok = peer >= 0 && peer < q4emu::n_devices() && peer != q4emu::tl_device;
+    return ok ? hipSuccess : q4emu::set_error(hipErrorInvalidDevice);
+}
+inline hipError_t hipDeviceDisablePeerAccess(int peer) {
     const bool ok = peer >= 0 && peer < q4emu::n_devices() && peer != q4emu::tl_device;
     return ok ? hipSuccess : q4emu::set_error(hipErrorInvalidDevice);
 }

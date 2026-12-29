@@ -298,6 +298,7 @@ int    cpu_count();         // logical CPUs to size a thread pool by; at least 1
                             // process's). Windows: the process's affinity mask, or every active processor of every
                             // group when the machine has more than one processor group
 int    cpu_count_online();  // logical CPUs online in the machine; at least 1
+uint64_t l1d_cache_bytes(); // a core's level-1 data cache as the system reports it, in bytes; 0 when it does not say
 double cpu_quota();         // Linux cgroup CPU limit in CPUs (cpu.max, or cfs quota / period); 0 when none or unknown
 int    current_cpu();       // the CPU the calling thread runs on now; -1 when unknown
 int    current_numa_node(); // the NUMA node of that CPU (Linux getcpu, Windows GetNumaProcessorNodeEx); -1 when unknown

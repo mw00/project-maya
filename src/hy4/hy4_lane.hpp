@@ -27,6 +27,8 @@ public:
     Lane(const Lane&) = delete;
     Lane& operator=(const Lane&) = delete;
     void parallel_for(int n, const std::function<void(int)>& f, const std::vector<int>* node_of = nullptr);
+    void parallel_for_cfg(int n, const std::function<void(int)>& f, const std::vector<int>* node_of,
+                          uint8_t node_mask, uint8_t worker_cap, bool caller_helps);
     int threads() const;
     /// only the first `workers` take part from now on (0 .. threads()), the others parked - asleep, out of the jobs:
     /// the lane's size changed while it runs.  An item's work is the same whoever does it.  For a lane of a size asked
@@ -36,6 +38,8 @@ public:
     /// the logical CPUs this process may run on (Linux: its mask as the first lane found it; elsewhere the system's)
     static int cpus();
     int nodes() const;
+    int caller_node() const;
+    void active_workers_per_node(int* out, int max_nodes) const;
     /// every worker asleep - no job for longer than the spin (between answers); false for a lane of no workers
     bool idle() const;
     /// The NUMA node of the page at p (-1: not known - not resident, or not Linux)

@@ -11,7 +11,10 @@ model on the GPU, the rest in RAM, and reads anything that doesn't fit from your
 ## The table
 
 Sizes in GB. "Whole model" is the memory the setup counts to keep every part of the model in VRAM + RAM; "Recommended"
-adds room for the system and the default context.
+adds room for the system and the default context. "AMD" in the table means the AMD GPUs Maya's HIP build supports:
+RX 7900 XT / XTX (`gfx1100`), RX 9070 / AI PRO R9700 (`gfx1201`), Strix Halo / Gorgon Halo (`gfx1151`), plus
+experimental RX 9060 XT (`gfx1200`), RX 6700 XT (`gfx1031`), RX 6800 / 6900 (`gfx1030`) (not validated yet) and Instinct / Vega 20 — see [What you need](../README.md#what-you-need) and
+[docs/AMD_MAYA.md](AMD_MAYA.md).
 
 | Model | Quant | Download | Whole model | **Recommended (VRAM + RAM)** | Runs on |
 |---|---|---|---|---|---|
@@ -25,16 +28,16 @@ adds room for the system and the default context.
 | | EXL3 4.05 bpw (turboderp) | 165 | ~173 | **192** | NVIDIA, AMD |
 | **GLM-5.3 (744B)**, text only | Maya-XS | 170 | ~176 | **192** | NVIDIA (V100 and newer), AMD |
 | | UD-IQ2_M (unsloth) | 239 | ~245 | **256** | NVIDIA (V100 and newer), AMD |
-| **DeepSeek-V4.1-Flash** | Maya-XS | 277 ¹ | 121 | **128** | NVIDIA, AMD |
+| **DeepSeek-V4.1-Flash-1017** | Maya-XS | 277 ¹ | 121 | **128** | NVIDIA, AMD |
 | | Maya-S (default) | 340 ¹ | 186 | **224** | NVIDIA, AMD |
-| | UD-IQ1_M (unsloth) | 301 ¹ | 140 | **160** | NVIDIA, AMD |
-| | UD-IQ3_S (unsloth) | 424 ¹ | 263 | **288** | NVIDIA, AMD |
-| | UD-Q8_K_XL (unsloth) | ~470 ¹ | ~306 | **384** | NVIDIA, AMD |
 | | EXL3 2.25 bpw (turboderp) | 362 ¹ | 160 | **192** | NVIDIA, AMD (x86-64) |
 | | EXL3 2.9 bpw (LibertAIDAI) | 414 ¹ | 230 | **256** | NVIDIA, AMD (x86-64) |
 | | EXL3 3.5 bpw (LibertAIDAI) | 461 ¹ | 280 | **320** | NVIDIA, AMD (x86-64) |
-| | Abliterated Mix-128G (orcarouter) | 275 ¹ | 114 | **128** | NVIDIA, AMD |
-| | Abliterated Mix-256G (orcarouter) | 397 ¹ | 236 | **256** | NVIDIA, AMD |
+| **DeepSeek-V4.1-Flash-1214** | Maya-XS | 283 ¹ | 121 | **128** | NVIDIA, AMD, Intel Arc (experimental) |
+|  | Maya-S | 316 ¹ | 154 | **192** | NVIDIA, AMD, Intel Arc (experimental) |
+|  | Maya-M | 338 ¹ | 177 | **224** | NVIDIA, AMD |
+|  | UD-Q4_K_XL (unsloth) | 459 ¹ | 298 | **320** | NVIDIA, AMD |
+|  | UD-Q8_K_XL (unsloth) | 467 ¹ | 306 | **384** | NVIDIA, AMD |
 | **MiniMax-M3.1-Flash** | Maya-XS | 93 | 100 | **128** | NVIDIA, AMD |
 | | Maya-S | 122 | 130 | **160** | NVIDIA, AMD |
 | | EXL3 3.5 bpw (Mia-AiLab) | 197 | 250 | **256** | NVIDIA, AMD |
@@ -48,18 +51,21 @@ adds room for the system and the default context.
 | **Ling-3.2-air** | Maya-S | 36.9 | ~38 | **48** (an 8 GB GPU + 40 GB RAM, at its full 262K context) | NVIDIA (V100 and newer; cards from 8 GB), AMD on Linux ⁵ |
 | | Maya-M | 46.0 | ~47 | **56** (an 8 GB GPU + 48 GB RAM, at 262K) | NVIDIA (V100 and newer; cards from 8 GB), AMD on Linux ⁵ |
 | | Maya-L | 59.2 | ~59 | **68** (an 8 GB GPU + 60 GB RAM, at 262K) | NVIDIA (V100 and newer; cards from 8 GB), AMD on Linux ⁵ |
-| **Inkling 2 Mini** | Maya-L | 17.6 | ~24 (at 262K, FP8 cache) | **32** (a 24 GB GPU holds it whole; or an 8 GB GPU + 24 GB RAM) | NVIDIA (V100 / RTX 20 and newer; cards from 8 GB), Linux and Windows; AMD on Linux (cards from 12 GB) |
+| **Inkling 2 Mini** | Maya-L | 17.6 | ~24 (at 262K, FP8 cache) | **32** (a 24 GB GPU holds it whole; or an 8 GB GPU + 24 GB RAM) | NVIDIA (V100 / RTX 20 and newer; cards from 8 GB), Linux and Windows; AMD on Linux (cards from 12 GB; RX 9060 XT / RX 6700 XT from 8 GB, not validated yet) |
 | **Inkling 2 Small** | IQ2_XXS-mix | 150 (+ 3.4 drafter) | ~143 (at 32K, FP8 cache) | **160** (a 12 GB GPU + ~140 GB RAM at 32K; two 32 GB GPUs + ~116 GB RAM; a 192 GB Ryzen AI Max holds it whole) | NVIDIA (V100 / RTX 20 and newer; cards from 12 GB, one or more), Linux, one GPU on Windows; AMD on Linux (cards from 12 GB, a 192 GB Ryzen AI Max) |
 | | IQ1_S-mix | 129.7 (+ 3.4 drafter) | ~124 (at 32K, FP8 cache) | **140** (its experts 19 GiB fewer than the IQ2_XXS-mix's; the same cards; the setup picks it where the IQ2_XXS-mix does not fit) | as the IQ2_XXS-mix |
+| **Mistral 5 Nano** (`NemoChonk-Nano-95B-A7B-Preview`), text & pictures | Maya-L (lossless) | 60.0 (+ 3.34 vision) | ~60 (55.8 GiB weights + MTP & context; vision on demand, 0 GiB resident) | **72-80** (two or three 32 GB GPUs in VRAM; a 24 GB GPU + 64 GB RAM; a 96-192 GB Strix/Gorgon Halo; or Halo + RX 7900 XTX; also runs on 12 GB Intel Arc + 64 GB RAM with SSD spill) | NVIDIA (CUDA `sm_70+`; tested on Tesla V100 1/2/3 cards, and by `@needmorevram` on RTX 3090 + RTX 5060 Ti), AMD (tested on Gorgon Halo, Halo + RX 7900 XTX, RX 7900 XTX), Intel Arc (tested on Arc B580 Windows 11 and Linux / WSL2) |
+| | Maya-M (`IQ3_S`, KL `0.0197` vs Maya-L) | 45.9 (+ 3.34 vision) | ~46 (42.8 GiB weights + MTP & context; vision on demand, 0 GiB resident) | **56-64** (two 24-32 GB GPUs in VRAM; a 64-96 GB Strix/Gorgon Halo; a 24 GB GPU + 32-48 GB RAM; or a 12 GB GPU + 64 GB RAM with no SSD spill) | NVIDIA (CUDA `sm_70+`; tested on Tesla V100 1/2/3 cards and NVIDIA L4 `sm_89`), AMD (tested on Gorgon Halo, Halo + RX 7900 XTX, RX 7900 XTX), Intel Arc (SYCL; tested on Arc B580 Windows 11) |
+| | Maya-S (`IQ2_M`, KL `0.0444` vs Maya-L) | 38.6 (+ 3.34 vision) | ~39 (36.0 GiB weights + MTP & context; vision on demand, 0 GiB resident) | **48-56** (a 48-64 GB APU; two 24 GB GPUs in VRAM; a 24 GB GPU + 32 GB RAM; or a 12-16 GB GPU + 48 GB RAM) | NVIDIA (CUDA `sm_70+`; tested on Tesla V100 1/2/3 cards), AMD (tested on Gorgon Halo, Halo + RX 7900 XTX, RX 7900 XTX), Intel Arc (SYCL) |
 
 \* Mac (Apple Silicon) support is experimental, GLM-5.3-Flash's GGUF quants only.
 ¹ DeepSeek's download includes its n-gram (Engram) tables, which always stay on the SSD and never count toward memory.
 ² Qwen's n-gram table also stays on the SSD.
-⁴ Hy4-Flash on AMD: Linux - a Strix Halo / Gorgon Halo (below), or Radeon cards; with an AMD GPU on Windows it is experimental (the setup offers it, not tested by us: [AMD_MAYA.md](AMD_MAYA.md#hy4-flash-under-windows-experimental)).
+⁴ Hy4-Flash on AMD: Linux - a Strix Halo / Gorgon Halo (below), or supported Radeon cards ([What you need](../README.md#what-you-need)); with an AMD GPU on Windows it is experimental (the setup offers it, not tested by us: [AMD_MAYA.md](AMD_MAYA.md#hy4-flash-under-windows-experimental)).
 ³ Hy4-Flash's download is the model file (44.8 GB for Maya-XS, 68.4 GB for Maya-M, 89.5 GB for Maya-L) and one n-gram table (63.4 GB) that every size shares; the table
 stays on the SSD, is read page by page and never counts toward memory. About 110 GB of disk in all for Maya-XS. Tencent's own
 Q4_K_M (AngelSlim) is a 105 GB model file with the same table; all of its experts fit in about 108 GB of VRAM.
-⁵ Ling-3.2-air on AMD: Linux, one GPU, RDNA 3 / 3.5 / 4 (Radeon RX 7000 / 9000, Ryzen AI Max); on Windows it runs on NVIDIA only.
+⁵ Ling-3.2-air on AMD: Linux, RDNA 2 (`gfx1030`/`gfx1031`, not validated yet), 3, 3.5 or 4 (Radeon RX 6700 XT / 6800 / 6900 / 7000 / 9060 XT / 9070, Ryzen AI Max; RX 9060 XT not validated yet); on Windows it runs on NVIDIA only.
 
 ### Ling-3.2-air
 

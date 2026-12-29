@@ -32,17 +32,19 @@
 namespace q4 {
 class model;
 class thread_pool;
+struct fitq_table_desc;
 }  // namespace q4
 
 // The PLE table as the loader maps it.
 struct q4_ple_table {
-    const uint8_t * data      = nullptr;  // row r at data + r * row_bytes
-    uint64_t        n_rows    = 0;
-    uint64_t        row_bytes = 0;
-    uint32_t        type      = 0;        // ggml type id
-    int32_t         head_dim  = 0;        // values per row
-    bool            has_scale = false;    // the file has the optional scale tensor
-    float           scale     = 1.0f;
+    const uint8_t *            data      = nullptr;  // row r at data + r * row_bytes (GGUF)
+    const q4::fitq_table_desc * fitq     = nullptr;  // non-null when type == T_FITQ_TABLE (sharded FITQ table)
+    uint64_t                   n_rows    = 0;
+    uint64_t                   row_bytes = 0;        // raw row bytes (GGUF) or packed slot bytes (FITQ: 8 + max_row_bytes)
+    uint32_t                   type      = 0;        // ggml type id or T_FITQ_TABLE
+    int32_t                    head_dim  = 0;        // values per row
+    bool                       has_scale = false;    // the file has the optional scale tensor
+    float                      scale     = 1.0f;
 };
 
 // Throws q4::error when the model has no PLE table or its type cannot be decoded.
@@ -50,6 +52,9 @@ q4_ple_table q4_ple_table_of(const q4::model & m);
 
 // One row: head_dim floats, decoded as the reference does (q4_ref.cpp:1722-1729).
 void q4_ple_decode(const q4_ple_table & t, const uint8_t * src, float * dst);
+
+// One row by index straight from the backing table (handles both flat GGUF and sharded FITQ tables).
+void q4_ple_decode_row(const q4_ple_table & t, uint64_t row, float * dst);
 
 // The open-addressing index of the cache: row id -> slot, for at most `cap` slots.
 class q4_row_index {
@@ -80,6 +85,28 @@ class q4_row_index {
     uint32_t              mask_  = 0;
     uint32_t              shift_ = 0;
     uint32_t              size_  = 0;
+};
+
+// Reads the mapped PLE table into the page cache on a background thread. Without a row cache (the GPU backend's
+// default) every step decodes its rows straight from the mapping, so with a cold page cache (the first start after a
+// reboot, or once other files pushed the table out) most rows of every token wait on a disk read on the critical
+// path, and the table only warms up as it is used: 10 GB of FITQ table at a few hundred rows a token takes far longer
+// than any run. The read changes no value. MAYA_Q4_PLE_PREFAULT: 0 / off never, 1 / on always; otherwise on
+// when the table is at most a quarter of the RAM. The mapping must outlive it; the destructor stops the read and waits for it.
+class q4_ple_prefault {
+  public:
+    q4_ple_prefault() = default;
+    ~q4_ple_prefault();
+
+    q4_ple_prefault(const q4_ple_prefault &)             = delete;
+    q4_ple_prefault & operator=(const q4_ple_prefault &) = delete;
+
+    // starts the read of t's rows (and FITQ scales); does nothing when called again or when it is off
+    void start(const q4_ple_table & t);
+
+  private:
+    std::atomic_bool stop_{ false };
+    std::thread      th_;
 };
 
 class q4_ple_cache {

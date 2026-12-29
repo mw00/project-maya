@@ -181,6 +181,9 @@ void q4g_gemm(q4g_stream_t s, const q4a_mm & a) {
         break;
         Q4_WTYPES(Q4_CASE)
 #undef Q4_CASE
+        case q4::T_I8G128:
+            q4g_gemm_t<q4::T_I8G128>(s, a);
+            break;
         default:
             throw q4::error("q4g_gemm: no decoder for type " + std::to_string(a.w.type));
     }

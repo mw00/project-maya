@@ -59,6 +59,9 @@
 #        include "../../../src/qwen4moe/sycl/q4s_elem.cpp"
 #        define Q4T_FFN_DEVICE 1
 #    endif
+#elif defined(Q4_TEST_METAL)  // tests/qwen4moe/metal/test_moe_metal.cpp: the Metal launchers
+#    include "metal/q4t_metal.h"
+#    define Q4T_FFN_DEVICE 1
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_moe.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_gemv.cu"

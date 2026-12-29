@@ -412,6 +412,7 @@ struct Model::Impl {
     static constexpr float kDecay = 0.95f, kPromote = 1.8f;
     static constexpr int kMaxPending = 4;
     uint8_t* pool = nullptr;         // the pinned pool
+    uint8_t* plain_pool = nullptr;   // overflow pool in plain RAM when pinning caps out under budget
     std::unique_ptr<CpuLane> lane;
     std::unique_ptr<Draft> draftm;   // the DSpark draft (on the head's GPU)
     double draft_plan = 0.0;         // plan_memory's room for it (bytes: the draft, its taps, a margin)
@@ -550,6 +551,7 @@ struct Model::Impl {
             cudaFree(owned[i]);
         }
         if (pool) cudaFreeHost(pool);
+        if (plain_pool) std::free(plain_pool);
         if (kv_host) cudaFreeHost(kv_host);
         for (auto& d : D) {
             cudaSetDevice(d.id);
@@ -854,6 +856,8 @@ struct Model::Impl {
     // RAM a load leaves free (the OS, the page cache's working set, the engine's own threads): a tenth of the RAM,
     // 4 to 16 GB (8 when the RAM is not known)
     static double ram_headroom() {
+        if (const char* h = ::mm3::env("MM3_RAM_HEADROOM_GB"))
+            return std::max(0.0, std::atof(h)) * (1u << 30);
         const double t = (double) os::ram_total();
         return t > 0 ? std::min(16.0, std::max(4.0, t / 10.0 / (1u << 30))) * (1u << 30) : 8.0 * (1u << 30);
     }
@@ -1034,7 +1038,6 @@ struct Model::Impl {
         const double GB = (double) (1u << 30);
         const size_t kvpos = k::kv_bytes(o.kv_k, o.kv_v, (size_t) g.n_kv);   // a layer's K / V of one position
         const size_t idxpos = (size_t) g.ix_dim * 2;                         // ... and its index key
-        const double reserve = (o.reserve_gb < 0 ? 1.0 : o.reserve_gb) * GB + 1.0 * GB;
         size_t blob_max = 0;
         for (int li = 0; li < g.n_layers; ++li)
             if (g.moe[(size_t) li]) blob_max = std::max(blob_max, blob_estimate(li));
@@ -1072,6 +1075,8 @@ struct Model::Impl {
         auto fits = [&](int ctx, int ring, int slots, std::string* worst) {
             bool ok = true;
             for (size_t di = 0; di < D.size(); ++di) {
+                const double r_gb  = o.reserve_of(di);
+                const double reserve = (r_gb < 0 ? 1.0 : r_gb) * GB + 1.0 * GB;
                 const double need = fixed_of(di, slots) + kv_of(di, ctx, ring) + reserve;
                 if (need > (double) D[di].free0) {
                     ok = false;
@@ -1549,7 +1554,9 @@ struct Model::Impl {
             CK(cudaSetDevice(d.id));
             size_t fr = 0, tot = 0;
             CK(cudaMemGetInfo(&fr, &tot));
-            size_t reserve = (size_t) ((o.reserve_gb < 0 ? 1.0 : o.reserve_gb) * (1u << 30));
+            const size_t di    = (size_t) (&d - D.data());
+            const double r_gb  = o.reserve_of(di);
+            size_t       reserve = (size_t) ((r_gb < 0 ? 1.0 : r_gb) * (1u << 30));
             std::vector<int> moe_layers;
             for (int li : d.layers)
                 if (L[(size_t) li].moe) moe_layers.push_back(li);
@@ -1564,7 +1571,7 @@ struct Model::Impl {
                 for (int li : moe_layers) all += (size_t) g.n_exp * L[(size_t) li].blob;
                 const size_t gain = (size_t) (d.n_slots - kMinSlots) * d.slot_bytes;
                 size_t rfit = reserve;
-                if (o.reserve_gb < 0) {
+                if (r_gb < 0) {
                     rfit = (size_t) 1 << 29;
                     if (vis && vis->device() == d.id) rfit += vis->room_bytes();
                     rfit = std::min(rfit, reserve);
@@ -1582,7 +1589,6 @@ struct Model::Impl {
             // (#1026) ... beside it what this PC's start and requests allocated after the residency before (the default
             // reserve keeps v1.1.73's residency unless the measured figure uses it up)
             {
-                const size_t di = (size_t) (&d - D.data());
                 if (late.gpus.size() != D.size()) late.init("mm3", o.pack, "MAYA_MM3_LATE_FILE", "MAYA_MM3_LATE_MB", D.size());
                 cudaDeviceProp pr{};
                 if (cudaGetDeviceProperties(&pr, d.id) != cudaSuccess) (void) cudaGetLastError();
@@ -1740,16 +1746,45 @@ struct Model::Impl {
                 if ((double) (want + b) > budget) break;
                 want += b;
             }
+            const size_t nw_budget = nw;
             CK(cudaSetDevice(D[0].id));
+            size_t fail_want = 0;
             while (want > 0 && cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess) {
                 pool = nullptr;
                 cudaGetLastError();
+                fail_want = want;
                 const size_t next = want / 4 * 3;
                 if (next < total / 8) {
                     want = 0;
                     break;
                 }
                 while (nw > 0 && want > next) want -= L[(size_t) cand[--nw].li].blob;
+            }
+            if (pool != nullptr && fail_want > want) {
+                size_t lo_nw = nw, lo_want = want;
+                size_t hi_nw = cand.size();
+                while (hi_nw > lo_nw && lo_want >= fail_want) --hi_nw;
+                // Find upper bound nw that corresponds to fail_want
+                size_t acc_w = want;
+                for (hi_nw = nw; hi_nw < cand.size() && acc_w < fail_want; ++hi_nw)
+                    acc_w += L[(size_t) cand[hi_nw].li].blob;
+                for (int step = 0; step < 4 && hi_nw - lo_nw > 16; ++step) {
+                    const size_t mid_nw = lo_nw + (hi_nw - lo_nw) / 2;
+                    size_t mid_want = lo_want;
+                    for (size_t i = lo_nw; i < mid_nw; ++i) mid_want += L[(size_t) cand[i].li].blob;
+                    uint8_t* try_pool = nullptr;
+                    if (cudaHostAlloc((void**) &try_pool, mid_want, cudaHostAllocPortable) == cudaSuccess) {
+                        cudaFreeHost(pool);
+                        pool = try_pool;
+                        lo_nw = mid_nw;
+                        lo_want = mid_want;
+                    } else {
+                        cudaGetLastError();
+                        hi_nw = mid_nw;
+                    }
+                }
+                nw = lo_nw;
+                want = lo_want;
             }
             if (want == 0 || pool == nullptr) {
                 pool = nullptr;
@@ -1768,6 +1803,31 @@ struct Model::Impl {
                     off += l.blob;
                     todo.push_back({cand[i].li, cand[i].e});
                 }
+                size_t nw_plain = nw, plain_want = 0;
+                if (nw < nw_budget) {
+                    for (size_t i = nw; i < nw_budget; ++i) {
+                        plain_want += L[(size_t) cand[i].li].blob;
+                        ++nw_plain;
+                    }
+                    while (plain_want > 0 && (plain_pool = (uint8_t*) std::malloc(plain_want)) == nullptr) {
+                        const size_t next = plain_want / 4 * 3;
+                        while (nw_plain > nw && plain_want > next)
+                            plain_want -= L[(size_t) cand[--nw_plain].li].blob;
+                        if (nw_plain <= nw) { plain_want = 0; break; }
+                    }
+                    if (plain_pool != nullptr) {
+                        size_t off2 = 0;
+                        for (size_t i = nw; i < nw_plain; ++i) {
+                            Layer& l = L[(size_t) cand[i].li];
+                            l.host_blob[(size_t) cand[i].e] = plain_pool + off2;
+                            off2 += l.blob;
+                            todo.push_back({cand[i].li, cand[i].e});
+                        }
+                    } else {
+                        nw_plain = nw;
+                        plain_want = 0;
+                    }
+                }
                 std::atomic<size_t> next{0};
                 std::vector<std::thread> th;
                 const unsigned nt = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
@@ -1782,7 +1842,12 @@ struct Model::Impl {
                 for (auto& t : th) t.join();
                 st.pinned_gb = (double) want / (1u << 30);
                 st.pooled = (long) todo.size();
-                if (nw < cand.size())
+                if (plain_want > 0)
+                    info.push_back("RAM pool: " + std::to_string(nw) + " pinned (" + std::to_string(want >> 30) +
+                                   " GB) + " + std::to_string(nw_plain - nw) + " plain RAM (" +
+                                   std::to_string(plain_want >> 30) + " GB) of " + std::to_string(cand.size()) +
+                                   " experts outside VRAM" + (nw_plain < cand.size() ? "; the rest from the model's files" : ""));
+                else if (nw < cand.size())
                     info.push_back("pinned pool: " + std::to_string(nw) + " of the " + std::to_string(cand.size()) +
                                    " experts outside VRAM (" + std::to_string(want >> 30) + " GB: the RAM to spare), the "
                                    "most routed; the rest from the model's files");

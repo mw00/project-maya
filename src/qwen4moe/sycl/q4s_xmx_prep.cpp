@@ -547,6 +547,9 @@ template <bool SPLIT> void launch_w_to_f16_dispatch(sycl::queue & q, const q4a_t
             break;
         Q4_WTYPES(Q4_CASE)
 #    undef Q4_CASE
+        case q4::T_I8G128:
+            launch_w_to_f16_t<q4::T_I8G128, SPLIT>(q, a, nr_pad);
+            break;
         default: throw q4::error("q4s_prep_w_to_f16: no decoder for type " + std::to_string(a.w.type));
     }
 }
@@ -646,6 +649,8 @@ void q4s_prep_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_pf_prep>(q, Q4_TC_NT, "q4s_pf_prep");
     q4s_check_kernel<q4s_k_tc_x16<false>>(q, Q4_TC_NT, "q4s_tc_x16<F16>");
     q4s_check_kernel<q4s_k_tc_x16<true>>(q, Q4_TC_NT, "q4s_tc_x16<FP22>");
+    q4s_check_kernel<q4s_k_tc_w16<q4::T_I8G128, false>>(q, Q4_TC_NT, "q4s_tc_w16<I8G128,F16>");
+    q4s_check_kernel<q4s_k_tc_w16<q4::T_I8G128, true>>(q, Q4_TC_NT, "q4s_tc_w16<I8G128,FP22>");
     q4s_check_kernel<q4s_k_tc_hcmix<Q4_TC_NT>>(q, Q4_TC_NT, "q4k_tc_hc_mix_gate<256>");
     q4s_check_kernel<q4s_k_tc_w16_n256<q4::T_Q4_K>>(q, Q4_TC_NT, "q4s_tc_w16_n256<Q4_K>");
     q4s_check_kernel<q4s_k_tc_w16_n256<q4::T_Q5_K>>(q, Q4_TC_NT, "q4s_tc_w16_n256<Q5_K>");

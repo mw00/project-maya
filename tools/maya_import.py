@@ -127,15 +127,19 @@ def same_drive(a: Path, b: Path) -> bool:
         return False
 
 
-def record(dest: Path) -> None:
-    """dest's sha256 matched: remember it as maya.py does (its size and modification time), so it is not read again."""
+def record(dest: Path, digest: str | None = None) -> None:
+    """dest's sha256 matched: remember it as maya.py does (identity, size, mtime and digest), so it is not read again."""
     book_path = dest.parent / VERIFIED
     try:
         book = json.loads(book_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         book = {}
     st = dest.stat()
-    book[dest.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    rec = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+           "ino": getattr(st, "st_ino", 0), "dev": getattr(st, "st_dev", 0)}
+    if digest:
+        rec["sha256"] = digest.lower()
+    book[dest.name] = rec
     book_path.write_text(json.dumps(book, indent=1), encoding="utf-8")
 
 
@@ -152,7 +156,8 @@ def place(path: Path, real: Path, size: int, entries: list, models: Path, copy: 
             except OSError:
                 same = False
             if same:
-                record(dest)
+                shas = e.get("sha") or []
+                record(dest, shas[0] if len(shas) == 1 else None)
                 continue
             out["skipped"].append(f"{e['rel']} is there already ({dest.stat().st_size:,} bytes); not replaced "
                                   f"(move it away to use {path.name})")
@@ -180,7 +185,8 @@ def place(path: Path, real: Path, size: int, entries: list, models: Path, copy: 
                 out["skipped"].append(f"{path.name}: not copied to {dest} ({exc})")
                 continue
             out["copied"] += 1
-        record(dest)
+        shas = e.get("sha") or []
+        record(dest, shas[0] if len(shas) == 1 else None)
         first = first or dest
     return out
 

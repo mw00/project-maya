@@ -3,11 +3,13 @@
 // Not a public header: glm_model.cu also uses it to reset request-local routing errors.
 #pragma once
 
+#include "maya/core/glm_event_wait.hpp"
 #include "maya/core/glm_model.hpp"
 #include "maya/core/remote_experts.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_kv_stream.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
+#include "glm_helper_health.hpp"
 #include "glm_memory.hpp"
 #include "glm_layer_graphs.hpp"
 
@@ -35,17 +37,37 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_IX86) || defined(_M_X64))
+#include <intrin.h>
+#endif
 
 namespace maya::core {
 namespace glmfast {
+// Host popcount without requiring C++20 <bit> in .cu translation units (nvcc defaults to -std=c++17).
+inline int popcount32(unsigned int x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcount(x);
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+    return (int) __popcnt(x);
+#else
+    int n = 0;
+    while (x != 0u) {
+        x &= x - 1u;
+        ++n;
+    }
+    return n;
+#endif
+}
+
 inline bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
     err = std::string(what) + ": " + cudaGetErrorString(e);
     return false;
 }
 inline bool wait_event(cudaEvent_t ev, const char* what, std::string& err) {
-    cudaError_t e;
-    while ((e = cudaEventQuery(ev)) == cudaErrorNotReady) std::this_thread::yield();
+    // (a short spin for the wait's first microseconds, then a 50 us sleep backoff on POSIX;
+    // Windows yields instead of sleeping so OS timer granularity cannot stall multi-GPU decode, #1696)
+    const cudaError_t e = poll_event_wait([ev] { return cudaEventQuery(ev); }, cudaErrorNotReady);
     return cuda_ok(e, what, err);
 }
 // MAYA_GLM_DET_TRACE=1 (debug): "DT ..." lines on stderr - hashes of the placement at every boundary and of each
@@ -566,6 +588,8 @@ struct Glm5Model::ProvRoute {
 struct Glm5Model::FastState {
     bool unified_memory = false;   // set for integrated devices on Linux (HIP APUs, CUDA's GB10 / Grace); Windows keeps the discrete policy
     cudaStream_t cs = nullptr, copy = nullptr, ps = nullptr;   // ps: the prefetch side stream
+    cudaStream_t cs_bak = nullptr;   // MAYA_GLM_KDA_BAK_PARALLEL: the recurrent-state backup's side stream
+    cudaEvent_t ev_bak_go = nullptr, ev_bak_done = nullptr;   // its ordering against cs (spec_kda_copy)
     cudaEvent_t ev_hop = nullptr, ev_done = nullptr, ev_pred = nullptr, ev_pf = nullptr, ev_pf_prev = nullptr;
     int max_pf = 0;   // MAYA_GLM_PREFETCH_N: measured a net LOSS on Mercury (the window between routes is shorter than one fetch)
     std::atomic<uint64_t> prefetches{0};
@@ -759,6 +783,7 @@ struct Glm5Model::FastState {
     // MAYA_GLM_RESIDENT_SKIP=0 launches them anyway (A/B); on by default on AMD only (glmfast::on_by_default_on_amd).
     bool all_resident = false;
     bool all_in_vram = false;   // every expert in VRAM as of the last boundary, whatever MAYA_GLM_RESIDENT_SKIP says
+    bool all_vram_or_helper = false;   // every expert in VRAM or owned by helper (moe_wait / moe_fetch are no-ops)
     // MAYA_GLM_SKIP_EMPTY=1: the same per layer for the batched rows (glm_rows.cu; the token path keeps the rule
     // above, its layers' launches are in its graphs' key) - layer_res[il]: every expert of layer il in VRAM as of the
     // last boundary, so its routes leave out the wait, the fetch and the CPU lane's wait.  Off: empty.
@@ -777,17 +802,22 @@ struct Glm5Model::FastState {
             }
         }
         bool all = true;
-        for (int il = l0; il < lt && all; ++il) {
+        bool all_vh = true;
+        for (int il = l0; il < lt && (all || all_vh); ++il) {
             if (!L[(size_t) il].moe) continue;
             const int* so = slot_of.data() + (size_t) il * n_expert;
             for (int e = 0; e < n_expert; ++e)
                 if (so[e] < 0) {
                     all = false;
-                    break;
+                    if (!helper.owns(il * n_expert + e)) {
+                        all_vh = false;
+                        break;
+                    }
                 }
         }
         all_in_vram = all;
         all_resident = on && all;
+        all_vram_or_helper = on && all_vh;
     }
     // Every expert a verify window's routes can pick in layers [l0, l1) is, as of the last boundary, in this device's
     // VRAM or the linked helper's own: a route then only looks its experts up - no spare or scratch slot, no fetch, no
@@ -930,9 +960,28 @@ struct Glm5Model::FastState {
     std::shared_ptr<glmfast::Workers> cpu_pool;
     GlmExpertHelper helper;   // opt-in, independent expert ownership on the secondary GPU
     uint8_t* helper_owned_d = nullptr;   // primary router excludes these experts from PCIe admission/prefetch
+    unsigned long long* helper_ptr_d = nullptr; // [n_keys] helper device pointers for direct peer mailbox
+#if defined(MAYA_USE_HIP)
+    uint32_t* peer_base_seq_d = nullptr; // lead GPU device base seq for peer_route_multi_kernel (graph-safe)
+    uint32_t peer_seq_h = 0;             // monotonic peer mailbox sequence counter (bypassing fast_service)
+#endif
     uint64_t helper_swaps = 0;
     std::atomic<bool> helper_failed{false};
     std::string helper_error;
+    // Test-only fault injection (MAYA_GLM_HELPER_FAULT_INJECT=<n>, disabled unless positive).
+    glmhh::Fault helper_fault{std::getenv("MAYA_GLM_HELPER_FAULT_INJECT")};
+    // Records the first helper failure, logs "glm helper link: FAILED: <error>" once to stderr, and stays sticky.
+    void mark_helper_failed(const std::string& why) {
+        glmhh::mark_failed(helper_failed, helper_error, why);
+    }
+    // Returns true on the injected fault call and writes the diagnostic reason into `why`.
+    bool helper_fault_hit(std::string& why) {
+        if (!helper_fault.hit()) return false;
+        why = "injected helper fault (MAYA_GLM_HELPER_FAULT_INJECT=" + std::to_string(helper_fault.at) + ")";
+        return true;
+    }
+    // Returns false with the prefixed helper error once any helper call has failed.
+    bool helper_ok(std::string& err) const { return glmhh::ok(helper_failed, helper_error, err); }
     std::atomic<uint64_t> helper_experts{0}, helper_routes{0}, helper_us{0};
     // MAYA_GLM_HELPER_OVERLAP=1: a route's helper call runs beside its CPU-lane experts (enqueue, the CPU lane, wait)
     // instead of before them.  The routes that had both, their CPU-lane time (beside the helper), the time then spent
@@ -1040,6 +1089,9 @@ struct Glm5Model::FastState {
         gf::CpuAnswer* ans_h[16] = {};      // host-mapped answer slots for tokens 1.. (token 0: cpu_ans_h)
         void* ans_d[16] = {};
         bool per_token = false;             // the batched MoE off for this pass (the redo after a scratch clash)
+        bool peer_active = false;           // direct GPU-to-GPU peer mailbox active for this window pass
+        bool peer_route_active = false;     // parallel T-token peer_route_multi_kernel active (bypasses fast_service)
+        int peer_idx = 0;                   // 0-based MoE layer index for peer_route_multi_kernel
         bool piped = false;                 // this window is a pipelined one (win_pipe_begin), not window()'s
         int pipe_t = -1;                    // window_pipe: the token whose layers are being enqueued (its KDA inputs
                                             // to kin row pipe_t); -1 otherwise
@@ -1146,6 +1198,8 @@ struct Glm5Model::FastState {
     bool kda_graph_on = false;       // this token's layers go through kda_graphs (fast_layers, MAYA_GLM_KDA_GRAPH)
     bool kda_graph_broken = false;   // a capture failed once: direct launches for this engine's life
     glmfast::LayerGraphs kda_graphs;
+    bool win_graph_broken = false;   // verify-window graph capture failed once: direct launches for this engine's life
+    glmfast::LayerGraphs win_graphs;
     std::vector<cudaEvent_t> pev;
     std::vector<const char*> pname;
     size_t pn = 0;
@@ -1189,7 +1243,7 @@ struct Glm5Model::FastState {
         return e;
     }
     bool route_ok(std::string& err) const {
-        if (helper_failed.load(std::memory_order_acquire)) { err = helper_error; return false; }
+        if (!helper_ok(err)) return false;
         const int e = route_error_h ? *route_error_h : 0;
         if (e == 0) return true;
         const char* kind = (e % 4 == 1) ? "decode" : (e % 4 == 2) ? "predicted" : "lookahead";
@@ -1202,6 +1256,39 @@ namespace glmfast {
 /// this member's slice in place - gate and up rows [f0, f0 + ff), every down row's columns [f0, f0 + ff) - at the
 /// layout of Ly.gu_bytes / Ly.d_row (Ly.blob bytes).
 void tp_compact(uint8_t* blob, const Glm5Model::FastState::Layer& Ly, int n_embd);
+
+/// One member's contiguous source range for gate or up: rows [f0, f0 + ff) of the role's whole tensor.
+struct TpSliceRange {
+    uint64_t src_off;   // bytes into the role's expert block in the shard
+    size_t len;         // Ly.gu_bytes
+    size_t dst_off;     // bytes into Ly.blob (gate 0, up Ly.gu_bytes)
+};
+/// Fills out[0] (gate) and out[1] (up); 2 on success, 0 when the layer holds no FFN slice. The down projection
+/// has no range: its per-row column cut is seek- and alignment-hostile at the shard, so it keeps the whole read
+/// and tp_down_extract (a measured follow-up if its third of the bytes shows up in the cold-start counters).
+int tp_gate_up_ranges(const Glm5Model::FastState::Layer& Ly, TpSliceRange out[2]);
+/// Row r's columns [f0, f0 + ff) out of n_embd whole source rows: exactly what tp_compact cuts from a staged
+/// expert - the loader and MAYA_GLM_TP_SLICE_READ share it so the two paths cannot drift (glm_tp_slice_test).
+void tp_down_extract(const uint8_t* src, uint8_t* dst, const Glm5Model::FastState::Layer& Ly, int n_embd);
+/// MAYA_GLM_TP_SLICE_READ=1: the warm reads take the ranges above instead of staging whole experts per member.
+bool tp_slice_reads();
+/// The value of MAYA_GLM_TP_SLICE_READ clamped to 0..2: 1 is the shape above, 2 additionally reads the down
+/// projection through the shards' buffered fd (read_slice_cached) so the four members' identical whole-down
+/// spans dedup in the page cache and the disk fetches them once. Linux only; elsewhere 2 runs 1's shape.
+int tp_slice_mode();
+/// [off, off + len) of a shard through its buffered fd (the mapping as the fallback, like read_slice): mode 2's
+/// down reads. Each span is evicted when the last member finishes the batch that read it (tp_warm_batch_last),
+/// so the cache never grows past a batch on a host whose RAM is mostly the pinned tiers - the swap risk that
+/// puts every other expert read through O_DIRECT (glm_fast_path.cu).
+void read_slice_cached(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* dst);
+/// Mode 2's warm-up batch counters: tp_warm_reset belongs to the load before any member starts;
+/// one member calls tp_warm_batches(nb) once the batch count is known (all members agree on it), and
+/// tp_warm_batch_last(bi, n) bumps batch bi's counter, returning true exactly once per batch - for the
+/// member that finishes it last, which then evicts the batch's spans. It never waits on the others, so
+/// it cannot deadlock the workers' pool; a diverged count (bi >= nb) says false and the load's sweep evicts.
+void tp_warm_batches(size_t nb);
+bool tp_warm_batch_last(size_t bi, int n);
+void tp_warm_reset();
 }  // namespace glmfast
 
 // KV streaming (Glm5Model::kv_stream_setup): per DSA layer of this part (the NextN block's too), its latent cache in

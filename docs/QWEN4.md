@@ -3,7 +3,7 @@
 **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (Qwen; 35 B parameters, about 3 B active for a token,
 Apache-2.0) runs on its own engine, `maya-qwen4moe` (`src/qwen4moe/`), written from scratch for this model:
 llama.cpp's PR #33626 at commit `c1ba741d` is its specification, and [qwen4moe/SPEC.md](qwen4moe/SPEC.md) gives the
-maths in our words. It reads unsloth's and ISTA-DASLab's GGUF quants in place - the files are not converted and no pack is built.
+maths in our words. It reads Maya's recommended FITQ 4.0 bpw quant ([qwen4moe/FITQ.md](qwen4moe/FITQ.md)) as well as unsloth's and ISTA-DASLab's GGUF quants in place - the files are not converted and no pack is built.
 The engine's own plan and feature list are in [QWEN4MOE_PLAN.md](QWEN4MOE_PLAN.md). Back to the
 [models](MODELS.md).
 
@@ -48,7 +48,14 @@ The engine runs on **NVIDIA GPUs (CUDA, from the V100 / `sm_70` on)**, **AMD Rad
 | Linux / Windows x86-64 CPU | runs without a GPU, or holds overflow experts in RAM when a quant does not fit VRAM |
 | macOS | not supported: the setup says so and stops |
 
+For a source build, `maya-qwen4moe --backends` lists the compiled backends and `--backend` selects one. Check the
+generated config and startup log when diagnosing unexpected CPU execution: the setup's hardware detection and
+the engine's compiled backend selection are separate steps. One hardware/quant qualification does not validate
+every listed backend, quant or full 1M conversation.
+
 ## The files
+
+**Recommended:** [peasantsmith/Qwen4-35B-A3B-FITQ](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-FITQ) (`FITQ-4.0bpw`, setup id `qwen4-fitq-4.0bpw`, 30.2 GB in one `model.fitq` file including its 10.6 GB 4-bit n-gram table and built-in MTP draft layer; see [qwen4moe/FITQ.md](qwen4moe/FITQ.md)).
 
 Unsloth's 23 GGUF quants at one pinned revision of
 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`85a51187`), plus four GSQ-RCO quants from
@@ -56,7 +63,7 @@ Unsloth's 23 GGUF quants at one pinned revision of
 its engram table (unsloth) or the standalone table from Maya's repo (ISTA-DASLab); the sizes below are the files' sizes in GB (the setup rounds the total to whole GB): the main
 file(s) (what goes to the GPUs, or to RAM), the engram table (kept in RAM), and the whole download.
 
-The setup downloads the weights from unsloth's or ISTA-DASLab's repo and the side files - the engram table each quant reads, the updated Q8_0 MTP drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`) and the vision projector (`mmproj-*.gguf`) - from Maya's own repo,
+The setup downloads the weights from unsloth's or ISTA-DASLab's repo and the side files - the engram table each quant reads, the updated Q8_0 MTP drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`; for a FITQ quant by default when the whole model fits in VRAM with it, or when asked for) and the vision projector (`mmproj-*.gguf`) - from Maya's own repo,
 [peasantsmith/Qwen4-35B-A3B-Maya-GGUF](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-Maya-GGUF). The engram table arrives as a file of its
 own (`engram/<type>.gguf_file`), which the engine reads with `--ple`, so unsloth's quant's last part is not downloaded; a
 quant already installed with that part keeps it and downloads nothing more. ISTA-DASLab's four GSQ-RCO quants pair with Maya's Q8_0 engram table (`engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`).
@@ -106,7 +113,8 @@ The folder mirrors the repo - `<quant>/` with the parts, `engram/` and `MTP/` wh
 ## Setting it up
 
 ```sh
-./maya.sh --setup --model qwen4-ud-q4_k_xl                       # UD-Q4_K_XL, 36 GB to download
+./maya.sh --setup --model qwen4-fitq-4.0bpw                      # FITQ 4.0 bpw (recommended), 30.2 GB to download
+./maya.sh --setup --model qwen4-ud-q4_k_xl                       # UD-Q4_K_XL GGUF, 36 GB to download
 ./maya.sh --setup --model qwen4                                  # asks which quant and the context
 ./maya.sh --setup --model qwen4 --qwen4moe-quant UD-Q6_K         # a quant by name
 ./maya.sh --setup --model qwen4 --model-dir /path/to/Qwen4-35B-A3B   # GGUF files you already have
@@ -131,23 +139,173 @@ its standard speed test, and `--check --model qwen4` only checks the PC and prin
 
 ## Drafting
 
-Every main file carries the model's MTP block (`blk.40`), and Maya also hosts the updated 2.0 GB Q8_0 MTP drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`, passed via `--mtp`). Setup defaults to the updated Q8_0 drafter (`--qwen4moe-mtp q8`), sharing matching embedding and output weights with the trunk to keep extra VRAM low; `--qwen4moe-mtp builtin` keeps the main file's built-in MTP block. The default draft window is `4` (up to 3 drafted tokens per step), and `--drafting auto` measures the best drafting mode and window on your PC and saves it to `<model folder>/maya-qwen4moe/qwen4moe-calibration-<quant>.txt` (`--drafting off` disables drafting; on 12 GB Intel Arc cards drafting defaults to off).
+Every main file carries the model's MTP block (`blk.40`), and Maya also hosts the updated 2.0 GB Q8_0 MTP drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`, passed via `--mtp`). For the GGUF quants the setup defaults to the updated Q8_0 drafter (`--qwen4moe-mtp q8`), sharing matching embedding and output weights with the trunk to keep extra VRAM low; `--qwen4moe-mtp builtin` keeps the main file's built-in MTP block. For a FITQ quant the setup defaults to the Q8_0 drafter file where the whole model fits in VRAM with it, and to the MTP layer inside `model.fitq` otherwise (downloading no drafter file); `--qwen4moe-mtp q8` and `--qwen4moe-mtp builtin` choose either one by hand ([qwen4moe/FITQ.md](qwen4moe/FITQ.md)). The default draft window is `4` (up to 3 drafted tokens per step), and `--drafting auto` measures the best drafting mode and window on your PC and saves it to `<model folder>/maya-qwen4moe/qwen4moe-calibration-<quant>.txt` (`--drafting off` disables drafting; on 12 GB Intel Arc cards drafting defaults to off).
 
 ## Pictures
 
 `mmproj-F16.gguf` (0.9 GB) is the default vision file: Volta has no BF16 arithmetic, and F32 (1.8 GB) doubles the size for no
 gain (plan section 6, D9). `BF16`, `F32` and `off` are offered too (`--qwen4moe-vision`, `--no-vision`). The Qwen3-VL vision encoder (`--mmproj`) runs across CPU and GPU backends (NVIDIA CUDA, AMD HIP and Intel Arc SYCL).
 
+## Experts placed by use
+
+The model has 256 routed experts in each layer and uses 8 of them for a token. When your GPUs cannot hold all of them,
+maya-qwen4moe keeps the ones the model picks most in VRAM and the rest in RAM, and moves them as the subject of the
+conversation changes, so the experts the model needs now are the ones on the card. The answers are the same as with any
+other placement. This applies to the GGUF quants and to FITQ alike, on NVIDIA, AMD and Intel GPUs. It does nothing when
+every expert fits in VRAM, and the CPU-only path has no VRAM to place them in.
+
+**What it keeps.** The counts of which experts were picked are the expert profile, one file a quant beside the
+calibration file: `<model folder>/maya-qwen4moe/expert-profile-<quant>.bin` (`expert-profile.bin` for a GGUF of your
+own). It is written while the model runs (after the first stretch of use, then each time the counted steps have
+doubled) and when the engine stops, and read at the next start. Older use fades, so the profile follows what you do now.
+Deleting the file starts it again from nothing (the next start places by position).
+
+**What the start line says** (the engine's `maya-qwen4moe: backend ...` line in the log, after the count of routed
+experts in VRAM and in RAM):
+
+| When | The start line says |
+|---|---|
+| First start (no profile yet) | `experts placed by position for this first start, then by use, and moved between VRAM and RAM as use shifts` |
+| A profile from earlier starts | `experts placed by the use this PC has seen and moved between VRAM and RAM as use shifts` |
+| No calibration file in the config | `experts placed by position and moved between VRAM and RAM as use shifts; no calibration file is set, so the use is not kept and the next start places by position again` |
+| The profile cannot be written | the line above it, then `; the use cannot be kept for the next start (<why>)` |
+| Exact mode (`--repeatable`) | `experts placed by position and not moved (exact mode has no placement by use)` |
+| Switched off | `experts placed by position and not moved (placement by use is switched off)` |
+| Every expert fits in VRAM | nothing about placement: no expert is in RAM |
+
+With FITQ the line usually goes on with `idle prompt scratch and unused attention cache lent to experts`: VRAM that is
+idle most of the time holds extra experts too (`MAYA_Q4_GPU_EXPERT_LEND`).
+
+**Several cards.** The line starts with the cards (`2 GPUs: [0] ... [1] ...`) and then reads the same way. Each card
+holds the layers the split gave it, and keeps the most used experts of those layers in its VRAM; an expert moves between
+its card and RAM, never from one card to another.
+
+**Turning it off.** `MAYA_Q4_GPU_EXPERT_SWAP=off` in the environment (or in the config's `env` entries): the experts
+are placed by their position in the file and stay there, and no profile is read or written. Exact mode never places by
+use. Every other switch of the engine: [qwen4moe/SWITCHES.md](qwen4moe/SWITCHES.md).
+
+**Small cards.** On an 8, 12 or 16 GB card the recommended FITQ quant runs with the experts that do not fit in RAM,
+placed this way; no smaller quant is needed. What to expect, and which switches matter:
+[qwen4moe/FITQ.md](qwen4moe/FITQ.md), "Small cards".
+
+## Large GPUs
+
+On a GPU of more than 80 compute units (SMs on NVIDIA, CUs on AMD, Xe-cores on Intel), the engine sizes its prompt,
+decode and attention launches from the card's unit count, so a large card is kept busy. This is on by default
+(`MAYA_Q4_GPU_SCALE=auto`); a GPU of 80 units or fewer runs exactly as before. `MAYA_Q4_GPU_SCALE=off` keeps the fixed
+sizes on every card. The start line shows the state: `scale auto:on` or `scale auto:off`.
+
 ## Context and memory
 
-The default context is 32K - the engine starts at `min(32768, the trained context)`. The setup and the Models page
-offer 8K to 1M, and past 32K the page says untested: no longer context has been run end to end yet.
+The setup defaults to **128K context and Q8 KV** (`DEFAULT_CONTEXT` and `DEFAULT_KV` in
+`tools/qwen4moe_setup.py`), with choices from 8K to the model's native 1M. The standalone engine's fallback context
+is separate from the setup's explicit `--ctx` argument. A configured limit is not a measured quality result at that
+length; qualify the chosen quant, backend and drafting mode. With several slots, distinguish the per-sequence
+limit from the aggregate cache allocation.
 
 The CPU reference keeps the whole conversation state in FP32: about 47 KB a token (the K and V of the ten attention
 layers, their raw indexer keys and the pooled keys) plus a fixed 63 MiB a conversation (the thirty DeltaNet states,
 the PLE history and the last hidden row). 32K is about 1.5 GiB of RAM, 128K about 5.8 GiB, 1M about 46 GiB. The start
 line's `kv_cap` gives the figure for the context this PC was set up with. `--kv q8` is written into the config by the
 Models page, but the reference stores FP32 whatever the flag says; the 8-bit cache belongs to the GPU backends.
+
+### Choosing the GPU cache
+
+See the [RTX 3090 measurements](qwen4moe/KV_BENCHMARKS.md) for cache sizes, prompt and generation speeds,
+draft acceptance and divergence from FP16 KV.
+
+Setup offers `q8` and `f16`. The following options go directly to `maya-qwen4moe`. Run
+`maya-qwen4moe --kv-capabilities` without a model for the build's JSON list of key/value pairs.
+Check `packed_backend` first. A null value means the build has no packed GPU backend.
+CUDA and HIP builds list formats, parallel slots, layer splitting, MTP cache formats and DFlash2
+restrictions under `packed_routes`. Only CUDA reports `streaming`. These fields describe build
+support. The model and hardware must also meet the requirements below.
+
+```sh
+maya-qwen4moe --backend cuda --model MODEL.gguf --serve --ctx 131072 --k kvarn6 --v kvarn4 --kv-tail 256 --kv-streaming on --parallel 2 --drafting mtp
+```
+
+`--kv` sets both sides. The standalone default is `f16` (alias `fp16`). Other choices are `f32`, `q8` (alias
+`int8`), `q4_0` (alias `q4`), `k8v4` (equivalent to `--k int8 --v q4`) and `kvarn2` through `kvarn8`. A side set by `--k` or
+`--v` (also `-k`, `-v`) overrides the base in either argument order. Outside KVarN the only asymmetric pair is
+Q8/Q4_0. Q4_0, KVarN and nonzero precision tails require CUDA or HIP and 256-wide heads.
+
+KVarN packs keys and values separately in tiles of 128 tokens by 128 channels. Both sides must use KVarN.
+`--kv-kvarn-iters` sets the fitting passes to 8 or 16 (default 16). The default build includes equal bit widths,
+keys one bit wider than values, and K/V widths 8/5, 8/6, 7/5 and 6/4. To expand the list, configure CMake with
+`-DQ4_KVARN_K_GE_V=ON` for all 28 pairs with K ≥ V or `-DQ4_KVARN_ALL_PAIRS=ON` for all 49 ordered pairs
+(takes precedence), then rebuild `maya-qwen4moe`.
+
+`--kv-tail N` (also `--kv-tail-tokens`) keeps recent K and V in FP16. N must be a nonnegative multiple
+of 128 within the context. For KVarN the default is 128 **plus the open group**. At zero-based query 300,
+the open group begins at 256, so the default keeps positions 128 through 300 in FP16. With N = 0 it still
+keeps 256 through 300. Other quantized formats keep the most recent N tokens including the query (default 0).
+MTP can rewrite individual speculative rows. With a KVarN trunk, its own cache uses Q4_0 on both sides
+for 2–4 key bits and Q8 for 5–8 key bits, with the same N and no open group.
+
+CUDA can use FlashAttention-2 (FA2) for packed prefill with KVarN or standard quantized formats
+(`q8`, `q4_0`, `k8v4`), including their FP16 tails. With fast prompt kernels and a batch capacity
+of at least 64, it can unpack selected four-token pools into up to 32 MiB of FP16 scratch, processing
+long contexts in windows. HIP and CUDA batches that lack the required kernels or scratch use direct
+packed attention.
+
+### Streaming KV on CUDA
+
+Streaming keeps quantized QSA pages in host RAM and caches selected four-token pools in VRAM per attention
+layer and conversation slot. Selections exceeding capacity can still read the backing pages. The resident
+count limits this cache only. Budget separately for the FP16 ring, indexer, recurrent state and scratch space.
+
+| Engine option | Effect |
+| --- | --- |
+| `--kv-streaming on` | Request 4096 resident cells per layer per slot. Requires CUDA with Q8, Q4_0, k8v4 or KVarN and 256-wide QSA heads. |
+| `--kv-streaming auto` | Request 32768 cells for quantized CUDA with explicit context above 32768. Otherwise use normal placement. |
+| `--kv-resident N` | Overrides on/auto. Positive N enables streaming even without a mode, rounds up to a multiple of four with minimum 4096 and caps at the context's pool count. Zero disables it. |
+| `--kv-streaming off` | Disable streaming even with a positive resident count. Omitting both flags also leaves streaming disabled. |
+| `--kv-prefetch on\|off` | Cache selected pools before they leave the precision tail (default on). |
+| `--kv-host-register on\|off` | Register host backing memory (default off). |
+| `--kv-host-dma on\|off` | Use DMA for streamed writes in eager execution (default off). |
+
+### Parallel requests and drafting
+
+`--serve --parallel N` allocates N sequence slots (default 1). For N > 1, `--drafting auto` leaves drafting
+off. Choose `mtp`, `lookup`, `mtp+lookup` or `on` (both) explicitly. Plain decode steps can batch across
+slots. With multiple GPUs and a verification window per slot, the engine can verify drafts from several
+slots together. Each slot proposes tokens and handles acceptance and rollback independently. With a shared
+window, slots take turns completing the whole drafting step.
+
+To split layers across two GPUs, add `--gpus 0,1 --layer-split auto`. Each device holds the cache
+for its layers across all slots. See the [stdio protocol](qwen4moe/PROTOCOL.md) for request IDs and counters.
+
+**DFlash2** runs as a greedy, single-slot `--ids` or `--tokens` experiment on CUDA or HIP.
+
+```sh
+maya-qwen4moe --backend cuda --gpus 0 --model MODEL.gguf --ids 1,2,3 -n 64 --greedy --draft dflash2 --draft-model DRAFT.gguf --spec 8
+```
+
+The CPU drafter uses the target embedding and output head and mixed features from layers 20, 24, 28, 32
+and 36. The GPU target verifies the proposals. The loader requires the Qwen4 35B five-layer `dflash` GGUF
+layout with `hc_mixed` features, Q4_K or Q6_K matrices and FP32 vectors. `--spec` sets the verification
+window (2–8 including the pending token, default 8). `--dflash-tree` selects linear proposals (0, default)
+or 1–4 alternatives per level on one GPU. Leave `--drafting` at auto and omit `--mtp`, `--dump-logits`,
+`--parts-check` and `--serve`. The legacy GLM option `--dflash` does not activate DFlash2.
+
+### Measuring cache error
+
+Freeze a UTF-8 corpus with the target GGUF's tokenizer (first shard), then save an FP16 reference and score
+the same token IDs under the candidate cache. Use fresh output paths on a filesystem supporting hard links.
+Keep weights, backend, device placement, context and chunks fixed across runs.
+
+```sh
+python tools/qwen4/kld_tokens.py --model MODEL.gguf --text corpus.txt --ctx 8192 --chunks 2 --out ids.bin
+maya-qwen4moe --backend cuda --model MODEL.gguf --ctx 8192 --kv f16 --kld-tokens ids.bin --kld-save base.kld
+maya-qwen4moe --backend cuda --model MODEL.gguf --ctx 8192 --k kvarn6 --v kvarn4 --kld base.kld
+```
+
+This example requires 16384 tokens. Each chunk scores next-token predictions at rows 4096 through 8190
+inclusive, for 8190 predictions total. The reference includes IDs and full-vocabulary log probabilities.
+Record the token file hash, build, flags, mean/median/p99/max KL divergence, top-1 agreement and both
+perplexities. To isolate streaming, repeat the candidate with `--kv-streaming on`. These teacher-forced
+measurements cover the supplied corpus and context only.
 
 ## The APIs
 
@@ -187,6 +345,5 @@ and `/health`.
 - the networked part server;
 - the mixed AMD + NVIDIA helper GPU;
 - the aarch64 and ppc64le CPU targets;
-- one answer at a time (`--parallel` takes a number; this build runs one conversation);
 - tensor parallel and expert parallel (`--tp`, `--ep`);
 - control vectors (`cvec`).

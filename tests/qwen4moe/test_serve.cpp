@@ -2613,7 +2613,7 @@ void test_cpu_backend() {
 // One conversation's reply lines, from the tagged stream.
 struct mreply {
     ids_t                    T;
-    std::vector<std::string> pp, lp, err, order;
+    std::vector<std::string> pp, lp, dp, err, order;
     std::vector<std::string> done;  // the DONE's ten fields (after its rid)
     bool                     ok = false;
 
@@ -2642,7 +2642,7 @@ mlines collect_multi(engine & e, int want_dones, double timeout = 20.0) {
             m.stat.push_back(l.text);
             continue;
         }
-        if ((h != "T" && h != "LP" && h != "PP" && h != "ERR" && h != "DONE") || w.size() < 2 || !digits(w[1])) {
+        if ((h != "T" && h != "LP" && h != "PP" && h != "DP" && h != "ERR" && h != "DONE") || w.size() < 2 || !digits(w[1])) {
             m.other.push_back(l.text);
             continue;
         }
@@ -2654,6 +2654,8 @@ mlines collect_multi(engine & e, int want_dones, double timeout = 20.0) {
             r.T.push_back((int32_t) std::stol(w[2]));
         } else if (h == "PP") {
             r.pp.push_back(l.text);
+        } else if (h == "DP") {
+            r.dp.push_back(l.text);
         } else if (h == "LP") {
             r.lp.push_back(l.text);
         } else if (h == "ERR") {
@@ -2711,6 +2713,98 @@ void test_parallel() {
             said = said || l.text.find("2 conversations at once (--parallel)") != std::string::npos;
         }
         CHECK(said);
+    }
+    // No loaded head or lookup: INFO must not promise drafts.
+    {
+        fake_backend be;
+        q4::serve_options o;
+        o.parallel     = 2;
+        o.spec         = "mtp";
+        o.mtp          = true;
+        o.draft.mtp    = true;
+        const auto lines = q4::serve_info_lines(be, o);
+        bool found_info = false;
+        for (const auto & line : lines) {
+            if (line.find("spec=none mtp=0 lookup=0") != std::string::npos) {
+                found_info = true;
+                CHECK(line.find("spec_min_p=") == std::string::npos);
+            }
+        }
+        CHECKF(found_info, "unavailable MTP must emit spec=none mtp=0 lookup=0");
+    }
+    // Separate draft sources and histories, with both rollback implementations and a mixed plain request.
+    for (int window : {0, 4, 8}) {
+        fake_backend::options bo;
+        bo.mtp = true;
+        bo.verify_window = window;
+        bo.per_slot_verify = window == 8;
+        engine e(bo, [](q4::serve_options & o) {
+            o.parallel = 2;
+            o.mtp = o.draft.mtp = o.draft.lookup = true;
+            o.snapshot_written = 5;
+        });
+        CHECK(std::any_of(e.start.begin(), e.start.end(), [](const std::string & l) {
+            return l.find("spec=mtp+lookup mtp=1 lookup=1") != std::string::npos;
+        }));
+        const ids_t p1(12, 33), p2(12, 44);
+        const std::string k1 = std::string(NO_END) + " starts=33,33,33,33 logprobs=2 suffix_draft=0";
+        const std::string k2 = std::string(NO_END) + " starts=44,44,44,44 logprobs=2 spec_mtp=0 lookup_trust=1";
+        engine solo;
+        const ids_t a = alone(solo, p1, 16, k1), b = alone(solo, p2, 16, k2);
+        hold_after(e, p1.size(), 1);
+        e.send(gen_line(16, p1, k1 + " rid=1"));
+        CHECK(e.g.wait_held());
+        e.send(gen_line(16, p2, k2 + " rid=2"));
+        CHECK(e.pin.wait_drained());
+        e.g.release();
+        mlines m = collect_multi(e, 2);
+        CHECK(m.dones == 2 && m.other.empty());
+        CHECK(m.by[1].T == a && m.by[2].T == b);
+        for (int rid : {1, 2}) {
+            const mreply & r = m.by[rid];
+            check_multi(r, 12, 16, "parallel drafts");
+            CHECK(r.lp.size() == 16 && r.dp.size() == 1);
+            CHECK(r.order.size() >= 2 && r.order[r.order.size() - 2] == "DP");
+            CHECK(r.done.size() == 10 && std::stoll(r.done[5]) > 0 && std::stoll(r.done[6]) >= std::stoll(r.done[5]));
+            CHECK(!r.dp.empty() && r.dp[0].find(rid == 1 ? "lk_offered=0" : "ds_offered=0") != std::string::npos);
+        }
+        CHECK(window ? e.be.window_keeps > 0 : e.be.restores > 0);
+        CHECK((e.be.grouped_windows > 0) == bo.per_slot_verify);
+        if (bo.per_slot_verify) {
+            // Stop one of two MTP requests inside a later verify. The other still finishes its own rows.
+            const auto before = e.be.grouped_windows;
+            gate verifying;
+            verifying.close();
+            e.g.close();
+            e.be.on_step = [&](int32_t, int64_t len, int64_t) {
+                if (!len) e.g.pass();
+                if (e.be.grouped_windows > before) verifying.pass();
+            };
+            e.send(gen_line(16, p1, k1 + " rid=1 cold=1"));
+            CHECK(e.g.wait_held());
+            e.send(gen_line(16, p2, std::string(NO_END) +
+                                    " starts=44,44,44,44 logprobs=2 rid=2 cold=1 suffix_draft=0"));
+            CHECK(e.pin.wait_drained());
+            e.g.release();
+            CHECK(verifying.wait_held());
+            e.send("STOP 1");
+            CHECK(e.pin.wait_drained());
+            verifying.release();
+            m = collect_multi(e, 2);
+            CHECK(m.by[1].finish() == "cancel" && m.by[1].T == head(a, m.by[1].T.size()));
+            CHECK(m.by[2].finish() == "length" && m.by[2].T == b);
+            e.be.on_step = nullptr;
+        }
+        hold_after(e, p1.size(), 1);
+        e.send(gen_line(16, p1, k1 + " rid=1 cold=1"));
+        CHECK(e.g.wait_held());
+        e.send(gen_line(16, p2, k2 + " rid=2 spec=1"));
+        e.send("STOP 1");
+        CHECK(e.pin.wait_drained());
+        e.g.release();
+        m = collect_multi(e, 2);
+        CHECK(m.by[1].finish() == "cancel" && m.by[1].generated() < 16);
+        CHECK(m.by[2].T == b && m.by[2].dp.empty() && e.be.batch_items == 15);
     }
     {
         fake_backend::options bo;
@@ -2890,13 +2984,46 @@ void test_parallel() {
         bo.n_seq_max = 2;
         engine      e(bo, [](q4::serve_options & o) { o.parallel = 2; });
         const ids_t p = prompt_of(61, 12);
-        // a GEN with no rid: an engine-wide ERR, and the mode goes on
+        // a GEN with no rid: an engine-wide ERR (and logged to stderr), and the mode goes on
         e.send(gen_line(4, p, NO_END));
         CHECK(e.pin.wait_drained());
         mlines m0 = collect_multi(e, 1, 2.0);
         CHECK(m0.dones == 0);
         CHECKF(m0.other.size() == 1 && m0.other[0] == "ERR this engine runs several conversations: GEN needs rid=<id>",
                "%s", m0.other.empty() ? "" : m0.other[0].c_str());
+        {
+            bool logged = false;
+            for (const auto & l : e.plog.all()) {
+                if (l.text.find("refused a request:") != std::string::npos &&
+                    l.text.find("GEN needs rid=<id>") != std::string::npos) {
+                    logged = true;
+                }
+            }
+            CHECKF(logged, "missing rid refusal was not logged to stderr");
+        }
+        // non-numeric, negative and empty rid= values: refused on stdout with the bad token named and logged to stderr
+        for (const char * bad : {"rid=w", "rid=-1", "rid="}) {
+            e.send(gen_line(4, p, std::string(NO_END) + " " + bad));
+            CHECK(e.pin.wait_drained());
+            mlines mbad = collect_multi(e, 1, 0.5);
+            const std::string want =
+                std::string("ERR this engine runs several conversations: GEN needs rid=<id> (a whole number, 0 up; got '") +
+                bad + "')";
+            CHECK(mbad.dones == 0);
+            CHECKF(mbad.other.size() == 1 && mbad.other[0] == want, "got '%s', want '%s'",
+                   mbad.other.empty() ? "" : mbad.other[0].c_str(), want.c_str());
+            bool logged = false;
+            for (const auto & l : e.plog.all()) {
+                if (l.text.find("refused a request:") != std::string::npos && l.text.find(bad) != std::string::npos) {
+                    logged = true;
+                }
+            }
+            CHECKF(logged, "bad %s refusal was not logged to stderr", bad);
+        }
+        // a single valid numeric rid=0 with the other slot idle answers at once
+        e.send(gen_line(4, p, std::string(NO_END) + " rid=0"));
+        mlines m0ok = collect_multi(e, 1);
+        check_multi(m0ok.by[0], p.size(), 4, "single rid=0 after bad rid refusals");
         e.send(gen_line(4, p, std::string(NO_END) + " rid=1"));
         mlines ma = collect_multi(e, 1);
         check_multi(ma.by[1], p.size(), 4, "after a GEN with no rid");
@@ -3058,6 +3185,31 @@ void test_parallel_watchdog() {
     mlines m2 = collect_multi(e, 1);
     CHECKF(m2.by[2].finish() == "length", "the second: %s", m2.by[2].finish().c_str());
     CHECKF(h->size() == 0, "%zu watchdog lines for a request after an idle", h->size());
+    // rid=0 (tools/maya_bench.py's id) is watched like any other id: a held step triggers the watchdog once
+    gate held;
+    held.close();
+    e.be.on_step = [&held, &p](int32_t, int64_t len, int64_t) {
+        if (len == (int64_t) p.size() + 3) {
+            held.pass();
+        }
+    };
+    e.send(gen_line(8, p, std::string(NO_END) + " rid=0"));
+    CHECK(held.wait_held());
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    held.release();
+    mlines m0 = collect_multi(e, 1);
+    CHECKF(m0.by[0].finish() == "length", "rid=0 held: %s", m0.by[0].finish().c_str());
+    CHECKF(h->size() == 1, "%zu watchdog lines for held rid=0", h->size());
+    if (h->size() == 1) {
+        std::lock_guard<std::mutex> lk(h->m);
+        const std::string &         l = h->lines[0];
+        CHECKF(l.find("issue #29") != std::string::npos && l.find("request 0 ") != std::string::npos &&
+                   l.rfind("maya-qwen4moe: ", 0) == 0,
+               "%s", l.c_str());
+    }
+    e.be.on_step = nullptr;
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));  // (idle after rid=0: no second firing)
+    CHECKF(h->size() == 1, "%zu watchdog lines while idle after rid=0", h->size());
 }
 
 }  // namespace

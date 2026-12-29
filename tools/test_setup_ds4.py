@@ -64,7 +64,10 @@ class Family(unittest.TestCase):
         self.assertEqual(maya.choose_family(args(model_dir="/x"), {}), "deepseek")
         self.assertEqual(maya.choose_family(args(gguf_dir="/x"), {}), "glm")
         self.assertEqual(maya.choose_family(args(draft="dflash2"), {}), "glm")
-        self.assertEqual(maya.choose_family(args(backend="hip"), {}), "glm")   # (asked: the default, GLM)
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+            self.assertEqual(maya.choose_family(args(backend="hip"), {}), "qwen4moe")   # (FITQ live: recommended first)
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
+            self.assertEqual(maya.choose_family(args(backend="hip"), {}), "glm")        # (FITQ does not fit: GLM)
 
     def test_default_is_the_model_before(self):
         ds4 = {"exe": "/m/build/maya-ds4", "args": ["--pack", "/m/maya-ds4", "--max-context", "65536"]}
@@ -72,7 +75,10 @@ class Family(unittest.TestCase):
         with patch.object(maya.S, "gpus", return_value=[]), patch.object(maya, "say", lambda *a: None):
             self.assertEqual(maya.choose_family(args(), ds4), "deepseek")
             self.assertEqual(maya.choose_family(args(), glm), "glm")
-            self.assertEqual(maya.choose_family(args(), {}), "glm")
+            with patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+                self.assertEqual(maya.choose_family(args(), {}), "qwen4moe")
+            with patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
+                self.assertEqual(maya.choose_family(args(), {}), "glm")
         self.assertEqual(maya.config_family(ds4), "deepseek")
         self.assertEqual(maya.config_family(glm), "glm")
         self.assertEqual(maya.config_family({"installer": {"family": "deepseek"}}), "deepseek")
@@ -134,32 +140,45 @@ class Quant35(unittest.TestCase):
                              (e29["files"][n], e29["sha256"][n], e29["sources"][n]))
 
     def test_offered_only_where_exl3_runs(self):
-        """--ds4-quant exl3-3.5, or the menu's row - on NVIDIA compute capability 7.0+ (not a PC whose GPUs are all
-        older) and on AMD, unmarked there (as GLM's EXL3 quants; v1.1.53)."""
+        """EXL3 quants on NVIDIA compute capability 7.0+ (not a PC whose GPUs are all older) and on AMD, unmarked
+        there (1017 offers turboderp's 2.25 bpw; LibertAIDAI's 2.9 / 3.5 bpw are now under 1214, while explicit
+        --ds4-quant exl3-3.5 still works)."""
         self.assertIn("exl3-3.5", maya.DS4_QUANTS)
-        def offered(gpus, backend="cuda", tags=None):
+        self.assertIn("1214-exl3-3.5", maya.DS4_QUANTS)
+        def offered(gpus, backend="cuda", tags=None, ds4_1214=False):
             rows = []
             def pick(title, intro, opts, default, yes, *x):
                 rows.extend(o for o in opts)
                 return default
+            prefix = "DeepSeek V4.1 1214 · EXL3" if ds4_1214 else "DeepSeek V4.1 · EXL3"
             with patch.object(maya.S, "gpus", return_value=gpus), patch.object(maya, "choose", pick), \
                     patch.object(maya.S, "UI", None):
-                maya.choose_ds4_quant(args(backend=backend), {})
-            ex = [r for r in rows if r[0].startswith("DeepSeek V4.1 · EXL3")]   # (the model first: maya_quants)
+                maya.choose_ds4_quant(args(backend=backend, ds4_1214=ds4_1214), {})
+            ex = [r for r in rows if r[0].startswith(prefix)]   # (the model first: maya_quants)
             if tags is not None:
                 tags.extend(r[1] for r in ex)
             return [r[0] for r in ex]
-        # (three EXL3 quants: turboderp's 2.25, LibertAIDAI's 2.9 and 3.5 - v1.1.60)
-        self.assertEqual(len(offered([{"arch": 86}, {"arch": 70}])), 3)
-        self.assertEqual(len(offered([{"arch": 70}, {"arch": 70}])), 3)       # (Volta: since v1.1.20)
+        # 1017: turboderp's 2.25 bpw stays listed (LibertAIDAI's 1017 2.9 / 3.5 moved to DS4_1017_RETIRED)
+        self.assertEqual(len(offered([{"arch": 86}, {"arch": 70}])), 1)
+        self.assertEqual(len(offered([{"arch": 70}, {"arch": 70}])), 1)       # (Volta: since v1.1.20)
         self.assertEqual(offered([{"arch": 61}, {"arch": 61}]), [])            # (Pascal: the GGUFs only)
         nv, amd = [], []
         offered([{"arch": 89}], tags=nv)
-        self.assertEqual(len(offered([], backend="hip", tags=amd)), 3)          # (AMD: since v1.1.30)
-        self.assertEqual(amd, [None] * 3)                                       # (no longer marked: v1.1.53)
-        self.assertEqual(nv, [None] * 3)
-        self.assertRegex(offered([{"arch": 89}])[2], r"^DeepSeek V4\.1 · EXL3 3\.5 bpw \(461 GB\)$")
+        self.assertEqual(len(offered([], backend="hip", tags=amd)), 1)          # (AMD: since v1.1.30)
+        self.assertEqual(amd, [None])                                           # (no longer marked: v1.1.53)
+        self.assertEqual(nv, [None])
+        # 1214: LibertAIDAI's 1214 2.9 and 3.5 bpw offered on V100+ and AMD, not Pascal
+        self.assertEqual(len(offered([{"arch": 86}, {"arch": 70}], ds4_1214=True)), 2)
+        self.assertEqual(len(offered([{"arch": 70}, {"arch": 70}], ds4_1214=True)), 2)
+        self.assertEqual(offered([{"arch": 61}, {"arch": 61}], ds4_1214=True), [])
+        nv1214, amd1214 = [], []
+        offered([{"arch": 89}], tags=nv1214, ds4_1214=True)
+        self.assertEqual(len(offered([], backend="hip", tags=amd1214, ds4_1214=True)), 2)
+        self.assertEqual(amd1214, [None, None])
+        self.assertEqual(nv1214, [None, None])
+        self.assertRegex(offered([{"arch": 89}], ds4_1214=True)[1], r"^DeepSeek V4\.1 1214 · EXL3 3\.5 bpw \(461 GB\)$")
         self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="exl3-3.5"), {}), "exl3-3.5")
+        self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="1214-exl3-3.5"), {}), "1214-exl3-3.5")
 
     def test_exl3_on_amd(self):
         """AMD: the EXL3 quants and the GGUFs go on to the AMD PC check without a warning (as GLM's and MiniMax's
@@ -194,10 +213,12 @@ class Quant35(unittest.TestCase):
         self.assertNotIn("--vision", c["args"])                # (its own vision tower, as the 2.9-bit quant's)
 
     def test_engram_linked(self):
+        import hashlib
         tmp = Path(tempfile.mkdtemp())
         man = json.loads(maya.DS4_EXL3["exl3-3.5"]["manifest"].read_text(encoding="utf-8"))
         for i, k in enumerate(sorted(man["engram"]["files"])):
-            man["engram"]["files"][k][0] = 3 + i               # (tiny stand-ins for the 101 GB tables)
+            blob = b"x" * (3 + i)
+            man["engram"]["files"][k] = [len(blob), hashlib.sha256(blob).hexdigest()]
         p = tmp / "download-3.5bpw.json"
         p.write_text(json.dumps(man), encoding="utf-8")
         models = tmp / "models"
@@ -207,9 +228,12 @@ class Quant35(unittest.TestCase):
             have.mkdir(parents=True)
             book = {}
             for n in m["sources"]:
-                (have / n).write_bytes(b"x" * m["files"][n])
+                blob = b"x" * m["files"][n]
+                (have / n).write_bytes(blob)
                 st = (have / n).stat()
-                book[n] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+                book[n] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                           "ino": getattr(st, "st_ino", 0), "dev": getattr(st, "st_dev", 0),
+                           "sha256": hashlib.sha256(blob).hexdigest()}
             (have / maya.VERIFIED).write_text(json.dumps(book))
             d = models / maya.DS4_35
             with patch.object(maya, "ok", lambda *x: None), patch.object(maya, "configs", return_value=[]):
@@ -473,6 +497,32 @@ class Config(unittest.TestCase):
         self.assertEqual(c["installer"]["ds4_quant"], "gguf-q8")
         self.assertEqual(maya.config_family(c), "deepseek")
 
+    def test_gguf_tp_is_the_layer_split_it_ran(self):
+        """A GGUF's experts split only in whole blocks of their type, so --tp 2 forms no group on them: the config
+        asks for the layer split it always fell back to, --tp 1 - and a --tp the shapes do not split in is an engine
+        error now, not that quiet fall-back.  Where the config before had UNEVEN in its env (a width made to work),
+        its --tp stays."""
+        pc = {"gpus": [{"index": i} for i in range(2)]}
+        p = maya.write_config_ds4(args(), pc, {}, Path("/m/G/maya-ds4"), 65536, Path("/models"), Path("/m/G"),
+                                  "gguf-q8")
+        c = json.loads(p.read_text())
+        self.assertEqual(c["args"][c["args"].index("--tp") + 1], "1")        # (was 2, the fall-back to 1 silent)
+        (self.root / "maya-ds4.json").write_text(json.dumps(                 # (a config before with --tp 2, no env)
+            {"args": ["--pack", "/old/maya-ds4", "--max-context", "65536", "--tp", "2"], "gpu": [0, 1]}))
+        p = maya.write_config_ds4(args(), pc, {}, Path("/m/G/maya-ds4"), 65536, Path("/models"), Path("/m/G"),
+                                  "gguf-q8")
+        c = json.loads(p.read_text())
+        self.assertEqual(c["args"][c["args"].index("--tp") + 1], "1")        # (rewritten, not kept)
+        for key in ("MAYA_DS4_TP_GGUF_UNEVEN", "DS4_TP_GGUF_UNEVEN"):       # (a width the config before made work)
+            (self.root / "maya-ds4.json").write_text(json.dumps(
+                {"args": ["--pack", "/old/maya-ds4", "--max-context", "65536", "--tp", "2"], "gpu": [0, 1],
+                 "env": {key: "1"}}))
+            p = maya.write_config_ds4(args(), pc, {}, Path("/m/G/maya-ds4"), 65536, Path("/models"), Path("/m/G"),
+                                      "gguf-q8")
+            c = json.loads(p.read_text())
+            a = c["args"]
+            self.assertEqual((a[a.index("--tp") + 1], c["env"][key]), ("2", "1"))
+
     def test_hip_reserve(self):
         def reserve(gpu, old=None, **kw):
             (self.root / "maya-ds4-hip.json").unlink(missing_ok=True)   # (a fresh setup, or the one before: `old`)
@@ -544,6 +594,24 @@ class Calibrate(unittest.TestCase):
         store = json.loads(maya.CAL_STORE.read_text())
         self.assertEqual(store[maya.hardware_key(c)]["args"], {"--tp": 8, "--cpu-threads": None})
 
+    def test_hip_calibration_uses_amd_cards_in_config_order(self):
+        config = json.loads(self.cfg.read_text())
+        config.update(backend="hip", gpu=[2, 0, 1])
+        self.cfg.write_text(json.dumps(config))
+        cards = [{"index": 0, "name": "RX 7900 XTX", "vram_gb": 24},
+                 {"index": 1, "name": "Radeon AI PRO R9700", "vram_gb": 32},
+                 {"index": 2, "name": "RX 9070", "vram_gb": 16}]
+        result = {"args": {"--tp": 2, "--cpu-threads": None},
+                  "report": {"tok_s": 20.0, "own_tok_s": 18.0, "prompt_tok_s": 120}}
+        with patch.object(maya, "busy_skip", return_value=False), \
+                patch.object(maya.S, "amd_gpus", return_value=cards), \
+                patch.object(maya.S, "gpus", return_value=[]), \
+                patch.object(maya.CAL4, "run", return_value=result) as run:
+            self.assertTrue(maya.calibrate_config(self.cfg))
+        self.assertEqual(run.call_args.args[1], [16, 24, 32])
+        store = json.loads(maya.CAL_STORE.read_text())
+        self.assertIn(maya.hardware_key(config, [cards[2], cards[0], cards[1]]), store)
+
     def test_fallback_grouping_saved_and_shown_in_summary(self):
         res = {"args": {"--tp": 2, "--cpu-threads": None},
                "report": {"tok_s": 15.1, "own_tok_s": 15.1, "prompt_tok_s": 502,
@@ -595,27 +663,31 @@ class Calibrate(unittest.TestCase):
 
 class Gguf(unittest.TestCase):
     def test_q4_is_chosen_by_hand_not_listed(self):
-        """v1.1.34: unsloth's UD-Q4_K_XL is not in the setup's list (maya.DS4_BY_HAND); --ds4-quant gguf-q4 takes it as
-        before, and a PC that has it set up lists it as its default (a setup again, --yes included, keeps the model)."""
+        """unsloth's 1017 GGUFs (UD-Q4_K_XL and UD-Q8_K_XL included) are unlisted from the setup picker
+        (DS4_1017_RETIRED); explicit --ds4-quant still works with a notice, and a PC that has one set up keeps it as
+        its default."""
         self.assertEqual(maya.DS4_BY_HAND, ("gguf-q4",))
         self.assertIn("gguf-q4", maya.DS4_QUANTS)
-        rows = []
+        self.assertIn("gguf-q4", maya.DS4_1017_RETIRED)
+        self.assertIn("gguf-q8", maya.DS4_1017_RETIRED)
+        rows, warns = [], []
 
         def pick(title, intro, opts, default, yes, *x):
             rows.extend(o[0] for o in opts)
             return default
         with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), patch.object(maya, "choose", pick), \
-                patch.object(maya.S, "UI", None):
+                patch.object(maya.S, "UI", None), patch.object(maya, "warn", warns.append):
             self.assertNotEqual(maya.choose_ds4_quant(args(), {}), "gguf-q4")
-            self.assertTrue(any(r.startswith("DeepSeek V4.1 · UD-Q8_K_XL (467 GB)") for r in rows), rows)
+            self.assertFalse(any("UD-Q8_K_XL" in r for r in rows), rows)
             self.assertFalse(any("UD-Q4_K_XL" in r for r in rows), rows)
-            self.assertEqual(maya.DS4_DEFAULT_QUANT, "gguf-q8")                  # (the default stays a listed one)
+            self.assertEqual(maya.DS4_DEFAULT_QUANT, "exl3")                     # (the fallback default stays listed)
             rows.clear()
             self.assertEqual(maya.choose_ds4_quant(args(), {"installer": {"ds4_quant": "gguf-q4"}}), "gguf-q4")
             self.assertTrue(any(r.startswith("DeepSeek V4.1 · UD-Q4_K_XL (459 GB)") for r in rows), rows)
             rows.clear()
             self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="gguf-q4"), {}), "gguf-q4")   # (by hand: no menu)
             self.assertEqual(rows, [])
+            self.assertTrue(any("not in the picker any more; added because you asked for it by name" in w for w in warns), warns)
         m = maya.ds4_gguf_model("gguf-q4")
         self.assertEqual((m["format"], m["folder"]), ("ds4-gguf", "UD-Q4_K_XL"))   # (it downloads and packs as before)
 
@@ -664,11 +736,9 @@ class Gguf(unittest.TestCase):
             rows.extend(o[0] for o in opts)
             return default
         with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), patch.object(maya, "choose", pick), \
-                patch.object(maya.S, "UI", None):
+                patch.object(maya.S, "UI", None), patch.object(maya, "warn", lambda *a: None):
             maya.choose_ds4_quant(args(), {})
-            self.assertFalse(any(x in r for r in rows for x in ("UD-IQ1_S", "UD-IQ2", "UD-IQ3_XXS", "UD-Q2", "UD-Q3")), rows)
-            self.assertEqual(sum("UD-IQ3_S" in r for r in rows), 1)   # (UD-IQ3_S and UD-IQ1_M: the listed ones)
-            self.assertEqual(sum("UD-IQ1_M" in r for r in rows), 1)
+            self.assertFalse(any(x in r for r in rows for x in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2", "UD-IQ3", "UD-Q2", "UD-Q3", "UD-Q4", "UD-Q8")), rows)
             rows.clear()
             self.assertEqual(maya.choose_ds4_quant(args(), {"installer": {"ds4_quant": "gguf-iq1_s"}}), "gguf-iq1_s")
             self.assertTrue(any(r.startswith("DeepSeek V4.1 · UD-IQ1_S (284 GB)") for r in rows), rows)
@@ -677,7 +747,7 @@ class Gguf(unittest.TestCase):
             self.assertEqual(rows, [])
 
     def test_iq1_m_listed(self):
-        """UD-IQ1_M is a listed choice before UD-IQ3_S, on its own facts (no comparison with Maya-XS)."""
+        """UD-IQ1_M is unlisted for fresh installs (DS4_1017_RETIRED) and kept in the list only for an existing install."""
         rows = []
 
         def pick(title, intro, opts, default, yes, *x):
@@ -687,18 +757,16 @@ class Gguf(unittest.TestCase):
         with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), patch.object(maya, "choose", pick), \
                 patch.object(maya.S, "UI", None), patch.object(maya, "ds4_maya_published", pub):
             maya.choose_ds4_quant(args(), {})
+            self.assertFalse(any("UD-IQ1_M" in r[0] for r in rows), rows)
+            rows.clear()
+            self.assertEqual(maya.choose_ds4_quant(args(), {"installer": {"ds4_quant": "gguf-iq1_m"}}), "gguf-iq1_m")
         names = [r[0] for r in rows]
         i = next(j for j, n in enumerate(names) if "UD-IQ1_M" in n)
-        self.assertIn("UD-IQ3_S", names[i + 1])
         self.assertIn("(301 GB)", names[i])
-        for part in ("KLD 0.198", "90.3%", "140 GB", "110 GB", "150 GB"):
-            self.assertIn(part, rows[i][1])
         self.assertNotIn("better", rows[i][1])
 
-
     def test_iq3_s_listed(self):
-        """UD-IQ3_S is a listed choice, between Maya-S and the Q8, with its quality and the memory it wants; the other six
-        UD quants stay by hand."""
+        """UD-IQ3_S is unlisted for fresh installs (DS4_1017_RETIRED) and kept in the list only for an existing install."""
         rows = []
 
         def pick(title, intro, opts, default, yes, *x):
@@ -707,13 +775,13 @@ class Gguf(unittest.TestCase):
         with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), patch.object(maya, "choose", pick), \
                 patch.object(maya.S, "UI", None), patch.object(maya, "ds4_maya_published", lambda k: k == "maya-s"):
             maya.choose_ds4_quant(args(), {})
+            self.assertFalse(any("UD-IQ3_S" in r[0] for r in rows), rows)
+            rows.clear()
+            self.assertEqual(maya.choose_ds4_quant(args(), {"installer": {"ds4_quant": "gguf-iq3_s"}}), "gguf-iq3_s")
         names = [r[0] for r in rows]
         i = next(j for j, n in enumerate(names) if "UD-IQ3_S" in n)
         self.assertTrue(names[0].startswith("DeepSeek V4.1 · Maya-S"))
-        self.assertIn("UD-Q8_K_XL", names[i + 1])
         self.assertIn("(424 GB)", names[i])
-        for part in ("KLD 0.061 vs Q8's 0.047", "Maya-S 0.119", "262 GB", "161 GB", "270 GB or more"):
-            self.assertIn(part, rows[i][1])
         self.assertEqual(maya.ds4_memory_gb("gguf-iq3_s"), 263)
 
     def test_free_space_per_disk(self):
@@ -1142,20 +1210,20 @@ class Abliterated(unittest.TestCase):
             rows.extend(o[0] for o in opts)
             tags.extend(o[1] for o in opts)
             return default
-        with patch.object(maya, "say", lambda *a: None), patch.object(maya.S, "UI", None), \
+        with patch.object(maya, "say", lambda *a: None), patch.object(maya, "warn", lambda *a: None), \
+                patch.object(maya.S, "UI", None), \
                 patch.object(maya.S, "gpus", return_value=[{"arch": 86, "vram_gb": 24}]), patch.object(maya, "choose", pick):
-            for ram, want in ((128, "abliterated-128g"), (256, "abliterated-256g")):   # (VRAM + RAM: the one that fits)
+            for ram, want in ((128, "abliterated-128g"), (256, "abliterated-256g")):   # (explicit --ds4-quant still works)
                 with patch.object(maya, "mem_gb", return_value=(ram, ram)):
                     self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="abliterated"), {}), want)
-            with patch.object(maya, "mem_gb", return_value=(128, 128)):   # (24 + 128 GB: Maya-S's 186 GB would read
-                self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), "maya-xs")   # from the SSD; offered, not the default)
-            maya_rows = [r for r in rows if "Maya-" in r]
-            i = rows.index("DeepSeek V4.1 · orcarouter Abliterated Mix-128G (275 GB)")   # (the n-gram tables included)
-            self.assertEqual(rows[i + 1], "DeepSeek V4.1 · orcarouter Abliterated Mix-256G (397 GB)")
-            self.assertEqual(rows[:i], maya_rows)                                   # (right below the Maya quants)
-            self.assertEqual(tags[i], "abliterated: fits this PC")
+            with patch.object(maya, "mem_gb", return_value=(128, 128)):
+                self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), "maya-xs")
+            self.assertFalse(any("Abliterated" in r for r in rows), rows)
+            self.assertNotIn("abliterated: fits this PC", tags)
+            rows.clear()
             self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {"installer": {"ds4_quant": "abliterated-256g"}}),
                              "abliterated-256g")
+            self.assertIn("DeepSeek V4.1 · orcarouter Abliterated Mix-256G (397 GB)", rows)
         self.assertEqual(maya.ds4_dir(args(), Path("/models"), {}, "abliterated-256g"),
                          Path("/models") / "DeepSeek-V4.1-Flash-1017-abliterated-GGUF" / "Mix-256G")
         root = Path(tempfile.mkdtemp())
@@ -1487,7 +1555,7 @@ class MayaQuants(unittest.TestCase):
     def test_not_offered_before_they_are_published(self):
         with self.unpublished(), patch.object(maya.S, "UI", None):
             self.assertFalse(maya.ds4_maya_published("maya-s"))
-            self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), maya.DS4_DEFAULT_QUANT)
+            self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), "exl3-2.25")
             with self.assertRaises(SystemExit):
                 maya.ds4_gguf_model("maya-s")
 
@@ -1994,6 +2062,265 @@ class TwoSizes(unittest.TestCase):
                      "Engram/tables-q6_k.gguf"):
             self.assertTrue((self.base / keep).exists(), keep)
         self.assertEqual(self.setup("maya-s"), s)                          # (set up again: still its own config)
+
+
+class Unlisted1017ThirdParty(unittest.TestCase):
+    """Third-party 1017 GGUFs are unlisted from the setup picker and Models page, while explicit --ds4-quant,
+    --import-model and existing configs keep working with one plain notice."""
+
+    def test_manifest_marks_listed_false_and_keeps_pins(self):
+        man = maya.read_json(maya.DS4_GGUF_MANIFEST)
+        for name, entry in man["quants"].items():
+            self.assertIs(entry.get("listed"), False, name)
+            self.assertTrue(entry.get("files"), name)
+        ab = man["abliterated"]
+        self.assertIs(ab.get("listed"), False)
+        for name, entry in ab["quants"].items():
+            self.assertIs(entry.get("listed"), False, name)
+            self.assertTrue(entry.get("files"), name)
+
+    def test_explicit_ds4_quant_proceeds_with_notice(self):
+        for q in ("gguf-q8", "gguf-q4", "gguf-iq1_m", "abliterated-128g", "abliterated-256g"):
+            warns = []
+            with patch.object(maya, "warn", warns.append):
+                self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=q), {}), q)
+            self.assertEqual(len(warns), 1, (q, warns))
+            self.assertIn("not in the picker any more; added because you asked for it by name", warns[0])
+        warns = []
+        with patch.object(maya, "warn", warns.append), patch.object(maya, "mem_gb", return_value=(128, 128)), \
+                patch.object(maya.S, "gpus", return_value=[{"arch": 86, "vram_gb": 24}]):
+            self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="abliterated"), {}), "abliterated-128g")
+        self.assertEqual(len(warns), 1)
+        self.assertIn("not in the picker any more; added because you asked for it by name", warns[0])
+
+    def test_model_option_accepts_hidden_and_hides_from_errors(self):
+        for q in ("gguf-q8", "gguf-iq1_m", "abliterated", "abliterated-128g"):
+            self.assertIsNone(maya.model_option(SimpleNamespace(model=maya.DS4, ds4_quant=q)))
+        err = maya.model_option(SimpleNamespace(model=maya.DS4, ds4_quant="nope"))
+        self.assertIsNotNone(err)
+        offered = [x.strip() for x in err.split("one of ", 1)[1].split(",")]
+        for hidden in ("gguf-q8", "gguf-iq1_m", "abliterated-128g"):
+            self.assertNotIn(hidden, offered)
+        self.assertIn("maya-s", offered)
+
+    def test_import_catalog_keeps_unlisted_1017(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        labels = {e["label"] for e in maya.import_catalog(tmp)}
+        self.assertIn("DeepSeek-V4.1-Flash-1017-GGUF/UD-Q8_K_XL", labels)
+        self.assertIn("DeepSeek-V4.1-Flash-1017-abliterated-GGUF/Mix-128G", labels)
+
+    def test_existing_start_prints_notice_once_and_non_retired_silent(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "maya-ds4").write_bytes(b"")
+        (tmp / "p").mkdir()
+        (tmp / "tok").mkdir()
+        (tmp / "tok" / "vocab.json").write_text("{}", encoding="utf-8")
+        cfg_p = tmp / "maya-ds4.json"
+        cfg = {"exe": str(tmp / "maya-ds4"), "args": ["--pack", str(tmp / "p")], "tokenizer": str(tmp / "tok"),
+               "model_name": maya.DS4_MODEL_NAME,
+               "installer": {"family": "deepseek", "ds4_quant": "gguf-q8"}}
+        cfg_p.write_text(json.dumps(cfg), encoding="utf-8")
+        said = []
+        a = SimpleNamespace(port=None, host=None, api_key=None, no_open=True, no_web=False, gpus=None, gpu=None,
+                            context=None, parallel=None, env=[], thinking=None, vram_reserve_mib=None,
+                            mmap_experts=None, fast_prefill=None, mixed_gpus=None, drafting=None)
+        with patch.object(maya, "say", lambda *x: said.append(" ".join(map(str, x)))), patch.object(maya.S, "UI", None), \
+                patch.object(maya, "unattended_start", return_value="test"), \
+                patch.object(maya, "q4x_config_migrate", side_effect=lambda p, c: c):
+            _, env, _ = maya.server_command(cfg_p, a)
+        self.assertEqual(env.get("MAYA_DS4_RETIRED_NOTED"), "1")
+        self.assertTrue(any("no longer listed in the setup picker or the Models page" in s for s in said), said)
+        for keep in ("maya-s", "maya-xs", "exl3-2.25", "1214-maya-xs", "1214-maya-s", "1214-maya-m",
+                     "1214-exl3", "1214-exl3-3.5"):
+            self.assertIsNone(maya.Q.retired_notice({"installer": {"family": "deepseek", "ds4_quant": keep}}))
+        for retired in ("exl3", "exl3-3.5"):
+            note = maya.Q.retired_notice({"installer": {"family": "deepseek", "ds4_quant": retired}})
+            self.assertIsNotNone(note)
+            self.assertIn("1214 EXL3", note)
+
+
+class DS41214EXL3(unittest.TestCase):
+    """LibertAIDAI's DeepSeek-V4.1-Flash-1214 EXL3 2.9bpw and 3.5bpw quants replace 1017's in pickers and Models."""
+
+    def test_manifests_and_engram_pins(self):
+        m1017 = maya.ds4_model("exl3")
+        for quant, repo, min_gb, max_gb in (
+            ("1214-exl3", "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw", 410.0, 420.0),
+            ("1214-exl3-3.5", "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-3.5bpw", 458.0, 465.0),
+        ):
+            m = maya.ds4_model(quant)
+            self.assertEqual(m["repo"], repo)
+            self.assertEqual(len(m["revision"]), 40)
+            self.assertTrue(m["about"].startswith(maya.DS4_1214))
+            self.assertGreater(m["download_gb"], min_gb)
+            self.assertLess(m["download_gb"], max_gb)
+            for name, size in m["files"].items():
+                self.assertGreater(size, 0, (quant, name))
+                self.assertEqual(len(m["sha256"][name]), 64, (quant, name))
+            for shard in ("model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors"):
+                self.assertEqual(m["sources"][shard][0], "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF")
+                self.assertEqual(len(m["sources"][shard][1]), 40)
+                # 1214 Engram shards have the same byte size as 1017's but different hashes
+                self.assertNotEqual(m["sha256"][shard], m1017["sha256"][shard])
+                self.assertEqual(m["source_folders"].get(shard), "Engram-BF16")
+                self.assertEqual(
+                    maya.file_url(m, shard),
+                    f"https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/resolve/{m['sources'][shard][1]}/Engram-BF16/{shard}",
+                )
+
+    def test_resolve_dir_and_config(self):
+        for name, want in (
+            ("deepseek-1214-exl3-2.9bpw", "1214-exl3"),
+            ("deepseek-1214-exl3", "1214-exl3"),
+            ("DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw", "1214-exl3"),
+            ("deepseek-1214-exl3-3.5bpw", "1214-exl3-3.5"),
+            ("deepseek-1214-exl3-3.5", "1214-exl3-3.5"),
+            ("DeepSeek-V4.1-Flash-1214-EXL3-3.5bpw", "1214-exl3-3.5"),
+        ):
+            self.assertEqual(maya.Q.resolve(name), ("deepseek", want), name)
+            a = SimpleNamespace(model=name, ds4_quant=None, mm3_quant=None)
+            self.assertIsNone(maya.model_option(a), name)
+            self.assertEqual((a.model, a.ds4_quant), (maya.DS4, want))
+        models = Path("/models")
+        self.assertEqual(maya.ds4_dir(args(), models, {}, "1214-exl3"),
+                         models / "DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw")
+        self.assertEqual(maya.ds4_dir(args(), models, {}, "1214-exl3-3.5"),
+                         models / "DeepSeek-V4.1-Flash-1214-EXL3-3.5bpw")
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        with patch.object(maya, "ROOT", d), patch.object(maya, "say", lambda *a: None), \
+                patch.object(maya, "ok", lambda *a: None), patch.object(maya, "step", lambda *a: None), \
+                patch.object(maya, "write_run_script", lambda p, port: p.with_suffix(".sh")), \
+                patch.object(maya, "saved_calibration", lambda *a, **kw: None):
+            p = maya.write_config_ds4(args(), {"gpus": [{"index": 0}]}, {}, d / "maya-ds4", 65536, models, d,
+                                      "1214-exl3")
+        self.assertEqual(p.name, "maya-deepseek-1214-exl3-2.9bpw.json")
+        c = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(c["model_name"], maya.DS4_1214_MODEL_NAME)
+        self.assertEqual(c["installer"]["quant"], maya.DS4_1214)
+        self.assertEqual(c["installer"]["ds4_quant"], "1214-exl3")
+        self.assertEqual(maya.Q.config_label(c), "DeepSeek V4.1 1214 · EXL3 2.9 bpw")
+
+    def test_engram_linking_isolated_between_1017_and_1214(self):
+        """1017 and 1214 Engram shards share filenames and byte sizes: verify directory isolation AND SHA-256 digest
+        enforcement on existing destinations, misfiled sources, and stale records without deleting user files."""
+        import hashlib
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        models = tmp / "models"
+        d1017 = models / maya.DS4_EXL3["exl3"]["dir"]
+        d1214_29 = models / maya.DS4_EXL3["1214-exl3"]["dir"]
+        d1214_35 = models / maya.DS4_EXL3["1214-exl3-3.5"]["dir"]
+        d1017.mkdir(parents=True)
+        d1214_29.mkdir(parents=True)
+        d1214_35.mkdir(parents=True)
+        shard = "model-00047-of-00048.safetensors"
+        b1017 = b"1017data"
+        b1214 = b"1214data"
+        sha1017 = hashlib.sha256(b1017).hexdigest()
+        sha1214 = hashlib.sha256(b1214).hexdigest()
+        (d1017 / shard).write_bytes(b1017)
+        m1214 = {"about": f"{maya.DS4_1214} EXL3", "files": {shard: len(b1214)},
+                 "sha256": {shard: sha1214}, "sources": {shard: ("r", "rev")}}
+        m1017 = {"about": f"{maya.DS4} EXL3", "files": {shard: len(b1017)},
+                 "sha256": {shard: sha1017}, "sources": {shard: ("r", "rev")}}
+        with patch.object(maya, "configs", return_value=[]), patch.object(maya, "ok", lambda *a: None), \
+             patch.object(maya, "say", lambda *a: None):
+            # 1. Directory isolation: 1214 must NOT link from 1017
+            maya.ds4_link_engram(d1214_29, m1214, models, {}, "1214-exl3")
+            self.assertFalse((d1214_29 / shard).exists())
+
+            # 2. Misfiled source: 1017 bytes placed inside a 1214 folder with a stale record lacking digest
+            #    (and with 1017's digest) must NOT be linked into 1214-3.5 AND must NOT be deleted!
+            (d1214_29 / shard).write_bytes(b1017)
+            st_mis = (d1214_29 / shard).stat()
+            (d1214_29 / maya.VERIFIED).write_text(json.dumps({
+                shard: {"size": st_mis.st_size, "mtime_ns": st_mis.st_mtime_ns}
+            }), encoding="utf-8")
+            maya.ds4_link_engram(d1214_35, m1214, models, {}, "1214-exl3-3.5")
+            self.assertFalse((d1214_35 / shard).exists(), "misfiled 1017 shard must not be linked into 1214")
+            self.assertTrue((d1214_29 / shard).is_file(), "misfiled user-supplied source must not be deleted")
+
+            # Also stale record with 1017's digest must NOT pass sha256_checked for 1214!
+            (d1214_29 / maya.VERIFIED).write_text(json.dumps({
+                shard: {"size": st_mis.st_size, "mtime_ns": st_mis.st_mtime_ns,
+                        "ino": getattr(st_mis, "st_ino", 0), "dev": getattr(st_mis, "st_dev", 0),
+                        "sha256": sha1017}
+            }), encoding="utf-8")
+            self.assertFalse(maya.sha256_checked(d1214_29 / shard, sha1214))
+
+            # 3. Wrong same-size destination in ds4_model_step: rejected cleanly WITHOUT deleting the file!
+            custom_1214 = tmp / "custom-1214"
+            custom_1214.mkdir()
+            (custom_1214 / "config.json").write_text(
+                json.dumps({"model_type": "deepseek_v41", "quantization_config": {"quant_method": "exl3"}}),
+                encoding="utf-8")
+            (custom_1214 / shard).write_bytes(b1017)
+            st_dst = (custom_1214 / shard).stat()
+            # Pre-populate legacy record (no sha256) to prove legacy records are treated as unverified!
+            (custom_1214 / maya.VERIFIED).write_text(json.dumps({
+                shard: {"size": st_dst.st_size, "mtime_ns": st_dst.st_mtime_ns}
+            }), encoding="utf-8")
+            m1214_step = {
+                "about": f"{maya.DS4_1214} EXL3",
+                "files": {"config.json": (custom_1214 / "config.json").stat().st_size, shard: len(b1214)},
+                "sha256": {shard: sha1214},
+                "sources": {shard: ("r", "rev")},
+            }
+            with self.assertRaises(SystemExit):
+                maya.ds4_model_step(SimpleNamespace(yes=True), custom_1214, m1214_step, announce=False)
+            self.assertTrue((custom_1214 / shard).is_file(), "mismatched destination shard must not be deleted")
+
+            # 4. Correct 1214 shard passes, caches digest+identity, and links cleanly to 1214-3.5
+            (d1214_29 / shard).write_bytes(b1214)
+            maya.ds4_link_engram(d1214_35, m1214, models, {}, "1214-exl3-3.5")
+            self.assertTrue((d1214_35 / shard).exists())
+            self.assertTrue((d1214_35 / shard).samefile(d1214_29 / shard))
+            rec = json.loads((d1214_35 / maya.VERIFIED).read_text(encoding="utf-8"))[shard]
+            self.assertEqual(rec.get("sha256"), sha1214)
+            self.assertIn("ino", rec)
+            self.assertIn("dev", rec)
+            # Second sha256_checked is a cache hit without re-hashing
+            with patch.object(maya, "_sha256_hex", side_effect=AssertionError("should not re-hash verified file")):
+                self.assertTrue(maya.sha256_checked(d1214_35 / shard, sha1214))
+
+            # 5. And 1017 must NOT link from 1214
+            d1017_35 = models / maya.DS4_EXL3["exl3-3.5"]["dir"]
+            d1017_35.mkdir(parents=True)
+            (d1017 / shard).unlink()
+            maya.ds4_link_engram(d1017_35, m1017, models, {}, "exl3-3.5")
+            self.assertFalse((d1017_35 / shard).exists())
+
+    def test_check_mode_uses_ds4_exl3_membership_for_1214_keys(self):
+        """--check on 1214 EXL3 keys must pass gguf=False so EXL3 memory guidance and x86 guard apply."""
+        for key in ("1214-exl3", "1214-exl3-3.5", "exl3", "exl3-3.5"):
+            captured = {}
+
+            def fake_check_pc(a, family, gguf=False, ds4_quant="exl3"):
+                captured["family"] = family
+                captured["gguf"] = gguf
+                captured["ds4_quant"] = ds4_quant
+                return {"backend": "cuda", "gpus": [{"index": 0}]}
+
+            argv = ["maya.py", "--check", "--yes", "--backend", "cuda", "--model", maya.DS4, "--ds4-quant", key]
+            with patch.object(sys, "argv", argv), \
+                 patch.object(maya, "configs", return_value=[]), \
+                 patch.object(maya, "stop_signals", lambda: None), \
+                 patch.object(maya, "check_pc", side_effect=fake_check_pc), \
+                 patch.object(maya, "say", lambda *x: None):
+                rc = maya.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured["family"], "deepseek")
+            self.assertFalse(captured["gguf"], f"EXL3 key {key!r} must NOT be treated as GGUF in --check")
+            self.assertEqual(captured["ds4_quant"], key)
+
+        # Verify check_pc enforces x86 check on ARM for 1214-exl3 when gguf=False
+        a_arm = SimpleNamespace(backend="cuda", gpu=None, gpus=None, nvcc=None, host_compiler=None)
+        with patch.object(maya.S, "ARM", True), patch.object(maya, "step", lambda *x: None):
+            with self.assertRaises(SystemExit):
+                maya.check_pc(a_arm, "deepseek", gguf=False, ds4_quant="1214-exl3")
 
 
 if __name__ == "__main__":

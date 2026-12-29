@@ -33,19 +33,31 @@
 
 #pragma once
 
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
-#include <stdexcept>
-#include <string>
+#if !defined(__METAL_VERSION__)
+#    include <cinttypes>
+#    include <cmath>
+#    include <cstddef>
+#    include <cstdint>
+#    include <cstdio>
+#    include <cstring>
+#    include <stdexcept>
+#    include <string>
 
-#include "../q4_gpu_caps.h"
+#    include "../q4_gpu_caps.h"
+#endif
+
+#if defined(__HIP__) && defined(__linux__) && !defined(Q4_GPU_EMU)
+#    include <dirent.h>
+#endif
 
 // ----------------------------------------------------------------------------------------------------------------
 // backend
 
-#if defined(Q4_GPU_EMU)
+#if defined(__METAL_VERSION__)
+#    define Q4_GPU_METAL 1
+#    include "../metal/q4_metal.h"  // q4_item from the entry point's attributes, Q4_METAL_SG, the C math names
+#    define Q4_GPU_BACKEND "metal"
+#elif defined(Q4_GPU_EMU)
 #    include "q4_gpu_emu.h"  // the CPU emulation: threadIdx & co., __syncthreads, __shfl*, the hip* runtime subset
 #    define Q4_GPU_BACKEND "emu"
 #elif defined(SYCL_LANGUAGE_VERSION)
@@ -71,7 +83,7 @@
 // Q4_DEVICE_PASS: this compilation emits device code (nvcc, clang and icpx compile a source once for the host and once
 // per device target; the emulation has one pass that is both)
 #if (defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)) || (defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)) || \
-    (defined(Q4_GPU_SYCL) && defined(__SYCL_DEVICE_ONLY__)) || defined(Q4_GPU_EMU)
+    (defined(Q4_GPU_SYCL) && defined(__SYCL_DEVICE_ONLY__)) || defined(Q4_GPU_EMU) || defined(Q4_GPU_METAL)
 #    define Q4_DEVICE_PASS 1
 #endif
 
@@ -98,6 +110,8 @@
 #    define Q4_WARP Q4_SYCL_SG  // pinned on every kernel by Q4S_KERNEL(NT) (q4_sycl.h)
 #elif defined(Q4_GPU_EMU)
 #    define Q4_WARP Q4_EMU_WARP
+#elif defined(Q4_GPU_METAL)
+#    define Q4_WARP Q4_METAL_SG  // Apple7 and newer: SIMD-groups of 32 (q4_metal.h)
 #endif
 
 static_assert(Q4_WARP == 16 || Q4_WARP == 32 || Q4_WARP == 64, "q4_gpu.h: the sub-group width must be 16, 32 or 64");
@@ -105,8 +119,8 @@ static_assert(Q4_WARP == 16 || Q4_WARP == 32 || Q4_WARP == 64, "q4_gpu.h: the su
 // ----------------------------------------------------------------------------------------------------------------
 // function attributes, launches, group-local memory
 
-// device helper functions; in the emulation and in SYCL they are ordinary inline C++ functions
-#if defined(Q4_GPU_EMU) || defined(Q4_GPU_SYCL)
+// device helper functions; in the emulation, in SYCL and in Metal they are ordinary inline C++ functions
+#if defined(Q4_GPU_EMU) || defined(Q4_GPU_SYCL) || defined(Q4_GPU_METAL)
 #    define Q4_DEV inline
 #    define Q4_HD  inline
 #else
@@ -147,12 +161,13 @@ static_assert(q4emu::max_block_threads == Q4_NT_MAX, "q4_gpu_emu.h and q4_gpu.h 
 // The entry point of a kernel declares its work-group size NT (CUDA, HIP; SYCL entry points use Q4S_KERNEL(NT) of
 // q4_sycl.h), so register allocation targets NT threads and a launch of NT threads cannot fail for lack of registers:
 //   template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4g_rmsnorm(...) { ... }
+//   __global__ void Q4_LAUNCH_BOUNDS(NT, 2) q4g_kernel(...) { ... }  // optional minBlocksPerMultiprocessor
 // A launch with more than NT threads fails; the launchers launch exactly NT.
-#if !defined(Q4_GPU_SYCL)
-#    define Q4_LAUNCH_BOUNDS(NT) __launch_bounds__(NT)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_GPU_METAL)
+#    define Q4_LAUNCH_BOUNDS(...) __launch_bounds__(__VA_ARGS__)
 #endif
 
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_GPU_METAL)
 // Q4_LAUNCH(kernel, grid, block, lds_bytes, stream, args...), in launch code only (never in a kernel body). A template
 // kernel with several template arguments is launched through a function pointer: `auto * k = &my_kernel<128, 4>;`.
 // SYCL launches through q4_sycl.h (q4s_range, q4s_lds_ptr).
@@ -193,7 +208,7 @@ Q4_DEV T * q4_lds_take(unsigned char *& p, size_t n) {
 // ----------------------------------------------------------------------------------------------------------------
 // the work-item
 
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_GPU_METAL)
 // The calling thread of a kernel body (CUDA, HIP, emulation): an empty object whose accessors read the built-in
 // indices. The SYCL q4_item (q4_sycl.h) wraps a sycl::nd_item<3> and has the same accessors.
 struct q4_item {
@@ -231,9 +246,30 @@ Q4_DEV int q4_group16(const q4_item & it) {
 Q4_DEV void q4_sync(const q4_item & it) {
 #if defined(Q4_GPU_SYCL)
     sycl::group_barrier(it.ndi.get_group());
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_device);
 #else
     (void) it;
     __syncthreads();
+#endif
+}
+
+// sub-group barrier: every lane of the sub-group calls it, and sub-group-local writes before it are visible after
+Q4_DEV void q4_warp_sync(const q4_item & it) {
+#if defined(Q4_GPU_SYCL)
+    sycl::group_barrier(it.ndi.get_sub_group());
+#elif defined(Q4_GPU_CUDA)
+    (void) it;
+    __syncwarp();
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    (void) it;
+    asm volatile("" ::: "memory");
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+#else
+    (void) it;
 #endif
 }
 
@@ -259,6 +295,9 @@ Q4_DEV int q4_shfl_xor(const q4_item & it, int v, int mask) {
     return q4_amd_bpermute(q4_lane(it) ^ mask, v);
 #elif defined(Q4_GPU_SYCL)
     return sycl::permute_group_by_xor(it.ndi.get_sub_group(), v, (uint32_t) mask);
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    return metal::simd_shuffle_xor(v, (ushort) mask);
 #elif defined(Q4_GPU_EMU)
     (void) it;
     return __shfl_xor(v, mask, Q4_WARP);
@@ -277,6 +316,9 @@ Q4_DEV float q4_shfl_xor(const q4_item & it, float v, int mask) {
     return __builtin_bit_cast(float, q4_amd_bpermute(q4_lane(it) ^ mask, __builtin_bit_cast(int, v)));
 #elif defined(Q4_GPU_SYCL)
     return sycl::permute_group_by_xor(it.ndi.get_sub_group(), v, (uint32_t) mask);
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    return metal::simd_shuffle_xor(v, (ushort) mask);
 #elif defined(Q4_GPU_EMU)
     (void) it;
     return __shfl_xor(v, mask, Q4_WARP);
@@ -285,6 +327,10 @@ Q4_DEV float q4_shfl_xor(const q4_item & it, float v, int mask) {
     (void) mask;
     return v;
 #endif
+}
+
+Q4_DEV uint32_t q4_shfl_xor(const q4_item & it, uint32_t v, int mask) {
+    return (uint32_t) q4_shfl_xor(it, (int) v, mask);
 }
 
 // the value of lane `src` (0 <= src < Q4_WARP)
@@ -297,6 +343,9 @@ Q4_DEV int q4_shfl(const q4_item & it, int v, int src) {
     return q4_amd_bpermute(src, v);
 #elif defined(Q4_GPU_SYCL)
     return sycl::select_from_group(it.ndi.get_sub_group(), v, (uint32_t) src);
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    return metal::simd_shuffle(v, (ushort) src);
 #elif defined(Q4_GPU_EMU)
     (void) it;
     return __shfl(v, src, Q4_WARP);
@@ -316,6 +365,9 @@ Q4_DEV float q4_shfl(const q4_item & it, float v, int src) {
     return __builtin_bit_cast(float, q4_amd_bpermute(src, __builtin_bit_cast(int, v)));
 #elif defined(Q4_GPU_SYCL)
     return sycl::select_from_group(it.ndi.get_sub_group(), v, (uint32_t) src);
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    return metal::simd_shuffle(v, (ushort) src);
 #elif defined(Q4_GPU_EMU)
     (void) it;
     return __shfl(v, src, Q4_WARP);
@@ -324,6 +376,10 @@ Q4_DEV float q4_shfl(const q4_item & it, float v, int src) {
     (void) src;
     return v;
 #endif
+}
+
+Q4_DEV uint32_t q4_shfl(const q4_item & it, uint32_t v, int src) {
+    return (uint32_t) q4_shfl(it, (int) v, src);
 }
 
 // bit i set when lane i's p is true
@@ -342,6 +398,9 @@ Q4_DEV q4_mask_t q4_ballot(const q4_item & it, bool p) {
     // SYCL 2020 has no ballot without an extension: an OR over the sub-group of each lane's bit
     const q4_mask_t bit = p ? (q4_mask_t) 1 << q4_lane(it) : (q4_mask_t) 0;
     return sycl::reduce_over_group(it.ndi.get_sub_group(), bit, sycl::bit_or<q4_mask_t>());
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    return (q4_mask_t) (metal::simd_vote::vote_t) metal::simd_ballot(p);
 #elif defined(Q4_GPU_EMU)
     (void) it;
     return (q4_mask_t) __ballot(p);
@@ -355,6 +414,8 @@ Q4_DEV q4_mask_t q4_ballot(const q4_item & it, bool p) {
 Q4_DEV int q4_popc(q4_mask_t m) {
 #if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
     return (int) __popcll((unsigned long long) m);
+#elif defined(Q4_GPU_METAL)
+    return (int) metal::popcount(m);
 #else
     unsigned long long x = (unsigned long long) m;  // portable SWAR count (MSVC has no __builtin_popcountll)
     x = x - ((x >> 1) & 0x5555555555555555ull);
@@ -430,10 +491,14 @@ Q4_DEV float q4_block_sum16(const q4_item & it, float v, float * red) {
 // minus infinity for the kernels. MSVC's INFINITY is (float)(1e+300 * 1e+300), which nvcc rejects when MSVC is the
 // host compiler (error #221-D), so the value is made from its bits.
 Q4_DEV float q4_neg_inf() {
+#if defined(Q4_GPU_METAL)
+    return as_type<float>(0xff800000u);
+#else
     const uint32_t u = 0xff800000u;
     float          f;
     memcpy(&f, &u, sizeof f);
     return f;
+#endif
 }
 
 // work-group max (order-free). `red` is group-local memory of Q4_RED_FLOATS(NT) = NT / 16 floats, like
@@ -501,8 +566,31 @@ Q4_DEV float q4_vsum16(const q4_item & it, const float * a, int k) {
 // ----------------------------------------------------------------------------------------------------------------
 // numbers: math wrappers, bit casts, FP16 / BF16 (stored as uint16_t), int8 dot products, activation functions
 
-// math through these names (SYCL device code takes sycl:: math; CUDA, HIP and the emulation the C names)
-#if defined(Q4_GPU_SYCL)
+// math through these names (SYCL device code takes sycl:: math, Metal metal::precise::; CUDA, HIP and the emulation
+// the C names). Metal has no log1p: q4_log1pf is the exact q4x_log1pf there (q4_exact.h).
+#if defined(Q4_GPU_METAL)
+Q4_DEV float q4_fma(float a, float b, float c) {
+    return metal::fma(a, b, c);
+}
+Q4_DEV float q4_expf(float x) {
+    return metal::precise::exp(x);
+}
+Q4_DEV float q4_logf(float x) {
+    return metal::precise::log(x);
+}
+Q4_DEV float q4_log1pf(float x) {
+    return q4x_log1pf(x);
+}
+Q4_DEV float q4_sqrtf(float x) {
+    return metal::precise::sqrt(x);
+}
+Q4_DEV float q4_rintf(float x) {
+    return metal::rint(x);
+}
+Q4_DEV float q4_fabsf(float x) {
+    return metal::fabs(x);
+}
+#elif defined(Q4_GPU_SYCL)
 Q4_DEV float q4_fma(float a, float b, float c) {
     return sycl::fma(a, b, c);
 }
@@ -555,6 +643,8 @@ Q4_DEV float q4_as_f32(uint32_t u) {
     return __builtin_bit_cast(float, u);
 #elif defined(Q4_GPU_SYCL)
     return sycl::bit_cast<float>(u);
+#elif defined(Q4_GPU_METAL)
+    return as_type<float>(u);
 #else
     float f;
     memcpy(&f, &u, 4);
@@ -569,6 +659,8 @@ Q4_DEV uint32_t q4_as_u32(float f) {
     return __builtin_bit_cast(uint32_t, f);
 #elif defined(Q4_GPU_SYCL)
     return sycl::bit_cast<uint32_t>(f);
+#elif defined(Q4_GPU_METAL)
+    return as_type<uint32_t>(f);
 #else
     uint32_t u;
     memcpy(&u, &f, 4);
@@ -673,21 +765,34 @@ Q4_DEV int q4_dp4a(int a, int b, int c) {
 }
 
 // integer atomics (counters, work queues); never on floats that reach a result
+#if defined(Q4_GPU_METAL)
+// Metal: relaxed atomics through a generic pointer (Metal Shading Language 4.1), so the same call serves device
+// buffers (counters, work queues) and group-local memory (the QSA top-k's histograms): a cast to a device atomic
+// would send a group-local address to device memory.
 Q4_DEV int q4_atomic_add(int * p, int v) {
-#if defined(Q4_GPU_SYCL)
-    return sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device>(*p).fetch_add(v);
+    return metal::atomic_fetch_add_explicit(reinterpret_cast<metal::atomic_int *>(p), v, metal::memory_order_relaxed);
+}
+Q4_DEV unsigned q4_atomic_add(unsigned * p, unsigned v) {
+    return metal::atomic_fetch_add_explicit(reinterpret_cast<metal::atomic_uint *>(p), v,
+                                            metal::memory_order_relaxed);
+}
 #else
+Q4_DEV int q4_atomic_add(int * p, int v) {
+#    if defined(Q4_GPU_SYCL)
+    return sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device>(*p).fetch_add(v);
+#    else
     return atomicAdd(p, v);
-#endif
+#    endif
 }
 
 Q4_DEV unsigned q4_atomic_add(unsigned * p, unsigned v) {
-#if defined(Q4_GPU_SYCL)
+#    if defined(Q4_GPU_SYCL)
     return sycl::atomic_ref<unsigned, sycl::memory_order::relaxed, sycl::memory_scope::device>(*p).fetch_add(v);
-#else
+#    else
     return atomicAdd(p, v);
-#endif
+#    endif
 }
+#endif
 
 // min / max for any ordered type (std::min is not a device function without --expt-relaxed-constexpr)
 template <class T>
@@ -717,9 +822,9 @@ Q4_DEV float q4_softplus(float x) {
 
 // ----------------------------------------------------------------------------------------------------------------
 // host side (CUDA, HIP, emulation): the runtime API under one prefix, errors, device facts. The SYCL runtime side is
-// in src/qwen4moe/sycl/.
+// in src/qwen4moe/sycl/, the Metal one in src/qwen4moe/metal/.
 
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_GPU_METAL)
 
 #    if defined(Q4_GPU_CUDA)
 #        define Q4G(name) cuda##name
@@ -821,6 +926,121 @@ struct q4g_device_info {
     q4_gpu_caps caps{};                  // unified scaling caps (with env overrides applied)
 };
 
+// ISA feature bits reported by q4g_probe_kernel (out[2]) from the device code compiled for each GPU.
+constexpr int q4g_probe_isa_hmma884   = 1 << 0;  // mma.sync.aligned.m8n8k4
+constexpr int q4g_probe_isa_hmma1688  = 1 << 1;  // mma.sync.aligned.m16n8k8 + ldmatrix
+constexpr int q4g_probe_isa_hmma16816 = 1 << 2;  // mma.sync.aligned.m16n8k16 + ldmatrix
+
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+inline std::atomic<int> * q4g_cuda_probe_isa_table() {
+    static std::atomic<int> table[64];
+    return table;
+}
+
+inline int q4g_cuda_probe_isa_bits_dev(int dev) {
+    if (dev < 0 || dev >= 64) {
+        return -1;
+    }
+    const int v = q4g_cuda_probe_isa_table()[dev].load(std::memory_order_acquire);
+    return v == 0 ? -1 : (v - 1);
+}
+
+inline void q4g_cuda_record_probe_isa_bits(int dev, int bits) {
+    if (dev >= 0 && dev < 64) {
+        q4g_cuda_probe_isa_table()[dev].store((bits & 0x7fffffff) + 1, std::memory_order_release);
+    }
+}
+#    endif
+
+#    if defined(Q4_GPU_HIP) && defined(__linux__) && !defined(Q4_GPU_EMU)
+// Reads physical CU count (simd_count / simd_per_cu) and L3 / MALL / Infinity Cache size from Linux KFD sysfs
+// topology for the GPU at (pci_domain, pci_bus, pci_dev). Leaves outputs 0 when KFD sysfs is unavailable.
+inline void q4g_hip_query_kfd(int pci_domain, int pci_bus, int pci_dev, int & out_cu, size_t & out_l3_bytes) {
+    out_cu       = 0;
+    out_l3_bytes = 0u;
+    const uint32_t want_loc =
+        (((uint32_t) pci_bus & 0xffu) << 8) | (((uint32_t) pci_dev & 0x1fu) << 3);
+    const uint32_t want_dom = (uint32_t) pci_domain;
+    DIR *          ndir     = opendir("/sys/class/kfd/kfd/topology/nodes");
+    if (ndir == nullptr) {
+        return;
+    }
+    while (struct dirent * ent = readdir(ndir)) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
+            continue;
+        }
+        const std::string npath = std::string("/sys/class/kfd/kfd/topology/nodes/") + ent->d_name;
+        std::FILE *       fp    = std::fopen((npath + "/properties").c_str(), "r");
+        if (fp == nullptr) {
+            continue;
+        }
+        uint32_t dom = 0, loc = 0, simd_cnt = 0, simd_per_cu = 0;
+        bool     has_dom = false, has_loc = false;
+        char     line[256];
+        char     key[64];
+        uint64_t val = 0;
+        while (std::fgets(line, sizeof line, fp) != nullptr) {
+            if (std::sscanf(line, "%63s %" SCNu64, key, &val) != 2) {
+                continue;
+            }
+            if (std::strcmp(key, "domain") == 0) {
+                dom     = (uint32_t) val;
+                has_dom = true;
+            } else if (std::strcmp(key, "location_id") == 0) {
+                loc     = (uint32_t) val;
+                has_loc = true;
+            } else if (std::strcmp(key, "simd_count") == 0) {
+                simd_cnt = (uint32_t) val;
+            } else if (std::strcmp(key, "simd_per_cu") == 0) {
+                simd_per_cu = (uint32_t) val;
+            }
+        }
+        std::fclose(fp);
+        if (!has_dom || !has_loc || dom != want_dom || loc != want_loc || simd_cnt == 0u || simd_per_cu == 0u) {
+            continue;
+        }
+        out_cu = (int) (simd_cnt / simd_per_cu);
+        DIR * cdir = opendir((npath + "/caches").c_str());
+        if (cdir != nullptr) {
+            while (struct dirent * ce = readdir(cdir)) {
+                if (ce->d_name[0] < '0' || ce->d_name[0] > '9') {
+                    continue;
+                }
+                std::FILE * cf = std::fopen((npath + "/caches/" + ce->d_name + "/properties").c_str(), "r");
+                if (cf == nullptr) {
+                    continue;
+                }
+                uint32_t level = 0;
+                uint64_t sz_kb = 0;
+                char     cline[256];
+                char     ckey[64];
+                uint64_t cval = 0;
+                while (std::fgets(cline, sizeof cline, cf) != nullptr) {
+                    if (std::sscanf(cline, "%63s %" SCNu64, ckey, &cval) != 2) {
+                        continue;
+                    }
+                    if (std::strcmp(ckey, "level") == 0) {
+                        level = (uint32_t) cval;
+                    } else if (std::strcmp(ckey, "size") == 0) {
+                        sz_kb = cval;
+                    }
+                }
+                std::fclose(cf);
+                if (level == 3u && sz_kb > 0u) {
+                    const size_t bytes = (size_t) (sz_kb * 1024u);
+                    if (bytes > out_l3_bytes) {
+                        out_l3_bytes = bytes;
+                    }
+                }
+            }
+            closedir(cdir);
+        }
+        break;
+    }
+    closedir(ndir);
+}
+#    endif
+
 inline q4g_device_info q4g_query_device(int dev) {
     q4g_device_prop_t p{};
     Q4G_CHECK(Q4G(GetDeviceProperties)(&p, dev));
@@ -832,6 +1052,10 @@ inline q4g_device_info q4g_query_device(int dev) {
     d.smem_per_block = p.sharedMemPerBlock;
     d.total_mem      = p.totalGlobalMem;
     d.integrated     = p.integrated != 0;
+    int      hw_wgp  = 0;
+    int      lanes   = 0;
+    size_t   llc     = 0u;
+    uint32_t bw_gbps = 0u;
 #    if defined(Q4_GPU_CUDA)
     d.cc          = p.major * 10 + p.minor;
     d.smem_per_sm = p.sharedMemPerMultiprocessor;
@@ -843,8 +1067,15 @@ inline q4g_device_info q4g_query_device(int dev) {
         } else {
             d.smem_optin = d.smem_per_block;
         }
+        int mem_khz = 0, bus_bits = 0;
+        if (cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, dev) == cudaSuccess &&
+            mem_khz > 0 && bus_bits > 0) {
+            bw_gbps = (uint32_t) (((uint64_t) mem_khz * 2u * (uint64_t) bus_bits) / 8000000u);
+        }
     }
     d.l2_bytes = p.l2CacheSize > 0 ? (size_t) p.l2CacheSize : 0u;
+    llc        = d.l2_bytes;
     d.arch     = "sm_" + std::to_string(p.major) + std::to_string(p.minor);
 #    elif defined(Q4_GPU_HIP)
     d.smem_per_sm      = p.maxSharedMemoryPerMultiProcessor;
@@ -855,44 +1086,105 @@ inline q4g_device_info q4g_query_device(int dev) {
     if (colon != std::string::npos) {
         d.arch.resize(colon);
     }
+    {
+        int    phys_cu = 0;
+        size_t kfd_l3  = 0u;
+#        if defined(__linux__) && !defined(Q4_GPU_EMU)
+        q4g_hip_query_kfd(p.pciDomainID, p.pciBusID, p.pciDeviceID, phys_cu, kfd_l3);
+#        endif
+#        if defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6 && !defined(Q4_GPU_EMU)
+        if (phys_cu <= 0) {
+            int attr_cu = 0;
+            if (hipDeviceGetAttribute(&attr_cu, hipDeviceAttributePhysicalMultiProcessorCount, dev) == hipSuccess &&
+                attr_cu > 0) {
+                phys_cu = attr_cu;
+            }
+        }
+#        endif
+        int resolved_cu = 0;
+        q4_gpu_hip_resolve_units(d.arch.c_str(), p.multiProcessorCount, phys_cu, resolved_cu, hw_wgp);
+        d.n_sm = resolved_cu;
+        lanes  = 64;  // 64 FP32 lanes per AMD CU (128 per dual-CU WGP)
+        llc    = kfd_l3 > d.l2_bytes ? kfd_l3 : d.l2_bytes;
+        if (!d.integrated && p.memoryClockRate > 0 && p.memoryBusWidth > 0) {
+            bw_gbps = (uint32_t) (((uint64_t) p.memoryClockRate * 2u * (uint64_t) p.memoryBusWidth) / 8000000u);
+        }
+    }
 #    else
     d.smem_per_sm = d.smem_per_block;
     d.smem_optin  = d.smem_per_block;
     d.l2_bytes    = 0u;
+    llc           = 0u;
     d.arch        = "emu" + std::to_string(Q4_WARP);
 #    endif
     q4_gpu_caps c{};
     c.hw_n_cu        = d.n_sm;
     c.n_cu           = d.n_sm;
+    c.hw_n_wgp       = hw_wgp;
+    c.lanes_per_cu   = lanes;
     c.warp           = d.warp;
     c.cc             = d.cc;
     c.smem_per_block = d.smem_per_block;
     c.smem_per_sm    = d.smem_per_sm;
     c.smem_optin     = d.smem_optin;
     c.l2_bytes       = d.l2_bytes;
+    c.llc_bytes      = llc;
+    c.mem_bw_gbps    = bw_gbps;
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    {
+        const int probed_isa = q4g_cuda_probe_isa_bits_dev(dev);
+        c.has_hmma884  = (d.cc >= 70 && d.cc < 75) && (probed_isa < 0 || (probed_isa & q4g_probe_isa_hmma884) != 0);
+        c.has_hmma1688 = (d.cc >= 75 && d.cc < 80) && (probed_isa < 0 || (probed_isa & q4g_probe_isa_hmma1688) != 0);
+    }
+#    endif
     d.caps           = q4_gpu_caps_finalize(c);
     return d;
 }
 
+// Pure capability predicate shared by the CUDA kernel capability probe and CPU unit tests:
+// true when device CC, compiled binary version, and PTX version all meet min_cc (and stay below
+// max_cc_excl when non-zero). Checking both binaryVersion and ptxVersion catches an older PTX image
+// JIT-compiled on newer hardware with empty device bodies.
+inline bool q4g_cuda_cap_version_ok(int dev_cc, int binary_version, int ptx_version, int min_cc,
+                                    int max_cc_excl = 0) {
+    if (dev_cc < min_cc || (max_cc_excl > 0 && dev_cc >= max_cc_excl)) {
+        return false;
+    }
+    if (binary_version < min_cc || ptx_version < min_cc ||
+        (max_cc_excl > 0 && binary_version >= max_cc_excl)) {
+        return false;
+    }
+    return true;
+}
+
+// Pure dispatch gate for the four CUDA cc >= 70 multi-token projection specialisations in
+// q4g_dec_mixed_v2_multi (#1756). Returning false falls through to q4k_dec_mixed_v2_multi.
+inline bool q4g_dec_mixed_v2_multi_use_fast(int n_cu, int tc, int g32, bool cap_ok) {
+    return n_cu > 0 && tc >= 2 && (g32 == 1 || g32 == 8) && cap_ok;
+}
+
 #    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-// Uncached probe for a specific CUDA device ordinal `dev`: true when the device meets compute capability `min_cc`,
-// the kernel entry carries code/PTX built for at least `min_cc` (so a JIT from older PTX does not enter an empty
-// stub), and dynamic shared memory fits opt-in limits.
+// Uncached probe for a specific CUDA device ordinal `dev`: true when the device and the kernel's compiled binary
+// fall in compute-capability range [min_cc, max_cc_excl) (max_cc_excl == 0 means unbounded above), PTX version is
+// at least min_cc, and dynamic shared memory fits opt-in limits.
 template <class Kernel>
-inline bool q4g_cuda_kernel_capable_dev(int dev, Kernel * kernel, int min_cc, size_t req_smem = 0) {
+inline bool q4g_cuda_kernel_capable_range_dev(int dev, Kernel * kernel, int min_cc, int max_cc_excl,
+                                              size_t req_smem = 0) {
     int major = 0, minor = 0;
     if (Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) != Q4G(Success) ||
         Q4G(DeviceGetAttribute)(&minor, Q4G(DevAttrComputeCapabilityMinor), dev) != Q4G(Success)) {
         return false;
     }
-    if (major * 10 + minor < min_cc) {
+    const int dev_cc = major * 10 + minor;
+    if (dev_cc < min_cc || (max_cc_excl > 0 && dev_cc >= max_cc_excl)) {
         return false;
     }
     Q4G(FuncAttributes) attr{};
     if (Q4G(FuncGetAttributes)(&attr, (const void *) kernel) != Q4G(Success)) {
+        (void) Q4G(GetLastError)();
         return false;
     }
-    if (attr.binaryVersion < min_cc || attr.ptxVersion < min_cc) {
+    if (!q4g_cuda_cap_version_ok(dev_cc, attr.binaryVersion, attr.ptxVersion, min_cc, max_cc_excl)) {
         return false;
     }
     if (req_smem > 49152u) {
@@ -903,6 +1195,14 @@ inline bool q4g_cuda_kernel_capable_dev(int dev, Kernel * kernel, int min_cc, si
         }
     }
     return true;
+}
+
+// Uncached probe for a specific CUDA device ordinal `dev`: true when the device meets compute capability `min_cc`,
+// the kernel entry carries code/PTX built for at least `min_cc` (so a JIT from older PTX does not enter an empty
+// stub), and dynamic shared memory fits opt-in limits.
+template <class Kernel>
+inline bool q4g_cuda_kernel_capable_dev(int dev, Kernel * kernel, int min_cc, size_t req_smem = 0) {
+    return q4g_cuda_kernel_capable_range_dev(dev, kernel, min_cc, 0, req_smem);
 }
 
 template <class Kernel>
@@ -958,12 +1258,24 @@ inline void q4g_check_kernel(Kernel * kernel, int nt, const char * name) {
 // The sub-group width the device runs and the one the kernels were compiled with, read on the device. A mismatch (an
 // RDNA build with -mwavefrontsize64, or a fat binary without this architecture) must stop the backend. Defined in the
 // one .cu file that launches it (q4g_ctx.cu defines Q4_GPU_PROBE_IMPL before including this header).
-// out[0] = Q4_WARP, out[1] = the device's warpSize. Launched with one work-group of 64 threads.
+// out[0] = Q4_WARP, out[1] = the device's warpSize, out[2] = compiled ISA feature mask (q4g_probe_isa_*).
+// Launched with one work-group of 64 threads.
 #    if defined(Q4_GPU_PROBE_IMPL)
 __global__ void Q4_LAUNCH_BOUNDS(64) q4g_probe_kernel(int * out) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         out[0] = Q4_WARP;
         out[1] = (int) warpSize;
+        int isa = 0;
+#        if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+#            if __CUDA_ARCH__ >= 800
+        isa |= q4g_probe_isa_hmma16816;
+#            elif __CUDA_ARCH__ >= 750
+        isa |= q4g_probe_isa_hmma1688;
+#            elif __CUDA_ARCH__ >= 700
+        isa |= q4g_probe_isa_hmma884;
+#            endif
+#        endif
+        out[2] = isa;
     }
 }
 #    endif

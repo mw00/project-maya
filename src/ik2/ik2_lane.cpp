@@ -4,6 +4,7 @@
 
 #include "hy4_lane.hpp"
 #include "ik2_exact.h"
+#include "ik2_exact_x3.h"
 #include "ik2_off.cuh"
 #include "maya/kernels/cpu/pool.hpp"
 
@@ -577,7 +578,168 @@ void iq_rows(int f, int ty, const uint8_t* W, int K, int r0, int r1, const float
     rows_scalar(ty, W, K, r0, r1, x, out);
 }
 
+// ---- EXL3 experts (ik2_exact_x3.h).  AVX-512: a tile's 4 K2 words in two registers (K2 <= 8), a tile row's 16
+// outputs at once - each lane's state cut from its two words by the position's shifts (a table a K2), the weights
+// byte-summed by two multiply-adds and rounded to FP16 by the conversion instructions (to nearest even, every value a
+// normal FP16), then one fused multiply-add into the lane's chain: the header's sums, lane c the tile's column c.
+struct X3Tab {   // a K2's lanes for each tile row r: the words (ia, ib), the shifts of b (c1) and a (c2 left, c3 right)
+    alignas(64) int32_t ia[16][16], ib[16][16], c1[16][16], c2[16][16], c3[16][16];
+};
+const X3Tab& x3_tab(int K2) {
+    static const std::vector<X3Tab> tabs = [] {
+        std::vector<X3Tab> v(17);
+        for (int k2 = 2; k2 <= 16; ++k2) {
+            X3Tab& T = v[(size_t) k2];
+            const int R = 128 * k2, nw = 4 * k2;
+            for (int r = 0; r < 16; ++r)
+                for (int c = 0; c < 16; ++c) {
+                    int b0 = x3x::ring_end(k2, x3x::tile_pos(r, c)) - 16;
+                    if (b0 < 0) b0 += R;
+                    const int wi = b0 >> 5, sh = 48 - (b0 & 31);   // (the window: (a:b) >> sh, 17 <= sh <= 48)
+                    T.ia[r][c] = wi, T.ib[r][c] = wi + 1 == nw ? 0 : wi + 1;
+                    T.c1[r][c] = sh, T.c2[r][c] = 32 - sh, T.c3[r][c] = sh - 32;   // (a negative count shifts to 0)
+                }
+        }
+        return v;
+    }();
+    return tabs[(size_t) K2];
+}
+// the 128-point transform of v [128] in place, fwht128's pairs: h = 1 .. 8 inside a register, 16 .. 64 between them
+IK2L_T512 void fwht128_512(float* v) {
+    __m512 r[8];
+    for (int q = 0; q < 8; ++q) r[q] = _mm512_loadu_ps(v + 16 * q);
+    for (int q = 0; q < 8; ++q) {
+        __m512 a = r[q], p;
+        p = _mm512_permute_ps(a, 0xB1);   // (lane ^ 1)
+        a = _mm512_mask_blend_ps(0xAAAA, _mm512_add_ps(a, p), _mm512_sub_ps(p, a));
+        p = _mm512_permute_ps(a, 0x4E);   // (lane ^ 2)
+        a = _mm512_mask_blend_ps(0xCCCC, _mm512_add_ps(a, p), _mm512_sub_ps(p, a));
+        p = _mm512_shuffle_f32x4(a, a, 0xB1);   // (lane ^ 4)
+        a = _mm512_mask_blend_ps(0xF0F0, _mm512_add_ps(a, p), _mm512_sub_ps(p, a));
+        p = _mm512_shuffle_f32x4(a, a, 0x4E);   // (lane ^ 8)
+        r[q] = _mm512_mask_blend_ps(0xFF00, _mm512_add_ps(a, p), _mm512_sub_ps(p, a));
+    }
+    for (int h = 1; h < 8; h <<= 1)
+        for (int q = 0; q < 8; ++q)
+            if (!(q & h)) {
+                const __m512 a = r[q], b = r[q + h];
+                r[q] = _mm512_add_ps(a, b), r[q + h] = _mm512_sub_ps(a, b);
+            }
+    for (int q = 0; q < 8; ++q) _mm512_storeu_ps(v + 16 * q, r[q]);
+}
+IK2L_T512 void x3_rot_in_512(const float* xin, const uint16_t* suh, int k, float* xr) {
+    const __m512 sc = _mm512_set1_ps(x3x::kRScale);
+    for (int b = 0; b < k; b += 128) {
+        for (int i = 0; i < 128; i += 16)
+            _mm512_storeu_ps(xr + b + i, _mm512_mul_ps(_mm512_loadu_ps(xin + b + i),
+                                                       _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*) (suh + b + i)))));
+        fwht128_512(xr + b);
+        for (int i = 0; i < 128; i += 16) _mm512_storeu_ps(xr + b + i, _mm512_mul_ps(_mm512_loadu_ps(xr + b + i), sc));
+    }
+}
+// chain j (tile rows kt = j mod 4) of outputs n0 .. n0 + 127: part [128]
+IK2L_T512 void x3_chain_512(const uint32_t* tr, int k, int n, int K2, const float* xr, int n0, int j, float* part) {
+    const X3Tab& T = x3_tab(K2);
+    const int nw = 4 * K2;
+    __m512 acc[8];
+    for (int tc = 0; tc < 8; ++tc) acc[tc] = _mm512_setzero_ps();
+    const __m512i m16 = _mm512_set1_epi32(0xffff), mul = _mm512_set1_epi32((int) x3x::kMul1);
+    const __m512i one8 = _mm512_set1_epi8(1), one16 = _mm512_set1_epi16(1), k1024 = _mm512_set1_epi32(1024);
+    const __m512 kinv = _mm512_set1_ps(x3x::kKInv), kbias = _mm512_set1_ps(x3x::kKBias);
+    const size_t row_w = (size_t) (n / 16) * nw;
+    const uint32_t* t0 = tr + (size_t) (n0 / 16) * nw;
+    const __mmask16 ml = nw >= 16 ? (__mmask16) 0xffff : (__mmask16) ((1u << nw) - 1u);
+    const __mmask16 mh = nw > 16 ? (__mmask16) ((1u << (nw - 16)) - 1u) : (__mmask16) 0;
+    for (int kt = j; kt < k / 16; kt += 4) {
+        const float* xk = xr + 16 * kt;
+        for (int tc = 0; tc < 8; ++tc) {
+            const uint32_t* w = t0 + kt * row_w + (size_t) tc * nw;
+            const __m512i wl = _mm512_maskz_loadu_epi32(ml, w);
+            const __m512i wh = nw > 16 ? _mm512_maskz_loadu_epi32(mh, w + 16) : wl;
+            __m512 a = acc[tc];
+            for (int r = 0; r < 16; ++r) {
+                const __m512i A = _mm512_permutex2var_epi32(wl, _mm512_load_si512(T.ia[r]), wh);
+                const __m512i B = _mm512_permutex2var_epi32(wl, _mm512_load_si512(T.ib[r]), wh);
+                __m512i st = _mm512_or_si512(_mm512_srlv_epi32(B, _mm512_load_si512(T.c1[r])),
+                                             _mm512_or_si512(_mm512_sllv_epi32(A, _mm512_load_si512(T.c2[r])),
+                                                             _mm512_srlv_epi32(A, _mm512_load_si512(T.c3[r]))));
+                st = _mm512_and_si512(st, m16);
+                const __m512i bs = _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_mullo_epi32(st, mul), one8), one16);
+                __m512 wv = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(bs, k1024)), kinv, kbias);   // (exact)
+                wv = _mm512_cvtph_ps(_mm512_cvtps_ph(wv, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                a = _mm512_fmadd_ps(wv, _mm512_set1_ps(xk[r]), a);
+            }
+            acc[tc] = a;
+        }
+    }
+    for (int tc = 0; tc < 8; ++tc) _mm512_storeu_ps(part + 16 * tc, acc[tc]);
+}
+// outputs n0 .. n0 + 127 from the four chains' parts [4][128]: (c0 + c1) + (c2 + c3), the transform, * kRScale * svh
+IK2L_T512 void x3_finish_512(const float* parts, const uint16_t* svh, int n0, float* y) {
+    alignas(64) float z[128];
+    for (int i = 0; i < 128; i += 16)
+        _mm512_store_ps(z + i, _mm512_add_ps(_mm512_add_ps(_mm512_loadu_ps(parts + i), _mm512_loadu_ps(parts + 128 + i)),
+                                             _mm512_add_ps(_mm512_loadu_ps(parts + 256 + i), _mm512_loadu_ps(parts + 384 + i))));
+    fwht128_512(z);
+    const __m512 sc = _mm512_set1_ps(x3x::kRScale);
+    for (int i = 0; i < 128; i += 16)
+        _mm512_storeu_ps(y + i, _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(z + i), sc),
+                                              _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*) (svh + n0 + i)))));
+}
+// the scalar forms (x3x's reference: chain j of col_z's sums)
+void x3_chain_scalar(const uint32_t* tr, int k, int n, int K2, const float* xr, int n0, int j, float* part) {
+    const int nw = 4 * K2;
+    for (int i = 0; i < 128; ++i) {
+        const int col = n0 + i, tc = col >> 4, c = col & 15;
+        float a = 0.0f;
+        for (int kt = j; kt < k / 16; kt += 4) {
+            const uint32_t* w = tr + ((size_t) kt * (n / 16) + tc) * nw;
+            for (int r = 0; r < 16; ++r)
+                a = x::fma(x3x::wt(x3x::window(w, K2, x3x::ring_end(K2, x3x::tile_pos(r, c)))), xr[16 * kt + r], a);
+        }
+        part[i] = a;
+    }
+}
+void x3_finish_scalar(const float* parts, const uint16_t* svh, int n0, float* y) {
+    for (int i = 0; i < 128; ++i) y[i] = x::add(x::add(parts[i], parts[128 + i]), x::add(parts[256 + i], parts[384 + i]));
+    x3x::rot_out(y, svh, n0);
+}
+
 }  // namespace
+
+void x3_rot_in(const float* x, const uint16_t* suh, int k, float* xr) {
+    if (form() == kAvx512) return x3_rot_in_512(x, suh, k, xr);
+    x3x::rot_in(x, suh, k, xr);
+}
+bool x3_fast(int K2) { return form() == kAvx512 && K2 >= 2 && K2 <= 8; }
+void x3_chain(const uint32_t* tr, int k, int n, int K2, const float* xr, int n0, int j, float* part) {
+    if (x3_fast(K2)) return x3_chain_512(tr, k, n, K2, xr, n0, j, part);
+    x3_chain_scalar(tr, k, n, K2, xr, n0, j, part);
+}
+void x3_finish(const float* parts, const uint16_t* svh, int n0, float* y) {
+    if (form() == kAvx512) return x3_finish_512(parts, svh, n0, y);
+    x3_finish_scalar(parts, svh, n0, y);
+}
+void x3_block(const uint32_t* tr, const uint16_t* svh, int k, int n, int K2, const float* xr, int n0, float* y) {
+    float parts[4 * 128];
+    for (int j = 0; j < 4; ++j) x3_chain(tr, k, n, K2, xr, n0, j, parts + 128 * j);
+    x3_finish(parts, svh, n0, y);
+}
+
+void x3_expert(const LayerW& L, const uint8_t* b, const float* x, int C, int F, float gcap, float ucap, float* h,
+               float* y) {
+    std::vector<float> xr((size_t) std::max(C, F)), g((size_t) F), u((size_t) F);
+    auto mat = [&](int r, const float* in, int kin, int nout, float* out) {
+        x3_rot_in(in, (const uint16_t*) (b + L.x3_suh[r]), kin, xr.data());
+        for (int n0 = 0; n0 < nout; n0 += 128)
+            x3_block((const uint32_t*) (b + L.x3_tr[r]), (const uint16_t*) (b + L.x3_svh[r]), kin, nout, L.x3_k2[r],
+                     xr.data(), n0, out + n0);
+    };
+    mat(0, x, C, F, g.data());
+    mat(1, x, C, F, u.data());
+    for (int f = 0; f < F; ++f) h[f] = x::swiglu(x::mul(g[f], 1.0f), x::mul(u[f], 1.0f), gcap, ucap);
+    mat(2, h, F, C, y);
+}
 
 void rows(int ty, const uint8_t* W, int K, int r0, int r1, const float* x, float* out) {
     const int f = form();
@@ -798,6 +960,61 @@ void Server::compute(int layer, const int* e, const float* sg, const float* su, 
     const LayerW& Ly = L_[(size_t) layer];
     const int pg = (F_ + kGuRows - 1) / kGuRows, pd = (C_ + kDownRows - 1) / kDownRows;
     const auto t0 = std::chrono::steady_clock::now();
+    if (Ly.x3) {   // (an EXL3 pack's layer: ik2_exact_x3.h's sums in pieces of one chain of 128 outputs - the last of a
+                   //  block's four chains finishes it (the chains' sum and the transform), the second of gate / up its
+                   //  SwiGLU: the same values whichever worker does what)
+        const int nbg = F_ / 128, nbd = C_ / 128;
+        static std::atomic<unsigned long long> x3jobs{0};
+        const unsigned long long job = ++x3jobs;
+        if (x3p_.size() < (size_t) n * std::max(2 * nbg, nbd) * 512) x3p_.resize((size_t) k::kOffMaxK * std::max(2 * nbg, nbd) * 512);
+        if (x3g_.size() < (size_t) n * 2 * F_) x3g_.resize((size_t) k::kOffMaxK * 2 * F_);
+        const size_t ncnt = (size_t) k::kOffMaxK * std::max(2 * nbg + nbg, nbd);
+        if (!x3c_) x3c_.reset(new std::atomic<int>[ncnt]);
+        for (size_t i = 0; i < (size_t) n * (2 * nbg + nbg); ++i) x3c_[i].store(0, std::memory_order_relaxed);
+        // (a piece's input rotation kept by the worker for the job's next piece of the same expert and matrix)
+        auto rot = [&](int k, int r, const float* xv, int len) -> const float* {
+            struct Rot {
+                unsigned long long job = 0;
+                int key = -1;
+                std::vector<float> v;
+            };
+            thread_local Rot cache[3];
+            Rot& R = cache[r];
+            if (R.v.size() < (size_t) len) R.v.resize((size_t) len), R.job = 0;
+            if (R.job != job || R.key != k) {
+                const uint8_t* base = Ly.base + (size_t) e[k] * Ly.stride;
+                x3_rot_in(xv, (const uint16_t*) (base + Ly.x3_suh[r]), len, R.v.data());
+                R.job = job, R.key = k;
+            }
+            return R.v.data();
+        };
+        auto tr_of = [&](int k, int r) { return (const uint32_t*) (Ly.base + (size_t) e[k] * Ly.stride + Ly.x3_tr[r]); };
+        auto svh_of = [&](int k, int r) { return (const uint16_t*) (Ly.base + (size_t) e[k] * Ly.stride + Ly.x3_svh[r]); };
+        std::atomic<int>* cnt = x3c_.get();
+        lane_->parallel_for(n * 2 * nbg * 4, [&](int p) {   // (gate / up: piece = chain j of (k, r, block b))
+            const int j = p & 3, q = p >> 2, b = q % nbg, r = (q / nbg) & 1, k = q / (2 * nbg);
+            float* part = x3p_.data() + ((size_t) (k * 2 + r) * nbg + b) * 512;
+            x3_chain(tr_of(k, r), C_, F_, Ly.x3_k2[r], rot(k, r, xin, C_), b * 128, j, part + 128 * j);
+            if (cnt[(k * 2 + r) * nbg + b].fetch_add(1, std::memory_order_acq_rel) != 3) return;
+            float* g = x3g_.data() + (size_t) (k * 2 + r) * F_ + (size_t) b * 128;
+            x3_finish(part, svh_of(k, r), b * 128, g);
+            if (cnt[(size_t) n * 2 * nbg + (size_t) k * nbg + b].fetch_add(1, std::memory_order_acq_rel) != 1) return;
+            const float* gg = x3g_.data() + (size_t) (k * 2) * F_ + (size_t) b * 128;
+            const float* uu = gg + F_;
+            float* h = h_.data() + (size_t) k * F_ + (size_t) b * 128;
+            for (int i = 0; i < 128; ++i) h[i] = x::swiglu(x::mul(gg[i], sg[k]), x::mul(uu[i], su[k]), gcap_, ucap_);
+        }, nullptr);
+        t_gu_ = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        for (size_t i = 0; i < (size_t) n * nbd; ++i) cnt[i].store(0, std::memory_order_relaxed);
+        lane_->parallel_for(n * nbd * 4, [&](int p) {   // (down: piece = chain j of (k, block b))
+            const int j = p & 3, q = p >> 2, b = q % nbd, k = q / nbd;
+            float* part = x3p_.data() + ((size_t) k * nbd + b) * 512;
+            x3_chain(tr_of(k, 2), F_, C_, Ly.x3_k2[2], rot(k, 2, h_.data() + (size_t) k * F_, F_), b * 128, j, part + 128 * j);
+            if (cnt[k * nbd + b].fetch_add(1, std::memory_order_acq_rel) != 3) return;
+            x3_finish(part, svh_of(k, 2), b * 128, y + (size_t) k * C_ + (size_t) b * 128);
+        }, nullptr);
+        return;
+    }
     // A piece's input read from the worker's own copy, made once a job and expert: the same values, so the same
     // bits.  The down pieces' input is the h the gate / up pieces have just written from every core: read in place,
     // a job's down pieces ran several times slower on all workers at once while those lines were still passed

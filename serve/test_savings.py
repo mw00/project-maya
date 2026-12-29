@@ -132,6 +132,37 @@ class Counting(unittest.TestCase):
         self.assertFalse(a.price_list()[0]["custom"])
 
 
+class MalformedFile(unittest.TestCase):
+    """A hand-edited or partially written token-savings.json: no AttributeError/KeyError/TypeError at startup or on
+    the summary, usage, report and add paths."""
+
+    CASES = (
+        {"models": {"m.json": 5}},
+        {"models": {"m.json": {"bands": 7}}},
+        {"models": {"m.json": {"bands": {"base": {"input": "x", "output": -3}, "peak": []}}}},
+        {"models": {"m.json": {"since": "yesterday", "model": ["not", "a", "name"]}}},
+        {"prices": {"m": 5, "other": {"input": 1}, "ok": {"input": 1, "cached": 0, "output": 2}}},
+        {"usage": {"since": "x", "days": {"2026-10-27": {"k\tmodel\\tclient": ["1", 2, 3, 4]}}}},
+        {"since": "x", "models": {}, "prices": [], "usage": None},
+    )
+
+    def test_malformed_ledger_still_works(self):
+        for i, bad in enumerate(self.CASES):
+            with self.subTest(i=i):
+                with tempfile.TemporaryDirectory() as d:
+                    p = Path(d) / SV.FILE
+                    p.write_text(json.dumps(bad), encoding="utf-8")
+                    led = SV.Ledger(p, "m.json", "deepseek-v4.1-flash")
+                    led.add(100, 10, 20, now=TUE_OFF, who="web")
+                    self.assertEqual(len(led.summary()) > 0, True)
+                    self.assertIn("models", led.report())
+                    self.assertIn("totals", led.usage("today", now=TUE_OFF))
+                    led.set_price("m", {"input": 1, "cached": 0, "output": 2})
+                    self.assertTrue(led.price_list())
+                    led.reset()
+                    self.assertEqual(SV.Ledger(p, "m.json", "deepseek-v4.1-flash").summary()["start_usd"], 0.0)
+
+
 class LedgerPath(unittest.TestCase):
     def test_default_is_beside_the_config(self):
         self.assertEqual(SV.ledger_path(Path("/a/b/run.json"), {}), Path("/a/b") / SV.FILE)

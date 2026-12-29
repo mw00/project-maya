@@ -405,10 +405,13 @@ One `q4g_ctx` (`q4g_ctx.cu`; SYCL: `q4s_ctx.cpp`) per device:
   otherwise into `host_mapped` memory, which is the same physical memory there;
 - hardware capabilities (`q4_gpu_caps`, `src/qwen4moe/q4_gpu_caps.h`): probed once per device and printed at start-up
   (compute units — SMs on CUDA, CUs on HIP, Xe-cores on SYCL — L2/MALL cache, shared memory, fast mode and scaling
-  state). `MAYA_Q4_GPU_SCALE` (`off` | `auto` | `on`, default `off`) controls adaptive launch sizing for large GPUs
-  above 80 compute units (experimental above 80 units, not yet run on a real large card; `auto` activates strictly
-  above 80 units, `on` forces it on any card). `MAYA_Q4_GPU_N_SM_OVERRIDE=<N>` is a test-only hook that overrides the
-  reported compute-unit count so large-GPU launch paths can be exercised on smaller test cards.
+  state). `MAYA_Q4_GPU_SCALE` (`auto` | `off` | `on`, default `auto`) controls adaptive launch sizing, which derives
+  launch sizes from the device's unit count: `auto` activates it strictly above 80 units and keeps the fixed sizes
+  at 80 units or below, `off` keeps the fixed sizes on every card, `on` forces adaptive sizing on any card. The
+  start-up line ends its scaling state with `scale auto:off` on a card of 80 units or fewer and `scale auto:on` on
+  a larger one (`scale off` / `scale on` when the switch is set). `--repeatable` takes the canonical path in every
+  state. `MAYA_Q4_GPU_N_SM_OVERRIDE=<N>` is a test-only hook that overrides the reported compute-unit count so
+  large-GPU launch paths can be exercised on smaller test cards.
 
 ### 3.3 Weights, read from the GGUF blocks in place
 
@@ -825,6 +828,47 @@ Routed experts, decode (T ≤ 8):
   gate/up and down dispatch from the shared-memory tile budget so wider quant types (`IQ4_XS`, `IQ4_NL`, `Q5_K`,
   `Q6_K`, `Q8_0`) run through zero-LDS fast MoE kernels during decode (`T <= 8`). Ignored under `--repeatable`, which
   always stays on the canonical path.
+- FITQ and shared-kernel switches (`src/qwen4moe/q4_gpu_caps.h`, `q4_dev_backend.cpp`; user-facing table in
+  `docs/qwen4moe/FITQ.md`, "Switches"). None of them is active under `--repeatable`:
+  - `MAYA_Q4_GPU_FITQ_FAST` (default `1`; `0`: FITQ weights through the canonical FP32 products instead of the A8
+    dp4a / FP16 tensor-core path; `DENSE8` and `KERNELS2` stay as they are);
+  - `MAYA_Q4_GPU_KERNELS2` (`auto` | `on` | `off`, default `auto` = on for FITQ, off for GGUF, which so stays
+    bit-identical to v1.2.8): the rebuilt shared kernels (BF16 decode GEMV and prompt GEMM, HC mix, attention, the
+    draft head's vocabulary prefix); their rounding can differ in the last bits from the canonical kernels;
+  - `MAYA_Q4_GPU_DENSE8` (`auto` | `on` | `off`, default `auto` = on for FITQ, off for GGUF): raw 2-D BF16 matrices
+    (not the token embedding or the output heads) converted at load to 8-bit group-128 rows (`T_I8G128`), half the
+    VRAM, slightly different arithmetic;
+  - `MAYA_Q4_GPU_DRAFT_VOCAB` (`auto` | `off` | `N`, default `auto`): the MTP draft head scores an adaptive prefix of
+    the vocabulary (slab-aligned to 128, widened on a miss), only with `KERNELS2` on; drafts are verified, so the
+    tokens do not change;
+  - `MAYA_Q4_GPU_EXPERT_SWAP` (`auto` | `on` | `off`, default `auto` = on, GGUF included): routed experts placed by
+    use (`q4_dev_tiers.h`), the counts kept as `expert-profile-<quant>.bin` beside the calibration store; same bits
+    (lane parity B);
+  - `MAYA_Q4_GPU_RAM_EXPERTS` (`auto` | `cpu` | `gpu`, default `auto`): RAM-held FITQ experts read by the device or
+    computed by the host, measured once and kept in the calibration store; same bits;
+  - `MAYA_Q4_FITQ_IMMA` and `MAYA_Q4_DENSE8_IMMA` (`auto` | `on` | `off`, default `auto`; the second follows the first
+    when unset): INT8 IMMA tensor-core products on CUDA compute capability 8.0 and newer, bit-identical to the dp4a
+    path, behind a per-device start-up self-check that falls back to dp4a when it fails;
+  - `MAYA_Q4_SM75_TC` (`auto` | `on` | `off`, default `auto`): on compute capability 7.5 (m16n8k8 `mma.sync`), the
+    chunked DeltaNet WY kernels and the QSA score kernel of that generation, behind a self-check against the general
+    path at the first FITQ load (`gpu/q4k_sm75_tc_check.h`); a failed check, or a temporary allocation failure during
+    it, keeps the general path (start line `hmma1688:fallback`); a GGUF load runs no check and keeps the general path.
+    On 7.5 the FITQ prompt products and the dense prompt products have no variant of their own: the V100 kernels are
+    built for [7.0, 7.5) only, so 7.5 takes the general kernels;
+  - `MAYA_Q4_GPU_EXPERT_LEND` (`auto` | `on` | `off`, default `auto` = on for FITQ, off for GGUF; only with placement
+    by use): the prompt chunks' scratch while short steps run, and the KV pages no sequence holds, lent to the tiers as
+    blocks for staged experts, taken back before a step that needs them; with it, a FITQ model's prompt chunk comes
+    from the sizes (`chunk_from_sizes`) unless `--prefill-chunk` or `MAYA_Q4_GPU_UBATCH` sets it. Same bits;
+    `MAYA_Q4_GPU_EXPERT_LEND_CHECK=1` compares every staged expert with its RAM copy after each step;
+  - `MAYA_Q4_GPU_KV_RAM` (unset: automatic; `1`: always; `0`: never; GGUF and FITQ, one card and the layer split): the
+    KV pages in pinned RAM. Automatic: only from a 64K context, and then only when the device's fixed weights do not
+    fit beside them or when `q4_kv_to_ram` (`q4_dev_tiers.h`) finds that the experts they would displace cost more bus
+    traffic a token of a prompt chunk than the pages (`kv / sequences / chunk`), and the pin budget holds them. The
+    experts' cost follows the forward's own path (`q4_dev_forward_tables_batched`): read once a chunk through their
+    tables (FITQ today: `displaced / chunk`), or once a pick on the per-slot path (GGUF today:
+    `displaced · k / n_expert`), so in practice a FITQ model keeps its pages in VRAM and a GGUF model moves them where
+    it did before.
+    The full list of switches: `docs/qwen4moe/SWITCHES.md`.
 
 Routed experts, prefill (T > 8): `q4k_moe_count` (integer atomics into `counts`), `q4k_moe_scan<NT = 256>` (one
 work-group: the exclusive prefix sum of `counts` over the experts, and the tile list), `q4k_moe_fill` (slot
@@ -1346,6 +1390,46 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   dozen helpers.
 - AdaptiveCpp ignores `reqd_sub_group_size`: it is not a build compiler for the kernels.
 
+### 5.7 Metal
+
+- Target: Metal Shading Language 4.1 (macOS 27 or newer) on an Apple GPU of family Apple7 or newer (M1 and later).
+  MSL 4.1 has generic pointers and references (no address space needed), so the bodies of `gpu/q4k_*.h` compile as
+  written. `src/qwen4moe/metal/q4_metal.h` (the twin of `sycl/q4_sycl.h`) gives `q4_item` from the entry point's
+  attributes, `Q4_WARP` 32 (every pipeline is checked for a SIMD width of 32), the entry-point macros `Q4M_ENTRY` /
+  `Q4M_ENTRY_NOLDS` and the C math names; `q4_gpu.h` maps the primitives onto `simd_shuffle*`, `simd_ballot`,
+  `threadgroup_barrier`, `simdgroup_barrier` and generic `metal::atomic_*` (one call for device and group-local
+  memory). Host-only code in a shared header sits behind `#if !defined(__METAL_VERSION__)`.
+- The library: `metal/q4m_kernels.metal` includes every entry file `metal/q4m_<family>.metal` (the work-group sizes of
+  the `gpu/q4g_*.cu` launchers). `tools/qwen4/metal_flatten.py` makes one source of it (includes inlined, a guard per
+  file, `constant` on program-scope `constexpr` variables, `#line` kept) which the build embeds; the backend compiles
+  it with the runtime compiler at its start (about 4 s cold, 0.04 s from Metal's cache), with `MTLMathModeSafe`,
+  precise functions and `#pragma METAL fp contract(off)` (the safe mode alone still fuses `a*b + c`: measured).
+  Argument structs arrive as bytes at buffer 0 (a struct with a pointer table is no valid buffer type, a generic
+  reference to it is); `q4m_sizes` checks every struct's size and alignment under both compilers at start.
+- The context (`metal/q4m_ctx.h/.mm`): one device, two queues, each one concurrent compute encoder with a memory
+  barrier after every dispatch and command buffers chained by the queue's shared event; buffers shared, untracked and
+  resident through one `MTLResidencySet`; `alloc(device)` returns the GPU address (what the structs hold),
+  `alloc(host_pinned)` the CPU address, `host_mapped` is refused (unified memory: device memory is RAM already).
+  Copies and fills are kernels on the queue; pageable uploads go through a 16 MiB staging ring. `graphs` is false
+  (eager steps).
+- The launchers (`metal/q4m_launch.h`, `metal/q4m_backend.cpp`): plain C++ over `q4m_ops_base::launch`, with the
+  grids, work-group sizes and group-local bytes of the CUDA launchers; they read the host side of the body headers
+  through the emulation's definitions of the device names. FITQ and its 8-bit group-128 repack have no Metal kernels
+  (a FITQ model is refused before the upload); the backend runs the canonical bodies only.
+- 32 KiB of group-local memory (CUDA's launches assume 48): the canonical GEMM's x tile drops its pad
+  (`Q4K_GEMM_PAD` 0: exactly 32 KiB for 16 columns of 512 values), and `gdn_wy` runs the scan (the WY form's
+  matrices take 34 KiB). Each keeps the bits.
+- The norm runs a row per work-group of 256 threads (`q4m_norm_row`): one 16-group sums the squares in the canonical
+  order (`q4k_sumsq16`), the whole group stores the values. `q4k_norm` leaves a row to one 16-group, which an Apple GPU
+  runs latency-bound (a row of 2048 values: 70 us against 12 us). The same bits.
+- `Q4_PROF=1`: every dispatch in a command buffer of its own and a table of GPU time per kernel at the end (copies
+  and fills by size class); `Q4_PROF=2`: the host's encoding and waiting time.
+- Subnormals: Apple GPUs flush FP32 subnormal inputs, intermediates and results to zero (measured on the M4 Max:
+  division and square root are IEEE apart from that, on all 4,194,304 probe inputs). The canonical bits therefore hold
+  wherever no value of a computation is subnormal; the MXFP4 decoder builds a subnormal E8M0 scale from two normal
+  factors on Metal, so its values stay exact. The Metal tests compare a subnormal as the zero of its sign and leave
+  out the special-value cases that plant subnormals.
+
 ## 6. Several GPUs, expert tiers, graphs, MTP
 
 ### 6.1 Layer split first
@@ -1468,6 +1552,15 @@ A canonical result that differs from the emulation on a GPU is a portability bug
 flushed subnormal); the probe kernel of 5.4 narrows it down. What no machine covers stays compile-checked (plan
 section 8).
 
+### 7.6 Metal tests
+
+On a Mac with an Apple7 GPU under macOS 27 (`MAYA_ENABLE_METAL`, `tests/qwen4moe/metal/`): `test_ctx_metal` (the
+context), `test_mm_metal` (every decoder, GEMV and GEMM of `Q4_WTYPES` bit for bit against `q4::dequantize_row` and
+`q4c_gemv_row`, the 128-thread norm), `test_backend_metal` (G12's suite against `make_cpu_backend`), and
+`test_<family>_metal` for attn, decode, elem, gdn, gemm, gemv, hc, head, moe, norm, ple, qsa and selftest: the shared
+test sources with their host side built as the emulation and their kernels launched on the GPU through
+`tests/qwen4moe/metal/q4t_metal.h`. Without such a GPU every one of them exits 77 (skipped).
+
 ## 8. Work breakdown
 
 Each package owns its files; nobody else edits them. Shared headers change only through their owner: `q4_gpu.h`,
@@ -1493,6 +1586,7 @@ on random A35-shaped layers before freezing them (4.0). Order: G0 → G1, G2
 | G11 Head and MTP | `gpu/q4a_head.h`, `gpu/q4k_head.h` (embed, mtp_in, draft_pick), `gpu/q4g_head.cu`, `sycl/q4s_head.cpp` | `gpu/test_head.cpp` | logits N(1e-5) with F32 KV; F16 and Q8_0 KV the targets of 4.0; draft tokens S against `ref_engine::mtp_draft` |
 | G12 Backend | `q4_dev_backend.cpp`, `q4_dev_forward.cpp`, `q4_dev_lane.cpp`, `gpu/q4g_backend.cu`, `sycl/q4s_backend.cpp` | `gpu/test_backend.cpp`; the serve contract tests on the emulated GPU backend | the `q4_backend.h` contract; end to end on the tiny models: against `make_cpu_backend` with F32 KV, logits N(1e-5); with F16 and Q8_0 KV against the oracle runs of 4.0 (same cache type, flash attention off, no rotation; `make_cpu_backend` keeps FP32 KV and is no target there), bars measured from them; argmax equal where the margin is above 1e-3; chunked = one-shot, restore = fresh, copy, draft; all at widths 16, 32, 64; then Step 9 |
 | G13 Vision tower | (plan 4.9) its own design, after 3.1b | | |
+| G14 Metal | `metal/q4_metal.h`, `metal/q4m_*.metal`, `metal/q4m_ctx.h/.mm`, `metal/q4m_launch.h`, `metal/q4m_backend.cpp`, `tools/qwen4/metal_flatten.py` | `metal/test_ctx_metal.mm`, `metal/test_mm_metal.cpp`, `metal/test_backend_metal.cpp`, `metal/test_<family>_metal.cpp` | the G2 to G12 bars on an Apple GPU (B against the CPU twins wherever no value is subnormal); the real model against `make_cpu_backend` with `MAYA_Q4_CPU_LANE=off` |
 
 ## 9. Issues and open questions
 

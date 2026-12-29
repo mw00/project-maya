@@ -49,6 +49,7 @@
 #include "gpu/q4g_qsa.cu"
 #include "gpu/q4g_selftest.cu"
 #include "gpu/q4g_pfil.cu"
+#include "gpu/q4g_fitq.cu"
 #include "gpu/q4g_backend.cu"
 #else
 #include "q4_dev_forward.h"
@@ -59,12 +60,15 @@
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
 #include "q4_quant.h"
+#include "q4t_tiny_fitq.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -201,17 +205,31 @@ void test_budget() {
           "hot order of a profile");
     bool threw = false;
     try {
-        q4_expert_hot_order(path, 4, 4);
+        q4_expert_hot_order(path, 3, 5);
     } catch (const std::exception &) {
         threw = true;
     }
-    CHECK(threw, "a profile of another shape is refused");
+    CHECK(threw, "a profile of another expert count is refused");
+    // a start that plans more layers than the file holds (the MTP block, drafting turned on) or fewer reads the
+    // layers it plans; the rows of the others are written back as they were
+    const std::vector<uint32_t> h4 = q4_expert_hot_order(path, 4, 4);
+    CHECK(h4.size() == 16 && h4[0] == 1 * 4 + 2 && h4[1] == 0 * 4 + 3 && h4[2] == 2 * 4 + 3, "a profile of fewer layers");
+    const std::vector<uint32_t> h2 = q4_expert_hot_order(path, 2, 4);
+    CHECK(h2.size() == 8 && h2[0] == 1 * 4 + 2 && h2[1] == 0 * 4 + 3 && h2[2] == 0 * 4 + 0, "a profile of more layers");
+    std::vector<uint64_t> c2(2 * 4, 0);
+    c2[1 * 4 + 2] = 7;
+    q4_expert_profile_write(path, 2, 4, c2, {q4_profile_row{2, 3, 5}}, 3);
+    const std::vector<uint32_t> h3 = q4_expert_hot_order(path, 3, 4);
+    CHECK(h3.size() == 12 && h3[0] == 1 * 4 + 2 && h3[1] == 2 * 4 + 3, "the unplanned layer's rows are kept");
     std::remove(path.c_str());
     std::printf("profile: ok\n");
 }
 
-// ---- where the KV pages go (q4_mem_plan, host only): with VRAM short of the experts, in RAM from a 64K context up,
-// in VRAM below it (the experts then go to RAM); MAYA_Q4_GPU_KV_RAM=0 keeps them in VRAM
+// ---- where the KV pages go (q4_mem_plan, host only): in VRAM below a 64K context; from 64K up they go to RAM only
+// when they must (the weights that have to be on the device do not fit beside them) or when the plan says the experts
+// they would bring back cost more bus traffic a token than the pages (q4_kv_to_ram: many sequences, a large
+// shortfall). A small shortfall with one sequence sends a few experts to RAM instead. MAYA_Q4_GPU_KV_RAM=0|1 decides
+// by hand.
 void test_kv_place() {
     std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/q4tiny-full.gguf");
     q4w_options                wo;
@@ -220,24 +238,65 @@ void test_kv_place() {
     for (uint64_t x : q4w_make_plan(*m, wo).dev_bytes) {
         w += x;
     }
+    // the rule by itself: bytes of pages, bytes that do not fit, must, sequences, experts picked of how many, the
+    // chunk, whether a chunk reads a RAM-held expert once
+    CHECK(!q4_kv_to_ram(0, 100, true, 1, 8, 256, 1, false), "no pages: nothing to move");
+    CHECK(q4_kv_to_ram(1000, 0, true, 1, 8, 256, 1, false), "the pages must go");
+    CHECK(!q4_kv_to_ram(1000, 0, false, 1, 8, 256, 1, false), "everything fits");
+    // experts read once a pick (the per-slot path), tokens one by one
+    CHECK(!q4_kv_to_ram(1000, 10, false, 1, 8, 256, 1, false), "a few experts short, one sequence: the experts go");
+    CHECK(!q4_kv_to_ram(1000, 1000, false, 16, 8, 256, 1, false), "16 sequences: 1000 * 8 / 256 = 31 against 62");
+    CHECK(q4_kv_to_ram(1000, 1000, false, 64, 8, 256, 1, false), "64 sequences: 31 against 15: the pages go");
+    // ... in prompt chunks: the pages are read once a chunk, the experts still once a pick: the pages go
+    CHECK(!q4_kv_to_ram(1000, 10, false, 1, 8, 256, 2048, false), "per pick, chunk 2048, ten bytes short: 0.3 against 0.5");
+    CHECK(q4_kv_to_ram(1000, 100, false, 1, 8, 256, 2048, false), "... a hundred short: 3.1 against 0.5: the pages go");
+    CHECK(q4_kv_to_ram(11220, 4976, false, 16, 8, 256, 2048, false), "two 24 GB cards, GGUF: the pages go");
+    // experts read once a chunk too (the batched path through tables): the bytes that return against one sequence
+    CHECK(!q4_kv_to_ram(11220, 610, false, 16, 8, 256, 2048, true), "two 24 GB cards, FITQ: 610 against 701, they stay");
+    CHECK(q4_kv_to_ram(11220, 2000, false, 16, 8, 256, 2048, true), "... a larger shortfall: 2000 against 701");
+    CHECK(!q4_kv_to_ram(1000, 900, false, 1, 8, 256, 2048, true), "one sequence: never more than its own pages");
     q4_dev_info di;  // discrete
     q4_mem_need need;
     need.fixed  = 1 << 20;
     need.kv     = w / 4;
     di.mem_free = need.fixed + w + need.kv / 4;  // room for the weights, not for the KV pages too
     q4_mem_knobs k;
-    for (int64_t ctx : {65536, 32768}) {
+    for (int64_t ctx : {65536, 32768}) {  // one sequence, a small shortfall: the pages stay, experts go to RAM
         need.n_ctx = ctx;
         q4w_plan           p;
         const q4_mem_split s = q4_mem_plan(*m, wo, di, 0, 0, need, k, p);
-        CHECK(s.kv_ram == (ctx >= 65536), "n_ctx %lld: KV pages in %s", (long long) ctx, s.kv_ram ? "RAM" : "VRAM");
-        CHECK((p.ram_bytes + p.file_bytes > 0) == (ctx < 65536), "n_ctx %lld: experts outside VRAM: %llu bytes",
-              (long long) ctx, (unsigned long long) (p.ram_bytes + p.file_bytes));
+        CHECK(!s.kv_ram, "n_ctx %lld, one sequence: KV pages in %s", (long long) ctx, s.kv_ram ? "RAM" : "VRAM");
+        CHECK(p.ram_bytes + p.file_bytes > 0, "n_ctx %lld: no expert outside VRAM", (long long) ctx);
+    }
+    {  // the same shortfall with many sequences (a token reads one of them): the pages go, from 64K only
+        q4_mem_need many = need;
+        many.n_seq       = 4096;
+        for (int64_t ctx : {65536, 32768}) {
+            many.n_ctx = ctx;
+            q4w_plan           p;
+            const q4_mem_split s = q4_mem_plan(*m, wo, di, 0, 0, many, k, p);
+            CHECK(s.kv_ram == (ctx >= 65536), "n_ctx %lld, 4096 sequences: KV pages in %s", (long long) ctx,
+                  s.kv_ram ? "RAM" : "VRAM");
+            CHECK((p.ram_bytes + p.file_bytes > 0) == (ctx < 65536), "n_ctx %lld, 4096 sequences: experts outside "
+                  "VRAM: %llu bytes", (long long) ctx, (unsigned long long) (p.ram_bytes + p.file_bytes));
+        }
+    }
+    {  // pages larger than the device: they must go
+        q4_mem_need big = need;
+        big.kv          = 4 * w;
+        big.n_ctx       = 65536;
+        q4w_plan p;
+        CHECK(q4_mem_plan(*m, wo, di, 0, 0, big, k, p).kv_ram, "pages that cannot fit go to RAM");
+        CHECK(p.ram_bytes + p.file_bytes == 0, "... and every expert stays in VRAM");
     }
     k.kv_ram   = 0;
     need.n_ctx = 65536;
     q4w_plan p;
     CHECK(!q4_mem_plan(*m, wo, di, 0, 0, need, k, p).kv_ram, "MAYA_Q4_GPU_KV_RAM=0 at 64K");
+    k.kv_ram = 1;
+    q4w_plan p1;
+    CHECK(q4_mem_plan(*m, wo, di, 0, 0, need, k, p1).kv_ram, "MAYA_Q4_GPU_KV_RAM=1 at 64K");
+    k.kv_ram = 0;
     std::printf("kv place: ok\n");
 
     // the drive tier's ring is kept from the pin budget before the RAM tier, only when experts are left to the drive
@@ -461,14 +520,213 @@ void run_model(const std::string & name, const std::vector<std::pair<const char 
     std::remove(prof.c_str());
 }
 
+void test_auto_select_devices() {
+    const uint64_t gib = 1ull << 30;
+    auto mk = [&](int idx, uint64_t total_gib, int cc = 70, bool integrated = false) {
+        q4_dev_info d;
+        d.index      = idx;
+        d.backend    = "cuda";
+        d.mem_total  = total_gib * gib;
+        d.mem_free   = total_gib * gib;
+        d.cc         = cc;
+        d.integrated = integrated;
+        return d;
+    };
+    const uint64_t res = 512ull << 20;
+    // 1) Fits GPU 0 -> single GPU unchanged
+    {
+        const std::vector<q4_dev_info> devs = {mk(0, 32), mk(1, 32)};
+        const std::vector<int>         got  = q4_auto_select_devices(devs, 20 * gib, res);
+        CHECK(got.size() == 1 && got[0] == 0, "auto_select: 20 GiB on 2x32 GiB should pick {0}");
+    }
+    // 2) Overflows GPU 0 (Q8 46 GiB need) -> picks {0, 1}
+    {
+        const std::vector<q4_dev_info> devs = {mk(0, 32), mk(1, 32)};
+        const std::vector<int>         got  = q4_auto_select_devices(devs, 46 * gib, res);
+        CHECK(got.size() == 2 && got[0] == 0 && got[1] == 1, "auto_select: 46 GiB on 2x32 GiB should pick {0,1}");
+    }
+    // 3) Mixed rig (3x 32 GiB + 1x 2 GiB display card at index 3): never picks the 2 GiB display card
+    {
+        const std::vector<q4_dev_info> devs = {mk(0, 32), mk(1, 32), mk(2, 32), mk(3, 2, 61)};
+        const std::vector<int>         g2   = q4_auto_select_devices(devs, 46 * gib, res);
+        CHECK(g2.size() == 2 && g2[0] == 0 && g2[1] == 1, "auto_select: 46 GiB on 3x32+2 should pick {0,1}");
+        const std::vector<int> g3 = q4_auto_select_devices(devs, 120 * gib, res);
+        CHECK(g3.size() == 3 && g3[0] == 0 && g3[1] == 1 && g3[2] == 2,
+              "auto_select: 120 GiB on 3x32+2 should pick {0,1,2} and skip 2 GiB display card");
+    }
+    // 4) Discrete + integrated GPU: skips integrated card
+    {
+        const std::vector<q4_dev_info> devs = {mk(0, 24), mk(1, 64, 0, true)};
+        const std::vector<int>         got  = q4_auto_select_devices(devs, 40 * gib, res);
+        CHECK(got.size() == 1 && got[0] == 0, "auto_select: discrete+integrated should skip integrated card");
+    }
+    std::printf("auto_select: ok\n");
+}
+
+// Regression (#1869): FITQ batched prefill (`pf`) stays active when drive-tier experts are present, produces
+// bit-exact prompt + decode rows vs all-in-VRAM, and keeps expert-profile pick counts single-counted.
+void test_fitq_drive_prefill() {
+    {  // Predicate checks: FITQ keeps batched prefill with has_drive=true; GGUF keeps !has_drive guard.
+        const uint8_t * dummy_tab[1] = {nullptr};
+        uint8_t         dummy_byte   = 0;
+        q4_wdesc        fitq_tab{};
+        fitq_tab.type    = q4::T_FITQ;
+        fitq_tab.experts = dummy_tab;
+        q4_wdesc gguf_contig{};
+        gguf_contig.type = q4::T_Q8_0;
+        gguf_contig.data = &dummy_byte;
+        q4_wdesc gguf_tab{};
+        gguf_tab.type    = q4::T_Q8_0;
+        gguf_tab.experts = dummy_tab;
+
+        CHECK(q4_dev_forward_moe_batched(12, true, true, fitq_tab),
+              "fitq drive pf: FITQ with tables + has_drive must stay batched");
+        CHECK(q4_dev_forward_moe_batched(12, true, false, fitq_tab),
+              "fitq drive pf: FITQ with tables + !has_drive must stay batched");
+        CHECK(!q4_dev_forward_moe_batched(8, true, true, fitq_tab),
+              "fitq drive pf: T <= 8 must not take batched prefill");
+        CHECK(!q4_dev_forward_moe_batched(12, false, true, fitq_tab),
+              "fitq drive pf: prefill=false must not take batched prefill");
+        CHECK(q4_dev_forward_moe_batched(12, true, false, gguf_contig),
+              "fitq drive pf: contiguous GGUF without drive must stay batched");
+        CHECK(!q4_dev_forward_moe_batched(12, true, true, gguf_contig),
+              "fitq drive pf: contiguous GGUF with has_drive must keep guard");
+        CHECK(!q4_dev_forward_moe_batched(12, true, false, gguf_tab),
+              "fitq drive pf: GGUF with tables stays per-slot");
+        CHECK(!q4_dev_forward_moe_batched(12, true, true, gguf_tab),
+              "fitq drive pf: GGUF with tables + drive stays per-slot");
+    }
+
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path("/tmp") / ("q4tiers-fitq-" + std::to_string((long) getpid()));
+    const std::string prof = "/tmp/q4tiers-fitq-prof-" + std::to_string((long) getpid()) + ".txt";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    std::remove(prof.c_str());
+
+    q4t::tiny_fitq_opts fo;
+    fo.n_layers = 2;
+    fo.n_expert = 8;
+    fo.n_used   = 2;
+    fo.idx_dim  = 32;  // multiple of 32 for Q8_0 KV
+    fo.mtp      = false;
+    const std::string mdir = q4t::make_tiny_fitq(dir, fo);
+    std::unique_ptr<q4::model> m;
+    try {
+        m = q4::model::load(mdir);
+    } catch (const std::exception & e) {
+        CHECK(false, "fitq drive pf: load failed: %s", e.what());
+        fs::remove_all(dir, ec);
+        return;
+    }
+
+    const int64_t              V = m->hp().n_vocab;
+    const std::vector<int32_t> p = tokens(12, (uint32_t) V, 17);
+    const int                  n_dec = 1;
+    auto make_pf = [&]() {
+        q4::gpu_backend_options go;
+        go.n_ctx      = 512;
+        go.n_seq_max  = 2;
+        go.n_ubatch   = 64;
+        go.kv_type    = "q8";
+        go.prefill    = 1;
+        go.repeatable = false;
+        return q4::make_gpu_backend(*m, go);
+    };
+
+    auto sum_profile = [&](const std::string & path) -> std::vector<uint64_t> {
+        std::vector<uint64_t> sums((size_t) fo.n_layers, 0);
+        std::ifstream f(path);
+        std::string tag;
+        uint64_t np = 0, ne = 0;
+        if (!(f >> tag >> np >> ne) || tag != "q4-expert-profile") {
+            return {};
+        }
+        uint32_t il = 0, ex = 0;
+        uint64_t cnt = 0;
+        while (f >> il >> ex >> cnt) {
+            if (il < sums.size()) {
+                sums[il] += cnt;
+            }
+        }
+        return sums;
+    };
+
+    env_clear();
+    run_out ref;
+    try {
+        auto b = make_pf();
+        CHECK(b->info().experts_ram == 0 && b->info().experts_vram == b->info().experts_total,
+              "fitq drive pf: ref must hold every expert in VRAM");
+        ref = run(*b, p, n_dec, V);
+    } catch (const std::exception & e) {
+        CHECK(false, "fitq drive pf: ref failed: %s", e.what());
+        fs::remove_all(dir, ec);
+        return;
+    }
+
+    struct fcfg {
+        const char * name;
+        const char * vram;
+        const char * ram;
+        const char * kv_ram;
+        bool         expect_ram;
+    };
+    const fcfg cases[] = {
+        {"mixed VRAM+RAM+drive + KV in RAM", "25", "50", "1", true},
+        {"all on drive", "0", "0", nullptr, false},
+    };
+    const uint64_t expect_picks = (uint64_t) (p.size() + (size_t) n_dec) * (uint64_t) fo.n_used;
+    for (const fcfg & c : cases) {
+        env_clear();
+        std::remove(prof.c_str());
+        setenv("MAYA_Q4_GPU_EXPERTS_VRAM", c.vram, 1);
+        setenv("MAYA_Q4_GPU_EXPERTS_RAM", c.ram, 1);
+        if (c.kv_ram) {
+            setenv("MAYA_Q4_GPU_KV_RAM", c.kv_ram, 1);
+        }
+        setenv("MAYA_Q4_EXPERT_PROFILE_OUT", prof.c_str(), 1);
+        try {
+            auto                     b  = make_pf();
+            const run_out            o  = run(*b, p, n_dec, V);
+            const q4::backend_info & bi = b->info();
+            const q4::backend_counters bc = b->counters();
+            CHECK(o.rows == ref.rows && o.toks == ref.toks,
+                  "fitq drive pf (%s): rows differ from all-in-VRAM (rel %.3e)", c.name, rel(o.rows, ref.rows));
+            CHECK(bi.experts_vram + bi.experts_ram < bi.experts_total && bc.expert_lookups > 0 &&
+                      bi.description.find("drive") != std::string::npos,
+                  "fitq drive pf (%s): drive tier not exercised", c.name);
+            CHECK(c.expect_ram ? (bi.experts_ram > 0) : (bi.experts_ram == 0),
+                  "fitq drive pf (%s): unexpected RAM expert count %llu", c.name, (unsigned long long) bi.experts_ram);
+            b.reset();
+            const std::vector<uint64_t> sums = sum_profile(prof);
+            CHECK(sums.size() == (size_t) fo.n_layers, "fitq drive pf (%s): missing profile", c.name);
+            for (size_t il = 0; il < sums.size(); ++il) {
+                CHECK(sums[il] == expect_picks,
+                      "fitq drive pf (%s): layer %zu picks %llu != %llu (double/missed count)",
+                      c.name, il, (unsigned long long) sums[il], (unsigned long long) expect_picks);
+            }
+        } catch (const std::exception & e) {
+            CHECK(false, "fitq drive pf (%s): %s", c.name, e.what());
+        }
+    }
+
+    env_clear();
+    std::remove(prof.c_str());
+    fs::remove_all(dir, ec);
+    std::printf("fitq drive prefill: ok\n");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     env_clear();
     test_budget();
+    test_auto_select_devices();
     test_kv_place();
     test_ring_short();
+    test_fitq_drive_prefill();
     if (argc > 1) {  // the models named; Q4T_QUICK=1: Q8_0 KV and its combined setting only (the sanitizer runs)
         const bool quick = std::getenv("Q4T_QUICK") != nullptr;
         for (int i = 1; i < argc; ++i) {

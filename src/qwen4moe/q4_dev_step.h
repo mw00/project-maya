@@ -12,6 +12,10 @@
 
 #pragma once
 
+// The Metal compiler (src/qwen4moe/metal/) reads the step record's header only: q4_step, its flags, q4_none.
+#if !defined(__METAL_VERSION__)
+#include "q4_kv_clock.h"
+#include "q4_kv_config.h"
 #include "q4_dev_ple.h"  // q4_ple_table
 
 #include <array>
@@ -27,6 +31,7 @@ class thread_pool;
 }  // namespace q4
 
 class q4_ple_cache;
+#endif  // !__METAL_VERSION__
 
 // ================================================================================================================
 // the step record (design 3.8)
@@ -38,6 +43,8 @@ enum : int32_t {
     q4_step_tok_rows   = 8,   // (G1) off_embd holds the token rows, decoded on the host (the table stays there, 3.3)
     q4_step_window     = 16,  // record intermediate state snapshots after inputs 0 .. T-2 on the device
     q4_step_win_rows   = 32,  // a window's norms run one token at a time (devices whose fast norm changes with the row count)
+    q4_step_argmax     = 64,  // device-side greedy argmax over output head (skips full logit D2H)
+    q4_step_tok_raw    = 128, // off_embd holds raw quantised tok_embd rows [T][row_bytes] for GPU decode
 };
 
 // Built by the host, copied to the device once per step at the start of the record; the arrays follow it, 16-byte
@@ -63,6 +70,8 @@ struct q4_step {
 static_assert(sizeof(q4_step) == 60, "q4_step: the record header is 15 four-byte fields");
 
 constexpr uint32_t q4_step_header_bytes = 64;  // the header's room at the start of a record
+
+#if !defined(__METAL_VERSION__)
 
 // What a record has room for.
 struct q4_step_dims {
@@ -219,6 +228,7 @@ struct q4_step_input {
 
 struct q4_step_options {
     bool              tok_rows     = false;    // decode token rows on the host into off_embd (3.3)
+    bool              tok_raw_ok   = false;    // allow compact raw tok_embd rows in off_embd for GPU decode (T >= 32)
     bool              mtp_tok_rows = false;    // decode separate MTP token rows into off_mtp_embd when mtp_tok_embd != tok_embd
     bool              zero_tail    = true;     // zero trailing padding past T (false for GPU decode hot path)
     bool              ple_prefetch = true;     // fetch and pin a step's PLE rows through the cache before the gather
@@ -236,14 +246,25 @@ class q4_step_builder {
     const q4_rope_params & rope() const { return rp_; }
     const q4_ple_params &  ple() const { return pp_; }
 
-    // Appends the step's inputs to `cells` and writes its record into rec (layout().bytes bytes, 16-byte aligned;
-    // areas the step does not use are zeroed, so a record depends only on its inputs). Returns the record's header.
+    // Appends the step's inputs to `cells` and writes its record into rec (layout().bytes bytes, 16-byte aligned).
+    // With zero_tail=false, compact can pack short steps: use the returned header's offsets for active fields.
     // Throws q4::error, before changing anything, for inputs it cannot place (T out of range, positions out of
     // order, a token outside the vocabulary, a negative slot or one past q4_step_options::n_slots, q4_step_mtp on a
     // builder made without MTP); a later failure (a PLE row outside the table, a cache error) truncates `cells`
     // back before it is rethrown. The PLE cache must have been made over the model's own table (the constructor
     // checks it).
-    q4_step build(q4_cells & cells, const q4_step_input & in, uint8_t * rec);
+    q4_step build(q4_cells & cells, const q4_step_input & in, uint8_t * rec, bool defer_ple = false,
+                  bool compact = false);
+
+    // Decodes the PLE rows computed by build(..., /*defer_ple=*/true) into rec + off_ple.
+    // start_ple_async runs the decode on opt_.pool without blocking when possible (returns true if wait_ple_async must
+    // be called before reading rec + off_ple; otherwise decodes synchronously and returns false).
+    void finish_ple(int64_t T, uint8_t * rec);
+    bool start_ple_async(int64_t T, uint8_t * rec);
+    void wait_ple_async(int64_t T, uint8_t * rec);
+    // Pre-decodes the PLE rows computed by the last build(..., /*defer_ple=*/true) into the builder's
+    // small decoded-row cache (e.g. overlapped on CPU while the GPU executes a draft step).
+    void predecode_last_ple();
 
     // One iteration of the MTP draft loop (design 6.4): the record of the draft token `tok` decided at position `pos`
     // by the MTP block, whose memory holds the cells of `mtp_cells` (its size is the record's n0, its positions are
@@ -271,14 +292,24 @@ class q4_step_builder {
     q4_rope_params          rp_;
     q4_ple_params           pp_;
     q4_ple_table            tab_;    // the model's PLE table (resolved once; data nullptr without PLE)
+    q4_ple_prefault         prefault_;  // reads tab_ into the page cache when there is no row cache
     int32_t                 kpool_ = 0;
+    std::vector<int32_t>    pin_;    // input positions of the step being built (reused across steps)
     std::vector<uint32_t>   rows_;   // PLE rows of the step being built
+    uint32_t                ple_offset_ = 0;  // destination of rows_, including deferred compact steps
+    static constexpr size_t k_ple_pre_cap = 1024;
+    std::vector<uint32_t>   pre_row_ids_;
+    std::vector<float>      pre_row_vals_;
 };
 
 // ================================================================================================================
 // the per-sequence state block and the KV pages (design 3.6, 3.7, 4.14)
 
+#endif  // !__METAL_VERSION__
+
 constexpr uint64_t q4_none = ~(uint64_t) 0;  // "not on this device"
+
+#if !defined(__METAL_VERSION__)
 
 // One slot of the per-sequence state block on one device (a sequence or a restore point), every part 256-byte
 // aligned: per GDN layer the conv window [cd][dc - 1] then the state [Hv][S][S] (row j value dim, column i key dim),
@@ -300,18 +331,32 @@ q4_state_layout q4_plan_state(const q4::hparams & hp, int32_t il0, int32_t il1, 
                               uint32_t kv_type);
 
 // One KV page: page_cells cells of every attention layer of the device (and the MTP layer when it is there): K and V
-// [page_cells][nkv] rows of hd values of kv_type, and for QSA layers the pooled keys [page_cells / kp] rows of idim
-// values of kv_type (design 3.6: the indexer keys are kept in the KV type).
+// in separate spans. KVarN packs [group][head][slice] tiles, other formats store [cell][head] rows.
+// The QSA indexer uses kv_type independently of the K/V encoding.
 struct q4_kv_layout {
     int32_t               page_cells = 0;  // lcm(256, kp)
     uint64_t              page_bytes = 0;
     uint32_t              kv_type    = 1;  // T_F16, T_Q8_0 or T_F32
     std::vector<uint64_t> k_off, v_off;    // per layer (n_layer_all entries; q4_none elsewhere)
     std::vector<uint64_t> kp_off;          // per QSA layer
+    std::vector<q4::kv_config> formats;    // effective K/V formats and tail per attention layer
+    uint64_t clock_slot_bytes = 0;
+    std::vector<uint64_t> clock_off;
+    std::vector<q4::kv_clock::layout> clocks;
+    uint32_t ring_cells = 0;
+    uint64_t ring_slot_bytes = 0;          // separate from page memory, one contiguous region per slot
+    std::vector<uint64_t> ring_k_off, ring_v_off;
+
+    uint64_t vram_per_slot(uint64_t pages) const {
+        return ring_slot_bytes + (clock_slot_bytes ? clock_slot_bytes : pages * page_bytes);
+    }
 };
 
 // Throws q4::error for a KV type other than F16, Q8_0 or F32, or a head (or indexer head) size Q8_0 cannot hold.
 q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool mtp, uint32_t kv_type);
+
+q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool mtp, const q4::kv_config & cfg,
+                        int64_t n_ctx, int32_t max_append, int32_t resident = 0);
 
 // Bytes of one K or V row of hd values (F16, Q8_0 or F32).
 uint64_t q4_kv_row_bytes(uint32_t kv_type, int32_t hd);
@@ -322,6 +367,7 @@ uint64_t q4_kv_row_bytes(uint32_t kv_type, int32_t hd);
 class q4_kv_pages {
   public:
     q4_kv_pages(int32_t n_pages, int32_t page_cells, int32_t n_slots, int32_t max_pages);
+    void set_ordered(bool on);  // keep lowest page ids first (Pascal hybrid VRAM+RAM KV only)
 
     // Pages for cells [0, n_cells) of the slot; false, changing nothing, when the pool or the table is short.
     bool reserve(int32_t slot, int64_t n_cells);
@@ -335,11 +381,14 @@ class q4_kv_pages {
     int32_t                      page(int32_t slot, int64_t cell) const;  // -1: none
     int32_t                      n_pages(int32_t slot) const;
     int32_t                      n_free() const { return (int32_t) free_.size(); }
+    const std::vector<int32_t> & free_list() const { return free_; }  // the pages no slot holds
     int32_t                      page_cells() const { return page_cells_; }
     uint64_t                     version() const { return version_; }  // changes whenever the table does
 
   private:
     int32_t              page_cells_, n_slots_, max_pages_;
+    bool                 ordered_ = false;
     std::vector<int32_t> tab_, count_, free_;
     uint64_t             version_ = 0;
 };
+#endif  // !__METAL_VERSION__

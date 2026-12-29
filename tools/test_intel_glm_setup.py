@@ -29,7 +29,9 @@ import maya  # noqa: E402
 
 QUANT = maya.INTEL_GLM_QUANT
 ARC = {"index": 0, "name": "Intel(R) Arc(TM) B580 Graphics", "vram_gb": 12.0, "discrete": True, "vendor": "intel"}
+ARC2 = {"index": 1, "name": "Intel(R) Arc(TM) B580 Graphics", "vram_gb": 12.0, "discrete": True, "vendor": "intel"}
 INTEL_PC = {"backend": "intel", "gpus": [ARC], "archs": []}
+INTEL_PC2 = {"backend": "intel", "gpus": [ARC, ARC2], "archs": []}
 CUDA_PC = {"backend": "cuda", "gpus": [{"index": 0, "name": "RTX", "vram_gb": 24.0, "arch": 86}], "archs": [86]}
 HIP_PC = {"backend": "hip", "gpus": [{"index": 0, "name": "AMD Radeon RX 7900 XTX", "arch": "gfx1100",
                                       "vram_gb": 24.0}], "archs": ["gfx1100"]}
@@ -48,27 +50,41 @@ def args(**kw) -> SimpleNamespace:
 
 class Picker(unittest.TestCase):
     def test_rows_and_default(self):
-        with patch.object(maya, "choose", return_value=0) as choose:
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=True), patch.object(maya.S, "is_wsl", return_value=False):
+            with patch.object(maya, "choose", return_value=0) as choose:
+                self.assertEqual(maya.choose_intel_model(args(), {}), maya.QWEN4)
+            rows, default = choose.call_args.args[2], choose.call_args.args[3]
+            self.assertEqual(rows[0][0], maya.QWEN4_SHOWN)           # (Qwen4-35B-A3B first and recommended with FITQ)
+            self.assertEqual(rows[0][1], "recommended")
+            self.assertEqual(rows[1][0], maya.IK2_SHOWN)
+            self.assertEqual(rows[2][0], maya.INTEL_GLM_SHOWN)
+            self.assertIn("experimental", rows[2][1])
+            self.assertEqual(rows[3][0], maya.NEMOCHONK_SHOWN)
+            self.assertIn(maya.Q.SHOWN["deepseek"], rows[4][0])        # (DeepSeek Maya-XS last, experimental)
+            self.assertIn("experimental", rows[4][1])
+            self.assertEqual(len(rows), 5)
+            self.assertEqual(default, 0)
+            with patch.object(maya, "choose", return_value=1):
+                self.assertEqual(maya.choose_intel_model(args(), {}), maya.IK2)
+            with patch.object(maya, "choose", return_value=2):
+                self.assertEqual(maya.choose_intel_model(args(), {}), QUANT)
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=False), \
+                patch.object(maya, "choose", return_value=1) as choose:
             self.assertEqual(maya.choose_intel_model(args(), {}), maya.IK2)
-        rows, default = choose.call_args.args[2], choose.call_args.args[3]
-        self.assertEqual(rows[0][0], maya.IK2_SHOWN)                 # (Inkling 2 Mini first, as before)
-        self.assertEqual(rows[1][0], maya.INTEL_GLM_SHOWN)
-        self.assertIn("experimental", rows[1][1])
-        self.assertEqual(rows[2][0], maya.QWEN4_SHOWN)               # (Qwen4-35B-A3B last: maya-qwen4moe on SYCL)
-        self.assertEqual(len(rows), 3)
-        self.assertEqual(default, 0)
-        with patch.object(maya, "choose", return_value=1):
-            self.assertEqual(maya.choose_intel_model(args(), {}), QUANT)
+            self.assertEqual(choose.call_args.args[3], 1)            # (FITQ does not fit: Inkling stays default)
 
     def test_yes_keeps_inkling(self):
-        with patch.object(maya, "say"):
+        with patch.object(maya, "say"), patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+            self.assertEqual(maya.choose_intel_model(args(yes=True), {}), maya.QWEN4)
+        with patch.object(maya, "say"), patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
             self.assertEqual(maya.choose_intel_model(args(yes=True), {}), maya.IK2)
 
     def test_default_follows_the_setup_before(self):
         prev = {"backend": "intel", "args": ["--glm-pack", "x"], "installer": {"quant": QUANT}}
-        with patch.object(maya, "choose", return_value=1) as choose:
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=True), \
+                patch.object(maya, "choose", return_value=2) as choose:
             maya.choose_intel_model(args(), prev)
-        self.assertEqual(choose.call_args.args[3], 1)
+        self.assertEqual(choose.call_args.args[3], 2)
 
     def test_model_name_accepted(self):
         for name in (maya.INTEL_GLM_ID, QUANT, "GLM-5.3-Flash-Maya-XS"):
@@ -79,7 +95,7 @@ class Picker(unittest.TestCase):
         a = args(model=QUANT)
         with patch.object(maya, "step"), patch.object(maya, "check_intel_pc", return_value=INTEL_PC) as check:
             self.assertIs(maya.check_pc(a, "glm"), INTEL_PC)
-        self.assertEqual(check.call_args.kwargs, {"glm": True})
+        self.assertEqual(check.call_args.kwargs, {"glm": True, "family": "glm"})
 
     def test_inkling_check_as_before(self):
         a = args(model=maya.IK2)
@@ -98,8 +114,16 @@ class Refusals(unittest.TestCase):
         self.assertEqual(fail.call_args.args[0], maya.INTEL_MODELS_ONLY)
 
     def test_other_models(self):
-        self.refused(args(model=maya.DS4), "deepseek")
         self.refused(args(model=maya.MM3), "minimax")
+
+    def test_deepseek_goes_to_the_intel_check(self):
+        # (DeepSeek-V4.1-Flash: experimental on Intel - set_up_ds4 keeps to INTEL_DS4_QUANTS itself)
+        with patch.object(maya, "fail", side_effect=Stop), patch.object(maya, "step"), \
+                patch.object(maya.S, "is_wsl", return_value=False), \
+                patch.object(maya, "check_intel_pc", return_value=INTEL_PC) as chk:
+            self.assertEqual(maya.check_pc(args(model=maya.DS4), "deepseek"), INTEL_PC)
+        self.assertTrue(chk.call_args.kwargs["glm"])
+        self.assertIn(maya.Q.setup_id("deepseek", "1214-maya-xs"), maya.INTEL_MODELS_ONLY)
 
     def test_hy4_goes_to_the_intel_check(self):
         # (Hy4-Flash's Maya sizes: experimental on Intel - set_up_hy4 refuses Tencent's Q4_K_M there itself)
@@ -375,6 +399,14 @@ class Config(unittest.TestCase):
         self.assertNotIn("--dflash", cfg["args"])
         self.assertEqual(cfg["installer"]["quant"], QUANT)
         self.assertTrue(maya.intel_glm_cfg(maya.read_json(p)))
+
+    def test_intel_two_cards_switch_the_multi_device_layer_on(self):
+        p, cfg = self.write(INTEL_PC2)
+        self.assertEqual(cfg["gpu"], [0, 1])
+        self.assertEqual(maya.read_json(p)["env"].get("MAYA_SYCL_MULTI_DEVICE"), "1")
+        _, one = self.write(INTEL_PC)
+        self.assertEqual(one["gpu"], [0])
+        self.assertNotIn("MAYA_SYCL_MULTI_DEVICE", one.get("env") or {})
 
     def test_intel_again_drops_parallel_and_keeps_an_env_given(self):
         p, cfg = self.write(INTEL_PC)
