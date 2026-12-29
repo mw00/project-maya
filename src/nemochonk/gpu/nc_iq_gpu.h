@@ -38,12 +38,13 @@ void iq_gpu_launch_moe_down_dp4a(uint32_t type, const uint8_t * W, const uint8_t
 
 // Grouped multi-token MoE up projection (dp4a, handles T >= 2 up to C = 2048/4096):
 // Reads each active expert's weights once per 16-token chunk. Supports wave_local for SYCL staged waves.
+// Optional T_hint (> 0) lets CUDA select the right specialization by actual batch size rather than max_u.
 void iq_gpu_launch_moe_up_grouped_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
                                        uint64_t expert_stride, int n_in, int n_out, int k, int max_u,
                                        const int32_t * uniq_eids, const int32_t * exp_off,
                                        const int32_t * sorted_pairs, const int32_t * d_n_uniq,
                                        const void * xq, const float * xd, float * y,
-                                       bool wave_local, void * stream);
+                                       bool wave_local, void * stream, int T_hint = 0);
 
 // Grouped multi-token MoE down projection (dp4a, handles T >= 2 up to C = 2048/4096).
 void iq_gpu_launch_moe_down_grouped_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
@@ -51,7 +52,7 @@ void iq_gpu_launch_moe_down_grouped_dp4a(uint32_t type, const uint8_t * W, const
                                          const int32_t * uniq_eids, const int32_t * exp_off,
                                          const int32_t * sorted_pairs, const int32_t * d_n_uniq,
                                          const float * wts, const void * xq, const float * xd,
-                                         float * slot_out, bool wave_local, void * stream);
+                                         float * slot_out, bool wave_local, void * stream, int T_hint = 0);
 
 // HIP RDNA3/3.5/4 native BF16 WMMA grouped MoE up / down projections (no-op / throws outside HIP WMMA builds).
 void iq_gpu_launch_moe_up_grouped_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,
@@ -93,6 +94,13 @@ void iq_gpu_dequant_to_f16(uint32_t type, const uint8_t * W, void * dst_f16,
 void iq_gpu_launch_dense_dp4a(uint32_t type, const uint8_t * W, const void * xq, const float * xd,
                               float * y, int y_stride, int n_out, int n_in, int T,
                               bool relu2, void * stream);
+
+// Tiled shared-memory dp4a GEMM for prompt reading (T > 8) on CUDA GPUs without WMMA (e.g. Pascal sm_61):
+// supports Q6_K, Q4_K, and all IQ/K dense matrices with optional fused clamped_relu2.
+bool iq_gpu_dense_tiled_supported(uint32_t type);
+void iq_gpu_launch_dense_tiled_dp4a(uint32_t type, const uint8_t * W, const void * xq, const float * xd,
+                                    float * y, int y_stride, int n_out, int n_in, int T,
+                                    bool relu2, void * stream);
 
 // Token embedding lookup for Q6_K (replicated across S streams, matching embed_q8_0_kernel / embed_tokens_q8_0_kernel).
 void iq_gpu_launch_embed_q6_k(const uint8_t * row_d, float * dst, int E, int S, void * stream);

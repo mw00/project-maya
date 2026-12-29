@@ -1182,6 +1182,136 @@ void test_profile_snapshot_and_helper_allocation() {
 #endif
 }
 
+void test_repeatable_profile_and_atomic_write() {
+    // 1. Repeatable profile path resolution: skip automatic adjacent .nc_eprof, keep explicit custom immutable path.
+    check(nc::nc_resolve_profile_path_for_run(nullptr, "/models/foo.gguf", false) == "/models/foo.gguf.nc_eprof",
+          "non-repeatable resolves adjacent .nc_eprof");
+    check(nc::nc_resolve_profile_path_for_run(nullptr, "/models/foo.gguf", true).empty(),
+          "repeatable ignores automatic adjacent .nc_eprof");
+    check(nc::nc_resolve_profile_path_for_run("auto", "/models/foo.gguf", true).empty(),
+          "repeatable ignores explicit auto .nc_eprof");
+    check(nc::nc_resolve_profile_path_for_run("off", "/models/foo.gguf", true).empty(),
+          "repeatable respects disabled profile");
+    check(nc::nc_resolve_profile_path_for_run("/tmp/pinned.nc_eprof", "/models/foo.gguf", true) == "/tmp/pinned.nc_eprof",
+          "repeatable keeps explicitly selected custom profile path");
+
+    // 2. Atomic profile file write: create, replace, preserve on error, and survive concurrent writers.
+    const std::string base =
+#if defined(_WIN32)
+        "nc_atomic_prof_test_" + std::to_string((unsigned long) GetCurrentProcessId()) + ".nc_eprof";
+#else
+        "/tmp/nc_atomic_prof_test_" + std::to_string((unsigned long) ::getpid()) + ".nc_eprof";
+#endif
+    std::remove(base.c_str());
+
+    auto make_nceprof = [](uint32_t nl, uint32_t ne, uint64_t fill_val) -> std::vector<uint8_t> {
+        const char magic[8] = {'N', 'C', 'E', 'P', 'R', 'O', 'F', '1'};
+        const uint32_t hm = 0u;
+        const size_t row_b = (size_t) ne * sizeof(uint64_t);
+        std::vector<uint8_t> buf(20u + (size_t) nl * row_b, 0u);
+        std::memcpy(buf.data(), magic, 8);
+        std::memcpy(buf.data() + 8, &nl, 4);
+        std::memcpy(buf.data() + 12, &ne, 4);
+        std::memcpy(buf.data() + 16, &hm, 4);
+        std::vector<uint64_t> row(ne, fill_val);
+        for (uint32_t il = 0; il < nl; ++il) {
+            std::memcpy(buf.data() + 20u + (size_t) il * row_b, row.data(), row_b);
+        }
+        return buf;
+    };
+
+    const auto buf1 = make_nceprof(2u, 8u, 111ull);
+    const auto buf2 = make_nceprof(2u, 8u, 222ull);
+    check(nc::nc_write_file_atomic(base, buf1.data(), buf1.size()), "atomic write creates new profile");
+    std::vector<std::vector<uint64_t>> loaded;
+    check(nc::nc_load_nceprof1(base, 2u, 8u, loaded) && loaded.size() == 2u && loaded[0][0] == 111ull,
+          "atomic write payload loads cleanly");
+    check(nc::nc_write_file_atomic(base, buf2.data(), buf2.size()), "atomic write replaces existing profile");
+    check(nc::nc_load_nceprof1(base, 2u, 8u, loaded) && loaded.size() == 2u && loaded[0][0] == 222ull,
+          "atomic replace updates payload cleanly");
+    check(!nc::nc_write_file_atomic(base + "/nonexistent_dir/file.nc_eprof", buf1.data(), buf1.size()),
+          "atomic write fails cleanly for unwritable path");
+    check(nc::nc_load_nceprof1(base, 2u, 8u, loaded) && loaded[0][0] == 222ull,
+          "failed atomic write preserves previous profile");
+
+    // Concurrent writers + reader: reader must never see missing or torn profile on POSIX.
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad_reads{0};
+    auto writer = [&](uint64_t tag) {
+        const auto payload = make_nceprof(2u, 8u, tag);
+        for (int i = 0; i < 40; ++i) {
+            (void) nc::nc_write_file_atomic(base, payload.data(), payload.size());
+        }
+    };
+    std::thread reader([&]() {
+        while (!stop.load(std::memory_order_relaxed)) {
+            std::vector<std::vector<uint64_t>> cur;
+            if (!nc::nc_load_nceprof1(base, 2u, 8u, cur)) {
+                bad_reads.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            const uint64_t v = cur[0][0];
+            if ((v != 222ull && v != 333ull && v != 444ull) || cur[1][7] != v) {
+                bad_reads.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    std::thread w1(writer, 333ull);
+    std::thread w2(writer, 444ull);
+    w1.join();
+    w2.join();
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+#if !defined(_WIN32)
+    check(bad_reads.load() == 0, "concurrent atomic profile writes never produce missing or torn reads");
+#endif
+    check(nc::nc_load_nceprof1(base, 2u, 8u, loaded) &&
+              (loaded[0][0] == 333ull || loaded[0][0] == 444ull),
+          "final profile after concurrent writes is valid and complete");
+    std::remove(base.c_str());
+}
+
+static void test_uma_used_bytes_and_sycl_batch_planning() {
+    const uint64_t GiB = 1ull << 30;
+    // Full UMA direct mapping counts registered pool once plus separate local uploads (never 2x mapped weights).
+    check(nc::nc_calc_uma_used_bytes(1ull * GiB, true, 24ull * GiB) == 25ull * GiB,
+          "UMA direct mapping counts registered weights once plus local uploads");
+    // Partial mapping and non-direct discrete device charge only that device's local allocations.
+    check(nc::nc_calc_uma_used_bytes(3ull * GiB, false, 24ull * GiB) == 3ull * GiB,
+          "non-direct device ignores UMA registered pool bytes");
+    check(nc::nc_calc_uma_used_bytes(UINT64_MAX - 10ull, true, 100ull) == UINT64_MAX,
+          "UMA used-bytes saturates without overflow");
+
+    // SYCL batch/wave selector preserves large batch when memory allows.
+    int bm = 0, wave = 0;
+    bool ok = nc::nc_choose_sycl_batch_and_wave(
+        64, 0, 2048,
+        [](int b, int w) { return b <= 2048 && w <= 2048; },
+        bm, wave);
+    check(ok && bm == 2048 && wave == 2048, "SYCL selector picks 2048/2048 when memory fits");
+
+    // Tight budget preserves smaller checked batch and shrinks wave capacity instead of jumping to 2048.
+    ok = nc::nc_choose_sycl_batch_and_wave(
+        32, 0, 2048,
+        [](int b, int w) { return b <= 32 && w <= 64; },
+        bm, wave);
+    check(ok && bm == 32 && wave == 64, "SYCL selector preserves 32-row batch and shrinks wave cap");
+
+    // Oversized env override shrinks cleanly inside fit budget.
+    ok = nc::nc_choose_sycl_batch_and_wave(
+        64, 2048, 2048,
+        [](int b, int w) { return b <= 128 && w <= 256; },
+        bm, wave);
+    check(ok && bm == 128 && wave == 256, "SYCL selector shrinks oversized env override to fitting batch/wave");
+
+    // Genuine shortage returns false at minimum 16/16 so caller throws before allocating.
+    ok = nc::nc_choose_sycl_batch_and_wave(
+        16, 0, 2048,
+        [](int, int) { return false; },
+        bm, wave);
+    check(!ok && bm == 16 && wave == 16, "SYCL selector refuses when even 16/16 does not fit");
+}
+
 }  // namespace
 
 int main() {
@@ -1193,6 +1323,8 @@ int main() {
     test_pack_channel_wrap_and_stale_private_flag();
     test_rejected_pass_not_overtaken_by_later_ack_and_lead_validation();
     test_profile_snapshot_and_helper_allocation();
+    test_repeatable_profile_and_atomic_write();
+    test_uma_used_bytes_and_sycl_batch_planning();
 #if !defined(_WIN32)
     test_posix_shm_hardening();
 #endif

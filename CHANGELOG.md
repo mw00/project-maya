@@ -4,6 +4,17 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.47 - 2026-12-29
+
+**Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** delivers faster prefill on older NVIDIA GPUs, faster IQ2 processing when the CPU and GPU share the work, better GPU memory planning, safer expert-profile saving, and a dashboard fix showing only its supported thinking levels.
+
+### Mistral 5 Nano (`maya-nemochonk`)
+- **Faster prefill and hybrid IQ2 offload.** Improves prefill on older NVIDIA GPUs without Tensor Cores and accelerates IQ2 expert execution when the CPU and GPU share the work.
+- **Better GPU memory planning and expert-profile saves.** Uses GPU memory more effectively while respecting memory reserves across integrated, discrete, and Intel Arc systems. Expert profiles are written via safe replacement, and `--repeatable` ignores automatic profiles.
+
+### Web Dashboard (`serve`)
+- **Mistral 5 Nano thinking levels.** Recognizes `mistral-5-nano` and shows only its three supported thinking levels (`Low`, `High`, and `Max`) while leaving other models unchanged.
+
 ## v1.2.46 - 2026-12-29
 
 **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** adds **`Maya-XS`** (`IQ2_XXS`, `28.44 GB` / `26.49 GiB`, 8 GB GPU tier), a single-file quant with built-in MTP drafting and shared on-demand vision recommended for an 8 GB GPU + 32 GB RAM (~40 GB combined memory, or ~48 GB on a unified-memory APU). On 8 GB GPU + 24 GB RAM it serves as the smallest fallback tier and may read experts from NVMe unless tuned with explicit `--ram-gb`, Q8 KV, and context cap. This release also fixes multi-GPU tensor-parallel `Q6_K` token embedding gathers and external Mistral-native `--mtp` loading in `maya-nemochonk`, and updates the NemoChonk setup picker to smallest-first order.

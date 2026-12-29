@@ -171,7 +171,8 @@ struct alignas(64) IqQ8K {
     int8_t  qs[256];
     float   d;
     int32_t nz;
-    uint8_t pad[56];
+    int32_t nonneg;
+    uint8_t pad[52];
 };
 static_assert(sizeof(IqQ8K) == 320, "IqQ8K must be 320 bytes (64B-aligned)");
 
@@ -310,15 +311,22 @@ void quant_q8k_scalar(const float * x, int sb0, int sb1, uint8_t * dst_raw) {
         }
         IqQ8K & q = dst[sb];
         if (amax == 0.0f) {
-            q.d  = 0.0f;
-            q.nz = 0;
+            q.d      = 0.0f;
+            q.nz     = 0;
+            q.nonneg = 1;
             std::memset(q.qs, 0, 256);
             continue;
         }
         q.d  = amax / 127.0f;
         q.nz = 1;
         const float inv = 127.0f / amax;
-        for (int i = 0; i < 256; ++i) { q.qs[i] = round_q8_s(s[i] * inv); }
+        int nn = 1;
+        for (int i = 0; i < 256; ++i) {
+            const int8_t qi = round_q8_s(s[i] * inv);
+            q.qs[i] = qi;
+            if (qi < 0) { nn = 0; }
+        }
+        q.nonneg = nn;
     }
 }
 
@@ -724,6 +732,24 @@ NC_IQ_TARGET("avx2,fma,f16c") NC_IQ_FI __m256i tab4_64(const uint64_t * t, unsig
     const __m128i hi = _mm_set_epi64x((long long) t[i3], (long long) t[i2]);
     return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
 }
+template <bool UseGather>
+NC_IQ_TARGET("avx2,fma,f16c") NC_IQ_FI __m256i iq2xxs_grid4(uint32_t a4) {
+    if constexpr (UseGather) {
+        const __m128i idx = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) a4));
+        return _mm256_i32gather_epi64(reinterpret_cast<const long long *>(iq2xxs_grid), idx, 8);
+    } else {
+        return tab4_64(iq2xxs_grid, a4 & 255u, (a4 >> 8) & 255u, (a4 >> 16) & 255u, a4 >> 24);
+    }
+}
+template <bool UseGather>
+NC_IQ_TARGET("avx2,fma,f16c") NC_IQ_FI __m256i iq2s_grid4(const uint16_t * xi) {
+    if constexpr (UseGather) {
+        const __m128i idx = _mm_cvtepu16_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(xi)));
+        return _mm256_i32gather_epi64(reinterpret_cast<const long long *>(iq2s_grid), idx, 8);
+    } else {
+        return tab4_64(iq2s_grid, xi[0], xi[1], xi[2], xi[3]);
+    }
+}
 NC_IQ_TARGET("avx2,fma,f16c") NC_IQ_FI __m256i tab8s_32(const uint32_t * t, unsigned i0, unsigned i1, unsigned i2, unsigned i3,
                                                        unsigned i4, unsigned i5, unsigned i6, unsigned i7) {
     const __m256i a = _mm256_blend_epi32(bd32(t + i0), bd32(t + i1), 0x02);
@@ -760,8 +786,9 @@ void quant_q8k(const float * x, int sb0, int sb1, uint8_t * dst_raw) {
         const float amax = _mm_cvtss_f32(h);
         IqQ8K & q = dst[sb];
         if (amax == 0.0f) {
-            q.d  = 0.0f;
-            q.nz = 0;
+            q.d      = 0.0f;
+            q.nz     = 0;
+            q.nonneg = 1;
             const __m256i z = _mm256_setzero_si256();
             for (int i = 0; i < 256; i += 32) {
                 _mm256_store_si256(reinterpret_cast<__m256i *>(q.qs + i), z);
@@ -771,6 +798,7 @@ void quant_q8k(const float * x, int sb0, int sb1, uint8_t * dst_raw) {
         q.d  = amax / 127.0f;
         q.nz = 1;
         const __m256 vinv = _mm256_set1_ps(127.0f / amax);
+        __m256i sign_or = _mm256_setzero_si256();
         for (int i = 0; i < 256; i += 32) {
             const __m256i q0 = _mm256_max_epi32(lo_clamp, _mm256_min_epi32(hi_clamp, _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(s + i),      vinv))));
             const __m256i q1 = _mm256_max_epi32(lo_clamp, _mm256_min_epi32(hi_clamp, _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(s + i + 8),  vinv))));
@@ -780,8 +808,10 @@ void quant_q8k(const float * x, int sb0, int sb1, uint8_t * dst_raw) {
             const __m256i p23 = _mm256_packs_epi32(q2, q3);
             const __m256i b0  = _mm256_packs_epi16(p01, p23);
             const __m256i b1  = _mm256_permutevar8x32_epi32(b0, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+            sign_or = _mm256_or_si256(sign_or, b1);
             _mm256_store_si256(reinterpret_cast<__m256i *>(q.qs + i), b1);
         }
+        q.nonneg = (_mm256_movemask_epi8(sign_or) == 0) ? 1 : 0;
     }
 }
 
@@ -1199,15 +1229,103 @@ NC_IQ_TARGET(ATTR_STR) NC_IQ_FI __m256i prep2s(const K2s & K, const uint8_t * bl
     lh = _mm_or_si128(_mm_add_epi8(lh, lh), K.one8);                                                     \
     return _mm256_cvtepu8_epi16(lh);                                                                     \
 }                                                                                                        \
-template <int NT, bool CheckNz>                                                                          \
+template <int NT, bool CheckNz, bool UseGather>                                                          \
 NC_IQ_TARGET(ATTR_STR)                                                                                   \
 void rows_iq2s(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, float * const * ys,        \
                int r0, int r1) {                                                                         \
     static constexpr int kPos[8] = {0, 1, 4, 5, 2, 3, 6, 7};                                             \
     const IqTabs & T = iq_tabs();                                                                        \
     const K2s K;                                                                                         \
-    alignas(32) uint16_t ix[32];                                                                         \
-    for (int r = r0; r < r1; ++r) {                                                                      \
+    alignas(32) uint16_t ix0[32], ix1[32];                                                               \
+    int r = r0;                                                                                          \
+    if constexpr (NT == 1) {                                                                             \
+        const IqQ8K * y0 = y[0]; float * out0 = ys[0];                                                   \
+        for (; r + 1 < r1; r += 2) {                                                                     \
+            const uint8_t * rp0 = w + (size_t) r * rb, * rp1 = rp0 + rb;                                 \
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();                               \
+            for (int sb = 0; sb < nb; ++sb) {                                                            \
+                if constexpr (CheckNz) { if (y0[sb].nz == 0) { continue; } }                             \
+                const uint8_t * b0 = rp0 + (size_t) sb * 82u, * b1 = rp1 + (size_t) sb * 82u;            \
+                _mm_prefetch(reinterpret_cast<const char *>(b0 + 328), _MM_HINT_T0);                     \
+                _mm_prefetch(reinterpret_cast<const char *>(b1 + 328), _MM_HINT_T0);                     \
+                const __m256i Z0 = prep2s(K, b0, ix0);                                                   \
+                const __m256i Z1 = prep2s(K, b1, ix1);                                                   \
+                __m256i s0a = _mm256_setzero_si256(), s0b = _mm256_setzero_si256();                      \
+                __m256i s1a = _mm256_setzero_si256(), s1b = _mm256_setzero_si256();                      \
+                const int8_t * q8 = y0[sb].qs;                                                           \
+                for (int c = 0; c < 8; c += 2) {                                                         \
+                    const __m256i x0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q8 + 32 * c)); \
+                    const __m256i x1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q8 + 32 * c + 32)); \
+                    const __m256i wc0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(T.wctl2s[c])); \
+                    const __m256i wc1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(T.wctl2s[c + 1])); \
+                    const uint16_t * xi0a = ix0 + 4 * kPos[c], * xi0b = ix0 + 4 * kPos[c + 1];           \
+                    s0a = dacc(s0a, _mm256_maddubs_epi16(iq2s_grid4<UseGather>(xi0a),                    \
+                                                         _mm256_sign_epi8(x0, sgn32_k7f(b0 + 34 + 4 * c, K.smask, K.bitsel, K.k7f))), \
+                               _mm256_shuffle_epi8(Z0, wc0));                                            \
+                    s0b = dacc(s0b, _mm256_maddubs_epi16(iq2s_grid4<UseGather>(xi0b),                    \
+                                                         _mm256_sign_epi8(x1, sgn32_k7f(b0 + 38 + 4 * c, K.smask, K.bitsel, K.k7f))), \
+                               _mm256_shuffle_epi8(Z0, wc1));                                            \
+                    const uint16_t * xi1a = ix1 + 4 * kPos[c], * xi1b = ix1 + 4 * kPos[c + 1];           \
+                    s1a = dacc(s1a, _mm256_maddubs_epi16(iq2s_grid4<UseGather>(xi1a),                    \
+                                                         _mm256_sign_epi8(x0, sgn32_k7f(b1 + 34 + 4 * c, K.smask, K.bitsel, K.k7f))), \
+                               _mm256_shuffle_epi8(Z1, wc0));                                            \
+                    s1b = dacc(s1b, _mm256_maddubs_epi16(iq2s_grid4<UseGather>(xi1b),                    \
+                                                         _mm256_sign_epi8(x1, sgn32_k7f(b1 + 38 + 4 * c, K.smask, K.bitsel, K.k7f))), \
+                               _mm256_shuffle_epi8(Z1, wc1));                                            \
+                }                                                                                        \
+                const float dy = y0[sb].d;                                                               \
+                acc0 = _mm256_fmadd_ps(_mm256_set1_ps(f16_hw(le16(b0)) * dy), _mm256_cvtepi32_ps(_mm256_add_epi32(s0a, s0b)), acc0); \
+                acc1 = _mm256_fmadd_ps(_mm256_set1_ps(f16_hw(le16(b1)) * dy), _mm256_cvtepi32_ps(_mm256_add_epi32(s1a, s1b)), acc1); \
+            }                                                                                            \
+            out0[r - r0]     = 0.125f * hsum256(acc0);                                                   \
+            out0[r - r0 + 1] = 0.125f * hsum256(acc1);                                                   \
+        }                                                                                                \
+    } else if constexpr (NT == 2) {                                                                      \
+        const IqQ8K * y0 = y[0], * y1 = y[1];                                                            \
+        float * o0 = ys[0], * o1 = ys[1];                                                                \
+        for (; r + 1 < r1; r += 2) {                                                                     \
+            const uint8_t * rp0 = w + (size_t) r * rb, * rp1 = rp0 + rb;                                 \
+            __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();                                 \
+            __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();                                 \
+            for (int sb = 0; sb < nb; ++sb) {                                                            \
+                if constexpr (CheckNz) { if ((y0[sb].nz | y1[sb].nz) == 0) { continue; } }               \
+                const uint8_t * b0 = rp0 + (size_t) sb * 82u, * b1 = rp1 + (size_t) sb * 82u;            \
+                _mm_prefetch(reinterpret_cast<const char *>(b0 + 328), _MM_HINT_T0);                     \
+                _mm_prefetch(reinterpret_cast<const char *>(b1 + 328), _MM_HINT_T0);                     \
+                const __m256i Z0 = prep2s(K, b0, ix0);                                                   \
+                const __m256i Z1 = prep2s(K, b1, ix1);                                                   \
+                __m256i s00 = _mm256_setzero_si256(), s01 = _mm256_setzero_si256();                      \
+                __m256i s10 = _mm256_setzero_si256(), s11 = _mm256_setzero_si256();                      \
+                const int8_t * q0 = y0[sb].qs, * q1 = y1[sb].qs;                                         \
+                for (int c = 0; c < 8; ++c) {                                                            \
+                    const __m256i x0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q0 + 32 * c)); \
+                    const __m256i x1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q1 + 32 * c)); \
+                    const __m256i wc = _mm256_load_si256(reinterpret_cast<const __m256i *>(T.wctl2s[c])); \
+                    const uint16_t * xi0 = ix0 + 4 * kPos[c];                                            \
+                    const __m256i g0  = iq2s_grid4<UseGather>(xi0);                                      \
+                    const __m256i sg0 = sgn32_k7f(b0 + 34 + 4 * c, K.smask, K.bitsel, K.k7f);            \
+                    const __m256i cv0 = _mm256_shuffle_epi8(Z0, wc);                                     \
+                    s00 = dacc(s00, _mm256_maddubs_epi16(g0, _mm256_sign_epi8(x0, sg0)), cv0);           \
+                    s01 = dacc(s01, _mm256_maddubs_epi16(g0, _mm256_sign_epi8(x1, sg0)), cv0);           \
+                    const uint16_t * xi1 = ix1 + 4 * kPos[c];                                            \
+                    const __m256i g1  = iq2s_grid4<UseGather>(xi1);                                      \
+                    const __m256i sg1 = sgn32_k7f(b1 + 34 + 4 * c, K.smask, K.bitsel, K.k7f);            \
+                    const __m256i cv1 = _mm256_shuffle_epi8(Z1, wc);                                     \
+                    s10 = dacc(s10, _mm256_maddubs_epi16(g1, _mm256_sign_epi8(x0, sg1)), cv1);           \
+                    s11 = dacc(s11, _mm256_maddubs_epi16(g1, _mm256_sign_epi8(x1, sg1)), cv1);           \
+                }                                                                                        \
+                const float d0 = f16_hw(le16(b0)), d1 = f16_hw(le16(b1));                                \
+                const float dy0 = y0[sb].d, dy1 = y1[sb].d;                                              \
+                a00 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy0), _mm256_cvtepi32_ps(s00), a00);           \
+                a01 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy1), _mm256_cvtepi32_ps(s01), a01);           \
+                a10 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy0), _mm256_cvtepi32_ps(s10), a10);           \
+                a11 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy1), _mm256_cvtepi32_ps(s11), a11);           \
+            }                                                                                            \
+            o0[r - r0]     = 0.125f * hsum256(a00); o1[r - r0]     = 0.125f * hsum256(a01);              \
+            o0[r - r0 + 1] = 0.125f * hsum256(a10); o1[r - r0 + 1] = 0.125f * hsum256(a11);              \
+        }                                                                                                \
+    }                                                                                                    \
+    for (; r < r1; ++r) {                                                                                \
         const uint8_t * rp = w + (size_t) r * rb;                                                        \
         __m256 accf[NT]; for (int t = 0; t < NT; ++t) { accf[t] = _mm256_setzero_ps(); }                 \
         for (int sb = 0; sb < nb; ++sb) {                                                                \
@@ -1217,10 +1335,10 @@ void rows_iq2s(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, fl
             }                                                                                            \
             const uint8_t * blk = rp + (size_t) sb * 82u;                                                \
             _mm_prefetch(reinterpret_cast<const char *>(blk + 328), _MM_HINT_T0);                        \
-            const __m256i Z = prep2s(K, blk, ix);                                                        \
+            const __m256i Z = prep2s(K, blk, ix0);                                                       \
             __m256i sumi[2 * NT]; for (int t = 0; t < 2 * NT; ++t) { sumi[t] = _mm256_setzero_si256(); } \
             for (int c = 0; c < 8; ++c) {                                                                \
-                const uint16_t * xi = ix + 4 * kPos[c];                                                  \
+                const uint16_t * xi = ix0 + 4 * kPos[c];                                                 \
                 const __m256i g  = tab4_64(iq2s_grid, xi[0], xi[1], xi[2], xi[3]);                       \
                 const __m256i sg = sgn32_k7f(blk + 34 + 4 * c, K.smask, K.bitsel, K.k7f);                \
                 const __m256i cv = _mm256_shuffle_epi8(Z, _mm256_load_si256(reinterpret_cast<const __m256i *>(T.wctl2s[c]))); \
@@ -1235,6 +1353,215 @@ void rows_iq2s(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, fl
             }                                                                                            \
         }                                                                                                \
         for (int t = 0; t < NT; ++t) { ys[t][r - r0] = 0.125f * hsum256(accf[t]); }                      \
+    }                                                                                                    \
+}                                                                                                        \
+                                                                                                         \
+/* Multi-token 2-row unrolled vpsignb-free IQ2_S (n_tok in 2..32):                                      */ \
+/* iq2s_grid bytes are in {8, 25, 43} -> max adjacent pair sum = 86 -> 255*86 = 21930 < 32767,          */ \
+/* so maddubs_epi16(u_x, signed_w) NEVER saturates int16 (100% bit-exact, zero inner-loop vpsignb!).    */ \
+template <bool CheckNz, bool UseGather>                                                                  \
+NC_IQ_TARGET(ATTR_STR)                                                                                   \
+void rows_iq2s_many(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, float * const * ys,   \
+                    int n_tok, int r0, int r1) {                                                         \
+    static constexpr int kPos[8] = {0, 1, 4, 5, 2, 3, 6, 7};                                             \
+    const IqTabs & T = iq_tabs();                                                                        \
+    const K2s K;                                                                                         \
+    const __m256i k80 = _mm256_set1_epi8((char) 0x80);                                                   \
+    alignas(32) uint16_t ix0[32], ix1[32];                                                               \
+    alignas(32) __m256i sw0[8], sw1[8], cv0[8], cv1[8];                                                  \
+    alignas(32) __m256  acc0[32], acc1[32];                                                              \
+    alignas(32) uint8_t ux_cache[32][4 * 256];                                                           \
+    alignas(32) uint8_t ux_sb[32][256];                                                                  \
+    int nz_idx[32];                                                                                      \
+    int all_nn = 1;                                                                                      \
+    for (int t = 0; t < n_tok && all_nn; ++t) {                                                          \
+        for (int sb = 0; sb < nb; ++sb) {                                                                \
+            if (y[t][sb].nz != 0 && y[t][sb].nonneg == 0) { all_nn = 0; break; }                         \
+        }                                                                                                \
+    }                                                                                                    \
+    const bool cached_ux = (!all_nn) && (nb <= 4);                                                       \
+    if (cached_ux) {                                                                                     \
+        for (int t = 0; t < n_tok; ++t) {                                                                \
+            for (int sb = 0; sb < nb; ++sb) {                                                            \
+                const int8_t * src = y[t][sb].qs;                                                        \
+                uint8_t * dst = ux_cache[t] + (size_t) sb * 256u;                                        \
+                for (int i = 0; i < 256; i += 32) {                                                      \
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst + i),                             \
+                                       _mm256_xor_si256(_mm256_load_si256(reinterpret_cast<const __m256i *>(src + i)), k80)); \
+                }                                                                                        \
+            }                                                                                            \
+        }                                                                                                \
+    }                                                                                                    \
+    int r = r0;                                                                                          \
+    for (; r + 1 < r1; r += 2) {                                                                         \
+        const uint8_t * rp0 = w + (size_t) r * rb, * rp1 = rp0 + rb;                                     \
+        for (int t = 0; t < n_tok; ++t) { acc0[t] = _mm256_setzero_ps(); acc1[t] = _mm256_setzero_ps(); } \
+        for (int sb = 0; sb < nb; ++sb) {                                                                \
+            int n_act = 0;                                                                               \
+            if constexpr (CheckNz) {                                                                     \
+                for (int t = 0; t < n_tok; ++t) {                                                        \
+                    if (y[t][sb].nz != 0) { nz_idx[n_act++] = t; }                                       \
+                }                                                                                        \
+                if (n_act == 0) { continue; }                                                            \
+            } else {                                                                                     \
+                n_act = n_tok;                                                                           \
+                for (int t = 0; t < n_tok; ++t) { nz_idx[t] = t; }                                       \
+            }                                                                                            \
+            const uint8_t * b0 = rp0 + (size_t) sb * 82u, * b1 = rp1 + (size_t) sb * 82u;                \
+            _mm_prefetch(reinterpret_cast<const char *>(b0 + 328), _MM_HINT_T0);                         \
+            _mm_prefetch(reinterpret_cast<const char *>(b1 + 328), _MM_HINT_T0);                         \
+            const __m256i Z0 = prep2s(K, b0, ix0);                                                       \
+            const __m256i Z1 = prep2s(K, b1, ix1);                                                       \
+            __m256i bias0 = _mm256_setzero_si256(), bias1 = _mm256_setzero_si256();                      \
+            for (int ch = 0; ch < 8; ++ch) {                                                             \
+                const __m256i wc = _mm256_load_si256(reinterpret_cast<const __m256i *>(T.wctl2s[ch]));   \
+                const uint16_t * xi0 = ix0 + 4 * kPos[ch];                                               \
+                const __m256i w0 = _mm256_sign_epi8(iq2s_grid4<UseGather>(xi0),                          \
+                                                    sgn32_k7f(b0 + 34 + 4 * ch, K.smask, K.bitsel, K.k7f)); \
+                const __m256i c0 = _mm256_shuffle_epi8(Z0, wc);                                          \
+                sw0[ch] = w0; cv0[ch] = c0;                                                              \
+                const uint16_t * xi1 = ix1 + 4 * kPos[ch];                                               \
+                const __m256i w1 = _mm256_sign_epi8(iq2s_grid4<UseGather>(xi1),                          \
+                                                    sgn32_k7f(b1 + 34 + 4 * ch, K.smask, K.bitsel, K.k7f)); \
+                const __m256i c1 = _mm256_shuffle_epi8(Z1, wc);                                          \
+                sw1[ch] = w1; cv1[ch] = c1;                                                              \
+                if (!all_nn) {                                                                           \
+                    bias0 = dacc(bias0, _mm256_maddubs_epi16(k80, w0), c0);                              \
+                    bias1 = dacc(bias1, _mm256_maddubs_epi16(k80, w1), c1);                              \
+                }                                                                                        \
+            }                                                                                            \
+            if (!all_nn && !cached_ux) {                                                                 \
+                for (int ai = 0; ai < n_act; ++ai) {                                                     \
+                    const int t = nz_idx[ai];                                                            \
+                    const int8_t * src = y[t][sb].qs;                                                    \
+                    for (int i = 0; i < 256; i += 32) {                                                  \
+                        _mm256_store_si256(reinterpret_cast<__m256i *>(ux_sb[ai] + i),                   \
+                                           _mm256_xor_si256(_mm256_load_si256(reinterpret_cast<const __m256i *>(src + i)), k80)); \
+                    }                                                                                    \
+                }                                                                                        \
+            }                                                                                            \
+            const float d0 = f16_hw(le16(b0)), d1 = f16_hw(le16(b1));                                    \
+            int ai = 0;                                                                                  \
+            for (; ai + 4 <= n_act; ai += 4) {                                                           \
+                const int t0 = nz_idx[ai], t1 = nz_idx[ai + 1], t2 = nz_idx[ai + 2], t3 = nz_idx[ai + 3]; \
+                const uint8_t * q0 = all_nn ? reinterpret_cast<const uint8_t *>(y[t0][sb].qs)            \
+                                            : (cached_ux ? (ux_cache[t0] + (size_t) sb * 256u) : ux_sb[ai]); \
+                const uint8_t * q1 = all_nn ? reinterpret_cast<const uint8_t *>(y[t1][sb].qs)            \
+                                            : (cached_ux ? (ux_cache[t1] + (size_t) sb * 256u) : ux_sb[ai + 1]); \
+                const uint8_t * q2 = all_nn ? reinterpret_cast<const uint8_t *>(y[t2][sb].qs)            \
+                                            : (cached_ux ? (ux_cache[t2] + (size_t) sb * 256u) : ux_sb[ai + 2]); \
+                const uint8_t * q3 = all_nn ? reinterpret_cast<const uint8_t *>(y[t3][sb].qs)            \
+                                            : (cached_ux ? (ux_cache[t3] + (size_t) sb * 256u) : ux_sb[ai + 3]); \
+                __m256i s00 = _mm256_setzero_si256(), s01 = _mm256_setzero_si256();                      \
+                __m256i s02 = _mm256_setzero_si256(), s03 = _mm256_setzero_si256();                      \
+                __m256i s10 = _mm256_setzero_si256(), s11 = _mm256_setzero_si256();                      \
+                __m256i s12 = _mm256_setzero_si256(), s13 = _mm256_setzero_si256();                      \
+                for (int ch = 0; ch < 8; ++ch) {                                                         \
+                    const __m256i w0 = sw0[ch], c0 = cv0[ch], w1 = sw1[ch], c1 = cv1[ch];                \
+                    const int off = 32 * ch;                                                             \
+                    const __m256i x0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q0 + off));   \
+                    s00 = dacc(s00, _mm256_maddubs_epi16(x0, w0), c0);                                   \
+                    s10 = dacc(s10, _mm256_maddubs_epi16(x0, w1), c1);                                   \
+                    const __m256i x1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q1 + off));   \
+                    s01 = dacc(s01, _mm256_maddubs_epi16(x1, w0), c0);                                   \
+                    s11 = dacc(s11, _mm256_maddubs_epi16(x1, w1), c1);                                   \
+                    const __m256i x2 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q2 + off));   \
+                    s02 = dacc(s02, _mm256_maddubs_epi16(x2, w0), c0);                                   \
+                    s12 = dacc(s12, _mm256_maddubs_epi16(x2, w1), c1);                                   \
+                    const __m256i x3 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q3 + off));   \
+                    s03 = dacc(s03, _mm256_maddubs_epi16(x3, w0), c0);                                   \
+                    s13 = dacc(s13, _mm256_maddubs_epi16(x3, w1), c1);                                   \
+                }                                                                                        \
+                if (!all_nn) {                                                                           \
+                    s00 = _mm256_sub_epi32(s00, bias0); s01 = _mm256_sub_epi32(s01, bias0);              \
+                    s02 = _mm256_sub_epi32(s02, bias0); s03 = _mm256_sub_epi32(s03, bias0);              \
+                    s10 = _mm256_sub_epi32(s10, bias1); s11 = _mm256_sub_epi32(s11, bias1);              \
+                    s12 = _mm256_sub_epi32(s12, bias1); s13 = _mm256_sub_epi32(s13, bias1);              \
+                }                                                                                        \
+                const float dy0 = y[t0][sb].d, dy1 = y[t1][sb].d, dy2 = y[t2][sb].d, dy3 = y[t3][sb].d;  \
+                acc0[t0] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy0), _mm256_cvtepi32_ps(s00), acc0[t0]); \
+                acc0[t1] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy1), _mm256_cvtepi32_ps(s01), acc0[t1]); \
+                acc0[t2] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy2), _mm256_cvtepi32_ps(s02), acc0[t2]); \
+                acc0[t3] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy3), _mm256_cvtepi32_ps(s03), acc0[t3]); \
+                acc1[t0] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy0), _mm256_cvtepi32_ps(s10), acc1[t0]); \
+                acc1[t1] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy1), _mm256_cvtepi32_ps(s11), acc1[t1]); \
+                acc1[t2] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy2), _mm256_cvtepi32_ps(s12), acc1[t2]); \
+                acc1[t3] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy3), _mm256_cvtepi32_ps(s13), acc1[t3]); \
+            }                                                                                            \
+            for (; ai < n_act; ++ai) {                                                                   \
+                const int t = nz_idx[ai];                                                                \
+                const uint8_t * qt = all_nn ? reinterpret_cast<const uint8_t *>(y[t][sb].qs)             \
+                                            : (cached_ux ? (ux_cache[t] + (size_t) sb * 256u) : ux_sb[ai]); \
+                __m256i s0a = _mm256_setzero_si256(), s0b = _mm256_setzero_si256();                      \
+                __m256i s1a = _mm256_setzero_si256(), s1b = _mm256_setzero_si256();                      \
+                for (int ch = 0; ch < 8; ch += 2) {                                                      \
+                    const __m256i xa = _mm256_load_si256(reinterpret_cast<const __m256i *>(qt + 32 * ch)); \
+                    const __m256i xb = _mm256_load_si256(reinterpret_cast<const __m256i *>(qt + 32 * ch + 32)); \
+                    s0a = dacc(s0a, _mm256_maddubs_epi16(xa, sw0[ch]),     cv0[ch]);                     \
+                    s0b = dacc(s0b, _mm256_maddubs_epi16(xb, sw0[ch + 1]), cv0[ch + 1]);                 \
+                    s1a = dacc(s1a, _mm256_maddubs_epi16(xa, sw1[ch]),     cv1[ch]);                     \
+                    s1b = dacc(s1b, _mm256_maddubs_epi16(xb, sw1[ch + 1]), cv1[ch + 1]);                 \
+                }                                                                                        \
+                __m256i s0 = _mm256_add_epi32(s0a, s0b), s1 = _mm256_add_epi32(s1a, s1b);                \
+                if (!all_nn) { s0 = _mm256_sub_epi32(s0, bias0); s1 = _mm256_sub_epi32(s1, bias1); }     \
+                const float dy = y[t][sb].d;                                                             \
+                acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy), _mm256_cvtepi32_ps(s0), acc0[t]);     \
+                acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy), _mm256_cvtepi32_ps(s1), acc1[t]);     \
+            }                                                                                            \
+        }                                                                                                \
+        for (int t = 0; t < n_tok; ++t) {                                                                \
+            ys[t][r - r0]     = 0.125f * hsum256(acc0[t]);                                               \
+            ys[t][r - r0 + 1] = 0.125f * hsum256(acc1[t]);                                               \
+        }                                                                                                \
+    }                                                                                                    \
+    for (; r < r1; ++r) {                                                                                \
+        const uint8_t * rp = w + (size_t) r * rb;                                                        \
+        for (int t = 0; t < n_tok; ++t) { acc0[t] = _mm256_setzero_ps(); }                               \
+        for (int sb = 0; sb < nb; ++sb) {                                                                \
+            int n_act = 0;                                                                               \
+            if constexpr (CheckNz) {                                                                     \
+                for (int t = 0; t < n_tok; ++t) { if (y[t][sb].nz != 0) { nz_idx[n_act++] = t; } }       \
+                if (n_act == 0) { continue; }                                                            \
+            } else {                                                                                     \
+                n_act = n_tok; for (int t = 0; t < n_tok; ++t) { nz_idx[t] = t; }                        \
+            }                                                                                            \
+            const uint8_t * blk = rp + (size_t) sb * 82u;                                                \
+            const __m256i Z = prep2s(K, blk, ix0);                                                       \
+            __m256i bias0 = _mm256_setzero_si256();                                                      \
+            for (int ch = 0; ch < 8; ++ch) {                                                             \
+                const uint16_t * xi = ix0 + 4 * kPos[ch];                                                \
+                const __m256i w0 = _mm256_sign_epi8(iq2s_grid4<UseGather>(xi),                           \
+                                                    sgn32_k7f(blk + 34 + 4 * ch, K.smask, K.bitsel, K.k7f)); \
+                const __m256i c0 = _mm256_shuffle_epi8(Z, _mm256_load_si256(reinterpret_cast<const __m256i *>(T.wctl2s[ch]))); \
+                sw0[ch] = w0; cv0[ch] = c0;                                                              \
+                if (!all_nn) { bias0 = dacc(bias0, _mm256_maddubs_epi16(k80, w0), c0); }                 \
+            }                                                                                            \
+            if (!all_nn && !cached_ux) {                                                                 \
+                for (int ai = 0; ai < n_act; ++ai) {                                                     \
+                    const int t = nz_idx[ai];                                                            \
+                    const int8_t * src = y[t][sb].qs;                                                    \
+                    for (int i = 0; i < 256; i += 32) {                                                  \
+                        _mm256_store_si256(reinterpret_cast<__m256i *>(ux_sb[ai] + i),                   \
+                                           _mm256_xor_si256(_mm256_load_si256(reinterpret_cast<const __m256i *>(src + i)), k80)); \
+                    }                                                                                    \
+                }                                                                                        \
+            }                                                                                            \
+            const float dx = f16_hw(le16(blk));                                                          \
+            for (int ai = 0; ai < n_act; ++ai) {                                                         \
+                const int t = nz_idx[ai];                                                                \
+                const uint8_t * qt = all_nn ? reinterpret_cast<const uint8_t *>(y[t][sb].qs)             \
+                                            : (cached_ux ? (ux_cache[t] + (size_t) sb * 256u) : ux_sb[ai]); \
+                __m256i sa = _mm256_setzero_si256(), sb_v = _mm256_setzero_si256();                      \
+                for (int ch = 0; ch < 8; ch += 2) {                                                      \
+                    sa   = dacc(sa,   _mm256_maddubs_epi16(_mm256_load_si256(reinterpret_cast<const __m256i *>(qt + 32 * ch)),      sw0[ch]),     cv0[ch]); \
+                    sb_v = dacc(sb_v, _mm256_maddubs_epi16(_mm256_load_si256(reinterpret_cast<const __m256i *>(qt + 32 * ch + 32)), sw0[ch + 1]), cv0[ch + 1]); \
+                }                                                                                        \
+                __m256i s0 = _mm256_add_epi32(sa, sb_v);                                                 \
+                if (!all_nn) { s0 = _mm256_sub_epi32(s0, bias0); }                                       \
+                acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][sb].d), _mm256_cvtepi32_ps(s0), acc0[t]); \
+            }                                                                                            \
+        }                                                                                                \
+        for (int t = 0; t < n_tok; ++t) { ys[t][r - r0] = 0.125f * hsum256(acc0[t]); }                   \
     }                                                                                                    \
 }                                                                                                        \
                                                                                                          \
@@ -1299,15 +1626,99 @@ NC_IQ_TARGET(ATTR_STR) NC_IQ_FI __m256i prep2(const K3 & K, const uint8_t * qs, 
     _mm256_store_si256(reinterpret_cast<__m256i *>(sc), c);                                              \
     return _mm256_permute4x64_epi64(_mm256_shuffle_epi8(s, K.tsh), 0xD8);                                \
 }                                                                                                        \
-template <int NT, bool CheckNz>                                                                          \
+template <int NT, bool CheckNz, bool UseGather>                                                          \
 NC_IQ_TARGET(ATTR_STR)                                                                                   \
 void rows_iq2xxs(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, float * const * ys,      \
                  int r0, int r1) {                                                                       \
     static constexpr int kPos[8] = {0, 1, 4, 5, 2, 3, 6, 7};                                             \
     const IqTabs & T = iq_tabs();                                                                        \
     const K3 K;                                                                                          \
-    alignas(32) uint32_t sc[8];                                                                          \
-    for (int r = r0; r < r1; ++r) {                                                                      \
+    alignas(32) uint32_t sc0[8], sc1[8];                                                                 \
+    int r = r0;                                                                                          \
+    if constexpr (NT == 1) {                                                                             \
+        const IqQ8K * y0 = y[0]; float * out0 = ys[0];                                                   \
+        for (; r + 1 < r1; r += 2) {                                                                     \
+            const uint8_t * rp0 = w + (size_t) r * rb, * rp1 = rp0 + rb;                                 \
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();                               \
+            for (int sb = 0; sb < nb; ++sb) {                                                            \
+                if constexpr (CheckNz) { if (y0[sb].nz == 0) { continue; } }                             \
+                const uint8_t * b0 = rp0 + (size_t) sb * 66u, * b1 = rp1 + (size_t) sb * 66u;            \
+                _mm_prefetch(reinterpret_cast<const char *>(b0 + 264), _MM_HINT_T0);                     \
+                _mm_prefetch(reinterpret_cast<const char *>(b1 + 264), _MM_HINT_T0);                     \
+                const __m256i Tv0 = prep2(K, b0 + 2, sc0);                                               \
+                const __m256i Tv1 = prep2(K, b1 + 2, sc1);                                               \
+                __m256i s0a = _mm256_setzero_si256(), s0b = _mm256_setzero_si256();                      \
+                __m256i s1a = _mm256_setzero_si256(), s1b = _mm256_setzero_si256();                      \
+                const int8_t * q8 = y0[sb].qs;                                                           \
+                for (int c = 0; c < 8; c += 2) {                                                         \
+                    const __m256i x0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q8 + 32 * c)); \
+                    const __m256i x1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q8 + 32 * c + 32)); \
+                    const __m256i ct0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(T.ctrl2[c])); \
+                    const __m256i ct1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(T.ctrl2[c + 1])); \
+                    const uint32_t a0a = le32(b0 + 2 + 8 * c), a0b = le32(b0 + 10 + 8 * c);              \
+                    const __m256i sg0a = _mm256_add_epi8(_mm256_and_si256(_mm256_shuffle_epi8(Tv0, ct0), K.bitsel), K.k7f); \
+                    const __m256i sg0b = _mm256_add_epi8(_mm256_and_si256(_mm256_shuffle_epi8(Tv0, ct1), K.bitsel), K.k7f); \
+                    s0a = dacc(s0a, _mm256_maddubs_epi16(iq2xxs_grid4<UseGather>(a0a), _mm256_sign_epi8(x0, sg0a)), bd32(&sc0[kPos[c]])); \
+                    s0b = dacc(s0b, _mm256_maddubs_epi16(iq2xxs_grid4<UseGather>(a0b), _mm256_sign_epi8(x1, sg0b)), bd32(&sc0[kPos[c + 1]])); \
+                    const uint32_t a1a = le32(b1 + 2 + 8 * c), a1b = le32(b1 + 10 + 8 * c);              \
+                    const __m256i sg1a = _mm256_add_epi8(_mm256_and_si256(_mm256_shuffle_epi8(Tv1, ct0), K.bitsel), K.k7f); \
+                    const __m256i sg1b = _mm256_add_epi8(_mm256_and_si256(_mm256_shuffle_epi8(Tv1, ct1), K.bitsel), K.k7f); \
+                    s1a = dacc(s1a, _mm256_maddubs_epi16(iq2xxs_grid4<UseGather>(a1a), _mm256_sign_epi8(x0, sg1a)), bd32(&sc1[kPos[c]])); \
+                    s1b = dacc(s1b, _mm256_maddubs_epi16(iq2xxs_grid4<UseGather>(a1b), _mm256_sign_epi8(x1, sg1b)), bd32(&sc1[kPos[c + 1]])); \
+                }                                                                                        \
+                const float dy = y0[sb].d;                                                               \
+                acc0 = _mm256_fmadd_ps(_mm256_set1_ps(f16_hw(le16(b0)) * dy), _mm256_cvtepi32_ps(_mm256_add_epi32(s0a, s0b)), acc0); \
+                acc1 = _mm256_fmadd_ps(_mm256_set1_ps(f16_hw(le16(b1)) * dy), _mm256_cvtepi32_ps(_mm256_add_epi32(s1a, s1b)), acc1); \
+            }                                                                                            \
+            out0[r - r0]     = 0.125f * hsum256(acc0);                                                   \
+            out0[r - r0 + 1] = 0.125f * hsum256(acc1);                                                   \
+        }                                                                                                \
+    } else if constexpr (NT == 2) {                                                                      \
+        const IqQ8K * y0 = y[0], * y1 = y[1];                                                            \
+        float * o0 = ys[0], * o1 = ys[1];                                                                \
+        for (; r + 1 < r1; r += 2) {                                                                     \
+            const uint8_t * rp0 = w + (size_t) r * rb, * rp1 = rp0 + rb;                                 \
+            __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();                                 \
+            __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();                                 \
+            for (int sb = 0; sb < nb; ++sb) {                                                            \
+                if constexpr (CheckNz) { if ((y0[sb].nz | y1[sb].nz) == 0) { continue; } }               \
+                const uint8_t * b0 = rp0 + (size_t) sb * 66u, * b1 = rp1 + (size_t) sb * 66u;            \
+                _mm_prefetch(reinterpret_cast<const char *>(b0 + 264), _MM_HINT_T0);                     \
+                _mm_prefetch(reinterpret_cast<const char *>(b1 + 264), _MM_HINT_T0);                     \
+                const __m256i Tv0 = prep2(K, b0 + 2, sc0);                                               \
+                const __m256i Tv1 = prep2(K, b1 + 2, sc1);                                               \
+                __m256i s00 = _mm256_setzero_si256(), s01 = _mm256_setzero_si256();                      \
+                __m256i s10 = _mm256_setzero_si256(), s11 = _mm256_setzero_si256();                      \
+                const int8_t * q0 = y0[sb].qs, * q1 = y1[sb].qs;                                         \
+                for (int c = 0; c < 8; ++c) {                                                            \
+                    const __m256i x0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q0 + 32 * c)); \
+                    const __m256i x1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q1 + 32 * c)); \
+                    const __m256i ct = _mm256_load_si256(reinterpret_cast<const __m256i *>(T.ctrl2[c])); \
+                    const uint32_t a0 = le32(b0 + 2 + 8 * c);                                            \
+                    const __m256i g0  = iq2xxs_grid4<UseGather>(a0);                                     \
+                    const __m256i sg0 = _mm256_add_epi8(_mm256_and_si256(_mm256_shuffle_epi8(Tv0, ct), K.bitsel), K.k7f); \
+                    const __m256i cv0 = bd32(&sc0[kPos[c]]);                                             \
+                    s00 = dacc(s00, _mm256_maddubs_epi16(g0, _mm256_sign_epi8(x0, sg0)), cv0);           \
+                    s01 = dacc(s01, _mm256_maddubs_epi16(g0, _mm256_sign_epi8(x1, sg0)), cv0);           \
+                    const uint32_t a1 = le32(b1 + 2 + 8 * c);                                            \
+                    const __m256i g1  = iq2xxs_grid4<UseGather>(a1);                                     \
+                    const __m256i sg1 = _mm256_add_epi8(_mm256_and_si256(_mm256_shuffle_epi8(Tv1, ct), K.bitsel), K.k7f); \
+                    const __m256i cv1 = bd32(&sc1[kPos[c]]);                                             \
+                    s10 = dacc(s10, _mm256_maddubs_epi16(g1, _mm256_sign_epi8(x0, sg1)), cv1);           \
+                    s11 = dacc(s11, _mm256_maddubs_epi16(g1, _mm256_sign_epi8(x1, sg1)), cv1);           \
+                }                                                                                        \
+                const float d0 = f16_hw(le16(b0)), d1 = f16_hw(le16(b1));                                \
+                const float dy0 = y0[sb].d, dy1 = y1[sb].d;                                              \
+                a00 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy0), _mm256_cvtepi32_ps(s00), a00);           \
+                a01 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy1), _mm256_cvtepi32_ps(s01), a01);           \
+                a10 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy0), _mm256_cvtepi32_ps(s10), a10);           \
+                a11 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy1), _mm256_cvtepi32_ps(s11), a11);           \
+            }                                                                                            \
+            o0[r - r0]     = 0.125f * hsum256(a00); o1[r - r0]     = 0.125f * hsum256(a01);              \
+            o0[r - r0 + 1] = 0.125f * hsum256(a10); o1[r - r0 + 1] = 0.125f * hsum256(a11);              \
+        }                                                                                                \
+    }                                                                                                    \
+    for (; r < r1; ++r) {                                                                                \
         const uint8_t * rp = w + (size_t) r * rb;                                                        \
         __m256 accf[NT]; for (int t = 0; t < NT; ++t) { accf[t] = _mm256_setzero_ps(); }                 \
         for (int sb = 0; sb < nb; ++sb) {                                                                \
@@ -1317,13 +1728,13 @@ void rows_iq2xxs(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, 
             }                                                                                            \
             const uint8_t * blk = rp + (size_t) sb * 66u;                                                \
             _mm_prefetch(reinterpret_cast<const char *>(blk + 264), _MM_HINT_T0);                        \
-            const __m256i Tv = prep2(K, blk + 2, sc);                                                    \
+            const __m256i Tv = prep2(K, blk + 2, sc0);                                                   \
             __m256i sumi[2 * NT]; for (int t = 0; t < 2 * NT; ++t) { sumi[t] = _mm256_setzero_si256(); } \
             for (int c = 0; c < 8; ++c) {                                                                \
                 const uint32_t a0 = le32(blk + 2 + 8 * c);                                               \
-                const __m256i g  = tab4_64(iq2xxs_grid, a0 & 255u, (a0 >> 8) & 255u, (a0 >> 16) & 255u, a0 >> 24); \
+                const __m256i g  = iq2xxs_grid4<UseGather>(a0);                                          \
                 const __m256i sg = _mm256_add_epi8(_mm256_and_si256(_mm256_shuffle_epi8(Tv, _mm256_load_si256(reinterpret_cast<const __m256i *>(T.ctrl2[c]))), K.bitsel), K.k7f); \
-                const __m256i cv = bd32(&sc[kPos[c]]);                                                   \
+                const __m256i cv = bd32(&sc0[kPos[c]]);                                                  \
                 for (int t = 0; t < NT; ++t) {                                                           \
                     const __m256i x = _mm256_load_si256(reinterpret_cast<const __m256i *>(y[t][sb].qs + 32 * c)); \
                     sumi[2 * t + (c & 1)] = dacc(sumi[2 * t + (c & 1)], _mm256_maddubs_epi16(g, _mm256_sign_epi8(x, sg)), cv); \
@@ -1335,6 +1746,242 @@ void rows_iq2xxs(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, 
             }                                                                                            \
         }                                                                                                \
         for (int t = 0; t < NT; ++t) { ys[t][r - r0] = 0.125f * hsum256(accf[t]); }                      \
+    }                                                                                                    \
+}                                                                                                        \
+                                                                                                         \
+/* Multi-token 2-row unrolled vpsignb-free IQ2_XXS (n_tok in 2..32):                                    */ \
+/* iq2xxs_grid bytes are in {8, 25, 43} -> max adjacent pair sum = 86 -> 255*86 = 21930 < 32767,        */ \
+/* so maddubs_epi16(u_x, signed_w) NEVER saturates int16 (100% bit-exact, zero inner-loop vpsignb!).    */ \
+template <bool CheckNz, bool UseGather>                                                                  \
+NC_IQ_TARGET(ATTR_STR)                                                                                   \
+void rows_iq2xxs_many(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, float * const * ys, \
+                      int n_tok, int r0, int r1) {                                                       \
+    static constexpr int kPos[8] = {0, 1, 4, 5, 2, 3, 6, 7};                                             \
+    const IqTabs & T = iq_tabs();                                                                        \
+    const K3 K;                                                                                          \
+    const __m256i k80 = _mm256_set1_epi8((char) 0x80);                                                   \
+    alignas(32) uint32_t sc0[8], sc1[8];                                                                 \
+    alignas(32) __m256i sw0[8], sw1[8];                                                                  \
+    alignas(32) __m256  acc0[32], acc1[32];                                                              \
+    alignas(32) uint8_t ux_cache[32][4 * 256];                                                           \
+    alignas(32) uint8_t ux_sb[32][256];                                                                  \
+    int nz_idx[32];                                                                                      \
+    int all_nn = 1;                                                                                      \
+    for (int t = 0; t < n_tok && all_nn; ++t) {                                                          \
+        for (int sb = 0; sb < nb; ++sb) {                                                                \
+            if (y[t][sb].nz != 0 && y[t][sb].nonneg == 0) { all_nn = 0; break; }                         \
+        }                                                                                                \
+    }                                                                                                    \
+    const bool cached_ux = (!all_nn) && (nb <= 4);                                                       \
+    if (cached_ux) {                                                                                     \
+        for (int t = 0; t < n_tok; ++t) {                                                                \
+            for (int sb = 0; sb < nb; ++sb) {                                                            \
+                const int8_t * src = y[t][sb].qs;                                                        \
+                uint8_t * dst = ux_cache[t] + (size_t) sb * 256u;                                        \
+                for (int i = 0; i < 256; i += 32) {                                                      \
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst + i),                             \
+                                       _mm256_xor_si256(_mm256_load_si256(reinterpret_cast<const __m256i *>(src + i)), k80)); \
+                }                                                                                        \
+            }                                                                                            \
+        }                                                                                                \
+    }                                                                                                    \
+    int r = r0;                                                                                          \
+    for (; r + 1 < r1; r += 2) {                                                                         \
+        const uint8_t * rp0 = w + (size_t) r * rb, * rp1 = rp0 + rb;                                     \
+        for (int t = 0; t < n_tok; ++t) { acc0[t] = _mm256_setzero_ps(); acc1[t] = _mm256_setzero_ps(); } \
+        for (int sb = 0; sb < nb; ++sb) {                                                                \
+            int n_act = 0;                                                                               \
+            if constexpr (CheckNz) {                                                                     \
+                for (int t = 0; t < n_tok; ++t) {                                                        \
+                    if (y[t][sb].nz != 0) { nz_idx[n_act++] = t; }                                       \
+                }                                                                                        \
+                if (n_act == 0) { continue; }                                                            \
+            } else {                                                                                     \
+                n_act = n_tok;                                                                           \
+                for (int t = 0; t < n_tok; ++t) { nz_idx[t] = t; }                                       \
+            }                                                                                            \
+            const uint8_t * b0 = rp0 + (size_t) sb * 66u, * b1 = rp1 + (size_t) sb * 66u;                \
+            _mm_prefetch(reinterpret_cast<const char *>(b0 + 264), _MM_HINT_T0);                         \
+            _mm_prefetch(reinterpret_cast<const char *>(b1 + 264), _MM_HINT_T0);                         \
+            const __m256i Tv0 = prep2(K, b0 + 2, sc0);                                                   \
+            const __m256i Tv1 = prep2(K, b1 + 2, sc1);                                                   \
+            __m256i bias0 = _mm256_setzero_si256(), bias1 = _mm256_setzero_si256();                      \
+            for (int ch = 0; ch < 8; ++ch) {                                                             \
+                const __m256i ct = _mm256_load_si256(reinterpret_cast<const __m256i *>(T.ctrl2[ch]));    \
+                const uint32_t a0 = le32(b0 + 2 + 8 * ch);                                               \
+                const __m256i sg0 = _mm256_add_epi8(_mm256_and_si256(_mm256_shuffle_epi8(Tv0, ct), K.bitsel), K.k7f); \
+                const __m256i w0  = _mm256_sign_epi8(tab4_64(iq2xxs_grid, a0 & 255u, (a0 >> 8) & 255u, (a0 >> 16) & 255u, a0 >> 24), sg0); \
+                sw0[ch] = w0;                                                                            \
+                const uint32_t a1 = le32(b1 + 2 + 8 * ch);                                               \
+                const __m256i sg1 = _mm256_add_epi8(_mm256_and_si256(_mm256_shuffle_epi8(Tv1, ct), K.bitsel), K.k7f); \
+                const __m256i w1  = _mm256_sign_epi8(tab4_64(iq2xxs_grid, a1 & 255u, (a1 >> 8) & 255u, (a1 >> 16) & 255u, a1 >> 24), sg1); \
+                sw1[ch] = w1;                                                                            \
+                if (!all_nn) {                                                                           \
+                    bias0 = dacc(bias0, _mm256_maddubs_epi16(k80, w0), bd32(&sc0[kPos[ch]]));            \
+                    bias1 = dacc(bias1, _mm256_maddubs_epi16(k80, w1), bd32(&sc1[kPos[ch]]));            \
+                }                                                                                        \
+            }                                                                                            \
+            if (!all_nn && !cached_ux) {                                                                 \
+                for (int ai = 0; ai < n_act; ++ai) {                                                     \
+                    const int t = nz_idx[ai];                                                            \
+                    const int8_t * src = y[t][sb].qs;                                                    \
+                    for (int i = 0; i < 256; i += 32) {                                                  \
+                        _mm256_store_si256(reinterpret_cast<__m256i *>(ux_sb[ai] + i),                   \
+                                           _mm256_xor_si256(_mm256_load_si256(reinterpret_cast<const __m256i *>(src + i)), k80)); \
+                    }                                                                                    \
+                }                                                                                        \
+            }                                                                                            \
+            const float d0 = f16_hw(le16(b0)), d1 = f16_hw(le16(b1));                                    \
+            int ai = 0;                                                                                  \
+            for (; ai + 4 <= n_act; ai += 4) {                                                           \
+                const int t0 = nz_idx[ai], t1 = nz_idx[ai + 1], t2 = nz_idx[ai + 2], t3 = nz_idx[ai + 3]; \
+                const uint8_t * q0 = all_nn ? reinterpret_cast<const uint8_t *>(y[t0][sb].qs)            \
+                                            : (cached_ux ? (ux_cache[t0] + (size_t) sb * 256u) : ux_sb[ai]); \
+                const uint8_t * q1 = all_nn ? reinterpret_cast<const uint8_t *>(y[t1][sb].qs)            \
+                                            : (cached_ux ? (ux_cache[t1] + (size_t) sb * 256u) : ux_sb[ai + 1]); \
+                const uint8_t * q2 = all_nn ? reinterpret_cast<const uint8_t *>(y[t2][sb].qs)            \
+                                            : (cached_ux ? (ux_cache[t2] + (size_t) sb * 256u) : ux_sb[ai + 2]); \
+                const uint8_t * q3 = all_nn ? reinterpret_cast<const uint8_t *>(y[t3][sb].qs)            \
+                                            : (cached_ux ? (ux_cache[t3] + (size_t) sb * 256u) : ux_sb[ai + 3]); \
+                __m256i s00 = _mm256_setzero_si256(), s01 = _mm256_setzero_si256();                      \
+                __m256i s02 = _mm256_setzero_si256(), s03 = _mm256_setzero_si256();                      \
+                __m256i s10 = _mm256_setzero_si256(), s11 = _mm256_setzero_si256();                      \
+                __m256i s12 = _mm256_setzero_si256(), s13 = _mm256_setzero_si256();                      \
+                for (int ch = 0; ch < 8; ++ch) {                                                         \
+                    const __m256i w0 = sw0[ch], c0 = bd32(&sc0[kPos[ch]]);                               \
+                    const __m256i w1 = sw1[ch], c1 = bd32(&sc1[kPos[ch]]);                               \
+                    const int off = 32 * ch;                                                             \
+                    const __m256i x0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q0 + off));   \
+                    s00 = dacc(s00, _mm256_maddubs_epi16(x0, w0), c0);                                   \
+                    s10 = dacc(s10, _mm256_maddubs_epi16(x0, w1), c1);                                   \
+                    const __m256i x1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q1 + off));   \
+                    s01 = dacc(s01, _mm256_maddubs_epi16(x1, w0), c0);                                   \
+                    s11 = dacc(s11, _mm256_maddubs_epi16(x1, w1), c1);                                   \
+                    const __m256i x2 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q2 + off));   \
+                    s02 = dacc(s02, _mm256_maddubs_epi16(x2, w0), c0);                                   \
+                    s12 = dacc(s12, _mm256_maddubs_epi16(x2, w1), c1);                                   \
+                    const __m256i x3 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q3 + off));   \
+                    s03 = dacc(s03, _mm256_maddubs_epi16(x3, w0), c0);                                   \
+                    s13 = dacc(s13, _mm256_maddubs_epi16(x3, w1), c1);                                   \
+                }                                                                                        \
+                if (!all_nn) {                                                                           \
+                    s00 = _mm256_sub_epi32(s00, bias0); s01 = _mm256_sub_epi32(s01, bias0);              \
+                    s02 = _mm256_sub_epi32(s02, bias0); s03 = _mm256_sub_epi32(s03, bias0);              \
+                    s10 = _mm256_sub_epi32(s10, bias1); s11 = _mm256_sub_epi32(s11, bias1);              \
+                    s12 = _mm256_sub_epi32(s12, bias1); s13 = _mm256_sub_epi32(s13, bias1);              \
+                }                                                                                        \
+                const float dy0 = y[t0][sb].d, dy1 = y[t1][sb].d, dy2 = y[t2][sb].d, dy3 = y[t3][sb].d;  \
+                acc0[t0] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy0), _mm256_cvtepi32_ps(s00), acc0[t0]); \
+                acc0[t1] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy1), _mm256_cvtepi32_ps(s01), acc0[t1]); \
+                acc0[t2] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy2), _mm256_cvtepi32_ps(s02), acc0[t2]); \
+                acc0[t3] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy3), _mm256_cvtepi32_ps(s03), acc0[t3]); \
+                acc1[t0] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy0), _mm256_cvtepi32_ps(s10), acc1[t0]); \
+                acc1[t1] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy1), _mm256_cvtepi32_ps(s11), acc1[t1]); \
+                acc1[t2] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy2), _mm256_cvtepi32_ps(s12), acc1[t2]); \
+                acc1[t3] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy3), _mm256_cvtepi32_ps(s13), acc1[t3]); \
+            }                                                                                            \
+            for (; ai + 2 <= n_act; ai += 2) {                                                           \
+                const int t0 = nz_idx[ai], t1 = nz_idx[ai + 1];                                          \
+                const uint8_t * q0 = all_nn ? reinterpret_cast<const uint8_t *>(y[t0][sb].qs)            \
+                                            : (cached_ux ? (ux_cache[t0] + (size_t) sb * 256u) : ux_sb[ai]); \
+                const uint8_t * q1 = all_nn ? reinterpret_cast<const uint8_t *>(y[t1][sb].qs)            \
+                                            : (cached_ux ? (ux_cache[t1] + (size_t) sb * 256u) : ux_sb[ai + 1]); \
+                __m256i s00 = _mm256_setzero_si256(), s01 = _mm256_setzero_si256();                      \
+                __m256i s10 = _mm256_setzero_si256(), s11 = _mm256_setzero_si256();                      \
+                for (int ch = 0; ch < 8; ++ch) {                                                         \
+                    const __m256i w0 = sw0[ch], c0 = bd32(&sc0[kPos[ch]]);                               \
+                    const __m256i w1 = sw1[ch], c1 = bd32(&sc1[kPos[ch]]);                               \
+                    const int off = 32 * ch;                                                             \
+                    const __m256i x0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q0 + off));   \
+                    s00 = dacc(s00, _mm256_maddubs_epi16(x0, w0), c0);                                   \
+                    s10 = dacc(s10, _mm256_maddubs_epi16(x0, w1), c1);                                   \
+                    const __m256i x1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q1 + off));   \
+                    s01 = dacc(s01, _mm256_maddubs_epi16(x1, w0), c0);                                   \
+                    s11 = dacc(s11, _mm256_maddubs_epi16(x1, w1), c1);                                   \
+                }                                                                                        \
+                if (!all_nn) {                                                                           \
+                    s00 = _mm256_sub_epi32(s00, bias0); s01 = _mm256_sub_epi32(s01, bias0);              \
+                    s10 = _mm256_sub_epi32(s10, bias1); s11 = _mm256_sub_epi32(s11, bias1);              \
+                }                                                                                        \
+                const float dy0 = y[t0][sb].d, dy1 = y[t1][sb].d;                                        \
+                acc0[t0] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy0), _mm256_cvtepi32_ps(s00), acc0[t0]); \
+                acc0[t1] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy1), _mm256_cvtepi32_ps(s01), acc0[t1]); \
+                acc1[t0] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy0), _mm256_cvtepi32_ps(s10), acc1[t0]); \
+                acc1[t1] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy1), _mm256_cvtepi32_ps(s11), acc1[t1]); \
+            }                                                                                            \
+            for (; ai < n_act; ++ai) {                                                                   \
+                const int t = nz_idx[ai];                                                                \
+                const uint8_t * qt = all_nn ? reinterpret_cast<const uint8_t *>(y[t][sb].qs)             \
+                                            : (cached_ux ? (ux_cache[t] + (size_t) sb * 256u) : ux_sb[ai]); \
+                __m256i s0a = _mm256_setzero_si256(), s0b = _mm256_setzero_si256();                      \
+                __m256i s1a = _mm256_setzero_si256(), s1b = _mm256_setzero_si256();                      \
+                for (int ch = 0; ch < 8; ch += 2) {                                                      \
+                    const __m256i xa = _mm256_load_si256(reinterpret_cast<const __m256i *>(qt + 32 * ch)); \
+                    const __m256i xb = _mm256_load_si256(reinterpret_cast<const __m256i *>(qt + 32 * ch + 32)); \
+                    s0a = dacc(s0a, _mm256_maddubs_epi16(xa, sw0[ch]),     bd32(&sc0[kPos[ch]]));        \
+                    s0b = dacc(s0b, _mm256_maddubs_epi16(xb, sw0[ch + 1]), bd32(&sc0[kPos[ch + 1]]));    \
+                    s1a = dacc(s1a, _mm256_maddubs_epi16(xa, sw1[ch]),     bd32(&sc1[kPos[ch]]));        \
+                    s1b = dacc(s1b, _mm256_maddubs_epi16(xb, sw1[ch + 1]), bd32(&sc1[kPos[ch + 1]]));    \
+                }                                                                                        \
+                __m256i s0 = _mm256_add_epi32(s0a, s0b), s1 = _mm256_add_epi32(s1a, s1b);                \
+                if (!all_nn) { s0 = _mm256_sub_epi32(s0, bias0); s1 = _mm256_sub_epi32(s1, bias1); }     \
+                const float dy = y[t][sb].d;                                                             \
+                acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy), _mm256_cvtepi32_ps(s0), acc0[t]);     \
+                acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy), _mm256_cvtepi32_ps(s1), acc1[t]);     \
+            }                                                                                            \
+        }                                                                                                \
+        for (int t = 0; t < n_tok; ++t) {                                                                \
+            ys[t][r - r0]     = 0.125f * hsum256(acc0[t]);                                               \
+            ys[t][r - r0 + 1] = 0.125f * hsum256(acc1[t]);                                               \
+        }                                                                                                \
+    }                                                                                                    \
+    for (; r < r1; ++r) {                                                                                \
+        const uint8_t * rp = w + (size_t) r * rb;                                                        \
+        for (int t = 0; t < n_tok; ++t) { acc0[t] = _mm256_setzero_ps(); }                               \
+        for (int sb = 0; sb < nb; ++sb) {                                                                \
+            int n_act = 0;                                                                               \
+            if constexpr (CheckNz) {                                                                     \
+                for (int t = 0; t < n_tok; ++t) { if (y[t][sb].nz != 0) { nz_idx[n_act++] = t; } }       \
+                if (n_act == 0) { continue; }                                                            \
+            } else {                                                                                     \
+                n_act = n_tok; for (int t = 0; t < n_tok; ++t) { nz_idx[t] = t; }                        \
+            }                                                                                            \
+            const uint8_t * blk = rp + (size_t) sb * 66u;                                                \
+            const __m256i Tv = prep2(K, blk + 2, sc0);                                                   \
+            __m256i bias0 = _mm256_setzero_si256();                                                      \
+            for (int ch = 0; ch < 8; ++ch) {                                                             \
+                const uint32_t a0 = le32(blk + 2 + 8 * ch);                                              \
+                const __m256i sg = _mm256_add_epi8(_mm256_and_si256(_mm256_shuffle_epi8(Tv, _mm256_load_si256(reinterpret_cast<const __m256i *>(T.ctrl2[ch]))), K.bitsel), K.k7f); \
+                const __m256i w0 = _mm256_sign_epi8(tab4_64(iq2xxs_grid, a0 & 255u, (a0 >> 8) & 255u, (a0 >> 16) & 255u, a0 >> 24), sg); \
+                sw0[ch] = w0;                                                                            \
+                if (!all_nn) { bias0 = dacc(bias0, _mm256_maddubs_epi16(k80, w0), bd32(&sc0[kPos[ch]])); } \
+            }                                                                                            \
+            if (!all_nn && !cached_ux) {                                                                 \
+                for (int ai = 0; ai < n_act; ++ai) {                                                     \
+                    const int t = nz_idx[ai];                                                            \
+                    const int8_t * src = y[t][sb].qs;                                                    \
+                    for (int i = 0; i < 256; i += 32) {                                                  \
+                        _mm256_store_si256(reinterpret_cast<__m256i *>(ux_sb[ai] + i),                   \
+                                           _mm256_xor_si256(_mm256_load_si256(reinterpret_cast<const __m256i *>(src + i)), k80)); \
+                    }                                                                                    \
+                }                                                                                        \
+            }                                                                                            \
+            const float dx = f16_hw(le16(blk));                                                          \
+            for (int ai = 0; ai < n_act; ++ai) {                                                         \
+                const int t = nz_idx[ai];                                                                \
+                const uint8_t * qt = all_nn ? reinterpret_cast<const uint8_t *>(y[t][sb].qs)             \
+                                            : (cached_ux ? (ux_cache[t] + (size_t) sb * 256u) : ux_sb[ai]); \
+                __m256i sa = _mm256_setzero_si256(), sb_v = _mm256_setzero_si256();                      \
+                for (int ch = 0; ch < 8; ch += 2) {                                                      \
+                    sa   = dacc(sa,   _mm256_maddubs_epi16(_mm256_load_si256(reinterpret_cast<const __m256i *>(qt + 32 * ch)),      sw0[ch]),     bd32(&sc0[kPos[ch]])); \
+                    sb_v = dacc(sb_v, _mm256_maddubs_epi16(_mm256_load_si256(reinterpret_cast<const __m256i *>(qt + 32 * ch + 32)), sw0[ch + 1]), bd32(&sc0[kPos[ch + 1]])); \
+                }                                                                                        \
+                __m256i s0 = _mm256_add_epi32(sa, sb_v);                                                 \
+                if (!all_nn) { s0 = _mm256_sub_epi32(s0, bias0); }                                       \
+                acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][sb].d), _mm256_cvtepi32_ps(s0), acc0[t]); \
+            }                                                                                            \
+        }                                                                                                \
+        for (int t = 0; t < n_tok; ++t) { ys[t][r - r0] = 0.125f * hsum256(acc0[t]); }                   \
     }                                                                                                    \
 }                                                                                                        \
                                                                                                          \
@@ -1387,6 +2034,31 @@ NC_IQ_TARGET(ATTR_STR)                                                          
 void dispatch_q8k(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, int r1,                    \
                   const uint8_t * const * acts, int c, float * const * ys, bool check_nz) {              \
     const int nb = k >> 8;                                                                               \
+    if (c >= 2 && (type == T_IQ2_XXS || type == T_IQ2_S)) {                                              \
+        for (int off = 0; off < c; off += 32) {                                                          \
+            const int cn = std::min(32, c - off);                                                        \
+            const IqQ8K * ypm[32];                                                                       \
+            for (int i = 0; i < cn; ++i) { ypm[i] = reinterpret_cast<const IqQ8K *>(acts[off + i]); }    \
+            if (cn >= 2) {                                                                               \
+                if (type == T_IQ2_XXS) {                                                                 \
+                    if (check_nz) { rows_iq2xxs_many<true,  UseGather>(w, rb, nb, ypm, ys + off, cn, r0, r1); } \
+                    else          { rows_iq2xxs_many<false, UseGather>(w, rb, nb, ypm, ys + off, cn, r0, r1); } \
+                } else {                                                                                 \
+                    if (check_nz) { rows_iq2s_many<true,  UseGather>(w, rb, nb, ypm, ys + off, cn, r0, r1); } \
+                    else          { rows_iq2s_many<false, UseGather>(w, rb, nb, ypm, ys + off, cn, r0, r1); } \
+                }                                                                                        \
+            } else {                                                                                     \
+                dispatch_q8k<UseGather>(type, w, rb, k, r0, r1, acts + off, cn, ys + off, check_nz);     \
+            }                                                                                            \
+        }                                                                                                \
+        return;                                                                                          \
+    }                                                                                                    \
+    if (c > 4) {                                                                                         \
+        for (int off = 0; off < c; off += 4) {                                                           \
+            dispatch_q8k<UseGather>(type, w, rb, k, r0, r1, acts + off, std::min(4, c - off), ys + off, check_nz); \
+        }                                                                                                \
+        return;                                                                                          \
+    }                                                                                                    \
     const IqQ8K * yp[4];                                                                                 \
     for (int i = 0; i < c; ++i) { yp[i] = reinterpret_cast<const IqQ8K *>(acts[i]); }                    \
     auto go = [&](auto fn_nz, auto fn_all) {                                                             \
@@ -1419,15 +2091,15 @@ void dispatch_q8k(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, in
             break;                                                                                       \
         case T_IQ2_S:                                                                                    \
             go([&]{ switch (c) {                                                                         \
-                case 1: rows_iq2s<1, true >(w, rb, nb, yp, ys, r0, r1); break;                           \
-                case 2: rows_iq2s<2, true >(w, rb, nb, yp, ys, r0, r1); break;                           \
-                case 3: rows_iq2s<3, true >(w, rb, nb, yp, ys, r0, r1); break;                           \
-                default:rows_iq2s<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },                      \
+                case 1: rows_iq2s<1, true,  UseGather>(w, rb, nb, yp, ys, r0, r1); break;                \
+                case 2: rows_iq2s<2, true,  UseGather>(w, rb, nb, yp, ys, r0, r1); break;                \
+                case 3: rows_iq2s<3, true,  UseGather>(w, rb, nb, yp, ys, r0, r1); break;                \
+                default:rows_iq2s<4, true,  UseGather>(w, rb, nb, yp, ys, r0, r1); break; } },           \
                [&]{ switch (c) {                                                                         \
-                case 1: rows_iq2s<1, false>(w, rb, nb, yp, ys, r0, r1); break;                           \
-                case 2: rows_iq2s<2, false>(w, rb, nb, yp, ys, r0, r1); break;                           \
-                case 3: rows_iq2s<3, false>(w, rb, nb, yp, ys, r0, r1); break;                           \
-                default:rows_iq2s<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });                     \
+                case 1: rows_iq2s<1, false, UseGather>(w, rb, nb, yp, ys, r0, r1); break;                \
+                case 2: rows_iq2s<2, false, UseGather>(w, rb, nb, yp, ys, r0, r1); break;                \
+                case 3: rows_iq2s<3, false, UseGather>(w, rb, nb, yp, ys, r0, r1); break;                \
+                default:rows_iq2s<4, false, UseGather>(w, rb, nb, yp, ys, r0, r1); break; } });          \
             break;                                                                                       \
         case T_IQ2_XS:                                                                                   \
             go([&]{ switch (c) {                                                                         \
@@ -1443,15 +2115,15 @@ void dispatch_q8k(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, in
             break;                                                                                       \
         case T_IQ2_XXS:                                                                                  \
             go([&]{ switch (c) {                                                                         \
-                case 1: rows_iq2xxs<1, true >(w, rb, nb, yp, ys, r0, r1); break;                         \
-                case 2: rows_iq2xxs<2, true >(w, rb, nb, yp, ys, r0, r1); break;                         \
-                case 3: rows_iq2xxs<3, true >(w, rb, nb, yp, ys, r0, r1); break;                         \
-                default:rows_iq2xxs<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },                    \
+                case 1: rows_iq2xxs<1, true,  UseGather>(w, rb, nb, yp, ys, r0, r1); break;              \
+                case 2: rows_iq2xxs<2, true,  UseGather>(w, rb, nb, yp, ys, r0, r1); break;              \
+                case 3: rows_iq2xxs<3, true,  UseGather>(w, rb, nb, yp, ys, r0, r1); break;              \
+                default:rows_iq2xxs<4, true,  UseGather>(w, rb, nb, yp, ys, r0, r1); break; } },         \
                [&]{ switch (c) {                                                                         \
-                case 1: rows_iq2xxs<1, false>(w, rb, nb, yp, ys, r0, r1); break;                         \
-                case 2: rows_iq2xxs<2, false>(w, rb, nb, yp, ys, r0, r1); break;                         \
-                case 3: rows_iq2xxs<3, false>(w, rb, nb, yp, ys, r0, r1); break;                         \
-                default:rows_iq2xxs<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });                   \
+                case 1: rows_iq2xxs<1, false, UseGather>(w, rb, nb, yp, ys, r0, r1); break;              \
+                case 2: rows_iq2xxs<2, false, UseGather>(w, rb, nb, yp, ys, r0, r1); break;              \
+                case 3: rows_iq2xxs<3, false, UseGather>(w, rb, nb, yp, ys, r0, r1); break;              \
+                default:rows_iq2xxs<4, false, UseGather>(w, rb, nb, yp, ys, r0, r1); break; } });        \
             break;                                                                                       \
         case T_IQ4_XS:                                                                                   \
             go([&]{ switch (c) {                                                                         \
@@ -2199,11 +2871,12 @@ struct IqCpuOps {
     ActFn        act_relu2;
     AxpyFn       axpy;
     int          max_tok_batch;
+    int          max_tok_batch_iq2;
 };
 
 IqCpuOps make_scalar_ops() {
     return {"scalar", quant_q8k_scalar, quant_q80_scalar, rows_q8k_scalar, rows_q80_scalar,
-            clamped_relu2_vec_scalar, f32_axpy_scalar, 4};
+            clamped_relu2_vec_scalar, f32_axpy_scalar, 4, 4};
 }
 
 double bench_q8k_ops(const IqCpuOps & ops) {
@@ -2253,35 +2926,35 @@ IqCpuOps resolve_iq_ops() {
     const IqCpuOps ops_avx2_blend = {
         "AVX2+FMA", avx2::quant_q8k, avx2::quant_q80,
         avx2::base::dispatch_q8k<false>, rows_q80_scalar,
-        avx2::clamped_relu2_vec, avx2::f32_axpy, 4,
+        avx2::clamped_relu2_vec, avx2::f32_axpy, 4, 32,
     };
     const IqCpuOps ops_avx2_gather = {
         "AVX2+FMA+gather", avx2::quant_q8k, avx2::quant_q80,
         avx2::base::dispatch_q8k<true>, rows_q80_scalar,
-        avx2::clamped_relu2_vec, avx2::f32_axpy, 4,
+        avx2::clamped_relu2_vec, avx2::f32_axpy, 4, 32,
     };
 #if defined(NC_IQ_AVXVNNI)
     const IqCpuOps ops_vnni_blend = {
         "AVX-VNNI", avx2::quant_q8k, avx2::quant_q80,
         avx2::vnni::dispatch_q8k<false>, rows_q80_scalar,
-        avx2::clamped_relu2_vec, avx2::f32_axpy, 4,
+        avx2::clamped_relu2_vec, avx2::f32_axpy, 4, 32,
     };
     const IqCpuOps ops_vnni_gather = {
         "AVX-VNNI+gather", avx2::quant_q8k, avx2::quant_q80,
         avx2::vnni::dispatch_q8k<true>, rows_q80_scalar,
-        avx2::clamped_relu2_vec, avx2::f32_axpy, 4,
+        avx2::clamped_relu2_vec, avx2::f32_axpy, 4, 32,
     };
 #endif
 #if defined(NC_IQ_HAS_AVX512)
     const IqCpuOps ops_z512 = {
         "AVX-512-VBMI+VNNI", avx2::quant_q8k, avx2::quant_q80,
         avx512z::dispatch_q8k, rows_q80_scalar,
-        avx2::clamped_relu2_vec, avx2::f32_axpy, 8,
+        avx2::clamped_relu2_vec, avx2::f32_axpy, 8, 8,
     };
     const IqCpuOps ops_bw512 = {
         "AVX-512-BW+VNNI", avx2::quant_q8k, avx2::quant_q80,
         avx512bw::dispatch_q8k, rows_q80_scalar,
-        avx2::clamped_relu2_vec, avx2::f32_axpy, 4,
+        avx2::clamped_relu2_vec, avx2::f32_axpy, 4, 4,
     };
     const bool bw_ok = f.avx512_bw && iq_tabs().ok_3s;
 #endif
@@ -2474,11 +3147,10 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
     const size_t up_rb = (size_t) row_bytes(up_type, L);
     const size_t dn_rb = (size_t) row_bytes(dn_type, Fx);
 
-    // Ensure 64-byte alignment of xq and hq buffers (required for _mm256_load_si256 / _mm512_load_si512 on IqQ8K)
+    // Ensure 64-byte alignment of xq buffer (hq is allocated lazily only when the non-fused path runs)
     const size_t x_need = (size_t) T * x_ab + 64u;
     const size_t h_need = (size_t) n_pairs * h_ab + 64u;
     if (scratch.xq.size() < x_need) { scratch.xq.resize(x_need); }
-    if (scratch.hq.size() < h_need) { scratch.hq.resize(h_need); }
     if (scratch.slot_out.size() < (size_t) n_pairs * (size_t) L) {
         scratch.slot_out.resize((size_t) n_pairs * (size_t) L);
     }
@@ -2489,7 +3161,7 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
         return reinterpret_cast<uint8_t *>(u);
     };
     uint8_t * xq       = align64(scratch.xq.data());
-    uint8_t * hq       = align64(scratch.hq.data());
+    uint8_t * hq       = nullptr;
     float *   slot_out = scratch.slot_out.data();
     int32_t * ord      = scratch.exp_ord.data();
 
@@ -2517,11 +3189,16 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
         for (int t = 0; t < T; ++t) { quant_lat_t(t); }
     }
 
-    const int nh     = std::min(n_pools, kMaxNumaPools);
-    const int fx_h   = Fx / nh;
-    const int l_h    = L / nh;
-    const int nt_p   = std::max(1, pools[0]->size());
-    const int c_step = ops.max_tok_batch;
+    const int nh        = std::min(n_pools, kMaxNumaPools);
+    const int fx_h      = Fx / nh;
+    const int l_h       = L / nh;
+    const int nt_p      = std::max(1, pools[0]->size());
+    const int c_step_up = (up_type == T_IQ2_XXS || up_type == T_IQ2_S)
+                              ? std::min(16, ops.max_tok_batch_iq2)
+                              : ops.max_tok_batch;
+    const int c_step_dn = (dn_type == T_IQ2_XXS || dn_type == T_IQ2_S)
+                              ? std::min(32, ops.max_tok_batch_iq2)
+                              : ops.max_tok_batch;
     const RowsFn up_rows = up_q8k ? ops.rows_q8k : ops.rows_q80;
     const RowsFn dn_rows = dn_q8k ? ops.rows_q8k : ops.rows_q80;
 
@@ -2534,7 +3211,62 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
         const char * e = std::getenv("MAYA_NC_CPU_FLOW");
         return !(e && e[0] == '0' && e[1] == '\0');
     }();
-    if (nh == 1 && n_uniq <= 64 && flow_on) {
+    const int max_exp_c = (n_uniq > 0) ? (exp_off[ord[0] + 1] - exp_off[ord[0]]) : 0;
+    constexpr size_t kFusedHStride = 4096u;
+    const size_t h_stride = (h_ab + 63u) & ~size_t(63u);
+    if (nh == 1 && flow_on && n_uniq >= nt_p * 4 && h_stride <= kFusedHStride &&
+        (int64_t) max_exp_c * (int64_t) nt_p <= (int64_t) n_pairs * 2) {
+        // Fused per-expert L2-resident prefill loop: each worker owns one complete expert
+        // (W_up -> ReLU^2 -> quant -> W_down), keeping quantized hidden activations inside the
+        // core's private L1d/L2 cache with zero mid-layer barrier and zero global hq DRAM traffic.
+        const int c_step = std::min<int>(16, std::min(c_step_up, c_step_dn));
+        const int RB     = dn_q8k ? RB_q8k : 64;
+        pools[0]->parallel_for((int64_t) n_uniq, [&](int64_t j0, int64_t j1) {
+            alignas(64) uint8_t hq_loc[16 * kFusedHStride];
+            alignas(64) float   ybuf[16][256];
+            for (int64_t j = j0; j < j1; ++j) {
+                const int u  = ord[(int) j];
+                const int p0 = exp_off[u];
+                const int p1 = exp_off[u + 1];
+                if (p0 >= p1) { continue; }
+                const uint8_t * W_up = up_ptrs[0][u];
+                const uint8_t * W_dn = dn_ptrs[0][u];
+                if (!W_up || !W_dn) {
+                    for (int p = p0; p < p1; ++p) {
+                        std::memset(slot_out + (size_t) p * (size_t) L, 0, (size_t) L * sizeof(float));
+                    }
+                    continue;
+                }
+                for (int c0 = p0; c0 < p1; c0 += c_step) {
+                    const int c = std::min(c_step, p1 - c0);
+                    const uint8_t * ap[16];
+                    const uint8_t * hp[16];
+                    float *         yp[16];
+                    float *         outp[16];
+                    for (int i = 0; i < c; ++i) {
+                        ap[i]   = xq + (size_t) pair_toks[c0 + i] * x_ab;
+                        hp[i]   = hq_loc + (size_t) i * h_stride;
+                        yp[i]   = ybuf[i];
+                        outp[i] = slot_out + (size_t) (c0 + i) * (size_t) L;
+                    }
+                    for (int r0 = 0; r0 < Fx; r0 += RB) {
+                        const int r1 = std::min(Fx, r0 + RB);
+                        const int nr = r1 - r0;
+                        up_rows(up_type, W_up, up_rb, L, r0, r1, ap, c, yp, false);
+                        for (int i = 0; i < c; ++i) {
+                            ops.act_relu2(ybuf[i], nr);
+                            uint8_t * hdst = hq_loc + (size_t) i * h_stride;
+                            if (dn_q8k) { ops.quant_q8k(ybuf[i], r0 >> 8, (r0 + nr) >> 8, hdst); }
+                            else        { ops.quant_q80(ybuf[i], r0 >> 5, (r0 + nr) >> 5, hdst, Fx); }
+                        }
+                    }
+                    dn_rows(dn_type, W_dn, dn_rb, Fx, 0, L, hp, c, outp, true);
+                }
+            }
+        }, /*min_chunk=*/0);
+    } else if (nh == 1 && n_uniq <= 64 && flow_on) {
+        if (scratch.hq.size() < h_need) { scratch.hq.resize(h_need); }
+        hq = align64(scratch.hq.data());
         const int n_sb_fx = Fx >> 8;
         const bool split_q8k = dn_q8k && (n_uniq <= 4) && (n_sb_fx > 0) && (n_sb_fx <= 16) &&
                                (n_uniq * n_sb_fx < nt_p * 2);
@@ -2578,10 +3310,10 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
             const int r1 = std::min(Fx, r0 + RB);
             const int nr = r1 - r0;
             if (split_q8k) {
-                for (int c0 = p0; c0 < p1; c0 += c_step) {
-                    const int c = std::min(c_step, p1 - c0);
-                    const uint8_t * ap[8];
-                    float * yp[8];
+                for (int c0 = p0; c0 < p1; c0 += c_step_up) {
+                    const int c = std::min(c_step_up, p1 - c0);
+                    const uint8_t * ap[16];
+                    float * yp[16];
                     for (int i = 0; i < c; ++i) {
                         ap[i] = xq + (size_t) pair_toks[c0 + i] * x_ab;
                         yp[i] = up_f_buf + (size_t) (c0 + i) * (size_t) Fx + (size_t) r0;
@@ -2601,11 +3333,11 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
                 }
                 return;
             }
-            for (int c0 = p0; c0 < p1; c0 += c_step) {
-                const int c = std::min(c_step, p1 - c0);
-                const uint8_t * ap[8];
-                alignas(64) float ybuf[8][256];
-                float * yp[8];
+            for (int c0 = p0; c0 < p1; c0 += c_step_up) {
+                const int c = std::min(c_step_up, p1 - c0);
+                const uint8_t * ap[16];
+                alignas(64) float ybuf[16][256];
+                float * yp[16];
                 for (int i = 0; i < c; ++i) {
                     ap[i] = xq + (size_t) pair_toks[c0 + i] * x_ab;
                     yp[i] = ybuf[i];
@@ -2633,10 +3365,10 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
                 }
                 return;
             }
-            for (int c0 = p0; c0 < p1; c0 += c_step) {
-                const int c = std::min(c_step, p1 - c0);
-                const uint8_t * ap[8];
-                float * yp[8];
+            for (int c0 = p0; c0 < p1; c0 += c_step_dn) {
+                const int c = std::min(c_step_dn, p1 - c0);
+                const uint8_t * ap[32];
+                float * yp[32];
                 for (int i = 0; i < c; ++i) {
                     ap[i] = hq + (size_t) (c0 + i) * h_ab;
                     yp[i] = slot_out + (size_t) (c0 + i) * (size_t) L + (size_t) r0;
@@ -2680,6 +3412,8 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
             }
         }, /*min_chunk=*/0);
     } else {
+        if (scratch.hq.size() < h_need) { scratch.hq.resize(h_need); }
+        hq = align64(scratch.hq.data());
         const int RB = dn_q8k ? RB_q8k
                               : ((n_uniq <= 4) ? iq_lane_wave_rows(fx_h, n_uniq, nt_p, 32, 64)
                                                : ((n_uniq <= 32) ? 32 : 64));
@@ -2700,11 +3434,11 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
                     const int p1 = exp_off[u + 1];
                     const uint8_t * W = up_ptrs[X][u];
                     if (p0 >= p1 || !W) { continue; }
-                    for (int c0 = p0; c0 < p1; c0 += c_step) {
-                        const int c = std::min(c_step, p1 - c0);
-                        const uint8_t * ap[8];
-                        alignas(64) float ybuf[8][256];
-                        float * yp[8];
+                    for (int c0 = p0; c0 < p1; c0 += c_step_up) {
+                        const int c = std::min(c_step_up, p1 - c0);
+                        const uint8_t * ap[16];
+                        alignas(64) float ybuf[16][256];
+                        float * yp[16];
                         for (int i = 0; i < c; ++i) {
                             ap[i] = xq + (size_t) pair_toks[c0 + i] * x_ab;
                             yp[i] = ybuf[i];
@@ -2727,6 +3461,7 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
         const int DB = (l_h + RD - 1) / RD;
         const int64_t J2 = (int64_t) n_uniq * (int64_t) DB;
         const bool do_act_copy = (nh > 1) && (h_ab <= 6144u) && (n_uniq <= 32);
+        const int c_step_dn_eff = do_act_copy ? std::min(8, c_step_dn) : c_step_dn;
 
         std::function<void(int64_t, int64_t)> dn_fns[kMaxNumaPools];
         for (int X = 0; X < nh; ++X) {
@@ -2749,10 +3484,10 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
                         }
                         continue;
                     }
-                    for (int c0 = p0; c0 < p1; c0 += c_step) {
-                        const int c = std::min(c_step, p1 - c0);
-                        const uint8_t * ap[8];
-                        float * yp[8];
+                    for (int c0 = p0; c0 < p1; c0 += c_step_dn_eff) {
+                        const int c = std::min(c_step_dn_eff, p1 - c0);
+                        const uint8_t * ap[32];
+                        float * yp[32];
                         for (int i = 0; i < c; ++i) {
                             const uint8_t * src = hq + (size_t) (c0 + i) * h_ab;
                             if (do_act_copy) {

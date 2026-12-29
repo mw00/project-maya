@@ -1870,6 +1870,14 @@ console.log(JSON.stringify({
   tipCpu: mon.tierTip({vram_hit: 0.1}, {engine_kind: "nemochonk", backend: "cpu"}),
   tipGpu: mon.tierTip({vram_hit: 0.2}, {engine_kind: "nemochonk", backend: "hip"}),
   cpuFacts, hipFacts, fourChats, noHead, autoLong, liveCustom, liveTail, measured,
+  mistralFam: st.setFamily("mistral-5-nano"),
+  mistralThinking: st.THINKING.slice(),
+  mistralKey: (st.S.health = {model: "mistral-5-nano"}, st.prefsKey()),
+  mistralNoOffOverride: (st.setFamily("mistral-5-nano", ["none", "low", "high", "max"]), st.THINKING.slice()),
+  mistral50Fam: st.familyOf("mistral-50"),
+  mistral5LargeFam: st.familyOf("mistral-5-large"),
+  glmHealthIgnored: (st.setFamily("glm-5.3-flash", ["low", "high", "max"]), st.THINKING.slice()),
+  glmThinking: (st.setFamily("glm-5.3-flash"), st.THINKING.slice()),
 }));""", fields=True)
         self.assertEqual(got["name"], "NemoChonk Nano 95B-A7B")
         self.assertEqual(got["shortName"], "NemoChonk Nano 95B")
@@ -1914,6 +1922,14 @@ console.log(JSON.stringify({
         self.assertEqual(got["fourChats"]["delta"], 4 * 11520 * 32768 / 2**30)
         self.assertEqual(got["noHead"], 2 * 8 * 2560)
         self.assertEqual(got["autoLong"], 2 * 9 * (544 + 256))
+        self.assertEqual(got["mistralFam"], "nemochonk")
+        self.assertEqual(got["mistralThinking"], ["low", "high", "max"])
+        self.assertEqual(got["mistralKey"], "sampling_nemochonk")
+        self.assertEqual(got["mistralNoOffOverride"], ["low", "high", "max"])
+        self.assertNotEqual(got["mistral50Fam"], "nemochonk")
+        self.assertNotEqual(got["mistral5LargeFam"], "nemochonk")
+        self.assertEqual(got["glmHealthIgnored"], ["none", "low", "high", "max"])
+        self.assertEqual(got["glmThinking"], ["none", "low", "high", "max"])
 
     def test_chat_live_speed_helpers_and_sidebar_dedup(self):
         # Chat view live decode speed: liveSpeedText during streaming, finalSpeedText after completion, and
