@@ -55,7 +55,19 @@
 #include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
 #if !defined(MAYA_USE_HIP)
-#include <nvtx3/nvToolsExt.h>
+#  if defined(__has_include)
+#    if __has_include(<nvtx3/nvToolsExt.h>)
+#      include <nvtx3/nvToolsExt.h>
+#      define MAYA_NVTX 1
+#    endif
+#  else
+#    include <nvtx3/nvToolsExt.h>
+#    define MAYA_NVTX 1
+#  endif
+#endif
+#ifndef MAYA_NVTX
+#define nvtxRangePushA(x) ((void) 0)   // (a toolkit without the NVTX headers - a stripped install; the
+#define nvtxRangePop() ((void) 0)      // range marks are profiling only, the engine runs without them)
 #endif
 
 #include <algorithm>
