@@ -666,6 +666,14 @@ void exl3_experts_domains(const Exl3Lane* const* lanes, const int* weights, int 
 /// Contiguous weighted item partition across `nd` L3 domains (max 8): preserves whole-item locality, uses 64-bit
 /// prefix-sum math (overflow-safe), clamps item/domain weights to >= 1, and leaves trailing domains at 0 when
 /// `n_items < nd`. Returns number of active domains with `out_cnt[d] > 0` (upper bound index).
+// Cores reserved on the trailing L3 domain: up to half the domain for ExpertStore readers
+// when the store is active, or 2 cores for OS / driver / main thread when inactive.
+inline int ccd_io_reserve(int n_phys, bool store_active, int cfg_readers) {
+    if (n_phys <= 1) return 0;
+    const int want = store_active ? std::max(2, cfg_readers) : 2;
+    return std::min(n_phys / 2, want);
+}
+
 inline int ccd_partition_weighted(int n_items, const int* item_weights, const int* dom_weights, int nd,
                                   int* out_off, int* out_cnt) {
     constexpr int kMaxD = 8;

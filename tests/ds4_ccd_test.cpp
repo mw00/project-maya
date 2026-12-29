@@ -279,6 +279,17 @@ static void test_ccd_run_flat_and_weighted_partition() {
     t2.join();
     EXPECT(bad_sum.load() == 0);
 
+    // 5b. ccd_io_reserve: reserve cfg_readers when ExpertStore is active, or 2 cores when inactive.
+    EXPECT(ccd_io_reserve(8, true, 8) == 4);
+    EXPECT(ccd_io_reserve(8, true, 4) == 4);
+    EXPECT(ccd_io_reserve(8, true, 1) == 2);
+    EXPECT(ccd_io_reserve(8, false, 8) == 2);
+    EXPECT(ccd_io_reserve(8, false, 4) == 2);
+    EXPECT(ccd_io_reserve(6, false, 8) == 2);
+    EXPECT(ccd_io_reserve(4, false, 8) == 2);
+    EXPECT(ccd_io_reserve(2, false, 8) == 1);
+    EXPECT(ccd_io_reserve(1, true, 8) == 0);
+
     // 6. Exl3Lane::alloc_counters safety when slots == 0 (must not return non-null 0-byte allocation).
     Exl3Lane zlane;
     zlane.alloc_counters(1);

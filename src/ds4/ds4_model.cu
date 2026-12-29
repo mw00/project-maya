@@ -15140,7 +15140,7 @@ struct Model::Impl {
                             if (pcores.empty()) continue;
                             const bool is_last = (di + 1 == l3_domains.size());
                             const int n_phys = (int) pcores.size();
-                            const int io_res = is_last ? std::min(n_phys / 2, std::max(2, cfg_readers)) : 0;
+                            const int io_res = is_last ? ccd_io_reserve(n_phys, store != nullptr, cfg_readers) : 0;
                             int want_w = std::max(0, n_phys - io_res);
                             if (rem_budget < want_w) want_w = rem_budget;
                             if (want_w > 0 && built.size() < kMaxAuxDomains) {
