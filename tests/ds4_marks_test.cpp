@@ -114,6 +114,28 @@ std::vector<int> cat(std::vector<int> a, const std::vector<int>& b) {
 }  // namespace
 
 int main() {
+    // Compare short_checkpoint_rows against row-by-row writes across window sizes 2..7 (and up to 16),
+    // ring/compressor capacities, and every starting slot including wrap-around.
+    using maya::ds4::short_checkpoint_rows;
+    for (int n = 2; n <= 16; ++n) {
+        for (int capacity : {2, 3, 4, 8, 16, 128}) {
+            for (int start = 32768; start < 32768 + capacity; ++start) {
+                auto saved = run(100, capacity);
+                auto expected = saved;
+                for (int row = 0; row < n - 1; ++row) expected[(start + row) % capacity] = row;
+                auto live = expected;
+                live[(start + n - 1) % capacity] = n - 1;
+                assert(short_checkpoint_rows(start, n - 1, capacity, [&](int slot, int row, int count) {
+                    assert(slot >= 0 && slot + count <= capacity && row + count < n);
+                    for (int j = 0; j < count; ++j)
+                        saved[slot + j] = capacity == 128 ? live[slot + j] : row + j;
+                    return true;
+                }));
+                assert(saved == expected);
+            }
+        }
+    }
+    assert(!short_checkpoint_rows(127, 2, 128, [](int slot, int, int) { return slot != 0; }));
     // latest_point: the latest at or before the limit and the state's position; -1 entries and later ones never
     assert(latest_point({}, 100, 100) == -1);
     assert(latest_point({-1, -1, -1}, 100, 100) == -1);

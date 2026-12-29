@@ -1974,6 +1974,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             for (Pic& q : pics) q.rgb = {};   // (only the start, hash and span stay)
         }
+        // a STOP while the prompt is read ends it there (the engine's run of chunks at a layer or chunk, windows between
+        // feeds, --parallel's between pieces) and goes back to the state before this prompt - kept here first, in
+        // checkpoint 1, which the prompt's own end overwrites as before - so the next request still shares the
+        // conversation up to it
+        if (ok && from > 0 && from < r.ids.size()) {
+            ok = m.checkpoint(1);
+            if (!ok) err = "prompt start checkpoint failed";
+        }
         if (!ok) {
             std::fprintf(stderr, "ds4: %s\n", err.c_str());
             std::printf("ERR%s %s\n", tag.c_str(), err.c_str());
@@ -1985,11 +1993,6 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             held.clear();
             return false;
         }
-        // a STOP while the prompt is read ends it there (the engine's run of chunks at a layer or chunk, windows between
-        // feeds, --parallel's between pieces) and goes back to the state before this prompt - kept here first, in
-        // checkpoint 1, which the prompt's own end overwrites as before - so the next request still shares the
-        // conversation up to it
-        if (from > 0 && from < r.ids.size()) m.checkpoint(1);
         P.from = from;
         P.done = from;
         P.next_pp = from + 64;
@@ -2112,6 +2115,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }();
         m.set_cancel(stop_now);
         std::string err;
+        const auto feed_last = [&] {
+            if (!m.checkpoint(1)) {
+                err = "pre-last-token checkpoint failed";
+                return false;
+            }
+            return m.feed(r.ids.data() + total - 1, 1, 1, err);
+        };
         bool ok = true, stopped = false;
         while (ok && P.done < total) {
             if (stop_now()) {
@@ -2165,10 +2175,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (fin && last_window) {
                     ok = m.feed_marks(r.ids.data() + P.done, (int) n - 1, 0, -1, inner, err);
                     if (ok && (size_t) m.fed() < n - 1) took = (size_t) m.fed();
-                    else if (ok) {
-                        m.checkpoint(1);
-                        ok = m.feed(r.ids.data() + P.done + n - 1, 1, 1, err);
-                    }
+                    else if (ok) ok = feed_last();
                 } else {
                     ok = m.feed_marks(r.ids.data() + P.done, (int) n, fin ? 1 : 0, fin ? 1 : -1, inner, err);
                     if (ok) {
@@ -2181,10 +2188,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             } else if (fin && last_window) {
                 ok = (n < 2 || m.feed(r.ids.data() + P.done, (int) n - 1, 0, err));
                 if (ok && n >= 2 && (size_t) m.fed() < n - 1) took = (size_t) m.fed();
-                else {
-                    if (ok) m.checkpoint(1);
-                    ok = ok && m.feed(r.ids.data() + P.done + n - 1, 1, 1, err);
-                }
+                else if (ok) ok = feed_last();
             } else {
                 ok = fin ? m.feed_mark(r.ids.data() + P.done, (int) n, 1, 1, err)
                          : m.feed(r.ids.data() + P.done, (int) n, 0, err, (int) (upto - P.done - n));

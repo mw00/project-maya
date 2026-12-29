@@ -148,6 +148,20 @@ inline int mark_victim(const std::vector<MarkUse>& v) {
     return -1;
 }
 
+// Overlay the first `keep` rows of a short window onto the checkpoint saved at `start`.
+// Each ring slot is written only with the latest row that hits it (split in two when wrapping).
+// Callback signature: (int ring_slot, int window_row, int count) -> bool.
+template <class Copy>
+bool short_checkpoint_rows(int64_t start, int keep, int capacity, Copy copy) {
+    if (start < 0 || keep <= 0 || capacity <= 0) return false;
+    const int first = std::max(0, keep - capacity);
+    const int slot = (int) ((start + first) % capacity);
+    const int count = std::min(keep - first, capacity - slot);
+    if (!copy(slot, first, count)) return false;
+    const int next = first + count;
+    return next == keep || copy(0, next, keep - next);
+}
+
 // Whether a serve prompt's final token runs in its own 1-token decode window after checkpoint 1
 // (MAYA_DS4_LAST_WINDOW / DS4_LAST_WINDOW), so cold prefills and warm prefix-reused runs evaluate token P-1 on the
 // exact same decode path instead of mixing chunked FP16 prefill with 1-token decode (#1743 follow-up).
