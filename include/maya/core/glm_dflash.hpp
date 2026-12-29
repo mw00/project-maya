@@ -11,7 +11,7 @@
 // and common/speculative.cpp).  The drafter has no embedding or head of its own: it reads the target's.
 #pragma once
 
-#include <cuda_runtime.h>
+#include "maya/core/cuda_types.hpp"
 
 #include <cstdint>
 #include <cstdlib>

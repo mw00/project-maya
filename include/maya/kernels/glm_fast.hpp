@@ -15,7 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cuda_runtime.h>
+#include "maya/core/cuda_types.hpp"
 
 namespace maya::kernels::glmf {
 

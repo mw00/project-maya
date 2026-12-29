@@ -438,3 +438,66 @@ jobs:
         run: |
           ctest --test-dir "$RUNNER_TEMP/build-emu" -R '^q4_gpu_test_.*_w${{ matrix.width }}$' \
             --parallel 4 --timeout 900 --no-tests=error --output-on-failure
+
+  # The lowest Python the serve layer claims to support, as the startup guard and README say (3.10; PR #2332): the
+  # same serve-side test set the 3.12 job runs, on 3.10 - nothing verified the floor before.  The zip(strict=)
+  # rewrite keeps the fake engine at the 3.9 syntax too (harmless below the floor, one less 3.10ism).  No GPU.
+  python-min:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Python packages
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil 'jsonschema>=4.18,<5'
+      - name: The serve layer on its floor
+        run: '"$RUNNER_TEMP/venv/bin/python" -m unittest serve.test_server serve.test_loop_guard serve.test_attach'
+
+  # The CPU-only configure (MAYA_ENABLE_CUDA=OFF, HIP off too): the host-side test targets must still build.
+  # glm_dsa's two CPU tests broke on main through an unguarded cuda_runtime.h in their header chain and no job
+  # saw it - every other job builds a GPU backend, or the qwen4moe engine alone.  Configure the whole tree with
+  # both GPU backends off, build the CPU test targets and run them.
+  cpu-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build tools (ccache, ninja)
+        run: |
+          pkgs=""
+          command -v ccache >/dev/null 2>&1 || pkgs="$pkgs ccache"
+          command -v ninja >/dev/null 2>&1 || pkgs="$pkgs ninja-build"
+          if [ -n "$pkgs" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
+          fi
+          mkdir -p "$HOME/.cache/ccache"
+          ccache --set-config=max_size=1G
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-cpu-only-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-cpu-only-${{ runner.os }}-
+      - name: Configure with the GPU backends off
+        env:
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: "true"
+        run: |
+          GEN=()
+          command -v ninja >/dev/null 2>&1 && GEN=(-G Ninja)
+          cmake -S . -B "$RUNNER_TEMP/build-cpu" "${GEN[@]}" -DCMAKE_BUILD_TYPE=Release \
+            -DMAYA_ENABLE_CUDA=OFF -DMAYA_ENABLE_HIP=OFF -DMAYA_BUILD_TESTS=ON \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build the CPU test targets
+        run: |
+          cmake --build "$RUNNER_TEMP/build-cpu" --target glm_dsa_spec_test glm_pipe_embed_spill_test --parallel 4
+          ccache --show-stats || true
+      - name: Run the CPU tests
+        run: |
+          ctest --test-dir "$RUNNER_TEMP/build-cpu" \
+            -R '^(glm_dsa_spec_test|glm_dsa_spec_test_plain|glm_pipe_embed_spill_test)$' \
+            --parallel 4 --timeout 300 --no-tests=error --output-on-failure
