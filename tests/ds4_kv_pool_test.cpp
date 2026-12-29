@@ -91,15 +91,18 @@ static void test_preempt_only_prefill() {
 }
 
 static void test_no_preempt_decode_and_overflow() {
-    Pool p(300, 100);
-    int a = p.create(100);
-    int b = p.create(100);
+    Pool p(400, 100);
+    const int a = p.create(300);   // a decoding lease: busy, not a prefill, holds 3 of the 4 chunks
+    CHECK(a >= 0);
     p.set_busy(a, true);
-    p.set_busy(b, true);
-    // a decoding lease (busy, prefill=false) must never be preempted; c wants a fourth chunk in a 3-chunk pool
-    int c = p.create(100);
-    CHECK(c >= 0);
-    b = c;   // unused; keep pool full
+    const int b = p.create(100);   // takes the last chunk; the pool is full
+    CHECK(b >= 0);
+    // b grows under pressure: a is busy but decoding -> never a preemption victim, the grow is refused
+    CHECK(!p.ensure(b, 200));
+    CHECK(p.find(a)->chunks == 3);   // a keeps everything it holds
+    CHECK(p.find(b)->chunks == 1);
+    CHECK(p.metrics().preemptions == 0);
+    CHECK(p.metrics().pressure_events == 1);
     Pool q(200, 100);
     (void) q.create(100);
     const int y = q.create(50);   // one granule; pool has 0 free
@@ -108,8 +111,6 @@ static void test_no_preempt_decode_and_overflow() {
     CHECK(q.metrics().pressure_events == 1);
     CHECK(q.find(y)->chunks == 1);
     // x is busy decoding -> untouched
-    (void) a;
-    CHECK(p.metrics().preemptions == 0);
 }
 
 static void test_reclaim_idle_lru() {
