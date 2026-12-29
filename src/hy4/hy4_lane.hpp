@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../ds4/ds4_gguf_cpu.hpp"
@@ -169,6 +170,7 @@ LaneCount& lane_count();
 /// The pages of these experts moved to node e % nodes (their work's node in cpu_experts), the ones there already passed
 /// over; returns early when stop is set.  For a background thread: the model's CPU-lane experts after the load.
 void place_experts(const CpuExperts& ex, const std::vector<int>& experts, int nodes, const std::atomic<bool>& stop);
+void place_experts_parallel(const std::vector<std::pair<const CpuExperts*, const std::vector<int>*>>& layers, int nodes, const std::atomic<bool>& stop);
 /// These experts' pages read into this process (a byte a page; returns early when stop is set), for a background
 /// thread after the load: a decode then finds them mapped - its first touch of an expert otherwise pays a page fault
 /// a page, or the disk.  ram_available: the RAM the system can still give, file cache included (0: not known).

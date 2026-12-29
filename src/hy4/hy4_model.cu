@@ -7141,7 +7141,7 @@ struct Model::Impl {
 #if defined(__linux__)
                     (void) nice(10);
 #endif
-                    for (const auto& [l, cpu] : on_cpu) place_experts(l->cex, cpu, nodes, placer_stop);
+                    std::vector<std::pair<const CpuExperts*, const std::vector<int>*>> pl; pl.reserve(on_cpu.size()); for (const auto& [l, cpu] : on_cpu) pl.emplace_back(&l->cex, &cpu); place_experts_parallel(pl, nodes, placer_stop);
                     placing.store(false);
                 });
             } else {

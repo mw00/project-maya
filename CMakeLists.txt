@@ -2848,7 +2848,7 @@ if(MAYA_NATIVE_EXPERTS)
                                              src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx512.cpp
                                              src/kernels/cpu/iq_avx512_one.cpp src/kernels/cpu/iq2v_rows.cpp
                                              src/kernels/cpu/iq3v_rows.cpp src/kernels/cpu/iq1v_rows.cpp
-                                             src/kernels/cpu/iq_avx1.cpp)
+                                             src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/q8_vnni.cpp)
   else()
     target_sources(maya_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
   endif()
@@ -2856,6 +2856,7 @@ if(MAYA_NATIVE_EXPERTS)
   if(MAYA_CPU_X86 AND MSVC)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    set_source_files_properties(src/kernels/cpu/q8_vnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     # Match the non-MSVC no-contraction mode: IQ1_M's subnormal-scale parity checks need it too.
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:strict")
     set_source_files_properties(src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX;/fp:strict")
@@ -2898,6 +2899,8 @@ if(MAYA_NATIVE_EXPERTS)
     # (AVX-512F/BW only: Skylake-SP Xeons have no VNNI, and this kernel does not need it)
     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mf16c;-mfma")
+    set_source_files_properties(src/kernels/cpu/q8_vnni.cpp PROPERTIES COMPILE_OPTIONS
+                                "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mf16c;-mfma")
   endif()
   target_link_libraries(maya_kernels_cpu PUBLIC ggml-cpu ggml-base)
   target_compile_definitions(maya_kernels_cpu PUBLIC MAYA_NATIVE_EXPERTS=1)

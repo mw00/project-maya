@@ -659,7 +659,12 @@ void place_experts(const CpuExperts& ex, const std::vector<int>& experts, int no
         const uint8_t* g = ex.G((size_t) e);
         const uint8_t* u = ex.U((size_t) e);
         const uint8_t* d = ex.D((size_t) e);
-        if (Lane::node_of_page(g) == want && Lane::node_of_page(d) == want) continue;   // (there already)
+        auto placed = [&](const uint8_t* ptr, size_t stride) {
+            if (Lane::node_of_page(ptr) != want) return false;
+            if (stride >= 8192 && Lane::node_of_page(ptr + 4096) != want) return false;
+            return true;
+        };
+        if (placed(g, ex.g_stride) && placed(u, ex.g_stride) && placed(d, ex.d_stride)) continue;   // (there already)
         volatile uint8_t sink = 0;   // (mapped into this process first: move_pages takes mapped pages)
         for (size_t b = 0; b < ex.g_stride; b += 4096) sink ^= g[b] ^ u[b];
         for (size_t b = 0; b < ex.d_stride; b += 4096) sink ^= d[b];
@@ -667,6 +672,30 @@ void place_experts(const CpuExperts& ex, const std::vector<int>& experts, int no
         Lane::move_to_node(u, ex.g_stride, want);
         Lane::move_to_node(d, ex.d_stride, want);
     }
+}
+
+void place_experts_parallel(const std::vector<std::pair<const CpuExperts*, const std::vector<int>*>>& layers, int nodes,
+                            const std::atomic<bool>& stop) {
+    if (nodes < 2 || layers.empty()) return;
+    const size_t n_layers = layers.size();
+    const size_t n_thr = std::min<size_t>(8, n_layers);
+    if (n_thr <= 1) {
+        for (const auto& [ex, cpu] : layers) place_experts(*ex, *cpu, nodes, stop);
+        return;
+    }
+    std::atomic<size_t> next_l{0};
+    std::vector<std::thread> workers;
+    workers.reserve(n_thr);
+    for (size_t wi = 0; wi < n_thr; ++wi) {
+        workers.emplace_back([&] {
+            lower_this_thread();
+            for (size_t idx; (idx = next_l.fetch_add(1, std::memory_order_relaxed)) < n_layers;) {
+                if (stop.load(std::memory_order_relaxed)) break;
+                place_experts(*layers[idx].first, *layers[idx].second, nodes, stop);
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
 }
 
 void warm_experts(const CpuExperts& ex, const std::vector<int>& experts, const std::atomic<bool>& stop) {

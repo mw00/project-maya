@@ -7,6 +7,7 @@
 #include "maya/kernels/cpu/iq_avx512_one.hpp"
 #include "maya/kernels/cpu/iq_avx2.hpp"
 #include "maya/kernels/cpu/iq_avx1.hpp"
+#include "maya/kernels/cpu/q8_vnni.hpp"
 #include "maya/kernels/cpu/expert_layout.hpp"
 #include "maya/kernels/cpu/glm_lane_row4.hpp"   // glm-dsa B14.9: MAYA_GLM_LANE_ROW4 lane hooks
 
@@ -126,7 +127,9 @@ RowsFn pick_rows(int type) {
     const bool avx2 = cpu_avx2_ok() && std::getenv("MAYA_NO_IQ256") == nullptr;
     RowsFn fn = nullptr;
     void (*set_q5k)(bool) noexcept = nullptr;
-    if (avx512 && iq512_supported(type)) {
+    if (type == GGML_TYPE_Q8_0 && q8_vnni_ok() && std::getenv("MAYA_NO_Q8_VNNI") == nullptr) {
+        fn = q8_vnni_rows;
+    } else if (avx512 && iq512_supported(type)) {
         fn = iq512_rows;
         set_q5k = iq512_set_q5k_fused;
     } else if (avx2 && iq256_supported(type)) {
@@ -172,6 +175,11 @@ RowsFn pick_rows1(int type) {
         return (mt == nullptr || std::atoi(mt) != 0) && (v == nullptr || std::atoi(v) != 0);
     }();
     if (!on) return nullptr;
+    if (type == GGML_TYPE_Q8_0 && q8_vnni_ok() && std::getenv("MAYA_NO_Q8_VNNI") == nullptr) {
+        init_once();
+        if (rows_match_ggml(q8_vnni_rows1, type, {1}, 306)) return q8_vnni_rows1;
+        std::fprintf(stderr, "native experts: the AVX-512 VNNI one-token Q8_0 rows differ from ggml-cpu's dot - not used\n");
+    }
     if (std::getenv("MAYA_NO_IQ512") == nullptr && iq512_one_supported(type)) {
         init_once();
         if (rows_match_ggml(iq512_one_rows, type, {1}, 306)) return iq512_one_rows;

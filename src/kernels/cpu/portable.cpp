@@ -6,6 +6,7 @@
 #include "maya/kernels/cpu/iq_avx512.hpp"
 #include "maya/kernels/cpu/iq_avx512_one.hpp"
 #include "maya/kernels/cpu/kq_avx512.hpp"
+#include "maya/kernels/cpu/q8_vnni.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -131,6 +132,14 @@ void kq_rows_packed(int, const uint8_t*, size_t, int, const void*, int, float* c
 }
 void kq_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-512 k-quant kernel");
+}
+
+bool q8_vnni_ok() noexcept { return false; }
+void q8_vnni_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    unsupported("the AVX-512 VNNI Q8_0 kernel");
+}
+void q8_vnni_rows1(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    unsupported("the AVX-512 VNNI one-token Q8_0 kernel");
 }
 
 bool exl3_cpu_vector() { return false; }
