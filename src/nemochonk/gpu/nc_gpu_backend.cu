@@ -13519,7 +13519,7 @@ __global__ void indexer_topk_scatter_kernel(const float * __restrict__ scores, i
 // only ord > tau has to leave the score kernel once n_sel rows are kept. The kept list stays sorted by row (stable
 // compaction), which gives the tie-break and the output order.
 static constexpr int kFuseSlice = 16384;   // rows per round (512 threads x 32 mask bits in the merge)
-static constexpr int kFuseKS    = 136;     // shared-memory row stride of the staged keys / queries, in halves
+[[maybe_unused]] static constexpr int kFuseKS    = 136;     // shared-memory row stride of the staged keys / queries, in halves
 
 // Grid: dim3(kFuseSlice / 128, ceil(T / tpc)), 256 threads; warp w holds the 16 keys n0 + 16 w .. of its tile as
 // eight A fragments for the whole CTA and walks the CTA's tokens four at a time.
