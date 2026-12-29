@@ -118,6 +118,31 @@ def main() -> int:
                                            mtp_include_globals=True, mtp_perturb_embd=True)
             print("Running nc_test_mtp (sidecar perturbed embd stays distinct #2052)...")
             subprocess.run([a.mtp_test, str(trunk_gguf), str(diff_sidecar), "--expect-distinct"], check=True)
+            # Native Mistral sidecar with nemochonk.params.hybrid_layer_pattern and no duplicated globals
+            nat_no_glob = d / "mtp-native-noglobals.gguf"
+            make_tiny_gguf.write_tiny_gguf(trunk_gguf, seed=0, mtp=True, mtp_sidecar=nat_no_glob,
+                                           mtp_native=True, mtp_pattern_key="nemochonk.params.hybrid_layer_pattern")
+            print("Running nc_test_mtp (native sidecar params.hybrid_layer_pattern, inherited embd)...")
+            subprocess.run([a.mtp_test, str(trunk_gguf), str(nat_no_glob), "--expect-native-mtp", "--expect-dedup"], check=True)
+            # Native Mistral sidecar with perturbed tok_embeddings.weight (distinct bytes)
+            nat_diff = d / "mtp-native-diff-embd.gguf"
+            make_tiny_gguf.write_tiny_gguf(trunk_gguf, seed=0, mtp=True, mtp_sidecar=nat_diff,
+                                           mtp_native=True, mtp_include_globals=True, mtp_perturb_embd=True)
+            print("Running nc_test_mtp (native sidecar perturbed tok_embeddings stays distinct)...")
+            subprocess.run([a.mtp_test, str(trunk_gguf), str(nat_diff), "--expect-native-mtp", "--expect-distinct"], check=True)
+            # Native Mistral sidecar with missing required tensor must fail cleanly
+            nat_missing = d / "mtp-native-missing-wq.gguf"
+            make_tiny_gguf.write_tiny_gguf(trunk_gguf, seed=0, mtp=True, mtp_sidecar=nat_missing,
+                                           mtp_native=True, mtp_omit_tensor="mtp_layers.0.attention.wq.weight")
+            print("Running nc_test_mtp (native sidecar missing required tensor rejected)...")
+            subprocess.run([a.mtp_test, str(trunk_gguf), str(nat_missing),
+                            "--expect-fail", "mtp_layers.0.attention.wq.weight"], check=True)
+            # Standard sidecar with native-named optional tok_embeddings.weight keeps standard metadata layout
+            std_nat_embd = d / "mtp-std-native-embd.gguf"
+            make_tiny_gguf.write_tiny_gguf(trunk_gguf, seed=0, mtp=True, mtp_sidecar=std_nat_embd,
+                                           mtp_include_globals=True, mtp_global_embd_name="tok_embeddings.weight")
+            print("Running nc_test_mtp (standard sidecar with optional tok_embeddings.weight)...")
+            subprocess.run([a.mtp_test, str(trunk_gguf), str(std_nat_embd), "--expect-dedup"], check=True)
 
         # Serve protocol test with MTP
         for backend in [b for b in ("cpu", "cuda", "hip", "sycl") if b in backends]:

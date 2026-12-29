@@ -71,9 +71,11 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -2035,7 +2037,7 @@ def choose_intel_model(a, prev: dict) -> str:
             for k in NEMOCHONK_QUANTS if nemochonk_published(k)
         )
         rows.append((NEMOCHONK_SHOWN, None, f"On a discrete Arc card (Windows JIT / WSL2 AOT): {nc_sizes}, "
-                     "3-tier VRAM/RAM/SSD offload, MTP drafting, one conversation at a time."))
+                     "3-tier VRAM/RAM/SSD offload, MTP drafting, default 1 slot (supports --parallel for multiple concurrent requests)."))
         picks.append(NEMOCHONK)
     was = 1 if was_glm else (picks.index(NEMOCHONK) if config_family(prev) == "nemochonk" and NEMOCHONK in picks
                              else 2 if len(picks) > 2 and config_family(prev) == "qwen4moe" else 0)
@@ -2998,7 +3000,9 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
         # (Qwen4-35B-A3B and NemoChonk: one card or several; the RAM only said, as for GLM - what it means is its
         #  setup's fit line)
-        return check_intel_pc(a, glm=True, family=family) if family in ("qwen4moe", "nemochonk") \
+        if family == "nemochonk":
+            return check_intel_pc(a, glm=True, what="pictures too, default 1 slot (--parallel for multiple)", family=family)
+        return check_intel_pc(a, glm=True, family=family) if family == "qwen4moe" \
             else check_intel_pc(a)
     if a.backend == "cpu":
         if family not in ("qwen4moe", "nemochonk"):
@@ -3602,10 +3606,15 @@ def fit_recommendation(sizes: dict, gpus: list, ram: float, kv_gb: float = 0.0, 
 
 
 def setup_gpus(a) -> list:
-    """The GPUs a setup's lists size their recommendation by: AMD's on --backend hip, else NVIDIA's; none when the
-    tools do not read."""
+    """The GPUs a setup's lists size their recommendation by: AMD's on --backend hip, Arc on --backend intel, else
+    NVIDIA's; none when the tools do not read."""
     try:
-        return list((S.amd_gpus() if getattr(a, "backend", None) == "hip" else S.gpus()) or [])
+        bk = getattr(a, "backend", None)
+        if bk == "intel":
+            usable, _ = S.intel_verdict(S.intel_gpus())
+            asked = intel_gpus_asked(a, usable)
+            return list(asked if asked else usable)
+        return list((S.amd_gpus() if bk == "hip" else S.gpus()) or [])
     except Exception:  # noqa: BLE001 - no GPU tools
         return []
 
@@ -5248,14 +5257,16 @@ def incomplete(path: Path):
     return None if have >= need else f"short: {have:,} of {need:,} bytes"
 
 
-def file_incomplete(m: dict, path: Path):
+def file_incomplete(m: dict, path: Path, *, name: str | None = None):
     """Why a download's file is not whole, or None when it is: a GGUF by its own tensor directory (incomplete), an
-    EXL3 model's file by its published size."""
+    EXL3 model's file by its published size.  When downloading a renamed symlink target, `name` preserves the
+    logical manifest key."""
     if "files" not in m:
         return incomplete(path)
     if not path.exists():
         return "missing"
-    have, want = path.stat().st_size, m["files"][hf_name(m, path)]
+    key = name if name is not None else hf_name(m, path)
+    have, want = path.stat().st_size, m["files"][key]
     return None if have == want else f"{have:,} of {want:,} bytes"
 
 
@@ -5273,13 +5284,25 @@ def quant_of(first: Path) -> str:
     return m.group(1) if m else first.parent.name
 
 
-def _sha256_hex(path: Path) -> str:
+def _sha256_hex_and_stat(path: Path) -> tuple[str, os.stat_result | None]:
     import hashlib
     h = hashlib.sha256()
     with open(path, "rb") as f:
+        st0 = os.fstat(f.fileno())
         for b in iter(lambda: f.read(64 << 20), b""):
             h.update(b)
-    return h.hexdigest()
+        st1 = os.fstat(f.fileno())
+    stable = MI._stat_id(st0) == MI._stat_id(st1)
+    if stable:
+        try:
+            stable = MI._stat_id(path.stat()) == MI._stat_id(st0)
+        except OSError:
+            stable = False
+    return h.hexdigest(), (st0 if stable else None)
+
+
+def _sha256_hex(path: Path) -> str:
+    return _sha256_hex_and_stat(path)[0]
 
 
 def sha256_ok(path: Path, want) -> bool:
@@ -5292,32 +5315,41 @@ def sha256_ok(path: Path, want) -> bool:
 VERIFIED = ".maya-verified.json"                   # in a model folder: verified files by identity, size, time and digest
 
 
-def sha256_checked(path: Path, want) -> bool:
-    """sha256_ok, read once: a file that matched is remembered (VERIFIED) with its file identity (ino/dev), size,
-    modification time and matched sha256 digest. Records lacking a digest or matching a different manifest digest are
-    treated as unverified and re-checked."""
+def _is_safe_regular_cache(path: Path, *, dest: Path | None = None,
+                           protected_paths: list[Path] | tuple[Path, ...] | None = None) -> bool:
+    """True when path is absent or is a single-link regular file (never a symlink, directory, or hard link)."""
+    return MI.is_safe_regular_cache(path, dest=dest, protected_paths=protected_paths)
+
+
+def sha256_checked(path: Path, want, *, use_cache: bool = True,
+                   protected_paths: list[Path] | tuple[Path, ...] | None = None) -> bool:
+    """sha256_ok, read once: a file that matched is remembered (VERIFIED) with its open-descriptor identity
+    (ino/dev), size, modification time and matched sha256 digest. If the file changes while being hashed, it is
+    retried once and never cached against the replacement's identity."""
     want_list = [w.lower() for w in ([want] if isinstance(want, str) else want) if w]
     if not want_list:
         return False
-    book = read_json(path.parent / VERIFIED)
+    vpath = path.parent / VERIFIED
+    book, cache_writable = (MI.read_verified_book(vpath, dest=path, protected_paths=protected_paths)
+                            if use_cache else (None, False))
     st = path.stat()
     ino = getattr(st, "st_ino", 0)
     dev = getattr(st, "st_dev", 0)
-    seen = book.get(path.name) or {}
+    seen_raw = book.get(path.name) if isinstance(book, dict) else None
+    seen = seen_raw if isinstance(seen_raw, dict) else {}
     seen_sha = str(seen.get("sha256") or "").lower()
     id_ok = (seen.get("ino") == ino and seen.get("dev") == dev)
     if (seen_sha and seen_sha in want_list and id_ok and
             seen.get("size") == st.st_size and seen.get("mtime_ns") == st.st_mtime_ns):
         return True
     say(f"  checking {path.name}'s sha256 ...")
-    digest = _sha256_hex(path)
-    if digest not in want_list:
+    digest, st_fd = _sha256_hex_and_stat(path)
+    if st_fd is None:
+        digest, st_fd = _sha256_hex_and_stat(path)
+    if st_fd is None or digest not in want_list:
         return False
-    book[path.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": ino, "dev": dev, "sha256": digest}
-    try:
-        (path.parent / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
-    except OSError:
-        pass
+    if cache_writable and (seen_raw is None or isinstance(seen_raw, dict)):
+        MI.write_verified_record(path, digest, stat_res=st_fd, protected_paths=protected_paths)
     return True
 
 
@@ -5393,7 +5425,7 @@ def import_catalog(models: Path) -> list:
     h = tolerant(hy4_entry) if hy4_published(HY4_Q4) else None   # (Tencent's own Q4_K_M: its trunk, the same table)
     if h:
         entry(h["dir"], h["dir"], h)
-    for quant in NEMOCHONK_QUANTS:                     # (NemoChonk Maya-S / Maya-M / Maya-L)
+    for quant in NEMOCHONK_QUANTS:                     # (NemoChonk Maya-XS / Maya-S / Maya-M / Maya-L)
         m = tolerant(nemochonk_entry, quant) if nemochonk_published(quant) else None
         if m:
             base = f"{NEMOCHONK}/{m['folder']}" if m.get("folder") else NEMOCHONK
@@ -5458,15 +5490,31 @@ def import_model(a, folder: str) -> int:
         if ask(f"  Move {len(placed)} file(s) into {models}? (y/n)", ["y", "n"], "y", False) != "y":
             say("  Nothing was moved.")
             return 0
-    moved = copied = 0
+    moved = copied = matched = recorded = unrecorded = 0
     skipped_now = []
+    found_stats = got.get("stats") or {}
+    protected_dests = [models / e["rel"] for _, _, _, hits in placed for e in hits]
     for path, real, size, hits in placed:
-        r = MI.place(path, real, size, hits, models, copy, say)
-        moved, copied = moved + r["moved"], copied + r["copied"]
+        info = found_stats.get(os.path.normcase(str(real)))
+        vstat = info[1] if info is not None else None
+        r = MI.place(path, real, size, hits, models, copy, say,
+                     protected_paths=protected_dests, verified_stat=vstat)
+        moved += r["moved"]
+        copied += r["copied"]
+        matched += r.get("matched", 0)
+        recorded += r.get("recorded", 0)
+        unrecorded += r.get("unrecorded", 0)
         skipped_now += r["skipped"]
     for line in skipped_now:
         warn(line)
-    ok(f"{moved} file(s) moved, {copied} copied into {models}; they are recorded as verified (no second check)")
+    if moved == 0 and copied == 0 and matched == 0:
+        warn("no requested file could be placed or matched")
+        return 1
+    if unrecorded > 0:
+        ok(f"{moved} file(s) moved, {copied} copied into {models}; verification cache was skipped for "
+           f"{unrecorded} file(s) (the next setup will check them again)")
+    else:
+        ok(f"{moved} file(s) moved, {copied} copied into {models}; they are recorded as verified (no second check)")
     say(f"  Now run {ME} --setup and pick the model (or {ME} --setup --model <name>): the files are used where they are.")
     return 0
 
@@ -5528,7 +5576,9 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
 def _fetch_files(m, shards, missing, urls, stopped):
     if stopped is not None and stopped.is_set():
         raise KeyboardInterrupt
-    want = {s: (m.get("files") or {}).get(hf_name(m, s)) for s in shards}
+    size_map = m.get("files") or m.get("bytes") or {}
+    path_sizes = m.get("_path_sizes") or {}
+    want = {s: path_sizes.get(s, path_sizes.get(str(s), size_map.get(hf_name(m, s), size_map.get(s.name)))) for s in shards}
     auth = None
     token = hf_token() if m.get("gated") else None
     queue, running = list(missing), {}
@@ -5620,33 +5670,571 @@ def disk_of(path: Path):
     return os.stat(path).st_dev
 
 
-def linked_downloads(m: dict, d: Path, missing: list) -> dict:
+def _download_uses_curl(m: dict) -> tuple[str | None, bool]:
+    """Return (curl_path_or_none, use_curl) before computing resumable byte counts."""
+    curl = shutil.which("curl")
+    if curl and m.get("gated") and not curl_drops_auth(curl):   # (an old curl would send the token on to the CDN)
+        curl = None
+    return curl, bool(curl)
+
+
+def _stage_meta_path(stage_path: Path) -> Path:
+    """Metadata sidecar recording which manifest entry owns a staged file inside .maya-partial/."""
+    return stage_path.with_name(stage_path.name + ".maya-meta")
+
+
+def _stage_identity(m: dict, s: Path) -> dict:
+    """Manifest identity tuple binding a staged partial download to one expected file."""
+    logical = hf_name(m, s)
+    size_map = m.get("files") or m.get("bytes") or {}
+    want_b = size_map.get(logical, size_map.get(s.name))
+    sha = (m.get("sha256") or {}).get(logical)
+    if isinstance(sha, (list, tuple)):
+        sha_val: str | list[str] = sorted({str(x).lower() for x in sha if x})
+    elif isinstance(sha, str):
+        sha_val = sha.lower()
+    else:
+        sha_val = ""
+    repo, revision = (m.get("sources") or {}).get(logical) or (m.get("repo", ""), m.get("revision", ""))
+    return {
+        "repo": str(repo),
+        "revision": str(revision),
+        "name": logical,
+        "size": int(want_b) if want_b is not None else None,
+        "sha256": sha_val,
+    }
+
+
+def _stage_artifact_paths(stage_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Return (payload, python_part, python_done, meta) paths for a staged file inside .maya-partial/."""
+    return (
+        stage_path,
+        stage_path.with_name(stage_path.name + ".part"),
+        stage_path.with_name(stage_path.name + ".done"),
+        _stage_meta_path(stage_path),
+    )
+
+
+_STAGE_META_KEYS = frozenset({"repo", "revision", "name", "size", "sha256"})
+
+
+def _stage_meta_status(m: dict, s: Path, stage_path: Path) -> str:
+    """Return 'absent', 'match', 'mismatch', or 'unreadable' for stage_path's .maya-meta sidecar."""
+    meta = _stage_meta_path(stage_path)
+    if not os.path.lexists(meta):
+        return "absent"
+    if meta.is_symlink() or not meta.is_file():
+        return "unreadable"
+    try:
+        got = json.loads(meta.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "unreadable"
+    if not isinstance(got, dict) or set(got.keys()) != _STAGE_META_KEYS:
+        return "unreadable"
+    if not all(isinstance(got[k], str) for k in ("repo", "revision", "name")):
+        return "unreadable"
+    sz = got["size"]
+    if sz is not None and (type(sz) is not int or sz < 0):
+        return "unreadable"
+    sha_rec = got["sha256"]
+    if not (isinstance(sha_rec, str) or (isinstance(sha_rec, list) and all(isinstance(x, str) for x in sha_rec))):
+        return "unreadable"
+    return "match" if got == _stage_identity(m, s) else "mismatch"
+
+
+def _write_stage_meta_atomic(meta_path: Path, identity: dict) -> None:
+    """Atomically write .maya-meta inside .maya-partial/ so interrupted writes never truncate an existing record."""
+    tmp_path = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".maya-meta.", suffix=".tmp", dir=meta_path.parent)
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(identity, sort_keys=True))
+        os.replace(tmp_path, meta_path)
+        tmp_path = None
+    except OSError:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _stage_matches_manifest(m: dict, s: Path, stage_path: Path) -> bool:
+    """True only when a regular-file ownership metadata sidecar exists and matches the requested manifest entry."""
+    return _stage_meta_status(m, s, stage_path) == "match"
+
+
+def _quarantine_unlabelled_stage(stage_path: Path, *,
+                                 disallowed_dirs: list[Path] | set[Path] | None = None,
+                                 include_meta: bool = False) -> list[Path]:
+    """Move unlabelled or unreadable staged payloads/sidecars into a private .maya-partial/.unlabelled/."""
+    meta = _stage_meta_path(stage_path)
+    if not include_meta and os.path.lexists(meta):
+        return []
+    payload, py_part, py_done, _meta = _stage_artifact_paths(stage_path)
+    candidates = (payload, py_part, py_done, meta) if include_meta else (payload, py_part, py_done)
+    todo = [p for p in candidates if os.path.lexists(p)]
+    if not todo:
+        return []
+    stage_dir = stage_path.parent
+    stage_real = stage_dir.resolve()
+    qdir = stage_dir / ".unlabelled"
+    forbidden = [stage_real, stage_dir.parent] + list(disallowed_dirs or ())
+    if os.path.lexists(qdir):
+        if qdir.is_symlink() or not qdir.is_dir():
+            fail(f"holding folder {qdir} is not a private directory",
+                 "move or remove the redirected .unlabelled entry inside .maya-partial/, then run setup again")
+        try:
+            qreal = qdir.resolve()
+            if disk_of(qreal) != disk_of(stage_real):
+                fail(f"holding folder {qdir} is on a different drive than {stage_dir}",
+                     "remove the cross-drive .unlabelled directory inside .maya-partial/, then run setup again")
+        except OSError as e:
+            fail(f"cannot inspect holding folder {qdir}: {e}",
+                 "check permissions or remove .unlabelled inside .maya-partial/, then run setup again")
+    else:
+        qdir.mkdir(exist_ok=True)
+        if qdir.is_symlink() or not qdir.is_dir():
+            fail(f"holding folder {qdir} is not a private directory",
+                 "remove the redirected .unlabelled entry inside .maya-partial/, then run setup again")
+        qreal = qdir.resolve()
+    for pdir in forbidden:
+        try:
+            pdir_real = Path(os.path.realpath(pdir))
+            aliased = qreal == pdir_real or (pdir_real.exists() and os.path.samefile(qreal, pdir_real))
+        except OSError:
+            aliased = False
+        if aliased:
+            fail(f"holding folder {qdir} resolves to a staging or model folder ({pdir_real})",
+                 "remove the redirected .unlabelled directory inside .maya-partial/, then run setup again")
+    moved: list[Path] = []
+    for p in todo:
+        dst = qdir / p.name
+        n = 1
+        while os.path.lexists(dst):
+            dst = qdir / f"{p.name}.{n}"
+            n += 1
+        if dst.parent.resolve() != qreal or os.path.lexists(dst):
+            fail(f"unsafe holding destination {dst}",
+                 "remove .unlabelled inside .maya-partial/, then run setup again")
+        os.replace(p, dst)
+        moved.append(dst)
+    if moved:
+        warn(f"moved unlabelled staging file(s) out of the way into {qdir} before starting a fresh download")
+    return moved
+
+
+def _download_target_info(s: Path) -> tuple[Path, Path, bool]:
+    """Return (final_dest, stage_path, pre_existing) for a download entry.
+    Symlinks resolve to their intended target volume so the link itself stays intact.
+    Every transfer stages inside the sibling .maya-partial/ folder until verified, so final_dest and any
+    neighbouring .part/.done files beside it are never written or deleted prematurely."""
+    final_dest = Path(os.path.realpath(s)) if s.is_symlink() else s
+    pre_existing = os.path.lexists(final_dest)
+    stage_name = (f"{final_dest.name}.maya-stage"
+                  if final_dest.name.endswith((".part", ".done", ".maya-meta", ".maya-stage"))
+                  else final_dest.name)
+    stage_path = final_dest.parent / ".maya-partial" / stage_name
+    return final_dest, stage_path, pre_existing
+
+
+def _validate_stage_parent(final_dest: Path, *, disallowed_dirs: list[Path] | set[Path] | None = None) -> Path:
+    """Return the writable directory that will hold .maya-partial/ files, failing if .maya-partial is not a
+    directory, resolves to a model folder, or resolves to a different filesystem than final_dest.parent."""
+    final_base = existing(final_dest.parent)
+    stage_dir = final_dest.parent / ".maya-partial"
+    if not os.path.lexists(stage_dir):
+        return final_base
+    if not stage_dir.is_dir():
+        fail(f"{stage_dir} is not a usable directory for staging downloads",
+             "move or remove it, then run setup again")
+    try:
+        stage_real = stage_dir.resolve()
+        final_dev = disk_of(final_base)
+        stage_dev = disk_of(stage_real)
+    except OSError as e:
+        fail(f"cannot inspect staging folder {stage_dir}: {e}",
+             "check permissions or remove the broken folder, then run setup again")
+    if stage_dev != final_dev:
+        fail(f"staging folder {stage_dir} is on a different drive than {final_dest.parent}",
+             "remove the cross-drive .maya-partial link or mount so downloads stage and replace atomically on one drive")
+    check_parents = [final_dest.parent] + list(disallowed_dirs or ())
+    for pdir in check_parents:
+        try:
+            pdir_real = Path(os.path.realpath(pdir))
+            aliased = stage_real == pdir_real or (pdir_real.exists() and os.path.samefile(stage_real, pdir_real))
+        except OSError:
+            aliased = False
+        if aliased:
+            fail(f"staging folder {stage_dir} resolves to a model folder ({pdir_real})",
+                 "remove the .maya-partial symlink or point it to its own dedicated folder, then run setup again")
+    return stage_real
+
+
+def _validate_stage_files(stage_path: Path, *, stage_real_dir: Path | None = None) -> None:
+    """Refuse symlinked, non-regular, or cross-device staging files inside .maya-partial/."""
+    dir_dev: int | None = None
+    if stage_real_dir is not None and stage_real_dir.is_dir():
+        try:
+            dir_dev = os.stat(stage_real_dir).st_dev
+        except OSError as e:
+            fail(f"cannot inspect staging directory {stage_real_dir}: {e}",
+                 "check permissions or remove the broken folder, then run setup again")
+    for p in _stage_artifact_paths(stage_path):
+        if not os.path.lexists(p):
+            continue
+        if p.is_symlink():
+            fail(f"staging file {p} is a symbolic link, which is not allowed inside .maya-partial/",
+                 "remove the symbolic link inside .maya-partial/ and run setup again")
+        try:
+            st = os.lstat(p)
+        except OSError as e:
+            fail(f"cannot inspect staging file {p}: {e}",
+                 "check permissions or remove the broken file inside .maya-partial/, then run setup again")
+        if not stat.S_ISREG(st.st_mode):
+            fail(f"staging entry {p} is not a regular file",
+                 "move or remove it from .maya-partial/ and run setup again")
+        if st.st_nlink != 1:
+            fail(f"staging file {p} has multiple hard links, which is not allowed inside .maya-partial/",
+                 "remove or replace the hard-linked file inside .maya-partial/ and run setup again")
+        if dir_dev is not None and st.st_dev != dir_dev:
+            fail(f"staging file {p} is on a different drive than {stage_real_dir}",
+                 "remove the redirected file inside .maya-partial/ and run setup again")
+
+
+def _validate_stage_batch(shards: list[Path], *, target_subset: list[Path] | None = None,
+                          extra_parents: list[Path] | None = None,
+                          all_shards: list[Path] | None = None) -> None:
+    """Validate staging directories, reject aliased final destinations, reject symlinked/hard-linked/non-regular
+    staging files, and detect physical staging collisions."""
+    full_list = list(shards)
+    seen_full = {os.path.normcase(os.path.abspath(str(x))) for x in full_list}
+    for x in (all_shards or ()):
+        nx = os.path.normcase(os.path.abspath(str(x)))
+        if nx not in seen_full:
+            full_list.append(x)
+            seen_full.add(nx)
+    all_parents = list(extra_parents or ()) + [_download_target_info(x)[0].parent for x in full_list]
+    seen_finals: list[tuple[Path, str, Path, str]] = []
+    for x in full_list:
+        f_dest, _, _ = _download_target_info(x)
+        norm_x = os.path.normcase(os.path.abspath(str(x)))
+        norm_f = os.path.normcase(str(Path(os.path.realpath(f_dest))))
+        for prev_x, prev_norm_x, prev_f, prev_norm_f in seen_finals:
+            if norm_x == prev_norm_x:
+                continue
+            same = norm_f == prev_norm_f
+            if not same and f_dest.exists() and prev_f.exists():
+                try:
+                    same = os.path.samefile(f_dest, prev_f)
+                except OSError:
+                    same = False
+            if same:
+                fail(f"download entries {prev_x} and {x} resolve to the same destination ({f_dest})",
+                     "fix the symbolic link so each model shard points to its own file, then run setup again")
+        seen_finals.append((x, norm_x, f_dest, norm_f))
+    check_items = full_list if target_subset is None else list(target_subset)
+    seen_physical: dict[str, tuple[Path, Path]] = {}
+    for s in check_items:
+        final_dest, stage_path, _ = _download_target_info(s)
+        stage_real = _validate_stage_parent(final_dest, disallowed_dirs=all_parents)
+        stage_dir = final_dest.parent / ".maya-partial"
+        has_stage_dir = os.path.lexists(stage_dir)
+        _validate_stage_files(stage_path, stage_real_dir=stage_real if has_stage_dir else None)
+        phys_dir = stage_real if has_stage_dir else (Path(os.path.realpath(final_dest.parent)) / ".maya-partial")
+        norm_final = os.path.normcase(str(Path(os.path.realpath(final_dest))))
+        for art in _stage_artifact_paths(stage_path):
+            art_real = os.path.normcase(str(Path(os.path.realpath(art))))
+            for prev_x, _prev_nx, prev_f, prev_nf in seen_finals:
+                same_dest = art_real == prev_nf
+                if not same_dest and art.exists() and prev_f.exists():
+                    try:
+                        same_dest = os.path.samefile(art, prev_f)
+                    except OSError:
+                        same_dest = False
+                if same_dest:
+                    fail(f"staging path {art} overlaps download destination {prev_x} ({prev_f})",
+                         "fix the symbolic link so staging files do not point to model files, then run setup again")
+            key = os.path.normcase(str(phys_dir / art.name))
+            if key in seen_physical:
+                prev_s, prev_final = seen_physical[key]
+                if os.path.normcase(str(Path(os.path.realpath(prev_final)))) != norm_final:
+                    fail(f"staging path collision inside {phys_dir} between {prev_s} and {s}",
+                         "give each model folder its own separate .maya-partial directory, then run setup again")
+            else:
+                seen_physical[key] = (s, final_dest)
+
+
+def _python_stage_plan(stage_path: Path, want_b: int | None, *, why_incomplete: str | None = None) -> tuple[str, int]:
+    """Pure read-only decision for Python client staging state: returns (action, resumable_bytes)."""
+    py_part = stage_path.with_name(stage_path.name + ".part")
+    py_done = stage_path.with_name(stage_path.name + ".done")
+    try:
+        if py_part.is_file():
+            sz = py_part.stat().st_size
+            if want_b is not None and sz > int(want_b):
+                return "drop_part", 0
+            return "part", sz
+        if stage_path.is_file() and py_done.is_file():
+            sz = stage_path.stat().st_size
+            if want_b is not None:
+                wb = int(want_b)
+                if 0 < sz < wb:
+                    return "demote_payload", sz
+                if sz == wb:
+                    return ("drop_payload", 0) if why_incomplete else ("done_payload", sz)
+                return "drop_payload", 0
+            if why_incomplete is not None:
+                if sz > 0 and why_incomplete.startswith("short:"):
+                    return "demote_payload", sz
+                return "drop_payload", 0
+            return "done_payload", sz
+    except OSError:
+        return "none", 0
+    return "none", 0
+
+
+def _normalize_python_stage(t: Path, want_b: int | None, *,
+                            why_incomplete: str | None = None) -> tuple[str, Path | None]:
+    """Execute _python_stage_plan and return (outcome, kept_path)."""
+    action, _ = _python_stage_plan(t, want_b, why_incomplete=why_incomplete)
+    py_part = t.with_name(t.name + ".part")
+    py_done = t.with_name(t.name + ".done")
+    try:
+        if action == "drop_part":
+            py_part.unlink(missing_ok=True)
+            py_done.unlink(missing_ok=True)
+            return "dropped", None
+        if action == "demote_payload":
+            py_done.unlink(missing_ok=True)
+            os.replace(t, py_part)
+            return "demoted", py_part
+        if action == "drop_payload":
+            py_done.unlink(missing_ok=True)
+            t.unlink(missing_ok=True)
+            return "dropped", None
+        if action == "part":
+            if why_incomplete is not None:
+                py_done.unlink(missing_ok=True)
+            return "kept_part", py_part
+        if why_incomplete is not None:
+            py_done.unlink(missing_ok=True)
+        return "unchanged", (t if t.is_file() else None)
+    except OSError:
+        return "error", (py_part if py_part.is_file() else (t if t.is_file() else None))
+
+
+def _resumable_stage_bytes(stage_path: Path, *, use_curl: bool, want_b: int | None = None,
+                           why_incomplete: str | None = None) -> int:
+    """Return only the prefix bytes that the selected transfer client will actually resume."""
+    if use_curl:
+        return stage_path.stat().st_size if stage_path.is_file() else 0
+    return _python_stage_plan(stage_path, want_b, why_incomplete=why_incomplete)[1]
+
+
+def _download_file_need_bytes(m: dict, s: Path, *, use_curl: bool = True) -> int | None:
+    """Return remaining bytes required for s with the selected transfer client, or None when per-file size is unknown."""
+    size_map = m.get("files") or m.get("bytes") or {}
+    want_b = size_map.get(hf_name(m, s), size_map.get(s.name))
+    if want_b is None:
+        return None
+    want_b = int(want_b)
+    final_dest, stage_path, _ = _download_target_info(s)
+    stage_real = _validate_stage_parent(final_dest)
+    stage_dir = final_dest.parent / ".maya-partial"
+    _validate_stage_files(stage_path, stage_real_dir=stage_real if os.path.lexists(stage_dir) else None)
+    have_stage = (_resumable_stage_bytes(stage_path, use_curl=use_curl, want_b=want_b)
+                  if _stage_matches_manifest(m, s, stage_path) else 0)
+    return want_b if have_stage > want_b else max(0, want_b - have_stage)
+
+
+def _unlink_stage_artifacts(t: Path) -> None:
+    """Remove a failed/damaged staged file and its sidecars inside .maya-partial/."""
+    for p in _stage_artifact_paths(t):
+        p.unlink(missing_ok=True)
+
+
+def _prune_verified_stages(m: dict, files: list[Path]) -> None:
+    """Safely remove matching owned staging artifacts for verified complete files, skipping unsafe paths."""
+    all_parents = [_download_target_info(x)[0].parent for x in files]
+    for x in files:
+        final_dest, st_done, _ = _download_target_info(x)
+        stage_dir = final_dest.parent / ".maya-partial"
+        if not os.path.lexists(stage_dir):
+            continue
+        safe = True
+        try:
+            if not stage_dir.is_dir():
+                safe = False
+            else:
+                stage_real = stage_dir.resolve()
+                if disk_of(stage_real) != disk_of(existing(final_dest.parent)):
+                    safe = False
+                if safe:
+                    for pdir in all_parents:
+                        pdir_real = Path(os.path.realpath(pdir))
+                        if stage_real == pdir_real or (pdir_real.exists() and os.path.samefile(stage_real, pdir_real)):
+                            safe = False
+                            break
+                if safe:
+                    dir_dev = os.stat(stage_real).st_dev
+                    for p in _stage_artifact_paths(st_done):
+                        if not os.path.lexists(p):
+                            continue
+                        if p.is_symlink():
+                            safe = False
+                            break
+                        st = os.lstat(p)
+                        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_dev != dir_dev:
+                            safe = False
+                            break
+        except OSError:
+            safe = False
+        if not safe:
+            warn(f"skipped pruning unsafe staging entry in {stage_dir}")
+            continue
+        if _stage_matches_manifest(m, x, st_done):
+            try:
+                _unlink_stage_artifacts(st_done)
+                _cleanup_partial_dir(st_done.parent)
+            except OSError as e:
+                warn(f"could not remove verified staging files in {stage_dir}: {e} (continuing)")
+
+
+def _cleanup_partial_dir(stage_dir: Path) -> None:
+    """Remove an empty non-symlink .maya-partial directory (or one holding only a regular single-link VERIFIED file)."""
+    try:
+        if stage_dir.is_symlink() or not stage_dir.is_dir():
+            return
+        if stage_dir.parent.exists() and os.path.samefile(stage_dir, stage_dir.parent):
+            return
+        entries = list(stage_dir.iterdir())
+        if len(entries) == 1 and entries[0].name == VERIFIED:
+            vfile = stage_dir / VERIFIED
+            if _is_safe_regular_cache(vfile) and vfile.is_file():
+                vfile.unlink(missing_ok=True)
+            else:
+                return
+        elif entries:
+            return
+        stage_dir.rmdir()
+    except OSError:
+        pass
+
+
+def linked_downloads(m: dict, d: Path, missing: list, *, use_curl: bool = True) -> dict:
     """The part of a download that lands on another disk than d's: a shard that is a link (a symlink, on Windows too)
-    to a file on that disk is written there, not into d.  {the folder it lands in: (GB free on that disk, GB still to
-    download into it)}; only for the GGUFs whose shard sizes the manifest lists (m["files"])."""
+    to a file on that disk is written there, not into d.  Grouped by physical volume device ID so multiple folders on
+    one drive share a single free-space budget.  Returns {representative_folder: (GB free, GB still to download)}."""
     out: dict = {}
-    if "files" not in m:
+    if not (m.get("files") or m.get("bytes")):
         return out
     try:
         home = disk_of(existing(d))
     except OSError:
         return out
+    by_dev: dict = {}
     for s in missing:
         if not s.is_symlink():
             continue
+        need_b = _download_file_need_bytes(m, s, use_curl=use_curl)
+        if need_b is None:
+            continue
         try:
-            target = Path(os.path.realpath(s))
-            where = existing(target.parent)
-            if disk_of(where) == home:
+            final_dest, _, _ = _download_target_info(s)
+            where = _validate_stage_parent(final_dest)
+            dev = disk_of(where)
+            if dev == home:
                 continue
-            have = target.stat().st_size if target.exists() else 0
-            need = max(0, m["files"].get(hf_name(m, s), 0) - have) / 1e9
+            need = need_b / 1e9
             free = shutil.disk_usage(where).free / 1e9
         except (OSError, KeyError):
             continue
-        prev = out.get(str(where), (free, 0.0))
-        out[str(where)] = (free, prev[1] + need)
+        rep, prev_free, prev_need = by_dev.get(dev, (str(where), free, 0.0))
+        by_dev[dev] = (rep, prev_free, prev_need + need)
+    for rep, free, total_need in by_dev.values():
+        out[rep] = (free, total_need)
     return out
+
+
+def _compute_and_check_download_space(d: Path, shards: list, missing: list, m: dict, *,
+                                      use_curl: bool, report: bool = False) -> tuple[float, float, dict]:
+    """Compute remaining bytes for the chosen transfer client and verify free space on every target volume.
+    Returns (remaining_gb, free_here_gb, linked_map)."""
+    if missing:
+        _validate_stage_batch(shards, target_subset=missing, extra_parents=[d], all_shards=m.get("_all_shards"))
+    need_list = [_download_file_need_bytes(m, s, use_curl=use_curl) for s in missing]
+    free = shutil.disk_usage(existing(d)).free / 1e9
+    also = float(m.get("also_gb") or 0)   # (what the setup downloads after it, beside it: the space for both)
+    try:
+        home_disk = disk_of(existing(d))
+    except OSError:
+        home_disk = None
+
+    if missing and all(n is not None for n in need_list):
+        remaining = sum(need_list) / 1e9
+        linked = linked_downloads(m, d, missing, use_curl=use_curl)
+        here = remaining - sum(need for _, need in linked.values())
+    elif not missing:
+        remaining = 0.0
+        linked = {}
+        here = 0.0
+    else:
+        missing_set = set(missing)
+        complete_b = sum(x.stat().st_size for x in shards if x not in missing_set and x.is_file())
+        staged_b = 0
+        for x in missing:
+            sp = _download_target_info(x)[1]
+            if not _stage_matches_manifest(m, x, sp):
+                continue
+            why_sp = (file_incomplete(m, sp, name=hf_name(m, x))
+                      if (not use_curl and sp.is_file() and sp.with_name(sp.name + ".done").is_file()) else None)
+            staged_b += _resumable_stage_bytes(sp, use_curl=use_curl, want_b=None, why_incomplete=why_sp)
+        remaining = max(0.0, m["download_gb"] - (complete_b + staged_b) / 1e9)
+        dest_devs: dict = {}
+        for s in missing:
+            try:
+                ltarget, _, _ = _download_target_info(s)
+                lwhere = _validate_stage_parent(ltarget)
+                ldev = disk_of(lwhere)
+                dest_devs.setdefault(ldev, lwhere)
+            except OSError:
+                if home_disk is not None:
+                    dest_devs.setdefault(home_disk, existing(d))
+        if home_disk is not None and len(dest_devs) == 1 and next(iter(dest_devs)) != home_disk:
+            sole_where = next(iter(dest_devs.values()))
+            linked = {str(sole_where): (shutil.disk_usage(sole_where).free / 1e9, remaining)}
+            here = 0.0
+        else:
+            linked = {}
+            for ldev, lwhere in dest_devs.items():
+                if home_disk is not None and ldev == home_disk:
+                    continue
+                try:
+                    linked[str(lwhere)] = (shutil.disk_usage(lwhere).free / 1e9, remaining)
+                except OSError:
+                    continue
+            here = remaining if (home_disk is None or not dest_devs or home_disk in dest_devs) else 0.0
+
+    if report:
+        say(f"  The model is {m['download_gb']:.1f} GB in {len(shards)} file{'s' if len(shards) != 1 else ''}; "
+            f"{len(missing)} still to download, about "
+            f"{remaining:.0f} GB, into")
+        say(f"    {d}   ({free:.0f} GB free there)")
+        if also:
+            say(f"  Then {m.get('also_what', 'more files')}: {also:.0f} GB more.")
+        for where, (gb_free, need) in linked.items():
+            say(f"    {need:.0f} GB of it, linked from there, into {where}   ({gb_free:.0f} GB free)")
+
+    if free < here + also + 3:
+        fail(f"not enough free space in {d}: about {here + also + 3:.0f} GB are needed (the model" +
+             (f", {m.get('also_what', 'more files')}" if also else "") + " + its pack)",
+             f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
+             (r"D:\Maya-models" if WIN else "/path/on/nvme"))
+    for where, (gb_free, need) in linked.items():
+        if gb_free < need + 3:
+            fail(f"not enough free space in {where}: about {need + 3:.0f} GB of the model are linked into it from {d}",
+                 "free some space there, or link the files to another drive")
+    return remaining, free, linked
 
 
 def check_build_disk_space(exe: Path, rebuild: bool = False) -> None:
@@ -5670,14 +6258,10 @@ def _download_check_and_confirm(a, quant: str, d: Path, shards: list, m: dict, *
     Returns (proceed, missing, urls, curl, token)."""
     missing = [s for s in shards if file_incomplete(m, s)]
     urls = {s: file_url(m, hf_name(m, s)) for s in shards}
-    on_disk = sum(s.stat().st_size for s in shards if s.exists()) / 1e9
-    remaining = max(0.0, m["download_gb"] - on_disk)
-    free = shutil.disk_usage(existing(d)).free / 1e9
-    curl = shutil.which("curl")
-    if curl and m.get("gated") and not curl_drops_auth(curl):   # (an old curl would send the token on to the CDN)
-        curl = None
-    cmds = [["mkdir"] + ([] if WIN else ["-p"]) + [str(d)]] + \
-        [["curl", "-L", "--fail", "--retry", "5"] + CURL_RESUME + ["-o", str(s), urls[s]] for s in missing]
+    curl, use_curl = _download_uses_curl(m)
+    target_dirs = list(dict.fromkeys([d] + [_download_target_info(s)[0].parent for s in missing]))
+    cmds = [["mkdir"] + ([] if WIN else ["-p"]) + [str(td)] for td in target_dirs] + \
+        [["curl", "-L", "--fail", "--retry", "5"] + CURL_RESUME + ["-o", str(_download_target_info(s)[0]), urls[s]] for s in missing]
     say(f"  {quant}: {m['about']}.")
     say(f"  Source: https://huggingface.co/{m['repo']}" + (f" (folder {m['folder']}/)" if m["folder"] else "") +
         (f" (branch {m['branch']})" if m.get("branch") else "") + "; the files' own license applies.")
@@ -5688,34 +6272,22 @@ def _download_check_and_confirm(a, quant: str, d: Path, shards: list, m: dict, *
     if m.get("gated"):
         say(f"  The repo is gated: accept its terms at https://huggingface.co/{m['repo']} with your account; the download "
             "sends your Hugging Face token (" + ("found" if token else "none found here") + ").")
-    say(f"  The model is {m['download_gb']:.1f} GB in {len(shards)} file{'s' if len(shards) != 1 else ''}; "
-        f"{len(missing)} still to download, about "
-        f"{remaining:.0f} GB, into")
-    say(f"    {d}   ({free:.0f} GB free there)")
-    also = float(m.get("also_gb") or 0)   # (what the setup downloads after it, beside it: the space for both)
-    if also:
-        say(f"  Then {m.get('also_what', 'more files')}: {also:.0f} GB more.")
-    linked = linked_downloads(m, d, missing)   # (a shard that is a link to another disk lands on that disk)
-    here = remaining - sum(need for _, need in linked.values())
-    for where, (gb_free, need) in linked.items():
-        say(f"    {need:.0f} GB of it, linked from there, into {where}   ({gb_free:.0f} GB free)")
-    if free < here + also + 3:
-        fail(f"not enough free space in {d}: about {here + also + 3:.0f} GB are needed (the model" +
-             (f", {m.get('also_what', 'more files')}" if also else "") + " + its pack)",
-             f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
-             (r"D:\Maya-models" if WIN else "/path/on/nvme"))
-    for where, (gb_free, need) in linked.items():
-        if gb_free < need + 3:
-            fail(f"not enough free space in {where}: about {need + 3:.0f} GB of the model are linked into it from {d}",
-                 "free some space there, or link the files to another drive")
+    remaining, _free, _linked = _compute_and_check_download_space(d, shards, missing, m, use_curl=use_curl, report=True)
     if rotational(d):
         warn(f"{d} is on a spinning hard disk: the engine reads experts from these files while it answers - use an "
              "NVMe SSD (--models-dir)")
-    say("  The exact commands (resumable: running them again continues an interrupted download):")
+    has_pre = any(_download_target_info(s)[2] for s in missing)
+    say("  Manual download commands (run directly in a shell; resumable in place):")
     bearer = '-H "Authorization: Bearer %HF_TOKEN%" ' if WIN else '-H "Authorization: Bearer $HF_TOKEN" '
     for c in cmds:   # (a gated repo's: the token as the shell expands it, never the token itself)
         line = shell_join(c)
         say("    " + ("curl " + bearer + line[5:] if m.get("gated") and c[0] == "curl" else line))
+    if has_pre:
+        say("  Existing incomplete files stay untouched while Maya downloads into a sibling .maya-partial/ folder "
+            "(resumable across retries) and verifies before replacing them.")
+    else:
+        say("  Maya downloads into a sibling .maya-partial/ folder (resumable across retries) and verifies before "
+            "moving each file into place.")
     if "files" in m:                                   # (--gguf-dir takes GGUF files only)
         say(f"  You can also run them yourself (or download the files any other way into that folder), then run {ME}")
         say("  again.")
@@ -5732,7 +6304,7 @@ def _download_check_and_confirm(a, quant: str, d: Path, shards: list, m: dict, *
              f"accept its terms at https://huggingface.co/{m['repo']}, then set HF_TOKEN (a read token from "
              f"https://huggingface.co/settings/tokens) or run `hf auth login`, and run {ME} again")
     prompt = (f"  Download about {remaining:.0f} GB after building the engine? (y/n; Enter skips)" if before_build else
-              f"  Download about {remaining:.0f} GB now with these commands? (y/n; Enter skips)")
+              f"  Download about {remaining:.0f} GB now? (y/n; Enter skips)")
     if not getattr(a, "download_model", False) and ask(prompt, ["y", "n"], "n", False) != "y":
         say()
         say(f"Nothing was downloaded. When the files are in place, run {ME} again "
@@ -5834,7 +6406,7 @@ def revision_fallback(m: dict, missing: list, urls: dict, token: str | None = No
 
 
 def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) -> bool:
-    """Shows what would be downloaded - the source, the size, the exact commands - and downloads only after a yes
+    """Shows what would be downloaded - the source, the size, the manual commands - and downloads only after a yes
     (or --download-model).  False: nothing was downloaded."""
     m = m or glm_downloads()[quant]
     missing = [s for s in shards if file_incomplete(m, s)]
@@ -5843,29 +6415,102 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
     if confirmed and key in confirmed:
         confirmed.discard(key)
         urls = {s: file_url(m, hf_name(m, s)) for s in shards}
-        curl = shutil.which("curl")
-        if curl and m.get("gated") and not curl_drops_auth(curl):
-            curl = None
+        curl, _use_curl = _download_uses_curl(m)
         token = hf_token() if m.get("gated") else None
     else:
         ok_go, missing, urls, curl, token = _download_check_and_confirm(a, quant, d, shards, m, before_build=False)
         if not ok_go:
             return False
+    missing = [s for s in shards if file_incomplete(m, s)]
+    if not missing:
+        return True
+    all_shards = m.get("_all_shards")
+    _validate_stage_batch(shards, target_subset=missing, extra_parents=[d], all_shards=all_shards)
+    _compute_and_check_download_space(d, shards, missing, m, use_curl=bool(curl), report=False)
     urls = revision_fallback(m, missing, urls, token)   # (a third-party repo's revision gone: main, the same bytes)
     d.mkdir(parents=True, exist_ok=True)
-    if curl:
-        fetch_files(m, shards, missing, urls)
+    missing_set = set(missing)
+    sha_map = m.get("sha256") or {}
+    complete_shards = [
+        x for x in shards
+        if x not in missing_set and (not sha_map.get(hf_name(m, x)) or sha256_checked(x, sha_map[hf_name(m, x)]))
+    ]
+    if complete_shards:
+        _prune_verified_stages(m, complete_shards)
+    dest_map: dict[Path, Path] = {}
+    target: dict[Path, Path] = {}
+    size_map = m.get("files") or m.get("bytes") or {}
+    path_sizes: dict[Path, int] = {}
+    for x in shards:
+        if x in missing_set:
+            continue
+        wb = size_map.get(hf_name(m, x), size_map.get(x.name))
+        if wb is not None:
+            path_sizes[x] = int(wb)
+    disallowed_q = [d] + [_download_target_info(x)[0].parent for x in (list(shards) + list(all_shards or ()))]
     for s in missing:
+        final_dest, stage_path, _ = _download_target_info(s)
+        dest_map[s] = final_dest
+        target[s] = stage_path
+        final_dest.parent.mkdir(parents=True, exist_ok=True)
+        meta_status = _stage_meta_status(m, s, stage_path)
+        if meta_status == "mismatch":
+            _unlink_stage_artifacts(stage_path)
+        elif meta_status in ("absent", "unreadable"):
+            _quarantine_unlabelled_stage(stage_path, disallowed_dirs=disallowed_q,
+                                         include_meta=(meta_status == "unreadable"))
+        stage_path.parent.mkdir(parents=True, exist_ok=True)
+        if meta_status != "match":
+            _write_stage_meta_atomic(_stage_meta_path(stage_path), _stage_identity(m, s))
+        want_b = size_map.get(hf_name(m, s), size_map.get(s.name))
+        if want_b is not None:
+            path_sizes[stage_path] = int(want_b)
+    m_dl = {**m, "_path_sizes": path_sizes} if path_sizes else m
+    dl_shards = [target.get(x, x) for x in shards]
+    dl_missing = [target[s] for s in missing]
+    dl_urls = {target.get(x, x): u for x, u in urls.items()}
+    if curl:
+        fetch_files(m_dl, dl_shards, dl_missing, dl_urls)
+    for s in missing:
+        t = target[s]
+        logical_name = hf_name(m, s)
+        want_b = size_map.get(logical_name, size_map.get(s.name))
         if not curl:
-            S.download(urls[s], s, headers={"Authorization": f"Bearer {token}"} if token else None)
-        why = file_incomplete(m, s)
+            pre_why = (file_incomplete(m, t, name=logical_name)
+                       if (t.is_file() and t.with_name(t.name + ".done").is_file()) else None)
+            _normalize_python_stage(t, want_b, why_incomplete=pre_why)
+            S.download(urls[s], t, headers={"Authorization": f"Bearer {token}"} if token else None)
+        why = file_incomplete(m, t, name=logical_name)
         if why:
-            fail(f"{s.name} after the download: {why}", f"delete it and run {ME} --download-model again")
-        want = m["sha256"].get(hf_name(m, s))
-        if want and not sha256_checked(s, want):
-            s.unlink(missing_ok=True)                  # complete by size but damaged: kept, it would pass as done
-            fail(f"{s.name}: the sha256 does not match the published one (the file was removed)",
-                 f"run {ME} --download-model again")
+            is_full_or_over = want_b is not None and t.is_file() and t.stat().st_size >= int(want_b)
+            if is_full_or_over:
+                _unlink_stage_artifacts(t)
+                _cleanup_partial_dir(t.parent)
+                fail(f"{s.name} after the download: {why} (damaged staged file removed; existing file left untouched)",
+                     f"check {dest_map[s]}, or move/remove it and run {ME} --download-model again")
+            if not curl:
+                outcome, kept = _normalize_python_stage(t, want_b, why_incomplete=why)
+                if outcome == "dropped":
+                    _cleanup_partial_dir(t.parent)
+                    fail(f"{s.name} after the download: {why} (damaged staged file removed; existing file left untouched)",
+                         f"run {ME} --download-model again for a fresh download")
+                if outcome == "error":
+                    fail(f"{s.name} after the download: {why} (could not finish cleaning up staged files; existing file left untouched)",
+                         f"check permissions inside {t.parent}, then run {ME} --download-model again")
+                where_kept = kept or t
+                fail(f"{s.name} after the download: {why} (existing file left untouched; partial progress kept in {where_kept})",
+                     f"run {ME} --download-model again to resume")
+            fail(f"{s.name} after the download: {why} (existing file left untouched; partial progress kept in {t})",
+                 f"run {ME} --download-model again to resume")
+        want = m["sha256"].get(logical_name)
+        if want and not sha256_checked(t, want, use_cache=False):
+            _unlink_stage_artifacts(t)
+            _cleanup_partial_dir(t.parent)
+            fail(f"{s.name}: the sha256 does not match the published one (existing file left untouched)",
+                 f"check {dest_map[s]}, or move/remove it and run {ME} --download-model again")
+        os.replace(t, dest_map[s])
+        _unlink_stage_artifacts(t)
+        _cleanup_partial_dir(t.parent)
         ok(f"{s.name} downloaded")
     return True
 
@@ -7798,16 +8443,32 @@ def qwen4_mtp_migrate(cfg_path: Path, cfg: dict, a=None, unattended: bool = Fals
         free = shutil.disk_usage(existing(want.local.parent)).free
         if free < want.pin.size + 3e9:
             return cfg
+        in_use: list[Path] = []
+        for idx, tok in enumerate(args[:-1]):
+            if tok == "--model":
+                in_use.extend(_nemochonk_shard_set(Path(args[idx + 1])))
+            elif tok in ("--engram", "--table", "--ple", "--mmproj"):
+                in_use.append(Path(args[idx + 1]))
+        protected = in_use + [want.local]
+        _validate_stage_batch([want.local], target_subset=[want.local],
+                              extra_parents=[want.local.parent] + [p.parent for p in in_use],
+                              all_shards=protected)
         folder_hub = want.hub.rpartition("/")[0]
         dl_meta = {"about": f"the updated MTP drafter of {QWEN4_SHOWN} (Q8_0, keeps your model shards)",
                    "repo": want.pin.repo, "revision": want.pin.revision, "folder": folder_hub,
                    "files": {want.local.name: want.pin.size}, "sha256": {want.local.name: want.pin.sha256},
-                   "download_gb": want.pin.size / 1e9}
+                   "download_gb": want.pin.size / 1e9, "_all_shards": protected}
         if not offer_download(a, "the updated MTP drafter", want.local.parent, [want.local], dl_meta):
             warn(f"{cfg_path.name}: updated MTP drafter not downloaded - keeping the model's built-in MTP block "
                  f"({ME} --setup --qwen4moe-mtp builtin silences this offer)")
             return cfg
-    if not want.local.is_file() or not sha256_checked(want.local, want.pin.sha256):
+    in_use_chk: list[Path] = []
+    for idx, tok in enumerate(args[:-1]):
+        if tok == "--model":
+            in_use_chk.extend(_nemochonk_shard_set(Path(args[idx + 1])))
+        elif tok in ("--engram", "--table", "--ple", "--mmproj"):
+            in_use_chk.append(Path(args[idx + 1]))
+    if not want.local.is_file() or not sha256_checked(want.local, want.pin.sha256, protected_paths=in_use_chk + [want.local]):
         return cfg
     out = json.loads(json.dumps(cfg))
     out.setdefault("args", []).extend([Q4S.MTP_FLAG, str(want.local)])
@@ -10147,9 +10808,7 @@ def _set_up(a, prev: dict) -> Path | None:
     check_parallel(a, family)
     if family != "nemochonk" and getattr(a, "drafting", None) in NEMOCHONK_DRAFT_CHOICES:
         fail(f"--drafting {a.drafting} is available for Mistral 5 Nano only", "remove --drafting")
-    if config_family(prev) != family:
-        prev = next((c for c in map(read_json, configs()) if config_family(c) == family and
-                     c.get("backend", "cuda") == a.backend), {})
+    prev = _latest_family_config(family, a.backend, prev)
     if family == "deepseek":
         return set_up_ds4(a, prev)
     if family == "minimax":
@@ -16235,6 +16894,69 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
     return names[pick].lower()
 
 
+def _qwen4_groups_and_need(p: dict, about: str) -> tuple[list[tuple[Path, list[Path], dict]], dict]:
+    """Return (groups, by_dev) for Qwen4 using the same client, manifest, per-device totals, and .maya-partial/
+    accounting as offer_download."""
+    groups = Q4S.groups(p, about)
+    all_wanted = [w.local for w in p["wants"]]
+    all_parents = [w.local.parent for w in p["wants"]]
+    all_missing = [f for _fld, fs, mm in groups for f in fs if file_incomplete(mm, f)]
+    if all_wanted:
+        _validate_stage_batch(all_wanted, target_subset=all_missing, extra_parents=all_parents)
+    by_dev: dict = {}
+    group_dev_needs: list[dict] = []
+    for folder, files, m in groups:
+        m["_all_shards"] = all_wanted
+        _, use_curl = _download_uses_curl(m)
+        g_missing = [f for f in files if file_incomplete(m, f)]
+        g_by_dev: dict = {}
+        if g_missing:
+            _validate_stage_batch(files, target_subset=g_missing, extra_parents=[folder] + all_parents,
+                                  all_shards=all_wanted)
+            for f in g_missing:
+                f_need = _download_file_need_bytes(m, f, use_curl=use_curl) or 0
+                f_dest, _, _ = _download_target_info(f)
+                where = _validate_stage_parent(f_dest)
+                try:
+                    dev = disk_of(where)
+                except OSError:
+                    dev = disk_of(existing(folder))
+                    where = existing(folder)
+                prev_w, prev_n = by_dev.get(dev, (where, 0))
+                by_dev[dev] = (prev_w, prev_n + f_need)
+                g_by_dev[dev] = g_by_dev.get(dev, 0) + f_need
+        group_dev_needs.append(g_by_dev)
+    if len(groups) > 1:
+        try:
+            home0_dev = disk_of(existing(groups[0][0]))
+        except OSError:
+            home0_dev = None
+        if home0_dev is not None:
+            rest_gb = sum(gdn.get(home0_dev, 0) for gdn in group_dev_needs[1:]) / 1e9
+        else:
+            rest_gb = sum(sum(gdn.values()) for gdn in group_dev_needs[1:]) / 1e9
+        if rest_gb > 0:
+            groups[0][2]["also_gb"] = rest_gb
+        else:
+            groups[0][2].pop("also_gb", None)
+            groups[0][2].pop("also_what", None)
+    return groups, by_dev
+
+
+def _check_qwen4_disk_space(by_dev: dict) -> None:
+    """Verify free space independently on each target device used by Qwen4 downloads."""
+    for where, need_b in by_dev.values():
+        if not need_b:
+            continue
+        free = shutil.disk_usage(where).free
+        short = max(0.0, (need_b + 3.0 * 1e9 - free) / 1e9)
+        if short > 0:
+            fail(f"not enough free space in {where}: the download needs about {need_b / 1e9 + 3:.0f} GB, "
+                 f"{free / 1e9:.0f} GB are free ({short:.0f} GB short)",
+                 f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
+                 (r"D:\Maya-models" if WIN else "/path/on/nvme"))
+
+
 def preflight_qwen4_before_build(a, man: dict, key: str, d: Path, options: dict, backend: str) -> bool:
     """Step 2.5 for Qwen4-35B-A3B: check build disk space, model disk shortfall, and interactive download confirmation
     before compiling maya-qwen4moe."""
@@ -16246,17 +16968,11 @@ def preflight_qwen4_before_build(a, man: dict, key: str, d: Path, options: dict,
                      backend, frozenset({Q4S.PLE_FLAG, Q4S.MTP_FLAG, Q4S.MMPROJ_FLAG}))
     except Q4S.Refused as e:
         fail(e.why, e.hint)
-    need = Q4S.need_bytes(p)
-    if need:
-        free = shutil.disk_usage(existing(d)).free
-        short = Q4S.disk_shortfall(p, free)
-        if short > 0:
-            fail(f"not enough free space in {existing(d)}: the download needs about {need / 1e9 + 3:.0f} GB, "
-                 f"{free / 1e9:.0f} GB are free ({short:.0f} GB short)",
-                 f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
-                 (r"D:\Maya-models" if WIN else "/path/on/nvme"))
     kind = "FITQ" if p.get("format") == "fitq" else "GGUF"
-    for folder, files, m in Q4S.groups(p, f"{QWEN4_SHOWN} in {Q4S.maker_of(p['name'])}'s {kind} quant {p['name']} ({Q4S.LICENSE})"):
+    about = f"{QWEN4_SHOWN} in {Q4S.maker_of(p['name'])}'s {kind} quant {p['name']} ({Q4S.LICENSE})"
+    groups, by_dev = _qwen4_groups_and_need(p, about)
+    _check_qwen4_disk_space(by_dev)
+    for folder, files, m in groups:
         roles = {w.role for w in p["wants"] if w.local in files}
         if not (roles & {"part", "table"}):
             continue
@@ -16282,22 +16998,32 @@ def qwen4_files_step(a, man: dict, key: str, d: Path, options: dict, flags: froz
         fail(e.why, e.hint)
     for line in p["notes"]:
         say(f"  ({line})")
+    all_wanted = [w.local for w in p["wants"]]
+    all_parents = [d] + [w.local.parent for w in p["wants"]]
+    if all_wanted:
+        _validate_stage_batch(all_wanted, target_subset=[], extra_parents=all_parents)
     stale = Q4S.stale_part(p)                          # (a table part an earlier download left half done)
     if stale is not None:
+        stale_real = os.path.normcase(str(Path(os.path.realpath(stale.local))))
+        for wf in all_wanted:
+            w_dest, _, _ = _download_target_info(wf)
+            same = stale_real == os.path.normcase(str(Path(os.path.realpath(w_dest))))
+            if not same and stale.local.exists() and w_dest.exists():
+                try:
+                    same = os.path.samefile(stale.local, w_dest)
+                except OSError:
+                    same = False
+            if same:
+                fail(f"stale table file {stale.local} resolves to selected file {wf}",
+                     "fix the symbolic link before running setup again")
         stale.local.unlink()                           # (its bytes are the table the engram file replaces)
         say(f"  ({stale.local.name}: an interrupted download of the quant's own table file - removed; the engram "
             f"file replaces it, and the engine would open the part beside part 1)")
-    need = Q4S.need_bytes(p)
-    if need:
-        free = shutil.disk_usage(existing(d)).free
-        short = Q4S.disk_shortfall(p, free)
-        if short > 0:
-            fail(f"not enough free space in {existing(d)}: the download needs about {need / 1e9 + 3:.0f} GB, "
-                 f"{free / 1e9:.0f} GB are free ({short:.0f} GB short)",
-                 f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
-                 (r"D:\Maya-models" if WIN else "/path/on/nvme"))
     kind = "FITQ" if p.get("format") == "fitq" else "GGUF"
-    for folder, files, m in Q4S.groups(p, f"{QWEN4_SHOWN} in {Q4S.maker_of(p['name'])}'s {kind} quant {p['name']} ({Q4S.LICENSE})"):
+    about = f"{QWEN4_SHOWN} in {Q4S.maker_of(p['name'])}'s {kind} quant {p['name']} ({Q4S.LICENSE})"
+    groups, by_dev = _qwen4_groups_and_need(p, about)
+    _check_qwen4_disk_space(by_dev)
+    for folder, files, m in groups:
         roles = {w.role for w in p["wants"] if w.local in files}
         what = Q4S.shown(key, m["download_gb"]) if "part" in roles else "the engram table" if "table" in roles else \
             "the vision file" if roles == {"mmproj"} else "the MTP file"
@@ -16318,9 +17044,19 @@ def qwen4_files_step(a, man: dict, key: str, d: Path, options: dict, flags: froz
     for w in p["wants"]:
         if not w.local.is_file():
             fail(f"{w.local.name} is not in {w.local.parent}", f"run {ME} --setup --download-model")
-        if not sha256_checked(w.local, w.pin.sha256):
+        if not sha256_checked(w.local, w.pin.sha256, protected_paths=all_wanted):
             fail(f"{w.local.name}: the sha256 does not match the published one - still being downloaded, or damaged",
                  f"let the download finish, or delete the file and run {ME} --setup --download-model")
+    for w in p["wants"]:
+        w_folder = w.hub.rpartition("/")[0]
+        w_m = {
+            "repo": w.pin.repo,
+            "revision": w.pin.revision,
+            "folder": w_folder,
+            "files": {w.local.name: w.pin.size},
+            "sha256": {w.local.name: w.pin.sha256},
+        }
+        _prune_verified_stages(w_m, [w.local])
     det = QD.detect(p["first"])
     if det.kind != QD.QWEN4MOE:
         fail(det.line(), f"delete {p['first'].name} and run {ME} --setup --download-model")
@@ -16649,7 +17385,7 @@ def nemochonk_published(key: str | None = "maya-l") -> bool:
         return False
     man = read_json(NEMOCHONK_MANIFEST)
     q = (man.get("quants") or {}).get(name) or {}
-    return bool(man.get("repo") and man.get("revision") and q.get("files"))
+    return bool(man.get("repo") and (q.get("revision") or man.get("revision")) and q.get("files"))
 
 
 def nemochonk_entry(key: str = "maya-l") -> dict:
@@ -16659,11 +17395,11 @@ def nemochonk_entry(key: str = "maya-l") -> dict:
     files = q.get("files") or {}
     if not name or not files:
         fail(f"{NEMOCHONK_MANIFEST} lists no files for {Q.shown('nemochonk', key)}",
-             "pass --model nemochonk-maya-s / nemochonk-maya-m / nemochonk-maya-l or --model-dir <folder with the .gguf shards>")
+             "pass --model nemochonk-maya-xs / nemochonk-maya-s / nemochonk-maya-m / nemochonk-maya-l or --model-dir <folder with the .gguf shards>")
     return {"about": f"{Q.shown('nemochonk', key)}: Mistral 5 Nano Preview ({q.get('about') or 'GGUF'}); "
                      f"{man.get('license', 'Mistral 5 Ecosystem Open-Weight License')}",
             "quant_about": q.get("about") or "GGUF",
-            "format": "nemochonk-gguf", "repo": man.get("repo", ""), "revision": man.get("revision", ""),
+            "format": "nemochonk-gguf", "repo": man.get("repo", ""), "revision": q.get("revision") or man.get("revision", ""),
             "folder": q.get("folder", man.get("folder", "")),
             "files": {k: int(v[0]) for k, v in files.items()}, "sha256": {k: str(v[1]) for k, v in files.items()},
             "gguf": next(iter(files)), "download_gb": sum(int(v[0]) for v in files.values()) / 1e9,
@@ -16693,34 +17429,142 @@ def nemochonk_about() -> str:
             "SYCL (Windows JIT / Linux WSL2 AOT); 3-tier VRAM/RAM/SSD offload; reasoning efforts low / high / max.")
 
 
+_NEMOCHONK_TIER_RE = re.compile(r"(?<![a-z0-9])(maya-(?:xs|s|m|l))(?![a-z0-9])", re.I)
+_NEMOCHONK_TIER_DIRS = {"maya-xs": "Maya-XS", "maya-s": "Maya-S", "maya-m": "Maya-M", "maya-l": "Maya-L"}
+
+
+def _nemochonk_tier_in_name(name: str) -> str | None:
+    """Return the NemoChonk tier key ('maya-xs'/'maya-s'/'maya-m'/'maya-l') named in a file or folder name, or None."""
+    m = _NEMOCHONK_TIER_RE.search(name or "")
+    return m.group(1).lower() if m else None
+
+
+def _nemochonk_shard_set(gguf: Path) -> list[Path]:
+    """Return all GGUF files belonging to the same shard set as gguf (or [gguf] for a single-file model)."""
+    m = SHARD_RE.search(gguf.name)
+    if not m:
+        return [gguf]
+    prefix, total = gguf.name[:m.start()], m.group(2)
+    out = []
+    for p in sorted(gguf.parent.glob("*.gguf")):
+        pm = SHARD_RE.search(p.name)
+        if pm and p.name[:pm.start()] == prefix and pm.group(2) == total:
+            out.append(p)
+    return out or [gguf]
+
+
+def _nemochonk_shards_complete(gguf: Path) -> bool:
+    """Return True for an existing regular single-file GGUF or a split set whose shards 1..total are all regular files."""
+    if not gguf.is_file():
+        return False
+    m = SHARD_RE.search(gguf.name)
+    if not m:
+        return True
+    total = int(m.group(2))
+    if total < 1:
+        return False
+    seen = set()
+    for p in _nemochonk_shard_set(gguf):
+        pm = SHARD_RE.search(p.name)
+        if pm and int(pm.group(2)) == total and p.is_file():
+            seen.add(int(pm.group(1)))
+    return seen == set(range(1, total + 1))
+
+
 def nemochonk_find_gguf_and_mmproj(folder: Path, key: str | None = None) -> tuple[Path | None, Path | None]:
-    """Locate the main NemoChonk GGUF (part 1 of a split set, or single file) and optional mmproj in folder."""
-    gguf, mmproj = None, None
-    tier_dir = {"maya-s": "Maya-S", "maya-m": "Maya-M", "maya-l": "Maya-L"}.get(str(key or "").lower())
+    """Locate the main NemoChonk GGUF (part 1 of a complete split set, or single file) and optional mmproj in folder.
+    When key is explicitly given, prefer a positive match for that tier, exclude files whose directory or filename
+    identifies a different known NemoChonk tier, reject unresolved ambiguity, preserve an unambiguous custom filename,
+    scope mmproj discovery to the selected tier/root/vision folders, and return None when only other tiers or
+    incomplete shard sets are present."""
+    want = str(key or "").strip().lower()
+    if want not in _NEMOCHONK_TIER_DIRS:
+        want = ""
+    tier_dir = _NEMOCHONK_TIER_DIRS.get(want)
+    mmproj = None
     subs = [folder]
     if tier_dir:
         subs.append(folder / tier_dir)
-    for dname in ("Maya-L", "Maya-M", "Maya-S", "vision"):
+    if want:
+        mm_dirs = ("vision",)
+    else:
+        mm_dirs = ("Maya-L", "Maya-M", "Maya-S", "Maya-XS", "vision")
+    for dname in mm_dirs:
         p = folder / dname
         if p not in subs:
             subs.append(p)
-    for sub in subs:
+    mm_subs = ([folder / tier_dir] if tier_dir else []) + [folder, folder / "vision"] if want else subs
+    for sub in mm_subs:
         if not sub.is_dir():
             continue
         for p in sorted(sub.glob("*.gguf")):
-            low = p.name.lower()
-            if "mmproj" in low:
-                if mmproj is None:
-                    mmproj = p
+            if "mmproj" in p.name.lower() and p.is_file():
+                mmproj = p
+                break
+        if mmproj is not None:
+            break
+
+    if not want:
+        all_subs = [folder] + [folder / dname for dname in ("Maya-L", "Maya-M", "Maya-S", "Maya-XS", "vision")]
+        for sub in all_subs:
+            if not sub.is_dir():
                 continue
-            if low.startswith("mtp-"):
+            for p in sorted(sub.glob("*.gguf")):
+                if not p.is_file():
+                    continue
+                low = p.name.lower()
+                if "mmproj" in low or low.startswith("mtp-"):
+                    continue
+                m = SHARD_RE.search(p.name)
+                if m and int(m.group(1)) != 1:
+                    continue
+                if not _nemochonk_shards_complete(p):
+                    continue
+                return p, mmproj
+        return None, mmproj
+
+    gguf_subs = []
+    if tier_dir:
+        gguf_subs.append(folder / tier_dir)
+    if folder not in gguf_subs:
+        gguf_subs.append(folder)
+    positive: list[Path] = []
+    custom: list[Path] = []
+    for sub in gguf_subs:
+        if not sub.is_dir():
+            continue
+        dir_tier = _nemochonk_tier_in_name(sub.name) if sub.name.lower() in _NEMOCHONK_TIER_DIRS else None
+        for p in sorted(sub.glob("*.gguf")):
+            if not p.is_file():
+                continue
+            low = p.name.lower()
+            if "mmproj" in low or low.startswith("mtp-"):
                 continue
             m = SHARD_RE.search(p.name)
             if m and int(m.group(1)) != 1:
                 continue
-            if gguf is None:
-                gguf = p
-    return gguf, mmproj
+            if not _nemochonk_shards_complete(p):
+                continue
+            file_tier = _nemochonk_tier_in_name(p.name)
+            if file_tier and file_tier != want:
+                continue
+            if dir_tier and dir_tier != want:
+                continue
+            if file_tier == want or dir_tier == want:
+                positive.append(p)
+            else:
+                custom.append(p)
+    if len(positive) == 1:
+        return positive[0], mmproj
+    if len(positive) > 1:
+        official = nemochonk_entry(want).get("gguf") if nemochonk_published(want) else None
+        exact = [p for p in positive if official and p.name == official]
+        if len(exact) == 1:
+            return exact[0], mmproj
+        return None, mmproj
+    if len(custom) == 1:
+        return custom[0], mmproj
+    return None, mmproj
 
 
 def nemochonk_engine_flags(exe: Path | None = None) -> set[str]:
@@ -16877,6 +17721,187 @@ def _nemochonk_wsl_free_gb(target: Path) -> float:
     return free / 1e9
 
 
+def _nemochonk_hint_tier_in_dir(folder: Path) -> str | None:
+    """Return a single unambiguous tier hint found across filenames or exact tier subdirs (including incomplete sets)."""
+    tiers = set()
+    subs = [folder] + [folder / dname for dname in ("Maya-L", "Maya-M", "Maya-S", "Maya-XS")]
+    for sub in subs:
+        if not sub.is_dir():
+            continue
+        dir_tier = _nemochonk_tier_in_name(sub.name) if sub.name.lower() in _NEMOCHONK_TIER_DIRS else None
+        for p in sorted(sub.glob("*.gguf")):
+            low = p.name.lower()
+            if "mmproj" in low or low.startswith("mtp-"):
+                continue
+            t = _nemochonk_tier_in_name(p.name) or dir_tier
+            if t in _NEMOCHONK_TIER_DIRS:
+                tiers.add(t)
+    return next(iter(tiers)) if len(tiers) == 1 else None
+
+
+def _nemochonk_official_shards_ready(gguf: Path, key: str) -> bool:
+    """For official manifest filenames of key, verify every required shard exists and passes file_incomplete()."""
+    if not nemochonk_published(key):
+        return _nemochonk_shards_complete(gguf)
+    m = nemochonk_entry(key)
+    if gguf.name not in m.get("files", {}):
+        return _nemochonk_shards_complete(gguf)
+    return all(file_incomplete(m, gguf.parent / n) is None for n in m["files"])
+
+
+def _nemochonk_files_byte_equal(src: Path, dst: Path, chunk: int = 4 << 20) -> bool:
+    """Compare src and dst byte-for-byte in fixed chunks from offset 0 to EOF."""
+    with src.open("rb") as fs, dst.open("rb") as fd:
+        while True:
+            a = fs.read(chunk)
+            b = fd.read(chunk)
+            if a != b:
+                return False
+            if not a:
+                return True
+
+
+class _wsl_dir_lock:
+    """Advisory lock serializing publication into a WSL Linux model directory across threads and processes."""
+
+    def __init__(self, directory: Path):
+        self.lock_path = directory / ".maya-wsl.lock"
+        self._fd: int | None = None
+
+    def __enter__(self):
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            import fcntl
+        except ImportError:
+            return self
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+        return self
+
+    def __exit__(self, *_exc):
+        if self._fd is not None:
+            try:
+                import fcntl
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None
+
+
+def _nemochonk_file_identical(src: Path, dst: Path, manifest: dict | None = None) -> bool:
+    """Verify dst matches src before reusing a Linux WSL copy."""
+    if not (dst.is_file() and src.is_file()):
+        return False
+    if dst.stat().st_size != src.stat().st_size:
+        return False
+    if manifest is not None and src.name in manifest.get("sha256", {}):
+        want = manifest["sha256"][src.name]
+        return file_incomplete(manifest, dst) is None and sha256_checked(dst, want) and sha256_checked(src, want)
+    return _nemochonk_files_byte_equal(src, dst)
+
+
+def _latest_family_config(family: str, backend: str, prev: dict | None = None) -> dict:
+    """Return prev if it matches family and backend, else the most recent saved config for both."""
+    if prev and config_family(prev) == family and prev.get("backend", "cuda") == backend:
+        return prev
+    return next((c for c in map(read_json, configs()) if config_family(c) == family and
+                 c.get("backend", "cuda") == backend), {})
+
+
+def _nemochonk_official_shard_dir(d: Path, m: dict) -> Path:
+    """Preserve the directory holding official manifest shards (flat d, nested d/<folder>, or d already <folder>)."""
+    folder = str(m.get("folder") or "").strip()
+    files = m.get("files") or {}
+    if folder and d.name.lower() == folder.lower():
+        candidates = [d]
+    elif folder:
+        candidates = [d / folder, d]
+    else:
+        candidates = [d]
+    present = [c for c in candidates if c.is_dir() and any(os.path.lexists(c / n) for n in files)]
+    if len(present) == 1:
+        return present[0]
+    if len(present) > 1:
+        return max(present, key=lambda c: sum(1 for n in files if file_incomplete(m, c / n) is None))
+    return candidates[0]
+
+
+def _resolve_nemochonk_local_mmproj(a, d: Path, key: str, prev_args: list, vm: dict | None) -> Path | None:
+    """Resolve a user-supplied or saved custom (non-manifest) local vision projector using Step 7 precedence."""
+    if getattr(a, "no_vision", False):
+        return None
+    wsl_mm = getattr(a, "_nc_wsl_mmproj", None)
+    if getattr(a, "_nc_wsl_mmproj_official", False):
+        here_mm = None
+    elif wsl_mm and Path(wsl_mm).is_file():
+        here_mm = Path(wsl_mm)
+    elif not getattr(a, "model_dir", None):
+        saved_mm_used = False
+        here_mm = None
+        prev_mm = flag_value(prev_args, "--mmproj")
+        if prev_mm:
+            pmm = Path(prev_mm)
+            try:
+                in_mm_root = pmm.is_file() and pmm.resolve().is_relative_to(d.resolve())
+            except OSError:
+                in_mm_root = False
+            if in_mm_root:
+                saved_mm_used = True
+                here_mm = None if (vm is not None and pmm.name in vm["files"]) else pmm
+        if not saved_mm_used:
+            _, here_mm = nemochonk_find_gguf_and_mmproj(d, key)
+    else:
+        _, here_mm = nemochonk_find_gguf_and_mmproj(d, key)
+    # Only skip manifest download/verification for a user's own local mmproj that is not one of the manifest's files.
+    if here_mm is not None and here_mm.is_file() and (vm is None or here_mm.name not in vm["files"]):
+        return here_mm
+    return None
+
+
+def _nemochonk_foreign_quant_conflict(a) -> str | None:
+    """Return an error string if a NemoChonk selection is paired with another family's quant flag."""
+    for attr, flag in (
+        ("qwen_quant", "--qwen-quant"),
+        ("qwen4moe_quant", "--qwen4moe-quant"),
+        ("hy4_quant", "--hy4-quant"),
+        ("ds4_quant", "--ds4-quant"),
+        ("mm3_quant", "--mm3-quant"),
+        ("ling_quant", "--ling-quant"),
+        ("ik2_quant", "--ik2-quant"),
+    ):
+        if getattr(a, attr, None):
+            return f"NemoChonk selection cannot be combined with {flag}: give one of them"
+    return None
+
+
+def _nemochonk_resolve_dir_tier(folder: Path, prev: dict, gpus: list) -> str:
+    """Single tier resolver shared by choose_nemochonk_quant and Intel --check for --model-dir."""
+    gguf, _ = nemochonk_find_gguf_and_mmproj(folder)
+    if gguf is not None:
+        inferred = _nemochonk_tier_in_name(gguf.name) or (
+            _nemochonk_tier_in_name(gguf.parent.name) if gguf.parent.name.lower() in _NEMOCHONK_TIER_DIRS else None
+        )
+        if inferred:
+            return inferred
+    hint = _nemochonk_hint_tier_in_dir(folder)
+    if hint:
+        return hint
+    before = (prev.get("installer") or {}).get("nemochonk_quant")
+    if before in NEMOCHONK_QUANTS:
+        return before
+    keys = [k for k in NEMOCHONK_QUANTS if nemochonk_published(k)]
+    if keys:
+        total, _ = mem_gb()
+        m = {k: nemochonk_entry(k) for k in keys}
+        return fit_recommendation({k: m[k]["memory_gb"] for k in keys}, gpus, total)
+    return "maya-l"
+
+
 def nemochonk_wsl_setup(a, models_root: Path, d: Path, key: str, inst: dict) -> tuple[Path, Path]:
     """WSL2 storage and RAM guidance for NemoChonk (no-op outside WSL).
     (1) Avoids /mnt/c (WSL 9p ~0.6 GB/s): defaults to Linux ext4 (~/maya-models) when there is room, and
@@ -16909,37 +17934,192 @@ def nemochonk_wsl_setup(a, models_root: Path, d: Path, key: str, inst: dict) -> 
         linux_dst = (models_root / NEMOCHONK) if not S.wsl_windows_drive(models_root) else (linux_home_root / NEMOCHONK)
         handled = False
         if not S.wsl_windows_drive(linux_dst) and d.is_dir() and d.resolve() != linux_dst.resolve():
-            gguf_src, mm_src = nemochonk_find_gguf_and_mmproj(d)
+            gguf_src, mm_src = nemochonk_find_gguf_and_mmproj(d, key)
+            if getattr(a, "no_vision", False):
+                mm_src = None
+            if gguf_src is not None and not _nemochonk_official_shards_ready(gguf_src, key):
+                gguf_src = None
             if gguf_src is not None:
-                shards = sorted(gguf_src.parent.glob("*.gguf"))
-                shards = [p for p in shards if "mmproj" not in p.name.lower() and not p.name.lower().startswith("mtp-")]
-                copy_list = list(shards) + ([mm_src] if mm_src is not None else [])
-                total_gb = sum(p.stat().st_size for p in copy_list) / 1e9
-                if copy_list and all((linux_dst / p.name).is_file() and (linux_dst / p.name).stat().st_size == p.stat().st_size
-                                     for p in copy_list):
+                shards = _nemochonk_shard_set(gguf_src)
+                tier_dst = linux_dst / _NEMOCHONK_TIER_DIRS.get(key, key)
+                a._nc_wsl_gguf = None
+                a._nc_wsl_mmproj = None
+                a._nc_wsl_mmproj_official = False
+                cand_dirs = [tier_dst]
+                if tier_dst.is_dir():
+                    cand_dirs.extend(sorted(
+                        (p for p in tier_dst.glob("wsl-*") if p.is_dir()),
+                        key=lambda p: (p.stat().st_mtime_ns, p.name),
+                        reverse=True,
+                    ))
+                matched_shard_dir = next(
+                    (cd for cd in cand_dirs if all(
+                        _nemochonk_file_identical(p, cd / p.name, m if (m and p.name in m.get("files", {})) else None)
+                        for p in shards
+                    )),
+                    None,
+                )
+                shards_ok = matched_shard_dir is not None
+                mm_dst = None
+                dst_mm = None
+                official_mm = False
+                copy_mm = False
+                reuse_mm_official = False
+                reuse_mm_custom = False
+                matched_mm_dir = None
+                if mm_src is not None:
+                    if vm_mod is not None and mm_src.name in vm_mod["files"]:
+                        official_mm = True
+                        mm_dst = linux_dst / vm_mod["folder"] if vm_mod.get("folder") else linux_dst
+                        dst_mm = mm_dst / mm_src.name
+                        if dst_mm.is_file() and file_incomplete(vm_mod, dst_mm) is None and sha256_checked(dst_mm, vm_mod["sha256"][mm_src.name]):
+                            copy_mm = False
+                            reuse_mm_official = True
+                        elif file_incomplete(vm_mod, mm_src) is not None:
+                            warn(f"skipping incomplete Windows vision file ({mm_src.name}): keeping Linux copy untouched")
+                            copy_mm = False
+                        else:
+                            copy_mm = True
+                    else:
+                        mm_cands = ([matched_shard_dir] if matched_shard_dir is not None else []) + [
+                            cd for cd in cand_dirs if cd != matched_shard_dir
+                        ]
+                        matched_mm_dir = next(
+                            (cd for cd in mm_cands if _nemochonk_file_identical(mm_src, cd / mm_src.name, None)),
+                            None,
+                        )
+                        if matched_mm_dir is not None:
+                            reuse_mm_custom = True
+                            mm_dst = matched_mm_dir
+                        else:
+                            mm_dst = matched_shard_dir if matched_shard_dir is not None else tier_dst
+                            copy_mm = True
+                tier_files = ([] if shards_ok else list(shards)) + (
+                    [mm_src] if (copy_mm and not official_mm and mm_src is not None) else []
+                )
+                vision_files = [mm_src] if (copy_mm and official_mm and mm_src is not None and mm_dst is not None) else []
+                copy_pairs = [(p, mm_dst if (official_mm and p == mm_src) else tier_dst) for p in (tier_files + vision_files)]
+                if not copy_pairs:
                     ok(f"WSL2: using the copy on the Linux disk ({linux_dst}), not the Windows drive ({d})")
                     models_root, d = linux_dst.parent, linux_dst
                     if getattr(a, "model_dir", None):
                         a.model_dir = str(d)
+                    a._nc_wsl_gguf = str(matched_shard_dir / gguf_src.name)
+                    if official_mm:
+                        a._nc_wsl_mmproj_official = True
+                        if reuse_mm_official and dst_mm is not None:
+                            a._nc_wsl_mmproj = str(dst_mm)
+                    elif reuse_mm_custom and matched_mm_dir is not None and mm_src is not None:
+                        a._nc_wsl_mmproj = str(matched_mm_dir / mm_src.name)
                     handled = True
                 else:
                     free_gb = _nemochonk_wsl_free_gb(linux_dst)
-                    if free_gb < total_gb + NEMOCHONK_WSL_DISK_SPARE_GB:
+                    copy_gb = sum(p.stat().st_size for p, _ in copy_pairs) / 1e9
+                    if free_gb < copy_gb + NEMOCHONK_WSL_DISK_SPARE_GB:
                         warn(f"{shown}'s files are on a Windows drive ({d}): WSL2 reads them through slow 9p "
                              f"(~0.6 GB/s), and there is not enough room to copy them to the Linux disk "
-                             f"({total_gb:.0f} GB + {NEMOCHONK_WSL_DISK_SPARE_GB} GB spare needed, {free_gb:.0f} GB free)")
+                             f"({copy_gb:.0f} GB + {NEMOCHONK_WSL_DISK_SPARE_GB} GB spare needed, {free_gb:.0f} GB free)")
                         handled = True
                     elif choose("Copy the model to the Linux disk?",
                                 [f"{shown}'s files are on a Windows drive ({d}). Under WSL2, reads from /mnt/c "
                                  "go through 9p (~0.6 GB/s) instead of fast Linux ext4 NVMe."],
-                                [(f"Copy them to {linux_dst} ({total_gb:.0f} GB, once)", None,
+                                [(f"Copy them to {linux_dst} ({copy_gb:.0f} GB, once)", None,
                                   "The files on the Windows drive stay; delete them yourself later."),
                                  ("Use them where they are", "slower", None)], 0, a.yes) == 0:
-                        wsl_copy_files(copy_list, linux_dst)
+                        copied_tier_dir = None
+                        if tier_files:
+                            tier_dst.mkdir(parents=True, exist_ok=True)
+                            target_base = matched_shard_dir if (shards_ok and matched_shard_dir is not None) else tier_dst
+                            import threading
+                            stage_dir = tier_dst / f".staging-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+                            while stage_dir.exists():
+                                stage_dir = tier_dst / f".staging-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+                            stage_dir.mkdir(parents=True, exist_ok=False)
+                            try:
+                                wsl_copy_files(tier_files, stage_dir)
+                                for p in tier_files:
+                                    p_man = m if (m and p.name in m.get("files", {})) else None
+                                    if not _nemochonk_file_identical(p, stage_dir / p.name, p_man):
+                                        fail(f"copied file failed verification: {stage_dir / p.name}",
+                                             "try the setup again, or use the files where they are")
+                                with _wsl_dir_lock(tier_dst):
+                                    has_collision = any(os.path.lexists(target_base / p.name) for p in tier_files)
+                                    if not has_collision:
+                                        moved: list[Path] = []
+                                        try:
+                                            for p in tier_files:
+                                                dst_file = target_base / p.name
+                                                try:
+                                                    os.link(stage_dir / p.name, dst_file)
+                                                except FileExistsError:
+                                                    has_collision = True
+                                                    for mf in reversed(moved):
+                                                        mf.unlink(missing_ok=True)
+                                                    moved.clear()
+                                                    break
+                                                except OSError as link_err:
+                                                    import errno as _errno
+                                                    if os.path.lexists(dst_file) or link_err.errno in (
+                                                        _errno.EXDEV, _errno.EPERM, _errno.ENOTSUP,
+                                                        _errno.EOPNOTSUPP, _errno.EMLINK, _errno.ENOSYS,
+                                                    ):
+                                                        has_collision = True
+                                                        for mf in reversed(moved):
+                                                            mf.unlink(missing_ok=True)
+                                                        moved.clear()
+                                                        break
+                                                    raise
+                                                moved.append(dst_file)
+                                        except BaseException:
+                                            for mf in reversed(moved):
+                                                mf.unlink(missing_ok=True)
+                                            raise
+                                    if has_collision:
+                                        gen_dir = tier_dst / f"wsl-{time.time_ns()}-{os.getpid()}"
+                                        while gen_dir.exists():
+                                            gen_dir = tier_dst / f"wsl-{time.time_ns()}-{os.getpid()}"
+                                        stage_dir.rename(gen_dir)
+                                        copied_tier_dir = gen_dir
+                                    else:
+                                        shutil.rmtree(stage_dir)
+                                        copied_tier_dir = target_base
+                            except BaseException:
+                                shutil.rmtree(stage_dir, ignore_errors=True)
+                                raise
+                        if vision_files and mm_dst is not None:
+                            mm_dst.mkdir(parents=True, exist_ok=True)
+                            import threading
+                            vis_stage = mm_dst / f".staging-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+                            while vis_stage.exists():
+                                vis_stage = mm_dst / f".staging-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+                            vis_stage.mkdir(parents=True, exist_ok=False)
+                            try:
+                                wsl_copy_files(vision_files, vis_stage)
+                                for p in vision_files:
+                                    if not _nemochonk_file_identical(p, vis_stage / p.name, vm_mod):
+                                        fail(f"copied vision file failed verification: {mm_dst / p.name} "
+                                             "(existing file left untouched)",
+                                             "try the setup again, or use the files where they are")
+                                with _wsl_dir_lock(mm_dst):
+                                    for p in vision_files:
+                                        os.replace(vis_stage / p.name, mm_dst / p.name)
+                            finally:
+                                shutil.rmtree(vis_stage, ignore_errors=True)
                         ok(f"{shown}: copied to Linux disk ({linux_dst}) - used from there")
                         models_root, d = linux_dst.parent, linux_dst
                         if getattr(a, "model_dir", None):
                             a.model_dir = str(d)
+                        final_shard_dir = matched_shard_dir if shards_ok else copied_tier_dir
+                        a._nc_wsl_gguf = str(final_shard_dir / gguf_src.name)
+                        if official_mm:
+                            a._nc_wsl_mmproj_official = True
+                            if dst_mm is not None and dst_mm.is_file():
+                                a._nc_wsl_mmproj = str(dst_mm)
+                        elif mm_src is not None:
+                            if reuse_mm_custom and matched_mm_dir is not None:
+                                a._nc_wsl_mmproj = str(matched_mm_dir / mm_src.name)
+                            elif copied_tier_dir is not None:
+                                a._nc_wsl_mmproj = str(copied_tier_dir / mm_src.name)
                         handled = True
         if not handled and S.wsl_windows_drive(d):
             warn(f"the model folder is on a Windows drive ({d}): Linux under WSL2 reads it several times slower "
@@ -16956,21 +18136,16 @@ def nemochonk_wsl_setup(a, models_root: Path, d: Path, key: str, inst: dict) -> 
 
 
 def choose_nemochonk_quant(a, prev: dict) -> str:
-    """--nemochonk-quant (--model nemochonk-maya-s / nemochonk-maya-m / nemochonk-maya-l), else asked: all published
-    NemoChonk sizes (Maya-L, Maya-M, Maya-S) with the one that fits this PC's VRAM and RAM recommended
-    (fit_recommendation).  With --model-dir and no quant named: inferred from local filenames, else the prior quant."""
+    """--nemochonk-quant (--model nemochonk-maya-xs / nemochonk-maya-s / nemochonk-maya-m / nemochonk-maya-l), else
+    asked: all published NemoChonk sizes (smallest first: Maya-XS, Maya-S, Maya-M, Maya-L) with the one that fits this
+    PC's VRAM and RAM recommended (fit_recommendation).  With --model-dir and no quant named: inferred from local
+    filenames, else the prior quant."""
     if getattr(a, "nemochonk_quant", None):
         return a.nemochonk_quant
     keys = [k for k in NEMOCHONK_QUANTS if nemochonk_published(k)]
     before = (prev.get("installer") or {}).get("nemochonk_quant")
     if getattr(a, "model_dir", None):
-        gguf, _ = nemochonk_find_gguf_and_mmproj(Path(a.model_dir).expanduser().resolve())
-        if gguf is not None:
-            low = gguf.name.lower()
-            for k in ("maya-s", "maya-m", "maya-l"):
-                if k in low:
-                    return k
-        return before if before in NEMOCHONK_QUANTS else "maya-l"
+        return _nemochonk_resolve_dir_tier(Path(a.model_dir).expanduser().resolve(), prev, setup_gpus(a))
     if not keys:
         return before if before in NEMOCHONK_QUANTS else "maya-l"
     if len(keys) == 1:
@@ -16978,7 +18153,7 @@ def choose_nemochonk_quant(a, prev: dict) -> str:
     total, _ = mem_gb()
     m = {k: nemochonk_entry(k) for k in keys}
     rec = fit_recommendation({k: m[k]["memory_gb"] for k in keys}, setup_gpus(a), total)
-    order = sorted(keys, key=lambda k: (k != rec, -m[k]["memory_gb"]))
+    order = sorted(keys, key=lambda k: m[k]["download_gb"])
     default = before if before in order else rec if rec in order else order[0]
     rows = [(Q.shown("nemochonk", k, m[k]["download_gb"]), "recommended" if k == rec else None,
              f"Maya's quant: {m[k]['quant_about']}; about {m[k]['memory_gb']:.0f} GB of VRAM and RAM together")
@@ -17032,20 +18207,117 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {label} cache {bound}~{kv_gib:.2f} GiB, drafting {drafting})")
     ok(f"model folder: {d}")
 
-    own_gguf, _ = nemochonk_find_gguf_and_mmproj(d, key) if getattr(a, "model_dir", None) else (None, None)
+    wsl_gguf = getattr(a, "_nc_wsl_gguf", None)
+    if wsl_gguf and Path(wsl_gguf).is_file():
+        own_gguf = Path(wsl_gguf)
+    else:
+        own_gguf, _ = nemochonk_find_gguf_and_mmproj(d, key) if getattr(a, "model_dir", None) else (None, None)
+    if own_gguf is None and not getattr(a, "model_dir", None):
+        prev_model = flag_value(prev_args, "--model")
+        if prev_model:
+            pm = Path(prev_model)
+            try:
+                in_root = pm.is_file() and pm.resolve().is_relative_to(d.resolve())
+            except OSError:
+                in_root = False
+            if in_root:
+                tier_name = _NEMOCHONK_TIER_DIRS.get(key, "").lower()
+                pm_rel = pm.resolve().relative_to(d.resolve())
+                pm_tier = _nemochonk_tier_in_name(pm.name) or next(
+                    (part.lower() for part in pm_rel.parts[:-1] if part.lower() in _NEMOCHONK_TIER_DIRS),
+                    None,
+                )
+                if (inst.get("nemochonk_quant") == key or pm_tier in (key, tier_name)) and _nemochonk_shards_complete(pm):
+                    own_gguf = pm
+    if own_gguf is not None and not _nemochonk_official_shards_ready(own_gguf, key):
+        own_gguf = None
+    vm_official = None if getattr(a, "no_vision", False) else nemochonk_vision_model()
+    local_mmproj = _resolve_nemochonk_local_mmproj(a, d, key, prev_args, vm_official)
+    if own_gguf is not None:
+        m_chk = nemochonk_entry(key) if nemochonk_published(key) else None
+        if m_chk is not None and own_gguf.name in m_chk.get("files", {}):
+            weight_files_all = [own_gguf.parent / n for n in m_chk["files"]]
+        else:
+            weight_files_all = _nemochonk_shard_set(own_gguf)
+    elif nemochonk_published(key):
+        m_nc_all = nemochonk_entry(key)
+        weight_files_all = [_nemochonk_official_shard_dir(d, m_nc_all) / n for n in m_nc_all["files"]]
+    else:
+        weight_files_all = []
+    if getattr(a, "no_vision", False):
+        vision_files_all: list[Path] = []
+    elif local_mmproj is not None and local_mmproj.is_file():
+        vision_files_all = [local_mmproj]
+    elif vm_official is not None:
+        vdir_all = d / vm_official["folder"] if vm_official.get("folder") else d
+        vision_files_all = [vdir_all / n for n in vm_official["files"]]
+    else:
+        vision_files_all = []
+    all_selected_nc = weight_files_all + vision_files_all
+    if all_selected_nc:
+        planned_missing_nc: list[Path] = []
+        if own_gguf is None and nemochonk_published(key):
+            m_nc_chk = nemochonk_entry(key)
+            planned_missing_nc.extend(x for x in weight_files_all if file_incomplete(m_nc_chk, x))
+        if not getattr(a, "no_vision", False) and (local_mmproj is None or not local_mmproj.is_file()) and vm_official is not None:
+            planned_missing_nc.extend(x for x in vision_files_all if file_incomplete(vm_official, x))
+        _validate_stage_batch(all_selected_nc, target_subset=planned_missing_nc,
+                              extra_parents=[d] + [p.parent for p in all_selected_nc])
     if own_gguf is None and nemochonk_published(key):
-        m_pre = nemochonk_entry(key)
-        shard_dir = d / m_pre["folder"] if m_pre.get("folder") else d
+        m_pre = {**nemochonk_entry(key), "_all_shards": all_selected_nc}
+        shard_dir = _nemochonk_official_shard_dir(d, m_pre)
+        vm_pre = None if local_mmproj is not None else (
+            {**vm_official, "_all_shards": all_selected_nc} if vm_official is not None else None
+        )
+        vdir_pre = (d / vm_pre["folder"] if vm_pre.get("folder") else d) if vm_pre is not None else None
+        if vm_pre is not None and vdir_pre is not None:
+            _, use_curl_v = _download_uses_curl(vm_pre)
+            v_missing = [vdir_pre / n for n in vm_pre["files"] if file_incomplete(vm_pre, vdir_pre / n)]
+            if v_missing:
+                _validate_stage_batch([vdir_pre / n for n in vm_pre["files"]], target_subset=v_missing,
+                                      extra_parents=[vdir_pre, shard_dir], all_shards=all_selected_nc)
+                vis_by_dev: dict = {}
+                for vs in v_missing:
+                    need_v = _download_file_need_bytes(vm_pre, vs, use_curl=use_curl_v)
+                    if need_v is None:
+                        continue
+                    try:
+                        vtarget, _, _ = _download_target_info(vs)
+                        vwhere = _validate_stage_parent(vtarget)
+                        vdev = disk_of(vwhere)
+                        prev_vw, prev_vn = vis_by_dev.get(vdev, (vwhere, 0.0))
+                        vis_by_dev[vdev] = (prev_vw, prev_vn + need_v / 1e9)
+                    except OSError:
+                        pass
+                try:
+                    w_home_dev = disk_of(existing(shard_dir))
+                except OSError:
+                    w_home_dev = None
+                if w_home_dev is not None and w_home_dev in vis_by_dev:
+                    m_pre = dict(m_pre)
+                    m_pre["also_gb"] = float(m_pre.get("also_gb") or 0) + vis_by_dev[w_home_dev][1]
+                    m_pre["also_what"] = "the vision file"
+                _, use_curl_w = _download_uses_curl(m_pre)
+                w_missing = [shard_dir / n for n in m_pre["files"] if file_incomplete(m_pre, shard_dir / n)]
+                w_linked = linked_downloads(m_pre, shard_dir, w_missing, use_curl=use_curl_w)
+                for wwhere, (wfree, wneed) in w_linked.items():
+                    try:
+                        wdev = disk_of(existing(Path(wwhere)))
+                    except OSError:
+                        continue
+                    if wdev in vis_by_dev and (w_home_dev is None or wdev != w_home_dev):
+                        combined = wneed + vis_by_dev[wdev][1] + 3
+                        if wfree < combined:
+                            fail(f"not enough free space in {wwhere}: about {combined:.0f} GB are needed "
+                                 "(linked model shards and vision file + spare)",
+                                 "free some space there, or link the files to another drive")
         if not preflight_download(a, Q.shown("nemochonk", key, m_pre["download_gb"]), shard_dir,
                                   [shard_dir / n for n in m_pre["files"]], m_pre, exe=NEMOCHONK_EXE):
             return None
-        if not getattr(a, "no_vision", False):
-            vm_pre = nemochonk_vision_model()
-            if vm_pre is not None:
-                vdir_pre = d / vm_pre["folder"] if vm_pre.get("folder") else d
-                if not preflight_download(a, "the vision file", vdir_pre,
-                                          [vdir_pre / n for n in vm_pre["files"]], vm_pre):
-                    return None
+        if vm_pre is not None and vdir_pre is not None:
+            if not preflight_download(a, "the vision file", vdir_pre,
+                                      [vdir_pre / n for n in vm_pre["files"]], vm_pre):
+                return None
     else:
         check_build_disk_space(NEMOCHONK_EXE, bool(getattr(a, "rebuild", False)))
 
@@ -17060,19 +18332,39 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
 
     step(5, f"the model ({Q.shown('nemochonk', key)})")
     if own_gguf is not None:
+        if nemochonk_published(key):
+            m_chk = nemochonk_entry(key)
+            if own_gguf.name in m_chk.get("files", {}):
+                official_files = [own_gguf.parent / n for n in m_chk["files"]]
+                for x in official_files:
+                    if not sha256_checked(x, m_chk["sha256"][x.name], protected_paths=all_selected_nc):
+                        fail(f"{x}: sha256 mismatch against tools/nemochonk/download.json (left untouched)",
+                             "check the file, or move/remove it and run the setup again to download a verified copy")
+                _prune_verified_stages(m_chk, official_files)
+                weight_files_final = official_files
+            else:
+                weight_files_final = _nemochonk_shard_set(own_gguf)
+        else:
+            weight_files_final = _nemochonk_shard_set(own_gguf)
         gguf = own_gguf
         ok(f"using local GGUF: {gguf}")
     else:
         m = nemochonk_entry(key)
-        shard_dir = d / m["folder"] if m.get("folder") else d
+        shard_dir = _nemochonk_official_shard_dir(d, m)
         files = [shard_dir / n for n in m["files"]]
+        step5_all = files + vision_files_all
         missing = [x for x in files if file_incomplete(m, x)]
-        if missing and not offer_download(a, Q.shown("nemochonk", key, m["download_gb"]), shard_dir, missing, m):
-            return None
+        if missing:
+            _validate_stage_batch(files, target_subset=missing, extra_parents=[shard_dir], all_shards=step5_all)
+            m_offer = {**m, "_all_shards": step5_all}
+            if not offer_download(a, Q.shown("nemochonk", key, m["download_gb"]), shard_dir, missing, m_offer):
+                return None
         for x in files:
-            if not sha256_checked(x, m["sha256"][x.name]):
-                x.unlink(missing_ok=True)
-                fail(f"{x}: sha256 mismatch against tools/nemochonk/download.json (removed)", "run the setup again")
+            if not sha256_checked(x, m["sha256"][x.name], protected_paths=step5_all):
+                fail(f"{x}: sha256 mismatch against tools/nemochonk/download.json (left untouched)",
+                     "check the file, or move/remove it and run the setup again to download a verified copy")
+        _prune_verified_stages(m, files)
+        weight_files_final = files
         gguf = shard_dir / m["gguf"]
 
     tok = nemochonk_tokenizer_step(a, d, gguf)         # 6
@@ -17082,24 +18374,32 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     if getattr(a, "no_vision", False):
         ok("skipped (--no-vision): text only")
     else:
-        vm = nemochonk_vision_model()
-        _, here_mm = nemochonk_find_gguf_and_mmproj(d)
-        # Only skip manifest verification for a user's own local mmproj that is not one of the manifest's files
-        # (a partial or corrupt manifest download in d/vision/ must resume and pass sha256 verification).
-        if here_mm is not None and (vm is None or here_mm.name not in vm["files"]):
-            mmproj = here_mm
+        vm = vm_official
+        if local_mmproj is not None and local_mmproj.is_file():
+            mmproj = local_mmproj
         elif vm is not None:
+            if local_mmproj is not None:
+                warn(f"custom vision file is no longer available ({local_mmproj}); falling back to the official vision file")
             vdir = d / vm["folder"] if vm.get("folder") else d
             vfiles = [vdir / n for n in vm["files"]]
+            step7_all = weight_files_final + vfiles
             fetch = [x for x in vfiles if file_incomplete(vm, x)]
-            if fetch and not offer_download(a, "the vision file", vdir, fetch, vm):
-                warn("the vision file was not downloaded: text only")
-            else:
+            _validate_stage_batch(step7_all, target_subset=fetch,
+                                  extra_parents=[vdir] + [p.parent for p in weight_files_final])
+            if fetch:
+                vm_offer = {**vm, "_all_shards": step7_all}
+                if not offer_download(a, "the vision file", vdir, fetch, vm_offer):
+                    warn("the vision file was not downloaded: text only")
+                    vfiles = []
+            if vfiles:
                 for x in vfiles:
-                    if not sha256_checked(x, vm["sha256"][x.name]):
-                        x.unlink(missing_ok=True)
-                        fail(f"{x}: vision sha256 mismatch (removed)", "run the setup again")
+                    if not sha256_checked(x, vm["sha256"][x.name], protected_paths=step7_all):
+                        fail(f"{x}: vision sha256 mismatch (left untouched)",
+                             "check the file, or move/remove it and run the setup again to download a verified copy")
+                _prune_verified_stages(vm, vfiles)
                 mmproj = vfiles[0]
+        elif local_mmproj is not None:
+            warn(f"custom vision file is no longer available ({local_mmproj}): continuing text only")
         if mmproj is not None:
             ok(f"vision file ready: {mmproj.name} ({mmproj.stat().st_size / 1e9:.2f} GB)")
 
@@ -17160,6 +18460,17 @@ def model_option(a) -> str | None:
             return (f"--qwen4moe-quant {a.qwen4moe_quant}: not a known {QWEN4_SHOWN} quant - one of "
                     + ", ".join(Q4S.OFFERED))
         a.qwen4moe_quant = k
+    if getattr(a, "nemochonk_quant", None):
+        nq = str(a.nemochonk_quant).strip().lower()
+        if nq not in NEMOCHONK_QUANTS:
+            return (f"--nemochonk-quant {a.nemochonk_quant}: not a known {NEMOCHONK_SHOWN} quant - one of "
+                    + ", ".join(NEMOCHONK_QUANTS))
+        conflict = _nemochonk_foreign_quant_conflict(a)
+        if conflict:
+            return conflict
+        a.nemochonk_quant = nq
+        if not a.model:
+            a.model = f"nemochonk-{nq}"
     if not a.model:
         return None
     hit = Q.resolve(a.model, list(glm_downloads()))   # (GLM-5.3's downloads included)
@@ -17168,6 +18479,9 @@ def model_option(a) -> str | None:
                 f", {DS4}, {MM3}, {HY41}, cyber-frost = {QWEN_SHOWN}, qwen4 = {QWEN4_SHOWN}, nemochonk = {NEMOCHONK_SHOWN}, "
                 f"{Q.IK2_IDS[0]} = {IK2_SHOWN}, {Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN}, or a GLM-5.3-Flash download: " + ", ".join(MODELS))
     family, key = hit
+    if family != "nemochonk" and getattr(a, "nemochonk_quant", None):
+        return (f"--model {a.model} is not {NEMOCHONK_SHOWN}, but --nemochonk-quant says {a.nemochonk_quant}: "
+                "give one of them")
     if family == "glm":
         a.model = key
         return None
@@ -17203,8 +18517,11 @@ def model_option(a) -> str | None:
             a.ling_quant = key
         return None
     if family == "nemochonk":
+        conflict = _nemochonk_foreign_quant_conflict(a)
+        if conflict:
+            return conflict
         given = getattr(a, "nemochonk_quant", None)
-        named_tier = any(t in a.model.strip().lower() for t in ("maya-s", "maya-m", "maya-l"))
+        named_tier = any(t in a.model.strip().lower() for t in NEMOCHONK_QUANTS)
         tier_key = key if named_tier else None
         if tier_key is not None and given and given != tier_key:
             return (f"--model {a.model} is {Q.shown(family, tier_key)}, but --nemochonk-quant says {given}: give one of them")
@@ -17273,12 +18590,14 @@ def main() -> int:
                          f"{Q.IK2_SMALL_IDS[3]} / {Q.IK2_SMALL_IDS[4]} name one),"
                          " or a GLM-5.3-Flash "
                          "download by its name (" + ", ".join(MODELS) + "; every name used before still works)")
-    ap.add_argument("--model-dir", help=f"use the files you already have of {DS4}, MiniMax, {HY4} or {QWEN_SHOWN}: their "
-                                        "folder (a GGUF's shards, or the EXL3 quant's files and the Engram shards 47 / "
-                                        "48 of DeepSeek's repo), or an EXL3 folder of GLM-5.3-Flash or "
-                                        "MiniMax-M3.1-Flash at any bit rate (whole by its own index; its own sampling "
-                                        "and chat template are used); it must be writable - the pack is written inside "
-                                        "it")
+    ap.add_argument("--model-dir", help=f"use the files you already have of {DS4}, MiniMax, {HY4}, {QWEN_SHOWN}, "
+                                        f"{QWEN4_SHOWN} or {NEMOCHONK_SHOWN}: their folder (a GGUF's shards, or the "
+                                        "EXL3 quant's files and the Engram shards 47 / 48 of DeepSeek's repo), or an "
+                                        "EXL3 folder of GLM-5.3-Flash or MiniMax-M3.1-Flash at any bit rate (whole by "
+                                        "its own index; its own sampling and chat template are used); pair with "
+                                        "--model (or a family quant flag such as --nemochonk-quant) for "
+                                        "non-DeepSeek/EXL3 folders, because tier filename detection runs during "
+                                        "family setup; it must be writable when a pack is written inside it")
     ap.add_argument("--ds4-quant", metavar="QUANT",
                     help=f"{DS4}'s files: maya-s = Maya's quant (the experts in 2-3 bits; the default; maya-m: 3.4 "
                          "bits, once published; maya-xs: ~1.6 bits, with its own 2-bit drafter: the whole model in a "
@@ -17332,10 +18651,11 @@ def main() -> int:
                          "is downloaded yet")
     ap.add_argument("--nemochonk-quant", choices=list(NEMOCHONK_QUANTS),
                     help=f"{NEMOCHONK_SHOWN}'s files (Mistral 5 Nano Preview, all with built-in MTP): "
+                         "maya-xs = Maya-XS (IQ2_XXS experts + Q6_K/Q4_K dense, ~28 GB, 8 GB GPU tier), "
                          "maya-s = Maya-S (IQ2 experts + Q8_0 dense, ~39 GB), "
                          "maya-m = Maya-M (IQ3_S experts + Q8_0 dense, ~46 GB), "
                          "maya-l = Maya-L (lossless MXFP4 experts + BF16 dense, ~60 GB); "
-                         "the same as --model nemochonk-maya-s / nemochonk-maya-m / nemochonk-maya-l")
+                         "the same as --model nemochonk-maya-xs / nemochonk-maya-s / nemochonk-maya-m / nemochonk-maya-l")
     ap.add_argument("--draft", choices=list(DRAFTS),
                     help="how the model drafts: mtp = its MTP block (the default), dflash2 = a DFlash2 drafter "
                          f"(downloads {DFLASH['bytes'] / 1e9:.1f} GB; NVIDIA RTX 30 / A100 and newer, Apple Silicon, "
@@ -17621,11 +18941,11 @@ def main() -> int:
         hy4 = not q4 and (a.model == HY4 or bool(getattr(a, "hy4_quant", None)))
         ik2 = not q4 and (a.model == IK2 or (a.backend == "intel" and not a.model))   # (Inkling-2-Mini's preview: its
                                                        #  refusals, or this PC's card; the Intel backend's model)
-        ds4 = not q4 and not hy4 and not ik2 and \
-            (a.model == DS4 or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None)
+        nemo = not q4 and not hy4 and not ik2 and (a.model == NEMOCHONK or bool(getattr(a, "nemochonk_quant", None)))
+        ds4 = not q4 and not hy4 and not ik2 and not nemo and \
+            (a.model == DS4 or (not a.model and bool(a.model_dir) and exl3_folder_family(a.model_dir) is None))
         if a.backend == "intel" and a.model == INTEL_GLM_QUANT:   # (its --model-dir is GLM-5.3-Flash's folder)
             ds4 = False
-        nemo = not q4 and not hy4 and not ik2 and not ds4 and a.model == NEMOCHONK
         quant = choose_ds4_quant(a, prev) if ds4 else None
         if a.backend == "intel" and ds4:
             intel_ds4_runtime_ok()
@@ -17657,9 +18977,25 @@ def main() -> int:
                 (f" --model-dir {subprocess.list2cmdline([str(where)]) if WIN else shlex.quote(str(where))}"
                  if where else "") + " to set it up.")    # (cmd keeps single quotes: double quotes there)
         elif a.backend == "intel" and nemo:
+            nemo_prev = _latest_family_config("nemochonk", a.backend, prev)
+            nq = getattr(a, "nemochonk_quant", None)
+            if not nq and getattr(a, "model_dir", None):
+                nq = _nemochonk_resolve_dir_tier(Path(a.model_dir).expanduser().resolve(), nemo_prev, pc.get("gpus") or [])
+            if not nq:
+                keys = [k for k in NEMOCHONK_QUANTS if nemochonk_published(k)]
+                if keys:
+                    total, _ = mem_gb()
+                    m = {k: nemochonk_entry(k) for k in keys}
+                    nq = fit_recommendation({k: m[k]["memory_gb"] for k in keys}, pc.get("gpus") or [], total)
+                else:
+                    nq = "maya-l"
+            where = getattr(a, "model_dir", None)
             say(f"This PC can run {NEMOCHONK_SHOWN} on its Intel Arc "
                 f"{'cards' if len(pc['gpus']) > 1 else 'card'} (experimental). Run {ME} --backend intel "
-                f"--model nemochonk-maya-l to set it up.")
+                f"--model {Q.setup_id('nemochonk', nq)}"
+                + (f" --model-dir {subprocess.list2cmdline([str(where)]) if WIN else shlex.quote(str(where))}"
+                   if where else "")
+                + " to set it up.")
         elif a.backend == "intel" and a.model == INTEL_GLM_QUANT:
             say(f"This PC can run {INTEL_GLM_SHOWN} on its Intel Arc "
                 f"{'cards' if len(pc['gpus']) > 1 else 'card'} (experimental). Run {ME} --backend intel "

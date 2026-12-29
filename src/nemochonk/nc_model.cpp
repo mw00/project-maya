@@ -112,10 +112,15 @@ struct mistral_block_map {
     uint32_t ffn_sub = 0;  // sublayer index for dense '-' (for 'E', MoE lives under mix_sub)
 };
 
-bool is_mistral_layout(const gguf_model_file & f) {
+bool is_mistral_metadata(const gguf_model_file & f) {
+    return (f.has("nemochonk.hybrid_layer_pattern") || f.has("nemochonk.params.hybrid_layer_pattern")) &&
+           !f.has("nemochonk.attention.layer_norm_epsilon") &&
+           !f.has("nemochonk.moe_latent_size");
+}
+
+bool is_mistral_tensor_layout(const gguf_model_file & f) {
     return f.tensor("blk.0.attn_norm.weight") == nullptr &&
-           (f.tensor("tok_embeddings.weight") != nullptr ||
-            (!f.has("nemochonk.attention.layer_norm_epsilon") && f.has("nemochonk.hybrid_layer_pattern")));
+           (f.tensor("layers.0.attention_norm.weight") != nullptr || f.tensor("tok_embeddings.weight") != nullptr);
 }
 
 std::vector<mistral_block_map> parse_hybrid_pattern(const std::string & pat) {
@@ -161,7 +166,7 @@ void read_hparams(const gguf_model_file & f, const std::string & path, hparams &
     hp.expert_weights_scale = get_f32(f, "nemochonk.expert_weights_scale", 1.0f, false);
 
     std::vector<uint32_t> n_ff;
-    if (is_mistral_layout(f)) {
+    if (is_mistral_metadata(f)) {
         std::string pat;
         if (!f.get("nemochonk.hybrid_layer_pattern", pat) && !f.get("nemochonk.params.hybrid_layer_pattern", pat)) {
             throw error(path + ": missing nemochonk.hybrid_layer_pattern");
@@ -386,6 +391,57 @@ void load_sparse_and_ffn(const gguf_model_file & f, const hparams & hp, uint32_t
     }
 }
 
+void load_mistral_mtp(const gguf_model_file & f, const hparams & hp, layer_tensors & mtp_l) {
+    const int64_t E  = hp.n_embd;
+    const int64_t H  = hp.n_head;
+    const int64_t D  = hp.head_dim;
+    const int64_t V  = hp.value_dim;
+    const int64_t Id = hp.idx_head_dim;
+    const int64_t Ih = hp.idx_n_head;
+    const int64_t L  = hp.moe_latent;
+    const std::string mp = "mtp_layers.0.";
+    mtp_l.is_mtp = true;
+    mtp_l.mixer  = mixer_kind::sparse;
+    mtp_l.ffn    = hp.n_ff_exp[hp.n_layer] ? ffn_kind::moe :
+                   (hp.n_ff[hp.n_layer] ? ffn_kind::dense : ffn_kind::none);
+    mtp_l.nextn_enorm   = &need_in(f, "mtp_norm_e.weight", {E});
+    mtp_l.nextn_hnorm   = &need_in(f, "mtp_norm_h.weight", {E});
+    mtp_l.nextn_eh_proj = &need_in(f, "mtp_linear.weight", {2 * E, E});
+    mtp_l.nextn_norm    = &need_in(f, "mtp_norm.weight", {E});
+    mtp_l.attn_norm     = &need_in(f, mp + "attention_norm.weight", {E});
+    mtp_l.wq = &need_in(f, mp + "attention.wq.weight", {E, H * D});
+    mtp_l.wk = &need_in(f, mp + "attention.wk.weight", {E, D});
+    mtp_l.wv = &need_in(f, mp + "attention.wv.weight", {E, V});
+    mtp_l.wo = &need_in(f, mp + "attention.wo.weight", {H * V, E});
+    mtp_l.idx_q_norm_w = &need_in(f, mp + "attention.indexer.q_input_norm.weight", {E});
+    mtp_l.idx_q_norm_b = &need_in(f, mp + "attention.indexer.q_input_norm.bias", {E});
+    mtp_l.idx_k_norm_w = &need_in(f, mp + "attention.indexer.k_norm.weight", {Id});
+    mtp_l.idx_k_norm_b = &need_in(f, mp + "attention.indexer.k_norm.bias", {Id});
+    mtp_l.idx_q_b      = &need_in(f, mp + "attention.indexer.wq_b.weight", {E, Ih * Id});
+    mtp_l.idx_k        = &need_in(f, mp + "attention.indexer.wk.weight", {E, Id});
+    mtp_l.idx_proj     = &need_in(f, mp + "attention.indexer.weights_proj.weight", {E, Ih});
+    if (mtp_l.ffn != ffn_kind::none) {
+        mtp_l.ffn_norm = &need_in(f, mp + "ffn_norm.weight", {E});
+        if (mtp_l.ffn == ffn_kind::dense) {
+            const int64_t F = hp.n_ff[hp.n_layer];
+            mtp_l.ffn_up   = &need_in(f, mp + "ffn.ffn.w1.weight", {E, F});
+            mtp_l.ffn_down = &need_in(f, mp + "ffn.ffn.w2.weight", {F, E});
+        } else {
+            const int64_t F = hp.n_ff_exp[hp.n_layer];
+            mtp_l.ffn_pre_exp_norm = &need_in(f, mp + "shortcut_moe_pre_norm.weight", {E});
+            mtp_l.ffn_gate_inp     = &need_in(f, mp + "gate.weight", {E, hp.n_expert});
+            mtp_l.ffn_exp_probs_b  = &need_in(f, mp + "router_biases", {hp.n_expert});
+            mtp_l.ffn_latent_down  = &need_in(f, mp + "routed_expert_down_proj.weight", {E, L});
+            mtp_l.ffn_latent_up    = &need_in(f, mp + "routed_expert_up_proj.weight", {L, E});
+            mtp_l.ffn_routed_norm  = &need_in(f, mp + "routed_expert_norm.weight", {L});
+            mtp_l.ffn_up_exps      = &need_in(f, mp + "experts.w1.weight", {L, F, hp.n_expert});
+            mtp_l.ffn_down_exps    = &need_in(f, mp + "experts.w2.weight", {F, L, hp.n_expert});
+            mtp_l.ffn_up_shexp     = &need_in(f, mp + "shared_experts.w1.weight", {E, F});
+            mtp_l.ffn_down_shexp   = &need_in(f, mp + "shared_experts.w2.weight", {F, E});
+        }
+    }
+}
+
 bool has_mtp_probe(const gguf_model_file & f, uint32_t il) {
     const std::string p = "blk." + std::to_string(il) + ".";
     return f.tensor(p + "nextn.eh_proj.weight") != nullptr || f.tensor("mtp_linear.weight") != nullptr;
@@ -533,7 +589,7 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
 
     const int64_t E = hp.n_embd;
     const int64_t S = hp.hc_mult;
-    const bool mistral = is_mistral_layout(f);
+    const bool mistral = is_mistral_tensor_layout(f);
 
     auto add_synth = [&](const std::string & name, uint32_t type, const std::vector<int64_t> & ne,
                          std::vector<uint8_t> buf) -> const gguf_tensor * {
@@ -764,59 +820,13 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
             own_mtp = true;
             if (hp.n_nextn != 1) {
                 own_why = "model declares " + std::to_string(hp.n_nextn) + " MTP blocks (only 1 is supported)";
-            } else if (!mistral) {
+            } else if (f.tensor("mtp_layers.0.attention_norm.weight") != nullptr) {
                 layer_tensors mtp_l;
-                load_sparse_and_ffn(f, hp, hp.n_layer, /*is_mtp=*/true, mtp_l);
+                load_mistral_mtp(f, hp, mtp_l);
                 m->layers.push_back(mtp_l);
             } else {
-                const int64_t H  = hp.n_head;
-                const int64_t D  = hp.head_dim;
-                const int64_t V  = hp.value_dim;
-                const int64_t Id = hp.idx_head_dim;
-                const int64_t Ih = hp.idx_n_head;
-                const int64_t L  = hp.moe_latent;
-                const std::string mp = "mtp_layers.0.";
                 layer_tensors mtp_l;
-                mtp_l.is_mtp = true;
-                mtp_l.mixer  = mixer_kind::sparse;
-                mtp_l.ffn    = hp.n_ff_exp[hp.n_layer] ? ffn_kind::moe :
-                               (hp.n_ff[hp.n_layer] ? ffn_kind::dense : ffn_kind::none);
-                mtp_l.nextn_enorm   = &need_in(f, "mtp_norm_e.weight", {E});
-                mtp_l.nextn_hnorm   = &need_in(f, "mtp_norm_h.weight", {E});
-                mtp_l.nextn_eh_proj = &need_in(f, "mtp_linear.weight", {2 * E, E});
-                mtp_l.nextn_norm    = &need_in(f, "mtp_norm.weight", {E});
-                mtp_l.attn_norm     = &need_in(f, mp + "attention_norm.weight", {E});
-                mtp_l.wq = &need_in(f, mp + "attention.wq.weight", {E, H * D});
-                mtp_l.wk = &need_in(f, mp + "attention.wk.weight", {E, D});
-                mtp_l.wv = &need_in(f, mp + "attention.wv.weight", {E, V});
-                mtp_l.wo = &need_in(f, mp + "attention.wo.weight", {H * V, E});
-                mtp_l.idx_q_norm_w = &need_in(f, mp + "attention.indexer.q_input_norm.weight", {E});
-                mtp_l.idx_q_norm_b = &need_in(f, mp + "attention.indexer.q_input_norm.bias", {E});
-                mtp_l.idx_k_norm_w = &need_in(f, mp + "attention.indexer.k_norm.weight", {Id});
-                mtp_l.idx_k_norm_b = &need_in(f, mp + "attention.indexer.k_norm.bias", {Id});
-                mtp_l.idx_q_b      = &need_in(f, mp + "attention.indexer.wq_b.weight", {E, Ih * Id});
-                mtp_l.idx_k        = &need_in(f, mp + "attention.indexer.wk.weight", {E, Id});
-                mtp_l.idx_proj     = &need_in(f, mp + "attention.indexer.weights_proj.weight", {E, Ih});
-                if (mtp_l.ffn != ffn_kind::none) {
-                    mtp_l.ffn_norm = &need_in(f, mp + "ffn_norm.weight", {E});
-                    if (mtp_l.ffn == ffn_kind::dense) {
-                        const int64_t F = hp.n_ff[hp.n_layer];
-                        mtp_l.ffn_up   = &need_in(f, mp + "ffn.ffn.w1.weight", {E, F});
-                        mtp_l.ffn_down = &need_in(f, mp + "ffn.ffn.w2.weight", {F, E});
-                    } else {
-                        const int64_t F = hp.n_ff_exp[hp.n_layer];
-                        mtp_l.ffn_pre_exp_norm = &need_in(f, mp + "shortcut_moe_pre_norm.weight", {E});
-                        mtp_l.ffn_gate_inp     = &need_in(f, mp + "gate.weight", {E, hp.n_expert});
-                        mtp_l.ffn_exp_probs_b  = &need_in(f, mp + "router_biases", {hp.n_expert});
-                        mtp_l.ffn_latent_down  = &need_in(f, mp + "routed_expert_down_proj.weight", {E, L});
-                        mtp_l.ffn_latent_up    = &need_in(f, mp + "routed_expert_up_proj.weight", {L, E});
-                        mtp_l.ffn_routed_norm  = &need_in(f, mp + "routed_expert_norm.weight", {L});
-                        mtp_l.ffn_up_exps      = &need_in(f, mp + "experts.w1.weight", {L, F, hp.n_expert});
-                        mtp_l.ffn_down_exps    = &need_in(f, mp + "experts.w2.weight", {F, L, hp.n_expert});
-                        mtp_l.ffn_up_shexp     = &need_in(f, mp + "shared_experts.w1.weight", {E, F});
-                        mtp_l.ffn_down_shexp   = &need_in(f, mp + "shared_experts.w2.weight", {F, E});
-                    }
-                }
+                load_sparse_and_ffn(f, hp, hp.n_layer, /*is_mtp=*/true, mtp_l);
                 m->layers.push_back(mtp_l);
             }
         } else {
@@ -880,8 +890,14 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
             why = "MTP file " + where + " has " + std::to_string(mhp.n_nextn) + " MTP blocks (only 1 is supported)";
         } else {
             layer_tensors mtp_l;
-            load_sparse_and_ffn(*mf, mhp, mhp.n_layer, /*is_mtp=*/true, mtp_l);
-            if (const gguf_tensor * te = opt_in(*mf, "token_embd.weight", {E, hp.n_vocab})) {
+            if (mf->tensor("mtp_layers.0.attention_norm.weight") != nullptr) {
+                load_mistral_mtp(*mf, mhp, mtp_l);
+            } else {
+                load_sparse_and_ffn(*mf, mhp, mhp.n_layer, /*is_mtp=*/true, mtp_l);
+            }
+            const gguf_tensor * te = opt_in(*mf, "token_embd.weight", {E, hp.n_vocab});
+            if (!te) { te = opt_in(*mf, "tok_embeddings.weight", {E, hp.n_vocab}); }
+            if (te) {
                 m->mtp_token_embd = same_tensor_bytes(te, m->token_embd) ? m->token_embd : te;
             }
             if (const gguf_tensor * to = opt_in(*mf, "output.weight", {E, hp.n_vocab})) {

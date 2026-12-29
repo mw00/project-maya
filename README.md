@@ -195,7 +195,7 @@ NVIDIA and AMD. [Settings](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost)
 
 </details>
 
-<details><summary><b>Mistral 5 Nano</b> · 95 B · from 38.6 GB · up to 1M · pictures</summary>
+<details><summary><b>Mistral 5 Nano</b> · 95 B · from 28.4 GB · up to 1M · pictures</summary>
 
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · 7 B active · built-in MTP drafter, on-demand pictures, opt-in refusal ablation · NVIDIA, AMD, and Intel Arc (Windows and Linux).
 
@@ -204,6 +204,7 @@ NVIDIA and AMD. [Settings](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost)
 | **[Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (lossless, recommended where it fits) · `nemochonk-maya-l` | 60.0 GB (+ 3.3 GB vision) | Original weights: 2-3x 32 GB GPUs, 96-192 GB Halo, 24 GB Radeon + RAM, or Intel Arc (12 GB + RAM/SSD) |
 | **[Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ3_S) · `nemochonk-maya-m` | 45.9 GB (+ 3.3 GB vision) | ~56-64 GB RAM + VRAM, two 24-32 GB GPUs, or 64-96 GB APU (KL 0.0197 vs Maya-L) |
 | **[Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ2_M) · `nemochonk-maya-s` | 38.6 GB (+ 3.3 GB vision) | ~48-56 GB RAM + VRAM (KL 0.0444 vs Maya-L) |
+| **[Maya-XS](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ2_XXS, 8 GB GPU tier) · `nemochonk-maya-xs` | 28.4 GB (+ 3.3 GB vision) | ~40 GB RAM + VRAM recommended (8 GB GPU + 32 GB RAM; also runs on 8 GB + 24 GB when >= 20 GB RAM is free; KL 0.1172 vs Maya-L) |
 
 </details>
 
@@ -239,7 +240,7 @@ Measured from each model's released weights against the original (more on each [
 - **GLM-5.3-Flash · Maya quants:** 97.7-99.2% of FP8 zero-shot accuracy; 83-90% same next token (Maya-L: 99.2%, 90%) - [MAYA-S](bench/results/MAYA-S.md), [MAYA-S24](bench/results/MAYA-S24.md), [MAYA-M](bench/results/MAYA-M.md), [MAYA-L](bench/results/MAYA-L.md).
 - **Hy4-Flash · Maya quants:** 88.5% (Maya-XS) to 96.6% (Maya-L) same next token; KL divergence 0.16 down to 0.012 - [model card](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF).
 - **Ling-3.2-air · Maya quants:** 88.1% (Maya-S), 91.1% (Maya-M), and 93.8% (Maya-L) same next token.
-- **Mistral 5 Nano · Maya quants:** Maya-L keeps the original weights; KL divergence vs Maya-L is 0.0197 (Maya-M) and 0.0444 (Maya-S) - [model card](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF).
+- **Mistral 5 Nano · Maya quants:** Maya-L keeps the original weights; KL divergence vs Maya-L is 0.0197 (Maya-M), 0.0444 (Maya-S), and 0.1172 (Maya-XS) - [model card](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF).
 
 ## How fast is it?
 

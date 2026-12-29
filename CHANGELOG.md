@@ -4,6 +4,16 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.46 - 2026-12-29
+
+**Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** adds **`Maya-XS`** (`IQ2_XXS`, `28.44 GB` / `26.49 GiB`, 8 GB GPU tier), a single-file quant with built-in MTP drafting and shared on-demand vision recommended for an 8 GB GPU + 32 GB RAM (~40 GB combined memory, or ~48 GB on a unified-memory APU). On 8 GB GPU + 24 GB RAM it serves as the smallest fallback tier and may read experts from NVMe unless tuned with explicit `--ram-gb`, Q8 KV, and context cap. This release also fixes multi-GPU tensor-parallel `Q6_K` token embedding gathers and external Mistral-native `--mtp` loading in `maya-nemochonk`, and updates the NemoChonk setup picker to smallest-first order.
+
+### Mistral 5 Nano (`maya-nemochonk`)
+- **NemoChonk-Nano-95B-A7B-Preview Maya-XS (`nemochonk-maya-xs`, `28.44 GB`).** Single-file `IQ2_XXS` quant (`26.49 GiB`) with built-in MTP drafting and shared `3.34 GB` BF16 vision projector, pinned in `tools/nemochonk/download.json` (overall held-out KL `0.1172` vs `Maya-L`). Recommended for 8 GB GPU + 32 GB RAM (~40 GB combined VRAM + RAM) or ~48 GB unified memory; on 8 GB GPU + 24 GB RAM it is the smallest fallback tier and may read experts from NVMe unless tuned with explicit `--ram-gb`, Q8 KV, and context (for example, `v1.2.45` with `--reserve-gb 25.5 --ram-gb 20 --kv q8` at 32K placed 0 SSD experts with drafting off, and 936 SSD experts with MTP).
+- **Setup, picker, and import wiring.** Adds `--model nemochonk-maya-xs`, `--nemochonk-quant maya-xs`, `--model-dir` filename detection, `--import-model` catalog wiring, and smallest-first picker ordering (`Maya-XS`, `Maya-S`, `Maya-M`, `Maya-L`) while recommending `Maya-XS` on tight 8 GB GPU systems and keeping `Maya-S` / `Maya-M` / `Maya-L` recommendations unchanged on larger machines.
+- **Multi-GPU `Q6_K` embedding and vision fix.** Adds the missing `T_Q6_K` embedding gather branches in `maya-nemochonk`'s tensor-parallel trunk/vision, MTP, and `--parallel` batch-graph paths so multi-GPU (`TP>=2`) text and image runs with `Q6_K` token embeddings work cleanly without falling through to FP32.
+- **External `--mtp` Mistral-native mapping.** Teaches the external `--mtp` loader to map Mistral-native `mtp_layers.0.*` and `tok_embeddings.weight` tensors alongside standard `blk.*` MTP files, leaving inline MTP unchanged.
+
 ## v1.2.45 - 2026-12-28
 
 **Hy4.1-Flash** adds mixed-GPU layer-split DFly2/DFly2.1 shadow KV support so heterogeneous multi-GPU setups can run the shared drafter cleanly without falling back to `--drafting off`. This release also ships **25 community pull requests** and targeted fixes across Hy4.1-Flash, DeepSeek-V4.1-Flash, Mistral 5 Nano, Qwen4-35B-A3B (including Intel Arc Xe1 sub-group support), Windows HIP, and the server, plus new Hy4.1-Flash and DeepSeek-V4.1-Flash speed benchmarks and updated download badges.

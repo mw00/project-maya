@@ -15,6 +15,8 @@ import hashlib
 import json
 import os
 import shutil
+import stat
+import tempfile
 from pathlib import Path
 
 VERIFIED = ".maya-verified.json"          # the same record maya.py keeps: a file whose sha256 matched, by size and time
@@ -22,14 +24,32 @@ MIN_UNLISTED = 1 << 20                     # a GGUF the table lists by sha256 on
 SHARED_SMALL = 16 << 20                    # a file below this that several models share is only placed beside a model
 
 
-def sha256_of(path: Path, progress=None) -> str:
+def _stat_id(st: os.stat_result) -> tuple:
+    return (getattr(st, "st_dev", 0), getattr(st, "st_ino", 0), st.st_size, st.st_mtime_ns)
+
+
+def sha256_and_stat(path: Path, progress=None) -> tuple[str, os.stat_result | None]:
+    """Hash an open file descriptor once and return (hex_digest, stat_result_or_none_if_changed)."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
+        st0 = os.fstat(f.fileno())
         for b in iter(lambda: f.read(64 << 20), b""):
             h.update(b)
             if progress:
                 progress(len(b))
-    return h.hexdigest()
+        st1 = os.fstat(f.fileno())
+    stable = _stat_id(st0) == _stat_id(st1)
+    if stable:
+        try:
+            cur = path.stat()
+            stable = _stat_id(cur) == _stat_id(st0)
+        except OSError:
+            stable = False
+    return h.hexdigest(), (st0 if stable else None)
+
+
+def sha256_of(path: Path, progress=None) -> str:
+    return sha256_and_stat(path, progress)[0]
 
 
 def is_gguf(path: Path) -> bool:
@@ -80,6 +100,7 @@ def find(folder: Path, catalog: list, progress=None, hashing=None) -> dict:
         for s in e["sha"]:
             by_sha.setdefault(s, []).append(e)
     found, unmatched = [], []
+    stats_by_path: dict[str, tuple[str, os.stat_result]] = {}
     for path, real, size in files_under(folder):
         if size == 0:
             continue
@@ -89,13 +110,15 @@ def find(folder: Path, catalog: list, progress=None, hashing=None) -> dict:
             continue
         if progress and size >= (256 << 20):
             progress(f"  reading {path.name} ({size / 1e9:.1f} GB) ...")
-        digest = sha256_of(real, hashing)
+        digest, st_fd = sha256_and_stat(real, hashing)
         hits = [e for e in by_sha.get(digest, []) if e["size"] in (None, size)]
         if hits:
             found.append((path, real, size, hits))
+            if st_fd is not None:
+                stats_by_path[os.path.normcase(str(real))] = (digest, st_fd)
         else:
             unmatched.append((path, size))
-    return {"found": found, "unmatched": unmatched}
+    return {"found": found, "unmatched": unmatched, "stats": stats_by_path}
 
 
 def choose(found: list) -> tuple:
@@ -127,37 +150,160 @@ def same_drive(a: Path, b: Path) -> bool:
         return False
 
 
-def record(dest: Path, digest: str | None = None) -> None:
-    """dest's sha256 matched: remember it as maya.py does (identity, size, mtime and digest), so it is not read again."""
-    book_path = dest.parent / VERIFIED
+def _is_valid_verified_book(data: object) -> bool:
+    """True only for a dict shaped like .maya-verified.json (never an unrelated JSON config object)."""
+    if not isinstance(data, dict):
+        return False
+    for val in data.values():
+        if not isinstance(val, dict):
+            return False
+        if type(val.get("size")) is not int or type(val.get("mtime_ns")) is not int:
+            return False
+    return True
+
+
+def is_safe_regular_cache(vpath: Path, *, dest: Path | None = None,
+                          protected_paths: list[Path] | tuple[Path, ...] | None = None) -> bool:
+    """True when vpath is absent or a single-link regular file distinct from dest and all protected_paths."""
+    guarded = ([dest] if dest is not None else []) + list(protected_paths or ())
+    for gp in guarded:
+        if vpath.name == gp.name and vpath.parent == gp.parent:
+            return False
+    if not os.path.lexists(vpath):
+        return True
     try:
-        book = json.loads(book_path.read_text(encoding="utf-8"))
+        st = os.lstat(vpath)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        return False
+    v_real = os.path.normcase(os.path.realpath(vpath))
+    for gp in guarded:
+        if not os.path.lexists(gp):
+            continue
+        try:
+            if v_real == os.path.normcase(os.path.realpath(gp)):
+                return False
+            if vpath.exists() and gp.exists() and os.path.samefile(vpath, gp):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def read_verified_book(vpath: Path, *, dest: Path | None = None,
+                       protected_paths: list[Path] | tuple[Path, ...] | None = None) -> tuple[dict | None, bool]:
+    """Read a safe regular dict verification book -> (book_or_none, writable)."""
+    if not is_safe_regular_cache(vpath, dest=dest, protected_paths=protected_paths):
+        return None, False
+    if not os.path.lexists(vpath):
+        return {}, True
+    try:
+        data = json.loads(vpath.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        book = {}
-    st = dest.stat()
+        return None, False
+    if not _is_valid_verified_book(data):
+        return None, False
+    return data, True
+
+
+def write_verified_record(dest: Path, digest: str | None = None, *,
+                          stat_res: os.stat_result | None = None,
+                          protected_paths: list[Path] | tuple[Path, ...] | None = None) -> bool:
+    """Best-effort atomic update of dest's .maya-verified.json entry without following links, clobbering
+    unrelated JSON files, or binding a digest to a different file identity."""
+    vpath = dest.parent / VERIFIED
+    book, writable = read_verified_book(vpath, dest=dest, protected_paths=protected_paths)
+    if not writable or book is None:
+        return False
+    if dest.name in book and not isinstance(book[dest.name], dict):
+        return False
+    try:
+        cur = dest.stat()
+    except OSError:
+        return False
+    if stat_res is not None:
+        if _stat_id(cur) != _stat_id(stat_res):
+            return False
+        st = stat_res
+    else:
+        st = cur
     rec = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
            "ino": getattr(st, "st_ino", 0), "dev": getattr(st, "st_dev", 0)}
     if digest:
         rec["sha256"] = digest.lower()
     book[dest.name] = rec
-    book_path.write_text(json.dumps(book, indent=1), encoding="utf-8")
+    tmp_path = None
+    try:
+        if not is_safe_regular_cache(vpath, dest=dest, protected_paths=protected_paths):
+            return False
+        fd, tmp_name = tempfile.mkstemp(prefix=".maya-verified.", suffix=".tmp", dir=vpath.parent)
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(book, indent=1))
+        if not is_safe_regular_cache(vpath, dest=dest, protected_paths=protected_paths):
+            return False
+        os.replace(tmp_path, vpath)
+        tmp_path = None
+        return True
+    except OSError:
+        return False
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
-def place(path: Path, real: Path, size: int, entries: list, models: Path, copy: bool, say) -> dict:
+def record(dest: Path, digest: str | None = None, *,
+           stat_res: os.stat_result | None = None,
+           protected_paths: list[Path] | tuple[Path, ...] | None = None) -> bool:
+    """dest's sha256 matched: remember it as maya.py does; returns True when saved."""
+    return write_verified_record(dest, digest, stat_res=stat_res, protected_paths=protected_paths)
+
+
+def place(path: Path, real: Path, size: int, entries: list, models: Path, copy: bool, say, *,
+          protected_paths: list[Path] | tuple[Path, ...] | None = None,
+          verified_stat: os.stat_result | None = None) -> dict:
     """Put one found file at its place(s) in the models folder: moved when it can be (same drive, no link), else
-    copied when copy says so (the original stays).  Returns {"moved": n, "copied": n, "skipped": [text]}."""
-    out = {"moved": 0, "copied": 0, "skipped": []}
+    copied when copy says so (the original stays).  Verifies identity/digest so replaced files are never trusted."""
+    out = {"moved": 0, "copied": 0, "matched": 0, "recorded": 0, "unrecorded": 0, "skipped": []}
     first = None                               # where the file went first: further places are copied from it
     for e in entries:
         dest = models / e["rel"]
-        if dest.exists():
+        want_shas = {s.lower() for s in (e.get("sha") or []) if s}
+        fallback_digest = next(iter(want_shas)) if len(want_shas) == 1 else None
+        saved_digest = fallback_digest
+        saved_stat = None
+        if os.path.lexists(dest):
+            if not dest.exists():
+                out["skipped"].append(f"{e['rel']} is a broken link; not replaced (remove it to use {path.name})")
+                continue
             try:
                 same = dest.samefile(real)
             except OSError:
                 same = False
             if same:
-                shas = e.get("sha") or []
-                record(dest, shas[0] if len(shas) == 1 else None)
+                ok_same = True
+                if verified_stat is not None:
+                    try:
+                        if _stat_id(dest.stat()) == _stat_id(verified_stat):
+                            saved_stat = verified_stat
+                    except OSError:
+                        ok_same = False
+                if ok_same and saved_stat is None:
+                    dig, st_ok = sha256_and_stat(dest)
+                    if st_ok is None or (want_shas and dig.lower() not in want_shas):
+                        out["skipped"].append(f"{e['rel']} changed before verification; not recorded")
+                        continue
+                    saved_digest = dig.lower()
+                    saved_stat = st_ok
+                if not ok_same:
+                    out["skipped"].append(f"{e['rel']} could not be verified; not recorded")
+                    continue
+                out["matched"] += 1
+                if record(dest, saved_digest, stat_res=saved_stat, protected_paths=protected_paths):
+                    out["recorded"] += 1
+                else:
+                    out["unrecorded"] += 1
                 continue
             out["skipped"].append(f"{e['rel']} is there already ({dest.stat().st_size:,} bytes); not replaced "
                                   f"(move it away to use {path.name})")
@@ -171,22 +317,64 @@ def place(path: Path, real: Path, size: int, entries: list, models: Path, copy: 
                                   f"into {dest.parent} (the original stays)")
             continue
         if can_move:
+            src_stat = None
+            if verified_stat is not None:
+                try:
+                    if _stat_id(real.stat()) == _stat_id(verified_stat):
+                        src_stat = verified_stat
+                except OSError:
+                    src_stat = None
+            if src_stat is None:
+                try:
+                    dig, src_stat = sha256_and_stat(real)
+                except OSError as exc:
+                    out["skipped"].append(f"{path.name}: not moved to {dest} ({exc})")
+                    continue
+                if src_stat is None or (want_shas and dig.lower() not in want_shas):
+                    out["skipped"].append(f"{path.name}: changed since discovery; not moved")
+                    continue
+                saved_digest = dig.lower()
             os.replace(real, dest)
+            saved_stat = src_stat
             out["moved"] += 1
         else:
-            tmp = dest.with_name(dest.name + ".maya-import")
+            tmp_path = None
             try:
-                shutil.copyfile(source, tmp)
-                if tmp.stat().st_size != size:
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".maya-import", dir=dest.parent)
+                tmp_path = Path(tmp_name)
+                h = hashlib.sha256()
+                with os.fdopen(fd, "wb") as dst_f:
+                    with open(source, "rb") as src_f:
+                        while True:
+                            chunk = src_f.read(1 << 20)
+                            if not chunk:
+                                break
+                            dst_f.write(chunk)
+                            h.update(chunk)
+                    dst_f.flush()
+                    st_fd = os.fstat(dst_f.fileno())
+                if st_fd.st_size != size:
                     raise OSError("the copy is not as big as the original")
-                os.replace(tmp, dest)
+                got_digest = h.hexdigest().lower()
+                if want_shas and got_digest not in want_shas:
+                    raise OSError("file changed during copy")
+                if os.path.lexists(dest):
+                    raise OSError(f"{dest.name} appeared before the copy finished")
+                os.replace(tmp_path, dest)
+                tmp_path = None
+                saved_digest = got_digest
+                saved_stat = st_fd
             except OSError as exc:
-                tmp.unlink(missing_ok=True)
                 out["skipped"].append(f"{path.name}: not copied to {dest} ({exc})")
                 continue
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
             out["copied"] += 1
-        shas = e.get("sha") or []
-        record(dest, shas[0] if len(shas) == 1 else None)
+        if record(dest, saved_digest, stat_res=saved_stat, protected_paths=protected_paths):
+            out["recorded"] += 1
+        else:
+            out["unrecorded"] += 1
         first = first or dest
     return out
 

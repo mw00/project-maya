@@ -181,7 +181,7 @@ git clone https://github.com/mw00/project-maya.git && cd project-maya
 
 </details>
 
-<details><summary><b>Mistral 5 Nano</b> · 95 B · 38.6 GB 起 · 最高 1M · 图片</summary>
+<details><summary><b>Mistral 5 Nano</b> · 95 B · 28.4 GB 起 · 最高 1M · 图片</summary>
 
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · 激活 7 B · 内置 MTP 草稿、按需加载图片、可选拒绝消融 · 支持 NVIDIA、AMD 和 Intel Arc (Windows 和 Linux)。
 
@@ -190,6 +190,7 @@ git clone https://github.com/mw00/project-maya.git && cd project-maya
 | **[Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (无损，放得下时推荐) · `nemochonk-maya-l` | 60.0 GB (+ 3.3 GB 视觉) | 原版权重：2-3 块 32 GB GPU、96-192 GB Halo、24 GB Radeon + 内存，或 Intel Arc (12 GB + 内存/SSD) |
 | **[Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ3_S) · `nemochonk-maya-m` | 45.9 GB (+ 3.3 GB 视觉) | 约 56-64 GB 内存 + 显存、两块 24-32 GB GPU 或 64-96 GB APU (相对 Maya-L 的 KL 0.0197) |
 | **[Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ2_M) · `nemochonk-maya-s` | 38.6 GB (+ 3.3 GB 视觉) | 约 48-56 GB 内存 + 显存 (相对 Maya-L 的 KL 0.0444) |
+| **[Maya-XS](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ2_XXS，8 GB 显卡档) · `nemochonk-maya-xs` | 28.4 GB (+ 3.3 GB 视觉) | 建议约 40 GB 内存 + 显存 (8 GB 显卡 + 32 GB 内存；可用内存 >= 20 GB 时 8 GB + 24 GB 也可运行；相对 Maya-L 的 KL 0.1172) |
 
 </details>
 
@@ -225,7 +226,7 @@ git clone https://github.com/mw00/project-maya.git && cd project-maya
 - **GLM-5.3-Flash · Maya 量化：** 保留了 FP8 零样本准确率的 97.7-99.2%；相同下一个 token 概率为 83-90% (Maya-L：99.2%，90%) - [MAYA-S](bench/results/MAYA-S.md)、[MAYA-S24](bench/results/MAYA-S24.md)、[MAYA-M](bench/results/MAYA-M.md)、[MAYA-L](bench/results/MAYA-L.md)。
 - **Hy4-Flash · Maya 量化：** 相同下一个 token 概率为 88.5% (Maya-XS) 到 96.6% (Maya-L)；KL 散度从 0.16 降至 0.012 - [模型卡](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF)。
 - **Ling-3.2-air · Maya 量化：** 相同下一个 token 概率为 88.1% (Maya-S)、91.1% (Maya-M) 和 93.8% (Maya-L)。
-- **Mistral 5 Nano · Maya 量化：** Maya-L 保留原版权重；相对 Maya-L 的 KL 散度为 0.0197 (Maya-M) 和 0.0444 (Maya-S) - [模型卡](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)。
+- **Mistral 5 Nano · Maya 量化：** Maya-L 保留原版权重；相对 Maya-L 的 KL 散度为 0.0197 (Maya-M)、0.0444 (Maya-S) 和 0.1172 (Maya-XS) - [模型卡](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)。
 
 ## 有多快？
 

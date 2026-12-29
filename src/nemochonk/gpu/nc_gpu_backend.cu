@@ -33113,6 +33113,9 @@ class cuda_backend final : public backend {
                 if (token_embd_.type == T_Q8_0) {
                     const uint8_t * row = token_embd_.d + (size_t) tok * token_embd_.rb;
                     embed_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256, 0, d0.stream>>>(row, dst, (int) E_, (int) S_);
+                } else if (token_embd_.type == T_Q6_K) {
+                    const uint8_t * row = token_embd_.d + (size_t) tok * token_embd_.rb;
+                    iq_gpu_launch_embed_q6_k(row, dst, (int) E_, (int) S_, d0.stream);
                 } else if (token_embd_.type == T_BF16) {
                     const uint16_t * row = reinterpret_cast<const uint16_t *>(token_embd_.d + (size_t) tok * token_embd_.rb);
                     embed_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, d0.stream>>>(row, dst, (int) E_, (int) S_);
@@ -45464,6 +45467,9 @@ class cuda_backend final : public backend {
                             const uint8_t * row = mtp_token_embd_.d + (size_t) tokens[t] * mtp_token_embd_.rb;
                             embed_row_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256, 0, d0.stream>>>(
                                 row, d0.ws.x + (size_t) t * E_, (int) E_);
+                        } else if (mtp_token_embd_.type == T_Q6_K) {
+                            const uint8_t * row = mtp_token_embd_.d + (size_t) tokens[t] * mtp_token_embd_.rb;
+                            iq_gpu_launch_embed_q6_k(row, d0.ws.x + (size_t) t * E_, (int) E_, 1, d0.stream);
                         } else if (mtp_token_embd_.type == T_BF16) {
                             const uint16_t * row = reinterpret_cast<const uint16_t *>(mtp_token_embd_.d + (size_t) tokens[t] * mtp_token_embd_.rb);
                             embed_row_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, d0.stream>>>(
@@ -46183,6 +46189,9 @@ class cuda_backend final : public backend {
                         if (token_embd_.type == T_Q8_0) {
                             const uint8_t * row = token_embd_.d + (size_t) tokens[t] * token_embd_.rb;
                             embed_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256, 0, d0.stream>>>(row, dst, (int) E_, (int) S_);
+                        } else if (token_embd_.type == T_Q6_K) {
+                            const uint8_t * row = token_embd_.d + (size_t) tokens[t] * token_embd_.rb;
+                            iq_gpu_launch_embed_q6_k(row, dst, (int) E_, (int) S_, d0.stream);
                         } else if (token_embd_.type == T_BF16) {
                             const uint16_t * row = reinterpret_cast<const uint16_t *>(token_embd_.d + (size_t) tokens[t] * token_embd_.rb);
                             embed_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, d0.stream>>>(row, dst, (int) E_, (int) S_);

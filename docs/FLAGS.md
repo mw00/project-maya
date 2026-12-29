@@ -75,7 +75,7 @@ Run `./maya.sh <flags>` on Linux/macOS or `START-MAYA.bat <flags>` on Windows.
 | `--backend BACKEND` | `cuda`, `hip`, `metal`, `intel`, `cpu` | auto-detected | Choose the compute backend. `metal` is experimental (Apple Silicon, text only). `intel` targets discrete Intel Arc GPUs (A/B-series, >=8 GB). `cpu` builds CPU-only for Qwen4 or Mistral 5 Nano. |
 | `--config FILE` | path to JSON | most recently used | Start, benchmark (`--bench`), or report (`--report`) using a specific installed `maya-<model>.json` config. |
 | `--models-dir DIR` | directory path | `../Maya-data/models` | Base directory where downloaded models are stored (one subfolder per model). Use a fast NVMe SSD. |
-| `--model-dir DIR` | directory path | unset | Use existing local model files for DeepSeek, MiniMax, Hy4, Qwen-3.8, or EXL3 folders. Must be writable so the pack can be written inside it. |
+| `--model-dir DIR` | directory path | unset | Use existing local model files (DeepSeek, MiniMax, Hy4, Qwen-3.8, Qwen4, Mistral 5 Nano, or EXL3 folders). Pair with `--model` (or a family quant flag such as `--nemochonk-quant`) for non-DeepSeek/EXL3 folders, because tier filename detection runs during family setup. Must be writable when a pack is written inside it. |
 | `--gguf-dir DIR\|FILE` | path | auto-scanned in `~/models*` | Use existing local GLM-5.3-Flash GGUF files (folder or first shard). Must be writable. |
 | `--import-model FOLDER` | directory path | unset | Scan `FOLDER` (any filenames or subfolders) for Maya's published files by size and SHA-256, and move them into the models directory. |
 | `--copy` | flag | off | Used with `--import-model`: copy files across drives instead of moving them, leaving originals intact. |
@@ -99,7 +99,7 @@ Run `./maya.sh <flags>` on Linux/macOS or `START-MAYA.bat <flags>` on Windows.
 | `--qwen4moe-engram TABLE` | `Q8_0`, `Q4_K_M`, ..., `own` | Qwen4 n-gram (PLE) table source; `own` uses the quant's own table shard. |
 | `--qwen4moe-mtp CHOICE` | `q8`, `builtin` | Qwen4 MTP drafter: `q8` (2.0 GB Q8_0 file, default for GGUFs and all-VRAM FITQ) or `builtin` (embedded MTP block). |
 | `--qwen4moe-vision CHOICE` | `BF16`, `F32`, `off`, etc. | Qwen4 vision projector (`mmproj`) precision or `off` for text-only. |
-| `--nemochonk-quant QUANT` | `maya-s`, `maya-m`, `maya-l` | Mistral 5 Nano quant selection (`maya-l` lossless ~60 GB, `maya-m` IQ3_S ~46 GB, `maya-s` IQ2_M ~39 GB). |
+| `--nemochonk-quant QUANT` | `maya-xs`, `maya-s`, `maya-m`, `maya-l` | Mistral 5 Nano quant selection (`maya-l` lossless ~60 GB, `maya-m` IQ3_S ~46 GB, `maya-s` IQ2_M ~39 GB, `maya-xs` IQ2_XXS ~28 GB 8 GB GPU tier). |
 
 ### Context & KV Cache
 

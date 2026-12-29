@@ -243,8 +243,9 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
             if key in nc:
                 hw = ("Intel Arc" if backend == "intel" else "AMD" if backend == "hip"
                       else "CPU" if backend == "cpu" else "NVIDIA")
-                kind = {"maya-l": "MXFP4 + BF16", "maya-m": "IQ3_S experts", "maya-s": "IQ2 experts"}.get(key, "GGUF")
-                note = f"{hw}; {kind}, MTP built in; reads pictures; one answer at a time"
+                kind = {"maya-l": "MXFP4 + BF16", "maya-m": "IQ3_S experts", "maya-s": "IQ2 experts",
+                        "maya-xs": "IQ2_XXS experts, 8 GB GPU tier"}.get(key, "GGUF")
+                note = f"{hw}; {kind}, MTP built in; reads pictures; default 1 slot (supports --parallel)"
                 out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
                             "note": note, "installed": (fam, key) in have,
                             "size_gb": round(float(nc[key]["download_gb"]), 1)})
