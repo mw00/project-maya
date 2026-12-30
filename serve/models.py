@@ -77,7 +77,166 @@ NEMOCHONK_KV = ("auto", "f16", "q8", "seal4")
 NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
 NEMOCHONK_OFF = {"images": False}
 NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
-QWEN_KV =("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
+QWEN_KV = ("fp16", "int8", "k8v4", "q4_0")                       # the Qwen path's --kv
+QWEN_KV_PROFILE_FLAGS = ("--kv", "--k", "-k", "--v", "-v", "--kv-tail", "--kv-kvarn-iters")
+QWEN_KV_ENV_KEYS = ("MAYA_KV_TYPE", "MAYA_K_TYPE", "MAYA_V_TYPE", "MAYA_KV_TAIL", "MAYA_KV_KVARN_ITERS")
+QWEN_KV_BODY_BPT = {"fp16": 24576, "int8": 12672, "k8v4": 9792, "q4_0": 6912}
+QWEN_KV_IDX_BPT = 1536
+QWEN_KV_RING_BPR = 24576  # 12 QSA layers * 2 KV heads * 256 dim * 2 B (FP16) * 2 (K+V)
+
+
+def qwen_custom_kv_args(args, env: dict | None = None) -> bool:
+    """True when a Qwen 3.8 config specifies KVarN, per-side K/V, Precision Tail, or non-preset KV options."""
+    a = [str(x) for x in args or []]
+    for i, tok in enumerate(a):
+        if tok in QWEN_KV_PROFILE_FLAGS[1:]:
+            return True
+        if tok == "--kv" and (i + 1 == len(a) or a[i + 1].lower() not in QWEN_KV):
+            return True
+    if a.count("--kv") > 1:
+        return True
+    if env:
+        for k in QWEN_KV_ENV_KEYS:
+            if str(env.get(k, "")).strip():
+                return True
+    return False
+
+
+def qwen_drop_kv_profile(args: list) -> list:
+    """Drop Qwen 3.8 KV profile flags and their values without consuming an unrelated flag."""
+    out, i, a = [], 0, [str(x) for x in args or []]
+    while i < len(a):
+        if a[i] in QWEN_KV_PROFILE_FLAGS:
+            if i + 1 < len(a) and not a[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        out.append(a[i])
+        i += 1
+    return out
+
+
+def _qwen_parse_side_fmt(s: str) -> str | None:
+    v = str(s).strip().lower()
+    if v in ("fp16", "f16"):
+        return "fp16"
+    if v in ("int8", "q8", "q8_0"):
+        return "int8"
+    if v in ("q4_0", "q4"):
+        return "q4_0"
+    if re.fullmatch(r"kvarn[2-8]", v):
+        return v
+    return None
+
+
+def qwen_kv_estimate(cfg: dict, context: int | None = None) -> dict | None:
+    """Exact Qwen 3.8 KV memory estimate (12 QSA layers, 2 KV heads, 256 dim, FP32 indexer 1536 B/tok).
+    Returns None if the KV flags/env cannot be parsed unambiguously (never falls back to FP16)."""
+    a = [str(x) for x in cfg.get("args") or []]
+    env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
+    opts: dict[str, str] = {}
+    i = 0
+    while i < len(a):
+        tok = a[i]
+        if tok in QWEN_KV_PROFILE_FLAGS:
+            canon = "--k" if tok == "-k" else "--v" if tok == "-v" else tok
+            if canon in opts or i + 1 >= len(a) or a[i + 1].startswith("-"):
+                return None
+            opts[canon] = a[i + 1]
+            i += 2
+        else:
+            i += 1
+    kv_str = opts.get("--kv", env.get("MAYA_KV_TYPE", "")).strip().lower()
+    if not kv_str:
+        kv_str = "fp16"
+    if kv_str == "k8v4":
+        k_fmt, v_fmt = "int8", "q4_0"
+    else:
+        parsed = _qwen_parse_side_fmt(kv_str)
+        if parsed is None:
+            return None
+        k_fmt = v_fmt = parsed
+    if "--k" in opts or env.get("MAYA_K_TYPE", "").strip():
+        k_raw = opts["--k"] if "--k" in opts else env["MAYA_K_TYPE"]
+        k_parsed = _qwen_parse_side_fmt(k_raw)
+        if k_parsed is None:
+            return None
+        k_fmt = k_parsed
+    if "--v" in opts or env.get("MAYA_V_TYPE", "").strip():
+        v_raw = opts["--v"] if "--v" in opts else env["MAYA_V_TYPE"]
+        v_parsed = _qwen_parse_side_fmt(v_raw)
+        if v_parsed is None:
+            return None
+        v_fmt = v_parsed
+    k_is_kvarn = k_fmt.startswith("kvarn")
+    v_is_kvarn = v_fmt.startswith("kvarn")
+    if k_is_kvarn != v_is_kvarn:
+        return None
+    is_kvarn = k_is_kvarn
+    k_bits = int(k_fmt[-1]) if is_kvarn else 0
+    v_bits = int(v_fmt[-1]) if is_kvarn else 0
+    std_name = ""
+    if not is_kvarn:
+        if (k_fmt, v_fmt) == ("int8", "q4_0"):
+            std_name = "k8v4"
+        elif k_fmt == v_fmt and k_fmt in QWEN_KV_BODY_BPT:
+            std_name = k_fmt
+        else:
+            return None
+    tail_raw = opts.get("--kv-tail")
+    if tail_raw is None:
+        env_tail = env.get("MAYA_KV_TAIL", "").strip()
+        tail_raw = env_tail if env_tail else None
+    if tail_raw is not None:
+        if not re.fullmatch(r"\d+", tail_raw.strip()):
+            return None
+        tail = int(tail_raw.strip())
+    else:
+        tail = 128 if is_kvarn else 0
+    if tail < 0 or tail % 128 != 0 or (not is_kvarn and std_name == "fp16" and tail > 0):
+        return None
+    iters_raw = opts.get("--kv-kvarn-iters")
+    if iters_raw is None:
+        env_iters = env.get("MAYA_KV_KVARN_ITERS", "").strip()
+        iters_raw = env_iters if env_iters else None
+    if iters_raw is not None:
+        if not is_kvarn or not re.fullmatch(r"\d+", iters_raw.strip()):
+            return None
+        iters = int(iters_raw.strip())
+        if iters not in (8, 16):
+            return None
+    else:
+        iters = 16
+    ctx = int(context if context is not None else (_int(flag(a, "--max-context"), 32768) or 32768))
+    if ctx <= 0:
+        return None
+    if is_kvarn:
+        groups = (ctx + 127) // 128
+        body_bytes = groups * (73728 + 98304 * (k_bits + v_bits))
+        ring_cap = ((tail + 8 + 127) + 127) // 128 * 128
+        body_bpt = QWEN_KV_IDX_BPT + 576 + 768 * (k_bits + v_bits)
+        canon = f"kvarn{k_bits}" if k_bits == v_bits else f"kvarn{k_bits}_v{v_bits}"
+    else:
+        body_bytes = ctx * QWEN_KV_BODY_BPT[std_name]
+        ring_cap = 0 if tail == 0 else ((tail + 8) + 127) // 128 * 128
+        body_bpt = QWEN_KV_IDX_BPT + QWEN_KV_BODY_BPT[std_name]
+        canon = std_name
+    ring_bytes = ring_cap * QWEN_KV_RING_BPR
+    idx_bytes = ctx * QWEN_KV_IDX_BPT
+    return {
+        "kv": canon,
+        "k_bits": k_bits,
+        "v_bits": v_bits,
+        "tail": tail,
+        "kvarn_iters": iters if is_kvarn else None,
+        "ring_cap": ring_cap,
+        "ring_bytes": ring_bytes,
+        "body_bytes": body_bytes,
+        "idx_bytes": idx_bytes,
+        "bytes_per_token": body_bpt,
+        "total_bytes": body_bytes + ring_bytes + idx_bytes,
+    }
 MM3_KV = ("bf16", "int8", "fp8", "fp4")                           # maya-mm3 --kv-cache (one format for K and V)
 # files the setup's quant list (tools/maya_quants.py) does not name, by their config's installer key
 OTHER_QUANTS = {("deepseek", "abliterated"): "Mix-256G"}
@@ -775,7 +934,8 @@ def _choices(cfg: dict) -> dict:
                 "images": bool(cfg.get("vision") or cfg.get("vision_off")), "kv": list(IK2F.KV_BYTES)}
     if family(cfg) == "qwen":                          # (images: the setup's maya-vision entry, on or kept off)
         return {"draft": ["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"],
-                "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
+                "images": bool(cfg.get("vision") or cfg.get("vision_off")),
+                "kv": list(QWEN_KV) + (["custom"] if qwen_custom_kv_args(cfg.get("args"), cfg.get("env")) else [])}
     if G53.config_is_glm_dsa(cfg):
         # GLM-5.3 (744B): text only (no vision tower), its NextN block drafts (DFlash2's drafter is GLM-5.3-Flash's),
         # and what its engine serves today - KV streaming, answers at once decoded together (glm_dsa_product)
@@ -855,7 +1015,7 @@ def settings_of(cfg: dict) -> dict:
         out.update(images=bool(cfg.get("vision")), reserve_mib=_int(flag(args, "--vram-reserve-mib")),
                    draft="mtp" if flag(args, "--mtp") and flag(args, "--mtp-max-t") != "1" else "none",
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
-                   kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram))
+                   kv="custom" if qwen_custom_kv_args(args, env) else str(flag(args, "--kv", "fp16")).lower(), ram_gb=_int(ram))
         return out
     if family(cfg) == "deepseek":
         dspark = flag(args, "--dspark")
@@ -1195,10 +1355,25 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = set_flag(args, "--expert-cache", "auto" if ec is None else ec)
         pf = _num(s, "prefill", 64, 65536, "Prompt chunk")
         args = set_flag(args, "--prefill", "auto" if pf is None else pf)
-        kv = str(s.get("kv") or "fp16")
-        if kv not in QWEN_KV:
-            raise ValueError("KV cache: " + ", ".join(f.upper() for f in QWEN_KV))
-        args = set_flag(args, "--kv", kv) if kv != "fp16" or "--kv" in args else args
+        kv = str(s.get("kv") or "fp16").lower()
+        if kv == "custom":
+            if "custom" not in can["kv"]:
+                raise ValueError("KV cache: " + ", ".join(f.upper() for f in QWEN_KV))
+        else:
+            if kv not in QWEN_KV:
+                raise ValueError("KV cache: " + ", ".join(f.upper() for f in QWEN_KV))
+            if "custom" in can["kv"]:
+                args = qwen_drop_kv_profile(args)
+                env2 = dict(out.get("env") or {})
+                for name in QWEN_KV_ENV_KEYS:
+                    env2.pop(name, None)
+                if env2:
+                    out["env"] = env2
+                else:
+                    out.pop("env", None)
+                args = set_flag(args, "--kv", kv)
+            elif kv != "fp16" or "--kv" in args:
+                args = set_flag(args, "--kv", kv)
         ram = _num(s, "ram_gb", 0, 4096, "Experts in RAM (GB)")
         env2 = dict(out.get("env") or {})
         if ram is None:
@@ -1664,6 +1839,11 @@ def describe(path: Path, running: str | None) -> dict:
     #  answers nothing for every other family; a unified card's figure is the setup's, not the sysfs carve-out;
     #  owner, 4 Dec 2026)
     own.update(Q4S.page_data(cfg, family(cfg), cur, gpus_of(cfg) or [0], machine_gpus, hy4_ram_gb, apu_gpu_gib))
+    if family(cfg) == "qwen":
+        est = qwen_kv_estimate(cfg, cur.get("context"))
+        own["qwen_kv_bytes"] = est["bytes_per_token"] if est else None
+        own["qwen_kv_ring_bytes"] = est["ring_bytes"] if est else None
+        own["qwen_kv_info"] = est
     return {**own, "file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
             "quant": quant_label(cfg, path), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),

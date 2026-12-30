@@ -2800,10 +2800,24 @@ Engine options, in the config's `"args"`:
 | `--mtp-max-t` | the setup's measurement | `1`: the drafter's drafts off (windows of one token, prompt-lookup drafts only) - where drafting does not measure faster; unset: drafts up to `--spec` |
 | `--spec` | 4 | the decode window's tokens (the drafts plus one) |
 | `--prefill` | `auto` | the prompt's chunk: `auto` takes the largest the expert cache can lend |
-| `--kv` | `int8` (the setup) | the KV cache's format: `int8` (the model card's own llama.cpp line runs q8_0 K / V; the attention takes as long as in FP16, with half the VRAM), `fp16` (exact; the engine's default without the flag, except GLM's: INT8 since v1.1.55), `k8v4` (INT8 K, rotated 4-bit V) or `q4_0` |
+| `--kv` | `int8` (the setup) | the KV cache's format: `int8` (the model card's own llama.cpp line runs q8_0 K / V; the attention takes as long as in FP16, with half the VRAM), `fp16` (exact; the engine's default without the flag, except GLM's: INT8 since v1.1.55), `k8v4` (INT8 K, rotated 4-bit V), `q4_0`, or `kvarn2`..`kvarn8` (VRAM-resident KVarN, not with `--kv-resident`) |
+| `--k` / `-k`, `--v` / `-v` | unset (uses `--kv`) | per-side KV format override for asymmetric pairs (e.g. `-k kvarn6 -v kvarn4` or `-k int8 -v q4_0`); combined tokens like `kvarn_k6v4` are rejected |
+| `--kv-tail` | `128` (KVarN) / `0` (std) | rolling unrotated FP16 Precision Tail in tokens (multiple of 128; supported with KVarN, `int8`, `k8v4`, and `q4_0`; disallowed with `fp16` and `--kv-resident`) |
+| `--kv-kvarn-iters` | `16` | KVarN Sinkhorn balancing iterations: `8` or `16` |
+| `--kv-capabilities` | off | print JSON capabilities (compiled KVarN `(k, v)` pairs, geometry, MTP mapping) and exit |
+| `--kld-tokens` | unset | binary `int32` `[n_chunk, n_ctx, tokens...]` corpus file from `tools/qwen/kld_tokens.py` |
+| `--kld-save` | unset | write compact `"_logits_"` affine-`uint16` second-half reference log-probs |
+| `--kld` | unset | score candidate second-half log-probs in FP64 against a `"_logits_"` reference |
+
+**Qwen 3.8 KVarN & Precision Tail memory and build tiers.** All 12 QSA layers store `576 + 768 * (k_bits + v_bits)` B/tok in KVarN body pools (plus `1,536 B/tok` for the FP32 sparse indexer), with a compact 128-aligned unrotated FP16 ring of `ceil_to_128(tail + 8 + (is_kvarn ? 127 : 0)) * 24,576` B. Default builds compile 17 KVarN `(k, v)` pairs; pass `-DMAYA_KVARN_K_GE_V=ON` for all 28 `k >= v` pairs or `-DMAYA_KVARN_ALL_PAIRS=ON` for all 49 ordered pairs. On the Models page, custom KVarN/PT configurations display as **Custom** and survive unrelated edits; choosing a standard preset (`fp16`, `int8`, `k8v4`, `q4_0`) clears all custom flags and env keys.
 
 | Variable | Default | What it does |
 |---|---|---|
+| `MAYA_KV_TYPE` | unset (CLI / default) | environment fallback for `--kv` (CLI overrides env) |
+| `MAYA_K_TYPE` | unset | environment fallback for `--k` / `-k` (CLI overrides env) |
+| `MAYA_V_TYPE` | unset | environment fallback for `--v` / `-v` (CLI overrides env) |
+| `MAYA_KV_TAIL` | unset (`128` KVarN, `0` std) | environment fallback for `--kv-tail` (non-negative multiple of 128; CLI overrides env) |
+| `MAYA_KV_KVARN_ITERS` | unset (`16`) | environment fallback for `--kv-kvarn-iters` (`8` or `16`; CLI overrides env) |
 | `MAYA_CPU_SENSOR_ROOT` | unset (`/sys`) | an alternate CPU-temperature sensor tree, read before `/sys`; it may hold `class/hwmon` and `class/thermal`, or `hwmon` and `thermal` directly beneath it. Intended for a VM whose host exports or simulates CPU sensors; values read there are trusted. This does not change the AMD GPU's sysfs paths |
 | `MAYA_EXPERT_RAM_GB` | unset (what the RAM allows) | caps the experts' RAM tier, in GiB (the dashboard's Models page: Experts in RAM) |
 | `MAYA_EXPERT_HEADROOM_GB` | buffered reads: max(6 GiB, 12% of total RAM); direct reads: max(4 GiB, 8%) | overrides the headroom subtracted from available RAM when the automatic expert tier is sized, in GiB. Read once at start; a larger value leaves a smaller expert tier. For example, `MAYA_EXPERT_HEADROOM_GB=12` leaves 12 GiB outside that tier. This is not a process-RSS limit, and the tier does not shrink under later memory pressure |

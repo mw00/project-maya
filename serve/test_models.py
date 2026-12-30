@@ -2189,6 +2189,120 @@ class Ablate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, why, msg=str(bad)):
                 M.apply(cfg, {"reserve_gb": bad})
 
+    def test_qwen38_custom_kvarn_pt_preservation_reset_and_memory(self):
+        """Qwen 3.8 custom KVarN/PT CLI flags & env survive unrelated edits, reset cleanly, and estimate exact bytes."""
+        base = {
+            "exe": "/b/maya",
+            "gpu": [0],
+            "model_name": "cyber-frost-3.8-ps",
+            "args": ["--pack", "/p", "--max-context", "65536", "--expert-cache", "auto", "--prefill", "auto", "--mtp-max-t", "1"],
+            "installer": {"family": "qwen", "quant": "CYBER-FROST-3.8-PS", "qwen_quant": "q5_k_m"},
+        }
+        # Standard preset rejects manual "custom"
+        with self.assertRaisesRegex(ValueError, "KV cache"):
+            M.apply(base, {"kv": "custom"})
+
+        # Symmetric KVarN via --kv
+        for b in range(2, 9):
+            c = {**base, "args": base["args"] + ["--kv", f"kvarn{b}"]}
+            self.assertEqual(M.settings_of(c)["kv"], "custom")
+            self.assertIn("custom", M.choices(c)["kv"])
+            self.assertEqual(M.apply(c, {})["args"], c["args"])
+            est = M.qwen_kv_estimate(c, 65536)
+            self.assertIsNotNone(est)
+            self.assertEqual(est["kv"], f"kvarn{b}")
+            self.assertEqual(est["tail"], 128)
+            self.assertEqual(est["ring_cap"], 384)
+            self.assertEqual(est["ring_bytes"], 384 * 24576)
+            self.assertEqual(est["bytes_per_token"], 1536 + 576 + 768 * (2 * b))
+            self.assertEqual(est["body_bytes"], 512 * (73728 + 98304 * (2 * b)))
+
+        # Asymmetric KVarN + PT + iters survives unrelated edits and context changes
+        asym = {
+            **base,
+            "args": base["args"] + ["-k", "kvarn6", "-v", "kvarn4", "--kv-tail", "1024", "--kv-kvarn-iters", "8"],
+        }
+        shown = M.shown_settings(asym)
+        self.assertEqual(shown["kv"], "custom")
+        self.assertEqual(M.apply(asym, shown)["args"], asym["args"])
+        edited = M.apply(asym, {"context": 32768, "reserve_mib": 1024})
+        self.assertEqual(M.flag(edited["args"], "-k"), "kvarn6")
+        self.assertEqual(M.flag(edited["args"], "-v"), "kvarn4")
+        self.assertEqual(M.flag(edited["args"], "--kv-tail"), "1024")
+        self.assertEqual(M.flag(edited["args"], "--kv-kvarn-iters"), "8")
+        self.assertEqual(M.flag(edited["args"], "--max-context"), "32768")
+        est_asym = M.qwen_kv_estimate(asym, 65536)
+        self.assertEqual(est_asym["kv"], "kvarn6_v4")
+        self.assertEqual(est_asym["kvarn_iters"], 8)
+        self.assertEqual(est_asym["ring_cap"], 1280)
+        self.assertEqual(est_asym["ring_bytes"], 30 * 1024 * 1024)
+        self.assertEqual(est_asym["body_bytes"], 516 * 1024 * 1024)
+        self.assertEqual(est_asym["idx_bytes"], 96 * 1024 * 1024)
+        self.assertEqual(est_asym["total_bytes"], 642 * 1024 * 1024)
+
+        # Standard quantized + PT
+        q4_pt = {**base, "args": base["args"] + ["--kv", "q4_0", "--kv-tail", "128"]}
+        self.assertEqual(M.settings_of(q4_pt)["kv"], "custom")
+        est_q4 = M.qwen_kv_estimate(q4_pt, 65536)
+        self.assertEqual(est_q4["kv"], "q4_0")
+        self.assertEqual(est_q4["ring_cap"], 256)
+        self.assertEqual(est_q4["ring_bytes"], 6 * 1024 * 1024)
+        self.assertEqual(est_q4["total_bytes"], 534 * 1024 * 1024)
+
+        # Env-configured KVarN detected as custom, preserved, and cleared on explicit reset
+        env_cfg = {
+            **base,
+            "env": {"MAYA_K_TYPE": "kvarn6", "MAYA_V_TYPE": "kvarn4", "MAYA_KV_TAIL": "128",
+                    "MAYA_KV_KVARN_ITERS": "16", "MAYA_EXPERT_RAM_GB": "32"},
+        }
+        self.assertEqual(M.settings_of(env_cfg)["kv"], "custom")
+        est_env = M.qwen_kv_estimate(env_cfg, 65536)
+        self.assertEqual(est_env["total_bytes"], 621 * 1024 * 1024)
+        kept_env = M.apply(env_cfg, {"reserve_mib": 900})
+        self.assertEqual(kept_env["env"]["MAYA_K_TYPE"], "kvarn6")
+        self.assertEqual(kept_env["env"]["MAYA_KV_TAIL"], "128")
+
+        # Preset value in MAYA_KV_TYPE is also treated as custom (never misreported as fp16 or left stale on reset)
+        env_preset = {**base, "env": {"MAYA_KV_TYPE": "int8", "MAYA_EXPERT_RAM_GB": "16"}}
+        self.assertEqual(M.settings_of(env_preset)["kv"], "custom")
+        self.assertIn("custom", M.choices(env_preset)["kv"])
+        est_env_preset = M.qwen_kv_estimate(env_preset, 65536)
+        self.assertEqual(est_env_preset["kv"], "int8")
+        self.assertEqual(est_env_preset["bytes_per_token"], 14208)
+        for target in ("fp16", "q4_0"):
+            reset_preset = M.apply(env_preset, {"kv": target})
+            self.assertEqual(M.flag(reset_preset["args"], "--kv"), target)
+            self.assertNotIn("MAYA_KV_TYPE", reset_preset.get("env", {}))
+            self.assertEqual(reset_preset["env"]["MAYA_EXPERT_RAM_GB"], "16")
+
+        # Uppercase CLI preset --kv INT8 is normalized to lowercase "int8" for models.js matching
+        upper_cfg = {**base, "args": base["args"] + ["--kv", "INT8"]}
+        self.assertEqual(M.settings_of(upper_cfg)["kv"], "int8")
+
+        # Explicit reset clears all custom CLI flags and env keys, keeping unrelated env
+        reset_cli = M.apply(asym, {"kv": "int8"})
+        self.assertEqual(M.flag(reset_cli["args"], "--kv"), "int8")
+        for f in ("-k", "--k", "-v", "--v", "--kv-tail", "--kv-kvarn-iters"):
+            self.assertNotIn(f, reset_cli["args"])
+        reset_env = M.apply(env_cfg, {"kv": "q4_0"})
+        self.assertEqual(M.flag(reset_env["args"], "--kv"), "q4_0")
+        for k in M.QWEN_KV_ENV_KEYS:
+            self.assertNotIn(k, reset_env.get("env", {}))
+        self.assertEqual(reset_env["env"]["MAYA_EXPERT_RAM_GB"], "32")
+
+        # Invalid/unparseable custom args NEVER fall back to FP16 (26,112 B/tok)
+        for bad_args in (
+            ["--kv", "kvarn_k6v4"],
+            ["--kv", "fp16", "--kv-tail", "128"],
+            ["-k", "kvarn6", "-v", "int8"],
+            ["--kv", "int8", "--kv-kvarn-iters", "16"],
+            ["--kv", "kvarn4", "--kv-tail", "100"],
+            ["--kv", "kvarn4", "--kv-kvarn-iters", "12"],
+        ):
+            bad_cfg = {**base, "args": base["args"] + bad_args}
+            self.assertEqual(M.settings_of(bad_cfg)["kv"], "custom")
+            self.assertIsNone(M.qwen_kv_estimate(bad_cfg, 65536), msg=str(bad_args))
+
 
 if __name__ == "__main__":
     unittest.main()

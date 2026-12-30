@@ -1240,6 +1240,9 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
+                          src/kernels/cuda/kv_kvarn.cu
+                          src/kernels/cuda/qsa_ext_decode_attn.cu
+                          src/kernels/cuda/qsa_ext_prompt_attn.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
@@ -1284,6 +1287,13 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_include_directories(maya_glm_v100 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   endif()
   target_link_libraries(maya_kernels PUBLIC maya_core maya_artifact maya_glm_v100)
+  option(MAYA_KVARN_K_GE_V "Compile all 28 KVarN (k >= v) bit-width pairs" OFF)
+  option(MAYA_KVARN_ALL_PAIRS "Compile all 49 ordered KVarN (k, v) bit-width pairs" OFF)
+  if(MAYA_KVARN_ALL_PAIRS)
+    target_compile_definitions(maya_kernels PUBLIC MAYA_KVARN_ALL_PAIRS=1)
+  elseif(MAYA_KVARN_K_GE_V)
+    target_compile_definitions(maya_kernels PUBLIC MAYA_KVARN_K_GE_V=1)
+  endif()
   if(MAYA_BUILD_TESTS AND (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
     add_executable(glm_layer_graph_test tests/glm_layer_graph_test.cu)
     target_link_libraries(glm_layer_graph_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
@@ -1399,10 +1409,13 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       src/kernels/cuda/native_qsa_indexer.cu
       src/kernels/cuda/native_qsa_score.cu
       PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+    # KVarN sealing must match the CPU scalar oracle byte-for-byte: disable FP multiply-add contraction on this TU only.
+    set_source_files_properties(src/kernels/cuda/kv_kvarn.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
   elseif(MAYA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
     # FMA changes tie results. The embedding gather also relies on separately rounded operations.
     set_source_files_properties(src/kernels/cuda/elementwise.cu src/kernels/cuda/quantize_act.cu
+      src/kernels/cuda/kv_kvarn.cu
       PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     # EXL3: multiply-adds fused where the source writes them, not after inlining - otherwise a kernel's rounding
     # depends on where the compiler inlined its GEMV, and a verify window's bits stop matching the token path's
@@ -2608,6 +2621,16 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_include_directories(kv_q4_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(kv_q4_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
   add_test(NAME kv_q4_parity COMMAND kv_q4_parity)
+  # Clean-room MIT KVarN codec bit-exact CPU vs CUDA seal parity and PT equations (GPU, synthetic, no model).
+  add_executable(kv_kvarn_parity src/kernels/kv_kvarn_parity.cu)
+  target_include_directories(kv_kvarn_parity PRIVATE ${_maya_gpu_include_directories})
+  target_link_libraries(kv_kvarn_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
+  add_test(NAME kv_kvarn_parity COMMAND kv_kvarn_parity)
+  # Clean-room MIT QSA KVarN + PT decode & SM80 Tensor Core prompt attention parity & timing.
+  add_executable(qsa_ext_attn_parity src/kernels/qsa_ext_attn_parity.cu)
+  target_include_directories(qsa_ext_attn_parity PRIVATE ${_maya_gpu_include_directories})
+  target_link_libraries(qsa_ext_attn_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
+  add_test(NAME qsa_ext_attn_parity COMMAND qsa_ext_attn_parity)
   add_executable(cvec_parity src/kernels/cvec_parity.cpp)
   target_include_directories(cvec_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(cvec_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})

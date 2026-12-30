@@ -2025,6 +2025,55 @@ console.log(JSON.stringify({live, fin, side}));""")
         self.assertEqual(got["side"]["activeChatReading"], "Reading")
         self.assertEqual(got["side"]["modelsReading"], "Reading · 50%")
 
+    def test_qwen38_custom_kvarn_ui_no_fp16_fallback_and_facts(self):
+        """Models page shows exact KVarN+PT memory (never FP16 fallback) and About facts format kv_tail/iters/mib."""
+        got = self.node("""
+const md = await import(web + "/models.js");
+const set = await import(web + "/settings.js");
+const state = await import(web + "/state.js");
+md.MS.data = {gpus: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}]};
+const walk = (v, rows) => {
+  if (!v || typeof v !== "object") return;
+  if (Array.isArray(v)) { v.forEach((x) => walk(x, rows)); return; }
+  const n = v.type && v.type.name;
+  if (n === "Row") rows.push([v.props.label, v.props.flag || null, v.props.hint || ""]);
+  if (n === "CtxSlider") rows.push(["slider", null, v.props.hint || ""]);
+  if (n === "Seg") rows.push(["seg", v.props.label, v.props.options.map((o) => o.id).join()]);
+  if (v.props) { walk(v.props.children, rows); walk(v.props.below, rows); }
+};
+const base = {
+  family: "qwen", model: "cyber-frost-3.8-ps", file: "maya-cyber-frost.json", running: false, backend: "cuda",
+  choices: {draft: ["mtp", "none"], images: false, kv: ["fp16", "int8", "k8v4", "q4_0", "custom"]},
+  context_range: {min: 4096, max: 262144, tested: 262144},
+  settings: {context: 65536, gpus: [0], env: {}, images: false, reserve_mib: null, draft: "mtp",
+             expert_cache: null, prefill: null, kv: "custom", ram_gb: null},
+};
+const customKnown = {...base, qwen_kv_bytes: 9792, qwen_kv_ring_bytes: 9437184,
+  qwen_kv_info: {kv: "kvarn6_v4", k_bits: 6, v_bits: 4, tail: 128, kvarn_iters: 16,
+                 ring_cap: 384, ring_bytes: 9437184, bytes_per_token: 9792, total_bytes: 651165696}};
+const customUnknown = {...base, qwen_kv_bytes: null, qwen_kv_ring_bytes: null, qwen_kv_info: null};
+const rowsOf = (m) => { const r = []; md.fieldsOf(m, m.settings).forEach((t) => walk(t.rows, r)); return r; };
+const row = (k) => (set.facts().find((r) => r[0] === k) || [k, null])[1];
+state.S.metrics = {engine: {max_context: 65536, kv: "kvarn6_v4", kv_tail: 128, kv_kvarn_iters: 16, kv_mib: "525.0"}};
+const fAsym = row("KV cache");
+state.S.metrics = {engine: {max_context: 65536, kv: "int8", kv_tail: 128, kv_mib: "798.0"}};
+const fStdPt = row("KV cache");
+console.log(JSON.stringify({known: rowsOf(customKnown), unknown: rowsOf(customUnknown), fAsym, fStdPt}));""", fields=True)
+        known_slider = next(h for k, _, h in got["known"] if k == "slider")
+        known_kv_row = next(h for k, _, h in got["known"] if k == "KV cache")
+        known_kv_seg = next(h for k, l, h in got["known"] if k == "seg" and l == "KV cache")
+        unknown_slider = next(h for k, _, h in got["unknown"] if k == "slider")
+        unknown_kv_row = next(h for k, _, h in got["unknown"] if k == "KV cache")
+        self.assertIn("0.61 GB", known_slider)
+        self.assertIn("9.0 MiB FP16 ring", known_slider)
+        self.assertIn("kvarn6_v4", known_kv_row)
+        self.assertIn("tail 128", known_kv_row)
+        self.assertEqual(known_kv_seg, "fp16,int8,k8v4,q4_0,custom")
+        self.assertNotIn("1.6 GB", unknown_slider)
+        self.assertIn("preserved", unknown_kv_row)
+        self.assertEqual(got["fAsym"], "KVarN K6/V4 (tail 128, 16 iters, 525.0 MiB), all in VRAM")
+        self.assertEqual(got["fStdPt"], "8-bit (tail 128, 798.0 MiB), all in VRAM")
+
 
 if __name__ == "__main__":
     unittest.main()

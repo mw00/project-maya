@@ -61,6 +61,9 @@ bool whole_tiles() { return false; }
 }  // namespace maya::prefill::mmq
 #endif
 
+#include "maya/kernels/kv_kvarn.hpp"
+#include "maya/kernels/qsa_ext_attn.hpp"
+
 namespace maya::prefill {
 namespace {
 
@@ -417,7 +420,11 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
     a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
-    a.take<float>((size_t) attn_batch * maya::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
+    const uint64_t attn_scratch_f = core::qsa_kv_ext_config().is_extended()
+        ? std::max(maya::kernels::qsa_decode_attn_scratch_floats(cap, s),
+                   maya::kernels::qsa_ext_decode_attn_scratch_floats(cap, s))
+        : maya::kernels::qsa_decode_attn_scratch_floats(cap, s);
+    a.take<float>((size_t) attn_batch * attn_scratch_f, ok);
     return a.used;
 }
 // Step 2b: which layers' experts go through MMQ (both weight types covered; the Strata Q2_0 pack always - its blob
@@ -664,7 +671,11 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
         m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
-        m.attn_scratch = b.take<float>((size_t) m.attn_batch * maya::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
+        const uint64_t attn_scratch_f = core::qsa_kv_ext_config().is_extended()
+            ? std::max(maya::kernels::qsa_decode_attn_scratch_floats(m.cap, s),
+                       maya::kernels::qsa_ext_decode_attn_scratch_floats(m.cap, s))
+            : maya::kernels::qsa_decode_attn_scratch_floats(m.cap, s);
+        m.attn_scratch = b.take<float>((size_t) m.attn_batch * attn_scratch_f, ok);
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
@@ -1408,6 +1419,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     rope(m.Kc, T, 2, 256, 512, p0, (float) maya::kernels::qsa_freq_base(), m.cs);
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
+                    const bool ext_kv = st.kv_extended();
                     const bool staged = st.kv_mode == 1;
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
@@ -1416,27 +1428,29 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                                             (p0 + s.page_size - 1) / s.page_size, s, m.cs);
                         pt.mark(kPfQsa, cs);
                     }
-                    if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
-                        maya::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
-                        kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
-                                  st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr,   // mode 0: no host mirror
-                                  staged ? &m.stage : nullptr);
-                        maya::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
-                                                      nullptr, staged ? &m.stage : nullptr);
-                    } else if (st.kv_q4) {   // Q4_0 KV (kv_q4.hpp): rotated K and V, the queries below too, the output back
-                        maya::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
-                        maya::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
-                        maya::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
-                                                      &st.host, staged ? &m.stage : nullptr);
-                    } else {
-                        kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
-                                  st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                                  &st.host, staged ? &m.stage : nullptr);
+                    if (!ext_kv) {
+                        if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
+                            maya::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
+                            kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
+                                      st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr,   // mode 0: no host mirror
+                                      staged ? &m.stage : nullptr);
+                            maya::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
+                                                          nullptr, staged ? &m.stage : nullptr);
+                        } else if (st.kv_q4) {   // Q4_0 KV (kv_q4.hpp): rotated K and V, the queries below too, the output back
+                            maya::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
+                            maya::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
+                            maya::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
+                                                          &st.host, staged ? &m.stage : nullptr);
+                        } else {
+                            kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
+                                      &st.host, staged ? &m.stage : nullptr);
+                        }
                     }
                     split_q(m.Qf, m.q, T, m.cs);
                     rms_rows(m.q, (const float*) wqn->data, T * 24, 256, 256, EPS, m.cs);
                     rope(m.q, T, 24, 256, 6144, p0, (float) maya::kernels::qsa_freq_base(), m.cs);
-                    if (st.kv_q4) maya::kernels::fwht256_inplace_cuda(m.q, T * 24, m.cs);
+                    if (!ext_kv && st.kv_q4) maya::kernels::fwht256_inplace_cuda(m.q, T * 24, m.cs);
                     rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
                     rope(m.q_idx, T, 4, 128, 512, p0, (float) maya::kernels::qsa_freq_base(), m.cs);
                     // the indexer appends, token by token; then scores + selection for many queries at once:
@@ -1569,15 +1583,85 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     static const bool old_attn = std::getenv("MAYA_PROMPT_ATTN_OLD") != nullptr;
-                    if (old_attn || !maya::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                            m.attn, T, m.cs))
-                        for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
-                            const int64_t nb = std::min(m.attn_batch, T - t0);
-                            maya::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
-                                                                   m.steps_dev + t0 * maya::kernels::kStepCount, m.cap,
-                                                                   s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+                    if (ext_kv) {
+                        const maya::kernels::KvExtDesc ext_desc = core::qsa_kv_ext_desc(st, g);
+                        const int64_t live_overhead = (int64_t) st.kv_pt_tail + (st.kv_kvarn ? 127 : 0);
+                        const int64_t max_sub = std::max<int64_t>(1, st.kv_ring_cap - live_overhead);
+                        for (int64_t s0 = 0; s0 < T; s0 += max_sub) {
+                            const int64_t nb = std::min(max_sub, T - s0);
+                            const int64_t p = p0 + s0;
+                            maya::kernels::kv_kvarn_ring_append_cuda(st.k_ring, st.v_ring,
+                                                                     m.Kc + s0 * 512, m.Vc + s0 * 512,
+                                                                     p, nb, (int) st.kv_ring_cap, 2, 256, m.cs);
+                            if (!st.kv_kvarn) {
+                                if (st.kv_hybrid) {
+                                    maya::kernels::fwht256_inplace_cuda(m.Vc + s0 * 512, nb * 2, m.cs);
+                                    kv_append(m.Kc + s0 * 512, m.Kc + s0 * 512, nb, p, st.page_table, s.page_size,
+                                              nullptr, nullptr, st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs,
+                                              nullptr, nullptr);
+                                    maya::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p, nb,
+                                                                m.Vc + s0 * 512, m.Vc + s0 * 512, s, m.cs,
+                                                                nullptr, nullptr);
+                                } else if (st.kv_q4) {
+                                    maya::kernels::fwht256_inplace_cuda(m.Kc + s0 * 512, nb * 2, m.cs);
+                                    maya::kernels::fwht256_inplace_cuda(m.Vc + s0 * 512, nb * 2, m.cs);
+                                    maya::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p, nb,
+                                                                m.Kc + s0 * 512, m.Vc + s0 * 512, s, m.cs,
+                                                                &st.host, nullptr);
+                                } else {
+                                    kv_append(m.Kc + s0 * 512, m.Vc + s0 * 512, nb, p, st.page_table, s.page_size,
+                                              nullptr, nullptr, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
+                                              &st.host, nullptr);
+                                }
+                            }
+                            if (old_attn || !maya::kernels::qsa_ext_prompt_attn_batch(
+                                                m.q + s0 * ZV, pools, ext_desc, st.ext_state_dev,
+                                                m.sel_ids + s0 * m.cap,
+                                                m.steps_dev + s0 * maya::kernels::kStepCount,
+                                                m.cap, s, m.attn + s0 * ZV, nb, m.cs)) {
+                                for (int64_t t0 = 0; t0 < nb; t0 += m.attn_batch) {
+                                    const int64_t ab = std::min(m.attn_batch, nb - t0);
+                                    maya::kernels::qsa_ext_decode_attn_batch(
+                                        m.q + (s0 + t0) * ZV, pools, ext_desc, st.ext_state_dev,
+                                        m.sel_ids + (s0 + t0) * m.cap,
+                                        m.steps_dev + (s0 + t0) * maya::kernels::kStepCount,
+                                        m.cap, s, m.attn_scratch, m.attn + (s0 + t0) * ZV, ab, m.cs);
+                                }
+                            }
+                            if (st.kv_kvarn) {
+                                const int32_t old_sealed = std::min<int32_t>(
+                                    maya::kernels::kv_ext_kvarn_cutoff((int) p, st.kv_pt_tail) /
+                                        maya::kernels::kKvarnTileTokens,
+                                    (int32_t) st.kv_max_groups);
+                                const int32_t new_sealed = std::min<int32_t>(
+                                    maya::kernels::kv_ext_kvarn_cutoff((int) (p + nb), st.kv_pt_tail) /
+                                        maya::kernels::kKvarnTileTokens,
+                                    (int32_t) st.kv_max_groups);
+                                if (new_sealed > old_sealed) {
+                                    maya::kernels::kv_kvarn_seal_groups_cuda(
+                                        st.k_ring, st.v_ring, st.k_kvarn, st.v_kvarn,
+                                        (int64_t) old_sealed, (int64_t) (new_sealed - old_sealed),
+                                        (int) st.kv_ring_cap, 2, 256,
+                                        st.kv_k_bits, st.kv_v_bits, st.kv_kvarn_iters, m.cs);
+                                }
+                                maya::kernels::kv_ext_state_set_cuda(st.ext_state_dev, new_sealed,
+                                                                     (int32_t) (p + nb), m.cs);
+                            } else {
+                                maya::kernels::kv_ext_state_set_cuda(st.ext_state_dev, 0,
+                                                                     (int32_t) (p + nb), m.cs);
+                            }
                         }
-                    if (st.kv_q4 || st.kv_hybrid) maya::kernels::fwht256_inplace_cuda(m.attn, T * 24, m.cs);
+                    } else {
+                        if (old_attn || !maya::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                                m.attn, T, m.cs))
+                            for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
+                                const int64_t nb = std::min(m.attn_batch, T - t0);
+                                maya::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
+                                                                       m.steps_dev + t0 * maya::kernels::kStepCount, m.cap,
+                                                                       s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+                            }
+                        if (st.kv_q4 || st.kv_hybrid) maya::kernels::fwht256_inplace_cuda(m.attn, T * 24, m.cs);
+                    }
                     pt.mark(kPfQsa, cs);
                     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
@@ -2019,6 +2103,62 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             line += h;
         }
         std::fprintf(stderr, "maya prefill: GDN_HASH %s\n", line.c_str());
+    }
+    return true;
+}
+
+bool Prefill::lm_head_batch(const float* R_rows, int64_t n_rows, int ggml_type, const void* w_out_blocks,
+                            int64_t n_vocab, float* fallback_logits_dev,
+                            const std::function<bool(int64_t row0, int64_t count, const float* d_logits,
+                                                     std::string& err)>& on_batch,
+                            std::string& err) {
+    if (n_rows <= 0) return true;
+    Impl& m = *impl_;
+    if (m.wt == nullptr || m.g == nullptr || m.region == nullptr || w_out_blocks == nullptr || n_vocab <= 0) {
+        err = "prefill lm_head_batch: invalid state or arguments";
+        return false;
+    }
+    const core::WeightRef* wn = m.wt->find("output_hc_norm.weight");
+    const core::WeightRef* wd = m.wt->find("output_hc_down.weight");
+    const core::WeightRef* wu = m.wt->find("output_hc_up.weight");
+    if (!wn || !wd || !wu || wn->kind != core::WeightKind::F32 ||
+        wd->kind != core::WeightKind::Bf16InF32 || wu->kind != core::WeightKind::Bf16InF32) {
+        err = "prefill lm_head_batch: output_hc_* weights missing or wrong form";
+        return false;
+    }
+    const core::OnDevice on_device(m.device);
+    const uint64_t row_bytes = (uint64_t) n_vocab * sizeof(float);
+    const int64_t reg_cap = (int64_t) (m.region_bytes / row_bytes);
+    const int64_t max_b = (reg_cap >= 1) ? std::min<int64_t>(reg_cap, 64) : 1;
+    if (reg_cap < 1 && fallback_logits_dev == nullptr) {
+        err = "prefill lm_head_batch: scratch region too small for one vocab row and no fallback buffer";
+        return false;
+    }
+    float* const d_out = (reg_cap >= 1) ? reinterpret_cast<float*>(m.region) : fallback_logits_dev;
+    try {
+        for (int64_t s0 = 0; s0 < n_rows; s0 += m.T) {
+            const int64_t ns = std::min(m.T, n_rows - s0);
+            const float* Rs = R_rows + (size_t) s0 * (size_t) D;
+            gr_norm_rs(Rs, (const float*) wn->data, EPS, m.grs, m.xn16, ns, m.cs);
+            if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, ns, "output_hc_down.weight", err)) return false;
+            gr_silu(m.lo, m.lo16, ns, m.cs);
+            if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, ns, "output_hc_up.weight", err)) return false;
+            gr_mix_r(Rs, m.grs, (const float*) wn->data, m.gated, m.mixed, nullptr, ns, m.cs, m.mixed_h);
+            for (int64_t b0 = 0; b0 < ns; b0 += max_b) {
+                const int64_t nb = std::min(max_b, ns - b0);
+                m.gemm.native(m.mixed_h + (size_t) b0 * (size_t) N, ggml_type, w_out_blocks,
+                              d_out, nb, n_vocab, N);
+                const cudaError_t st = cudaStreamSynchronize(m.cs);
+                if (st != cudaSuccess) {
+                    err = std::string("prefill lm_head_batch: ") + cudaGetErrorString(st);
+                    return false;
+                }
+                if (on_batch && !on_batch(s0 + b0, nb, d_out, err)) return false;
+            }
+        }
+    } catch (const std::exception& e) {
+        err = std::string("prefill lm_head_batch: ") + e.what();
+        return false;
     }
     return true;
 }
