@@ -623,7 +623,8 @@ void run_std_pt_case(k::KvExtStdMode mode, int tail, int ctx, int ring_cap,
     cudaFree(d_dec); cudaFree(d_pro); cudaFree(d_step); cudaFree(d_scratch);
 }
 
-void bench_long_context(int ctx, int n_q) {
+void bench_long_context(int ctx, int n_q, const char* mode_filter = nullptr, bool prompt_only = false,
+                        bool decode_only = false, int reps = 5) {
     const k::QsaShapes s = k::qsa_real_shapes();
     constexpr int NH = 24, NKV = 2, HD = 256, PS = 4, ROW_ELEMS = NKV * HD;
     const int64_t cap = k::qsa_selection_width(ctx, s);  // 2051
@@ -631,6 +632,10 @@ void bench_long_context(int ctx, int n_q) {
     const int pages = ctx / PS;
     const int n_rows = pages * NKV * PS;
     const int tail = 128;
+
+    auto want = [&](const char* name) {
+        return !mode_filter || std::strcmp(mode_filter, name) == 0 || std::strcmp(mode_filter, "all") == 0;
+    };
 
     std::mt19937 rng(777);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -679,22 +684,31 @@ void bench_long_context(int ctx, int n_q) {
     ck(cudaEventCreate(&ev1), "ev1");
 
     auto time_ms = [&](auto fn) -> float {
+        if (reps <= 1) {
+            ck(cudaEventRecord(ev0), "rec0");
+            fn();
+            ck(cudaEventRecord(ev1), "rec1");
+            ck(cudaEventSynchronize(ev1), "sync1");
+            float ms = 0.0f;
+            ck(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
+            return ms;
+        }
         fn();  // warmup
         ck(cudaDeviceSynchronize(), "warmup");
-        constexpr int kReps = 5;
         ck(cudaEventRecord(ev0), "rec0");
-        for (int r = 0; r < kReps; ++r) fn();
+        for (int r = 0; r < reps; ++r) fn();
         ck(cudaEventRecord(ev1), "rec1");
         ck(cudaEventSynchronize(ev1), "sync1");
         float ms = 0.0f;
         ck(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
-        return ms / (float) kReps;
+        return ms / (float) reps;
     };
 
     const int64_t dec_batch = std::min<int64_t>(32, n_q);
     float* d_scratch = dalloc_zero<float>((size_t) dec_batch * k::qsa_ext_decode_attn_scratch_floats(cap, s));
 
-    auto run_kvarn_bench = [&](int bits, const char* name) {
+    auto run_kvarn_bench = [&](int bits, const char* name, const char* key) {
+        if (!want(key)) return;
         const size_t sb = (size_t) k::kvarn_slice_bytes(bits);
         uint8_t* d_kk = dalloc_zero<uint8_t>((size_t) n_groups * NKV * 2 * sb);
         uint8_t* d_vk = dalloc_zero<uint8_t>((size_t) n_groups * NKV * 2 * sb);
@@ -707,10 +721,10 @@ void bench_long_context(int ctx, int n_q) {
         ext.kvarn_iters = 16; ext.n_head_kv = NKV; ext.head_dim = HD;
         ext.is_kvarn = 1; ext.max_groups = n_groups;
 
-        const float pro_ms = time_ms([&]() {
+        const float pro_ms = decode_only ? 0.0f : time_ms([&]() {
             k::qsa_ext_prompt_attn_batch(d_q, pools, ext, d_ext_state, d_ids, d_steps, cap, s, d_out, n_q, nullptr);
         });
-        const float dec_ms = time_ms([&]() {
+        const float dec_ms = prompt_only ? 0.0f : time_ms([&]() {
             for (int64_t q0 = 0; q0 < n_q; q0 += dec_batch) {
                 k::qsa_ext_decode_attn_batch(d_q + q0 * NH * HD, pools, ext, d_ext_state,
                                              d_ids + q0 * cap, d_steps + q0 * k::kStepCount,
@@ -718,15 +732,15 @@ void bench_long_context(int ctx, int n_q) {
                                              std::min(dec_batch, n_q - q0), nullptr);
             }
         });
-        std::printf("  %-10s ctx=%d n_q=%4d: prompt_tc=%6.3f ms  decode_b32=%6.3f ms\n",
-                    name, ctx, n_q, pro_ms, dec_ms);
+        std::printf("  %-10s ctx=%d n_q=%4d: prompt_tc=%6.3f ms  decode_b%lld=%6.3f ms\n",
+                    name, ctx, n_q, pro_ms, (long long) dec_batch, dec_ms);
         cudaFree(d_kk); cudaFree(d_vk);
     };
 
-    run_kvarn_bench(4, "KVarN4");
-    run_kvarn_bench(6, "KVarN6");
+    run_kvarn_bench(4, "KVarN4", "kvarn4");
+    run_kvarn_bench(6, "KVarN6", "kvarn6");
 
-    {
+    if (want("int8")) {
         int8_t* d_kq = dalloc_zero<int8_t>((size_t) n_rows * HD);
         int8_t* d_vq = dalloc_zero<int8_t>((size_t) n_rows * HD);
         uint16_t* d_ks = dalloc_zero<uint16_t>((size_t) n_rows * 4);
@@ -740,10 +754,10 @@ void bench_long_context(int ctx, int n_q) {
         ext.n_head_kv = NKV; ext.head_dim = HD;
         ext.std_mode = (int32_t) k::KvExtStdMode::Int8;
 
-        const float pro_ms = time_ms([&]() {
+        const float pro_ms = decode_only ? 0.0f : time_ms([&]() {
             k::qsa_ext_prompt_attn_batch(d_q, pools, ext, nullptr, d_ids, d_steps, cap, s, d_out, n_q, nullptr);
         });
-        const float dec_ms = time_ms([&]() {
+        const float dec_ms = prompt_only ? 0.0f : time_ms([&]() {
             for (int64_t q0 = 0; q0 < n_q; q0 += dec_batch) {
                 k::qsa_ext_decode_attn_batch(d_q + q0 * NH * HD, pools, ext, nullptr,
                                              d_ids + q0 * cap, d_steps + q0 * k::kStepCount,
@@ -751,12 +765,12 @@ void bench_long_context(int ctx, int n_q) {
                                              std::min(dec_batch, n_q - q0), nullptr);
             }
         });
-        std::printf("  %-10s ctx=%d n_q=%4d: prompt_tc=%6.3f ms  decode_b32=%6.3f ms\n",
-                    "INT8+PT", ctx, n_q, pro_ms, dec_ms);
+        std::printf("  %-10s ctx=%d n_q=%4d: prompt_tc=%6.3f ms  decode_b%lld=%6.3f ms\n",
+                    "INT8+PT", ctx, n_q, pro_ms, (long long) dec_batch, dec_ms);
         cudaFree(d_kq); cudaFree(d_vq); cudaFree(d_ks); cudaFree(d_vs);
     }
 
-    {
+    if (want("q4_0")) {
         constexpr int Q4_ROW_BYTES = (HD / k::QK4_0) * (int) sizeof(k::block_q4_0);
         uint8_t* d_kq4 = dalloc_zero<uint8_t>((size_t) n_rows * Q4_ROW_BYTES);
         uint8_t* d_vq4 = dalloc_zero<uint8_t>((size_t) n_rows * Q4_ROW_BYTES);
@@ -769,10 +783,10 @@ void bench_long_context(int ctx, int n_q) {
         ext.n_head_kv = NKV; ext.head_dim = HD;
         ext.std_mode = (int32_t) k::KvExtStdMode::Q4_0;
 
-        const float pro_ms = time_ms([&]() {
+        const float pro_ms = decode_only ? 0.0f : time_ms([&]() {
             k::qsa_ext_prompt_attn_batch(d_q, pools, ext, nullptr, d_ids, d_steps, cap, s, d_out, n_q, nullptr);
         });
-        const float dec_ms = time_ms([&]() {
+        const float dec_ms = prompt_only ? 0.0f : time_ms([&]() {
             for (int64_t q0 = 0; q0 < n_q; q0 += dec_batch) {
                 k::qsa_ext_decode_attn_batch(d_q + q0 * NH * HD, pools, ext, nullptr,
                                              d_ids + q0 * cap, d_steps + q0 * k::kStepCount,
@@ -780,8 +794,8 @@ void bench_long_context(int ctx, int n_q) {
                                              std::min(dec_batch, n_q - q0), nullptr);
             }
         });
-        std::printf("  %-10s ctx=%d n_q=%4d: prompt_tc=%6.3f ms  decode_b32=%6.3f ms\n",
-                    "Q4_0+PT", ctx, n_q, pro_ms, dec_ms);
+        std::printf("  %-10s ctx=%d n_q=%4d: prompt_tc=%6.3f ms  decode_b%lld=%6.3f ms\n",
+                    "Q4_0+PT", ctx, n_q, pro_ms, (long long) dec_batch, dec_ms);
         cudaFree(d_kq4); cudaFree(d_vq4);
     }
 
@@ -796,8 +810,28 @@ void bench_long_context(int ctx, int n_q) {
 
 int main(int argc, char** argv) {
     bool quick = false;
+    bool bench_only = false;
+    bool prompt_only = false;
+    bool decode_only = false;
+    const char* mode_filter = nullptr;
+    int bench_nq = 0;
+    int bench_reps = 5;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--quick") == 0) quick = true;
+        else if (std::strcmp(argv[i], "--bench-only") == 0) bench_only = true;
+        else if (std::strcmp(argv[i], "--prompt-only") == 0) prompt_only = true;
+        else if (std::strcmp(argv[i], "--decode-only") == 0) decode_only = true;
+        else if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode_filter = argv[++i];
+        else if (std::strcmp(argv[i], "--nq") == 0 && i + 1 < argc) bench_nq = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc) bench_reps = std::atoi(argv[++i]);
+    }
+
+    if (bench_only) {
+        const int nq = bench_nq > 0 ? bench_nq : 2048;
+        std::printf("=== qsa_ext_attn_parity --bench-only (ctx=32768, n_q=%d, mode=%s) ===\n",
+                    nq, mode_filter ? mode_filter : "all");
+        bench_long_context(32768, nq, mode_filter, prompt_only, decode_only, bench_reps);
+        return 0;
     }
 
     std::printf("=== Running qsa_ext_attn_parity%s ===\n", quick ? " (--quick)" : "");

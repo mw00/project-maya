@@ -111,40 +111,91 @@ __device__ __forceinline__ void fwht256_warp(float r[8], int lane) {
     }
 }
 
-// Extract one 128-element KVarN slice row in the WHT128-rotated basis into strided-by-32 registers.
-// Uses a single coalesced 32-bit word load per lane (4*BITS words <= 32 words) and full-mask warp shuffles.
+__device__ __forceinline__ float rcp_fast(float x) {
+#if defined(__CUDA_ARCH__) && !defined(MAYA_USE_HIP) && !defined(SYCL_LANGUAGE_VERSION)
+    float r;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+#else
+    return 1.0f / x;
+#endif
+}
+
+// Extract one 128-element KVarN slice row in the WHT128-rotated basis directly into dst as float4
+// (4 contiguous elements per lane -> uint8/uint16/uint32 zero-shuffle paths for 2/4/8 bits,
+// 2-shuffle __funnelshift_r for 3/5/6/7 bits, single coalesced uint2 col_scale load, sts.128 write).
 template <int BITS>
-__device__ __forceinline__ void unpack_kvarn_slice_rot(const uint8_t* __restrict__ slice_ptr,
-                                                       int tok, int lane, float out[4]) {
+__device__ __forceinline__ void unpack_kvarn_slice_contig_f32(const uint8_t* __restrict__ slice_ptr,
+                                                              int tok, int lane, float* __restrict__ dst) {
     constexpr uint32_t kMask = (1u << BITS) - 1u;
     constexpr int kWords = 4 * BITS;
-    const uint16_t* col_scale_h = reinterpret_cast<const uint16_t*>(slice_ptr + kKvarnColScaleOffset);
+
     const uint16_t* row_min_h = reinterpret_cast<const uint16_t*>(slice_ptr + kKvarnRowMinOffset);
     const uint16_t* row_step_h = reinterpret_cast<const uint16_t*>(slice_ptr + kKvarnRowStepOffset);
-    const uint32_t* row_words = reinterpret_cast<const uint32_t*>(
-        slice_ptr + kKvarnHeaderBytes + (size_t) tok * (size_t) (16 * BITS));
+    const uint16_t rmin_bits = __ldg(row_min_h + tok);
+    const uint16_t rstep_bits = __ldg(row_step_h + tok);
+    const uint2 cs_u2 = __ldg(reinterpret_cast<const uint2*>(slice_ptr + kKvarnColScaleOffset) + lane);
 
-    const float rmin = __half2float(__ushort_as_half(__ldg(row_min_h + tok)));
-    const float rstep = __half2float(__ushort_as_half(__ldg(row_step_h + tok)));
-    const uint32_t w = (lane < kWords) ? __ldg(row_words + lane) : 0u;
-
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int c = k * 32 + lane;
-        const int bit_pos = c * BITS;
-        const int word_idx = bit_pos >> 5;
-        const int bit_off = bit_pos & 31;
-        const uint32_t lo = __shfl_sync(0xffffffffu, w, word_idx);
-        const int next_idx = (word_idx + 1 < 32) ? (word_idx + 1) : 31;
-        const uint32_t hi = __shfl_sync(0xffffffffu, w, next_idx);
-        uint32_t q = lo >> bit_off;
-        if (bit_off + BITS > 32) q |= (hi << (32 - bit_off));
-        q &= kMask;
-
-        const float cs = __half2float(__ushort_as_half(__ldg(col_scale_h + c)));
-        const float inv_cs = (cs > 0.0f && isfinite(cs)) ? (1.0f / cs) : 0.0f;
-        out[k] = fmaf((float) q, rstep, rmin) * inv_cs;
+    const uint8_t* row_bytes = slice_ptr + kKvarnHeaderBytes + (size_t) tok * (size_t) (16 * BITS);
+    uint32_t raw_p;
+    if constexpr (BITS == 2) {
+        raw_p = (uint32_t) __ldg(row_bytes + lane);
+    } else if constexpr (BITS == 4) {
+        raw_p = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(row_bytes) + lane);
+    } else if constexpr (BITS == 8) {
+        raw_p = __ldg(reinterpret_cast<const uint32_t*>(row_bytes) + lane);
+    } else {
+        const uint32_t* row_words = reinterpret_cast<const uint32_t*>(row_bytes);
+        raw_p = (lane < kWords) ? __ldg(row_words + lane) : 0u;
     }
+
+    const __half2* cs_h2 = reinterpret_cast<const __half2*>(&cs_u2);
+    const float2 f0 = __half22float2(cs_h2[0]);
+    const float2 f1 = __half22float2(cs_h2[1]);
+    // FP16 max finite value is 65504.0f, so (0 < f < 65536) is exact for positive finite FP16.
+    const float ic0 = (f0.x > 0.0f && f0.x < 65536.0f) ? rcp_fast(f0.x) : 0.0f;
+    const float ic1 = (f0.y > 0.0f && f0.y < 65536.0f) ? rcp_fast(f0.y) : 0.0f;
+    const float ic2 = (f1.x > 0.0f && f1.x < 65536.0f) ? rcp_fast(f1.x) : 0.0f;
+    const float ic3 = (f1.y > 0.0f && f1.y < 65536.0f) ? rcp_fast(f1.y) : 0.0f;
+
+    const float rmin = __half2float(__ushort_as_half(rmin_bits));
+    const float rstep = __half2float(__ushort_as_half(rstep_bits));
+
+    uint32_t q0, q1, q2, q3;
+    if constexpr (BITS == 2) {
+        q0 = raw_p & 0x3u;
+        q1 = (raw_p >> 2) & 0x3u;
+        q2 = (raw_p >> 4) & 0x3u;
+        q3 = (raw_p >> 6) & 0x3u;
+    } else if constexpr (BITS == 4) {
+        q0 = raw_p & 0xFu;
+        q1 = (raw_p >> 4) & 0xFu;
+        q2 = (raw_p >> 8) & 0xFu;
+        q3 = (raw_p >> 12) & 0xFu;
+    } else if constexpr (BITS == 8) {
+        q0 = raw_p & 0xFFu;
+        q1 = (raw_p >> 8) & 0xFFu;
+        q2 = (raw_p >> 16) & 0xFFu;
+        q3 = raw_p >> 24;
+    } else {
+        const int bit_pos = lane * (4 * BITS);
+        const int wi = bit_pos >> 5;
+        const int bo = bit_pos & 31;
+        const uint32_t lo = __shfl_sync(0xffffffffu, raw_p, wi);
+        const int next_wi = (wi + 1 < kWords) ? (wi + 1) : (kWords - 1);
+        const uint32_t hi = __shfl_sync(0xffffffffu, raw_p, next_wi);
+        const uint32_t p = __funnelshift_r(lo, hi, bo);
+        q0 = p & kMask;
+        q1 = (p >> BITS) & kMask;
+        q2 = (p >> (2 * BITS)) & kMask;
+        q3 = (p >> (3 * BITS)) & kMask;
+    }
+
+    *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(
+        fmaf((float) q0, rstep, rmin) * ic0,
+        fmaf((float) q1, rstep, rmin) * ic1,
+        fmaf((float) q2, rstep, rmin) * ic2,
+        fmaf((float) q3, rstep, rmin) * ic3);
 }
 
 __device__ __forceinline__ void load_kvarn_row_f32(const uint8_t* __restrict__ side_pool,
@@ -156,26 +207,20 @@ __device__ __forceinline__ void load_kvarn_row_f32(const uint8_t* __restrict__ s
     const int tok = cell & (kKvarnTileTokens - 1);
     const size_t base_slice = (size_t) group * (size_t) slices_per_side + (size_t) kvh * kKvarnSlicesPerHead;
 
-    float v0[4], v1[4];
     const uint8_t* p0 = side_pool + base_slice * sbytes;
     const uint8_t* p1 = p0 + sbytes;
     switch (bits) {
-        case 2: unpack_kvarn_slice_rot<2>(p0, tok, lane, v0); unpack_kvarn_slice_rot<2>(p1, tok, lane, v1); break;
-        case 3: unpack_kvarn_slice_rot<3>(p0, tok, lane, v0); unpack_kvarn_slice_rot<3>(p1, tok, lane, v1); break;
-        case 4: unpack_kvarn_slice_rot<4>(p0, tok, lane, v0); unpack_kvarn_slice_rot<4>(p1, tok, lane, v1); break;
-        case 5: unpack_kvarn_slice_rot<5>(p0, tok, lane, v0); unpack_kvarn_slice_rot<5>(p1, tok, lane, v1); break;
-        case 6: unpack_kvarn_slice_rot<6>(p0, tok, lane, v0); unpack_kvarn_slice_rot<6>(p1, tok, lane, v1); break;
-        case 7: unpack_kvarn_slice_rot<7>(p0, tok, lane, v0); unpack_kvarn_slice_rot<7>(p1, tok, lane, v1); break;
-        case 8: unpack_kvarn_slice_rot<8>(p0, tok, lane, v0); unpack_kvarn_slice_rot<8>(p1, tok, lane, v1); break;
+        case 2: unpack_kvarn_slice_contig_f32<2>(p0, tok, lane, dst); unpack_kvarn_slice_contig_f32<2>(p1, tok, lane, dst + 128); break;
+        case 3: unpack_kvarn_slice_contig_f32<3>(p0, tok, lane, dst); unpack_kvarn_slice_contig_f32<3>(p1, tok, lane, dst + 128); break;
+        case 4: unpack_kvarn_slice_contig_f32<4>(p0, tok, lane, dst); unpack_kvarn_slice_contig_f32<4>(p1, tok, lane, dst + 128); break;
+        case 5: unpack_kvarn_slice_contig_f32<5>(p0, tok, lane, dst); unpack_kvarn_slice_contig_f32<5>(p1, tok, lane, dst + 128); break;
+        case 6: unpack_kvarn_slice_contig_f32<6>(p0, tok, lane, dst); unpack_kvarn_slice_contig_f32<6>(p1, tok, lane, dst + 128); break;
+        case 7: unpack_kvarn_slice_contig_f32<7>(p0, tok, lane, dst); unpack_kvarn_slice_contig_f32<7>(p1, tok, lane, dst + 128); break;
+        case 8: unpack_kvarn_slice_contig_f32<8>(p0, tok, lane, dst); unpack_kvarn_slice_contig_f32<8>(p1, tok, lane, dst + 128); break;
         default:
-#pragma unroll
-            for (int k = 0; k < 4; ++k) { v0[k] = 0.0f; v1[k] = 0.0f; }
+            *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(0.f, 0.f, 0.f, 0.f);
+            *reinterpret_cast<float4*>(dst + 128 + lane * 4) = make_float4(0.f, 0.f, 0.f, 0.f);
             break;
-    }
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        dst[k * 32 + lane] = v0[k];
-        dst[(k + 4) * 32 + lane] = v1[k];
     }
 }
 

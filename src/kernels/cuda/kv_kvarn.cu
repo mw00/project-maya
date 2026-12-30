@@ -6,12 +6,13 @@
 // scalar oracle in include/maya/kernels/kv_kvarn.hpp byte-for-byte across all bit widths 2..8 and iters {8, 16}.
 //
 // Design:
-//   - Register-resident 512-thread CTA (16 warps x 32 lanes) per (group, slice):
-//       * Each warp owns 8 consecutive token rows (warp * 8 + 0..7).
+//   - Register-resident CTA per (group, slice): 1024 threads (32 warps x 32 lanes, 4 rows/warp, ~34.8 KB
+//     static SMEM) on CUDA; 512 threads (16 warps x 32 lanes, 8 rows/warp, ~20.5 KB static SMEM) on HIP/SYCL
+//     to stay well under SYCL's 32 KB default shared memory limit.
 //       * Each lane owns 4 columns (k * 32 + lane, k = 0..3).
 //       * 128-pt WHT and row variance reductions execute purely in registers + full-mask warp shuffles.
-//       * Column variance reductions use bank-conflict-free [16][128] static shared memory (~21.6 KB total,
-//         well under SYCL's 32 KB default dynamic shared memory limit).
+//       * Column variance reductions use bank-conflict-free [kSealWarps][128] static shared memory,
+//         reused for Phase 4 quantized row staging after Sinkhorn completes.
 //       * All n_head_kv * (head_dim / 128) * 2 slices (8 slices for Qwen 3.8) seal in a single kernel launch.
 //   - HIP/SYCL clean: alignas(16) __shared__, full warp mask 0xffffffffu, only mapped CUDA runtime calls.
 
@@ -35,10 +36,27 @@ void kvarn_check(const char* what) {
     }
 }
 
+// Balanced 128-element binary-tree reduction for a pair of rows (sum and sum_sq) held in 1 warp.
+// Interleaves shuffles at each level for better ILP while matching kvarn_tree_sum_128() bit-for-bit.
+__device__ __forceinline__ void warp_tree_sum_128_pair(float v0, float v1, float v2, float v3,
+                                                       float q0, float q1, float q2, float q3,
+                                                       float& sum_out, float& sq_out) {
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        v0 = v0 + __shfl_xor_sync(0xffffffffu, v0, off);
+        q0 = q0 + __shfl_xor_sync(0xffffffffu, q0, off);
+        v1 = v1 + __shfl_xor_sync(0xffffffffu, v1, off);
+        q1 = q1 + __shfl_xor_sync(0xffffffffu, q1, off);
+        v2 = v2 + __shfl_xor_sync(0xffffffffu, v2, off);
+        q2 = q2 + __shfl_xor_sync(0xffffffffu, q2, off);
+        v3 = v3 + __shfl_xor_sync(0xffffffffu, v3, off);
+        q3 = q3 + __shfl_xor_sync(0xffffffffu, q3, off);
+    }
+    sum_out = (v0 + v1) + (v2 + v3);
+    sq_out  = (q0 + q1) + (q2 + q3);
+}
+
 // Balanced 128-element binary-tree reduction for a single row held in 1 warp (4 elements per lane).
-// Order matches kvarn_tree_sum_128() identically:
-//   levels 1..5 reduce within each 32-element segment k via xor 1, 2, 4, 8, 16;
-//   level 6 sums (s0 + s1) and (s2 + s3); level 7 sums those two.
 __device__ __forceinline__ float warp_tree_sum_128(float v0, float v1, float v2, float v3) {
 #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
@@ -47,13 +65,22 @@ __device__ __forceinline__ float warp_tree_sum_128(float v0, float v1, float v2,
         v2 = v2 + __shfl_xor_sync(0xffffffffu, v2, off);
         v3 = v3 + __shfl_xor_sync(0xffffffffu, v3, off);
     }
-    const float s01 = v0 + v1;
-    const float s23 = v2 + v3;
-    const float total = s01 + s23;
-    return __shfl_sync(0xffffffffu, total, 0);
+    return (v0 + v1) + (v2 + v3);
 }
 
-// Reduce 16 warp partial sums in exact balanced binary-tree order matching kvarn_tree_sum_128().
+// Reduce 32 warp partial sums (4 rows/warp) in exact balanced binary-tree order matching kvarn_tree_sum_128().
+__device__ __forceinline__ float tree_sum_32(const float p[32]) {
+    float t[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) t[i] = p[2 * i] + p[2 * i + 1];
+    const float a0 = (t[0] + t[1]) + (t[2] + t[3]);
+    const float a1 = (t[4] + t[5]) + (t[6] + t[7]);
+    const float a2 = (t[8] + t[9]) + (t[10] + t[11]);
+    const float a3 = (t[12] + t[13]) + (t[14] + t[15]);
+    return (a0 + a1) + (a2 + a3);
+}
+
+// Reduce 16 warp partial sums (8 rows/warp) in exact balanced binary-tree order matching kvarn_tree_sum_128().
 __device__ __forceinline__ float tree_sum_16(const float p[16]) {
     const float a0 = (p[0] + p[1]) + (p[2] + p[3]);
     const float a1 = (p[4] + p[5]) + (p[6] + p[7]);
@@ -61,6 +88,14 @@ __device__ __forceinline__ float tree_sum_16(const float p[16]) {
     const float a3 = (p[12] + p[13]) + (p[14] + p[15]);
     return (a0 + a1) + (a2 + a3);
 }
+
+#if !defined(MAYA_USE_HIP) && !defined(SYCL_LANGUAGE_VERSION)
+constexpr int kSealWarps = 32;
+#else
+constexpr int kSealWarps = 16;
+#endif
+constexpr int kSealThreads = kSealWarps * 32;
+constexpr int kSealRowsPerWarp = kKvarnTileTokens / kSealWarps;
 
 // Write `n_tokens` rows of unrotated FP32 K and V into the modulo FP16 ring.
 __global__ void kv_kvarn_ring_append_kernel(uint16_t* __restrict__ k_ring,
@@ -142,20 +177,19 @@ __device__ __forceinline__ void seal_one_group_slice(const uint16_t* __restrict_
                                                      int64_t g_abs, int slice_all,
                                                      int ring_cap, int n_head_kv, int head_dim,
                                                      int k_bits, int v_bits, int iters) {
-    alignas(16) __shared__ float sm_col_sum[16][128];
-    alignas(16) __shared__ float sm_col_sq[16][128];
+    alignas(16) __shared__ float sm_col_sum[kSealWarps][128];
+    alignas(16) __shared__ float sm_col_sq[kSealWarps][128];
     alignas(16) __shared__ float sm_var_r[128];
     alignas(16) __shared__ float sm_var_c[128];
-    alignas(16) __shared__ float sm_log_r[128];
     alignas(16) __shared__ float sm_r_s[128];
-    alignas(16) __shared__ float sm_log_c[128];
     alignas(16) __shared__ float sm_c_s[128];
-    alignas(16) __shared__ uint8_t sm_q_row[16][128];
-    alignas(16) __shared__ float sm_mean_var;
+    alignas(16) __shared__ float sm_log_mean;
     alignas(16) __shared__ int sm_n_act;
+    // Reuse sm_col_sum storage for packed-row staging in Phase 4 (after Sinkhorn completes).
+    uint8_t* sm_q_base = reinterpret_cast<uint8_t*>(&sm_col_sum[0][0]);
 
-    const int tid = (int) threadIdx.x;  // 0..511
-    const int warp = tid >> 5;          // 0..15
+    const int tid = (int) threadIdx.x;  // 0..kSealThreads-1
+    const int warp = tid >> 5;          // 0..kSealWarps-1
     const int lane = tid & 31;          // 0..31
 
     const int slices_per_head = head_dim / kKvarnSliceDim;
@@ -175,12 +209,11 @@ __device__ __forceinline__ void seal_one_group_slice(const uint16_t* __restrict_
     const uint64_t dst_off = ((uint64_t) g_abs * (uint64_t) slices_per_side + (uint64_t) slice_idx) * sbytes;
     uint8_t* dst = (is_v ? v_kvarn : k_kvarn) + dst_off;
 
-    // 1. Load 128x128 FP16 slice from modulo ring into registers w[8][4] and run 128-pt WHT.
-    //    warp owns rows [warp*8 .. warp*8 + 7]; lane owns cols [k*32 + lane] for k = 0..3.
-    float w[8][4];
+    // 1. Load 128x128 FP16 slice from modulo ring into registers w[kSealRowsPerWarp][4] and run 128-pt WHT.
+    float w[kSealRowsPerWarp][4];
 #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        const int row = warp * 8 + r;
+    for (int r = 0; r < kSealRowsPerWarp; ++r) {
+        const int row = warp * kSealRowsPerWarp + r;
         const int64_t ring_row = (pos_base + (int64_t) row) % (int64_t) ring_cap;
         const uint16_t* src_row = ring_src + ring_row * (int64_t) row_elems + slice_col_base;
 
@@ -224,16 +257,17 @@ __device__ __forceinline__ void seal_one_group_slice(const uint16_t* __restrict_
         w[r][3] = x3 * kKvarnInvSqrt128;
     }
 
-    // Initialize Sinkhorn log-scales and linear scales.
+    // Initialize Sinkhorn linear scales (log-scales live in registers for tid < 128).
     if (tid < 128) {
-        sm_log_r[tid] = 0.0f;
         sm_r_s[tid] = 1.0f;
-        sm_log_c[tid] = 0.0f;
         sm_c_s[tid] = 1.0f;
     }
+    float log_r = 0.0f;
+    float log_c = 0.0f;
     __syncthreads();
 
     // 2. Dual-axis variance-based Sinkhorn iterations (iters in {8, 16}).
+    //    4-warp parallel tree_sum_16 + logf/expf; logf(mean_var) evaluated once per pass in lane 0.
     for (int it = 0; it < iters; ++it) {
         // ---- Row variance pass (warp-local) ----
         const float c0 = sm_c_s[lane];
@@ -242,22 +276,22 @@ __device__ __forceinline__ void seal_one_group_slice(const uint16_t* __restrict_
         const float c3 = sm_c_s[lane + 96];
 
 #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            const int row = warp * 8 + r;
+        for (int r = 0; r < kSealRowsPerWarp; ++r) {
+            const int row = warp * kSealRowsPerWarp + r;
             const float rs = sm_r_s[row];
             const float v0 = (w[r][0] * rs) * c0;
             const float v1 = (w[r][1] * rs) * c1;
             const float v2 = (w[r][2] * rs) * c2;
             const float v3 = (w[r][3] * rs) * c3;
-            const float sum = warp_tree_sum_128(v0, v1, v2, v3);
-            const float sum_sq = warp_tree_sum_128(v0 * v0, v1 * v1, v2 * v2, v3 * v3);
+            float sum = 0.0f, sum_sq = 0.0f;
+            warp_tree_sum_128_pair(v0, v1, v2, v3, v0 * v0, v1 * v1, v2 * v2, v3 * v3, sum, sum_sq);
             if (lane == 0) {
                 sm_var_r[row] = kvarn_pop_variance(sum, sum_sq);
             }
         }
         __syncthreads();
 
-        // Warp 0 computes exact balanced-tree mean of active row variances (zero local-memory spill).
+        // Warp 0 computes exact balanced-tree mean of active row variances and logf(mean_var) ONCE.
         if (warp == 0) {
             const float vr0 = sm_var_r[lane];
             const float vr1 = sm_var_r[lane + 32];
@@ -275,7 +309,7 @@ __device__ __forceinline__ void seal_one_group_slice(const uint16_t* __restrict_
                               __popc(__ballot_sync(0xffffffffu, a3));
             if (lane == 0) {
                 sm_n_act = n_act;
-                sm_mean_var = (n_act > 0) ? (sum_v / (float) n_act) : 0.0f;
+                sm_log_mean = (n_act > 0) ? kvarn_logf(sum_v / (float) n_act) : 0.0f;
             }
         }
         __syncthreads();
@@ -283,49 +317,56 @@ __device__ __forceinline__ void seal_one_group_slice(const uint16_t* __restrict_
         if (tid < 128 && sm_n_act > 0) {
             const float v = sm_var_r[tid];
             if (v > kKvarnVarFloor) {
-                const float log_mean = kvarn_logf(sm_mean_var);
-                const float nl = kvarn_clamp(sm_log_r[tid] + 0.5f * (log_mean - kvarn_logf(v)),
-                                             kKvarnLogScaleMin, kKvarnLogScaleMax);
-                sm_log_r[tid] = nl;
-                sm_r_s[tid] = kvarn_expf(nl);
+                log_r = kvarn_clamp(log_r + 0.5f * (sm_log_mean - kvarn_logf(v)),
+                                    kKvarnLogScaleMin, kKvarnLogScaleMax);
+                sm_r_s[tid] = kvarn_expf(log_r);
             }
         }
         __syncthreads();
 
-        // ---- Column variance pass (8 rows local per warp + 16-warp shared tree) ----
-        float rs[8];
+        // ---- Column variance pass (kSealRowsPerWarp rows local per warp + shared tree) ----
+        float rs[kSealRowsPerWarp];
 #pragma unroll
-        for (int r = 0; r < 8; ++r) rs[r] = sm_r_s[warp * 8 + r];
+        for (int r = 0; r < kSealRowsPerWarp; ++r) rs[r] = sm_r_s[warp * kSealRowsPerWarp + r];
 
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const float cs = sm_c_s[k * 32 + lane];
-            float p[8];
-            float q[8];
+            float p[kSealRowsPerWarp];
+            float q[kSealRowsPerWarp];
 #pragma unroll
-            for (int r = 0; r < 8; ++r) {
+            for (int r = 0; r < kSealRowsPerWarp; ++r) {
                 const float x = (w[r][k] * rs[r]) * cs;
                 p[r] = x;
                 q[r] = x * x;
             }
-            sm_col_sum[warp][k * 32 + lane] = ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
-            sm_col_sq[warp][k * 32 + lane]  = ((q[0] + q[1]) + (q[2] + q[3])) + ((q[4] + q[5]) + (q[6] + q[7]));
+            if constexpr (kSealRowsPerWarp == 4) {
+                sm_col_sum[warp][k * 32 + lane] = (p[0] + p[1]) + (p[2] + p[3]);
+                sm_col_sq[warp][k * 32 + lane]  = (q[0] + q[1]) + (q[2] + q[3]);
+            } else {
+                sm_col_sum[warp][k * 32 + lane] = ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+                sm_col_sq[warp][k * 32 + lane]  = ((q[0] + q[1]) + (q[2] + q[3])) + ((q[4] + q[5]) + (q[6] + q[7]));
+            }
         }
         __syncthreads();
 
         if (tid < 128) {
-            float ps[16];
-            float qs[16];
+            float ps[kSealWarps];
+            float qs[kSealWarps];
 #pragma unroll
-            for (int wi = 0; wi < 16; ++wi) {
+            for (int wi = 0; wi < kSealWarps; ++wi) {
                 ps[wi] = sm_col_sum[wi][tid];
                 qs[wi] = sm_col_sq[wi][tid];
             }
-            sm_var_c[tid] = kvarn_pop_variance(tree_sum_16(ps), tree_sum_16(qs));
+            if constexpr (kSealWarps == 32) {
+                sm_var_c[tid] = kvarn_pop_variance(tree_sum_32(ps), tree_sum_32(qs));
+            } else {
+                sm_var_c[tid] = kvarn_pop_variance(tree_sum_16(ps), tree_sum_16(qs));
+            }
         }
         __syncthreads();
 
-        // Warp 0 computes exact balanced-tree mean of active column variances (zero local-memory spill).
+        // Warp 0 computes exact balanced-tree mean of active column variances and logf(mean_var) ONCE.
         if (warp == 0) {
             const float vc0 = sm_var_c[lane];
             const float vc1 = sm_var_c[lane + 32];
@@ -343,7 +384,7 @@ __device__ __forceinline__ void seal_one_group_slice(const uint16_t* __restrict_
                               __popc(__ballot_sync(0xffffffffu, a3));
             if (lane == 0) {
                 sm_n_act = n_act;
-                sm_mean_var = (n_act > 0) ? (sum_v / (float) n_act) : 0.0f;
+                sm_log_mean = (n_act > 0) ? kvarn_logf(sum_v / (float) n_act) : 0.0f;
             }
         }
         __syncthreads();
@@ -351,11 +392,9 @@ __device__ __forceinline__ void seal_one_group_slice(const uint16_t* __restrict_
         if (tid < 128 && sm_n_act > 0) {
             const float v = sm_var_c[tid];
             if (v > kKvarnVarFloor) {
-                const float log_mean = kvarn_logf(sm_mean_var);
-                const float nl = kvarn_clamp(sm_log_c[tid] + 0.5f * (log_mean - kvarn_logf(v)),
-                                             kKvarnLogScaleMin, kKvarnLogScaleMax);
-                sm_log_c[tid] = nl;
-                sm_c_s[tid] = kvarn_expf(nl);
+                log_c = kvarn_clamp(log_c + 0.5f * (sm_log_mean - kvarn_logf(v)),
+                                    kKvarnLogScaleMin, kKvarnLogScaleMax);
+                sm_c_s[tid] = kvarn_expf(log_c);
             }
         }
         __syncthreads();
@@ -384,8 +423,8 @@ __device__ __forceinline__ void seal_one_group_slice(const uint16_t* __restrict_
     const float cs3 = sm_c_s[lane + 96];
 
 #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        const int row = warp * 8 + r;
+    for (int r = 0; r < kSealRowsPerWarp; ++r) {
+        const int row = warp * kSealRowsPerWarp + r;
         const float y0 = w[r][0] * cs0;
         const float y1 = w[r][1] * cs1;
         const float y2 = w[r][2] * cs2;
@@ -420,7 +459,7 @@ __device__ __forceinline__ void seal_one_group_slice(const uint16_t* __restrict_
         step_q = __shfl_sync(0xffffffffu, step_q, 0);
 
         const bool active = (step_q > 0.0f) && kvarn_is_finite(step_q) && kvarn_is_finite(rmin_q);
-        uint8_t* q_row = sm_q_row[warp];
+        uint8_t* q_row = sm_q_base + (size_t) warp * 128u;
         q_row[lane]      = active ? (uint8_t) kvarn_rtn_clamp((y0 - rmin_q) / step_q, qmax) : 0u;
         q_row[lane + 32] = active ? (uint8_t) kvarn_rtn_clamp((y1 - rmin_q) / step_q, qmax) : 0u;
         q_row[lane + 64] = active ? (uint8_t) kvarn_rtn_clamp((y2 - rmin_q) / step_q, qmax) : 0u;
@@ -442,9 +481,10 @@ __device__ __forceinline__ void seal_one_group_slice(const uint16_t* __restrict_
     }
 }
 
-// Fused KVarN group sealer: 1 CTA (512 threads = 16 warps) per (group, slice).
+// Fused KVarN group sealer: 1 CTA (kSealThreads) per (group, slice).
 // grid.x = n_groups, grid.y = n_slices_per_side * 2 (first half K, second half V).
-__global__ void kv_kvarn_seal_groups_kernel(const uint16_t* __restrict__ k_ring,
+__global__ void __launch_bounds__(kSealThreads, 1) kv_kvarn_seal_groups_kernel(
+                                            const uint16_t* __restrict__ k_ring,
                                             const uint16_t* __restrict__ v_ring,
                                             uint8_t* __restrict__ k_kvarn,
                                             uint8_t* __restrict__ v_kvarn,
@@ -458,7 +498,8 @@ __global__ void kv_kvarn_seal_groups_kernel(const uint16_t* __restrict__ k_ring,
 
 // Graph-safe conditional single-group seal kernel (reads step[kStepPos] when pos_ptr != nullptr,
 // else uses explicit new_end). Always fixed topology; does NOT modify state.
-__global__ void kv_kvarn_seal_cond_kernel(const uint16_t* __restrict__ k_ring,
+__global__ void __launch_bounds__(kSealThreads, 1) kv_kvarn_seal_cond_kernel(
+                                          const uint16_t* __restrict__ k_ring,
                                           const uint16_t* __restrict__ v_ring,
                                           uint8_t* __restrict__ k_kvarn,
                                           uint8_t* __restrict__ v_kvarn,
@@ -542,7 +583,7 @@ void kv_kvarn_seal_groups_cuda(const uint16_t* k_ring, const uint16_t* v_ring,
     }
     const int slices_per_side = n_head_kv * (head_dim / kKvarnSliceDim);
     const dim3 grid((unsigned) n_groups, (unsigned) (slices_per_side * 2));
-    kv_kvarn_seal_groups_kernel<<<grid, dim3(512), 0, (cudaStream_t) stream>>>(
+    kv_kvarn_seal_groups_kernel<<<grid, dim3(kSealThreads), 0, (cudaStream_t) stream>>>(
         k_ring, v_ring, k_kvarn, v_kvarn, group0, ring_cap, n_head_kv, head_dim, k_bits, v_bits, iters);
     kvarn_check("seal_groups launch");
 }
@@ -583,7 +624,7 @@ void kv_kvarn_seal_step_cuda(const uint16_t* k_ring, const uint16_t* v_ring,
     }
     const int slices_per_side = n_head_kv * (head_dim / kKvarnSliceDim);
     const dim3 grid(1u, (unsigned) (slices_per_side * 2));
-    kv_kvarn_seal_cond_kernel<<<grid, dim3(512), 0, (cudaStream_t) stream>>>(
+    kv_kvarn_seal_cond_kernel<<<grid, dim3(kSealThreads), 0, (cudaStream_t) stream>>>(
         k_ring, v_ring, k_kvarn, v_kvarn, step, 0, state, pt_tail, max_groups,
         ring_cap, n_head_kv, head_dim, k_bits, v_bits, iters);
     kvarn_check("seal_step launch");
@@ -608,7 +649,7 @@ void kv_kvarn_seal_until_cuda(const uint16_t* k_ring, const uint16_t* v_ring,
     }
     const int slices_per_side = n_head_kv * (head_dim / kKvarnSliceDim);
     const dim3 grid(1u, (unsigned) (slices_per_side * 2));
-    kv_kvarn_seal_cond_kernel<<<grid, dim3(512), 0, (cudaStream_t) stream>>>(
+    kv_kvarn_seal_cond_kernel<<<grid, dim3(kSealThreads), 0, (cudaStream_t) stream>>>(
         k_ring, v_ring, k_kvarn, v_kvarn, nullptr, new_end, state, pt_tail, max_groups,
         ring_cap, n_head_kv, head_dim, k_bits, v_bits, iters);
     kvarn_check("seal_until launch");

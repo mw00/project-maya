@@ -6,7 +6,7 @@
 // attention design with power-of-two Q prescaling and hi+lo FP16 splitting for both Q and P:
 //   - grid(min(n_q, 65535), n_head_kv), block = 128 (4 warps).
 //   - CH = 32 cells per chunk, single online softmax (m, l) across all visible cells.
-//   - Shared memory ~36.7 KB (fits 2 CTAs/SM on RTX 3090 sm_86 with 100 KB SMEM).
+//   - Shared memory ~32.26 KB (fits 3 CTAs/SM on RTX 3090 sm_86 with 100 KB SMEM).
 //   - Supports ALL 4 extended KV modes on Tensor Cores:
 //       * EXT_MODE 0: KVarN (2..8 bit compiled pairs), 2x128-pt slice WHT.
 //       * EXT_MODE 1: int8 + PT (unrotated Q and V).
@@ -151,82 +151,161 @@ __device__ __forceinline__ void fwht256_warp(float r[8], int lane) {
     }
 }
 
-template <int BITS>
-__device__ __forceinline__ void unpack_kvarn_slice_rot(const uint8_t* __restrict__ slice_ptr,
-                                                       int tok, int lane, float out[4]) {
+template <int BITS, bool CHECK_EXACT>
+__device__ __forceinline__ void stage_kvarn_slice_contig_h16(
+    const uint8_t* __restrict__ side_pool,
+    const int32_t* __restrict__ cells,
+    const uint8_t* __restrict__ is_exact,
+    int c_start, int c_end, int kvh, int n_head_kv, int slice_half, int lane,
+    __half* __restrict__ kv_base, float sc_base[CH][4]) {
     constexpr uint32_t kMask = (1u << BITS) - 1u;
     constexpr int kWords = 4 * BITS;
-    const uint16_t* col_scale_h = reinterpret_cast<const uint16_t*>(slice_ptr + kKvarnColScaleOffset);
-    const uint16_t* row_min_h = reinterpret_cast<const uint16_t*>(slice_ptr + kKvarnRowMinOffset);
-    const uint16_t* row_step_h = reinterpret_cast<const uint16_t*>(slice_ptr + kKvarnRowStepOffset);
-    const uint32_t* row_words = reinterpret_cast<const uint32_t*>(
-        slice_ptr + kKvarnHeaderBytes + (size_t) tok * (size_t) (16 * BITS));
+    constexpr float kFqMax = (float) kMask;
+    const int slices_per_side = n_head_kv * kKvarnSlicesPerHead;
+    const size_t sbytes = (size_t) kvarn_slice_bytes(BITS);
+    const size_t slice_slot = (size_t) kvh * kKvarnSlicesPerHead + (size_t) slice_half;
+    const int half_off = slice_half * kKvarnSliceDim;
+    const int sc_off = slice_half * 2;
 
-    const float rmin = __half2float(__ushort_as_half(__ldg(row_min_h + tok)));
-    const float rstep = __half2float(__ushort_as_half(__ldg(row_step_h + tok)));
-    const uint32_t w = (lane < kWords) ? __ldg(row_words + lane) : 0u;
+    int last_g = -1;
+    float inv_cs[4] = {0.f, 0.f, 0.f, 0.f};
+    float max_inv_cs = 0.0f;
 
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int c = k * 32 + lane;
-        const int bit_pos = c * BITS;
-        const int word_idx = bit_pos >> 5;
-        const int bit_off = bit_pos & 31;
-        const uint32_t lo = __shfl_sync(0xffffffffu, w, word_idx);
-        const int next_idx = (word_idx + 1 < 32) ? (word_idx + 1) : 31;
-        const uint32_t hi = __shfl_sync(0xffffffffu, w, next_idx);
-        uint32_t q = lo >> bit_off;
-        if (bit_off + BITS > 32) q |= (hi << (32 - bit_off));
-        q &= kMask;
+    for (int c = c_start; c < c_end; ++c) {
+        if constexpr (CHECK_EXACT) {
+            if (is_exact[c]) continue;
+        }
+        const int cell = cells[c];
+        const int group = cell / kKvarnTileTokens;
+        const int tok = cell & (kKvarnTileTokens - 1);
+        const uint8_t* slice_ptr = side_pool + ((size_t) group * (size_t) slices_per_side + slice_slot) * sbytes;
 
-        const float cs = __half2float(__ushort_as_half(__ldg(col_scale_h + c)));
-        const float inv_cs = (cs > 0.0f && isfinite(cs)) ? rcp_fast(cs) : 0.0f;
-        out[k] = fmaf((float) q, rstep, rmin) * inv_cs;
+        // Issue row metadata & payload loads BEFORE col_scale math so global latencies overlap in flight.
+        const uint16_t* row_min_h = reinterpret_cast<const uint16_t*>(slice_ptr + kKvarnRowMinOffset);
+        const uint16_t* row_step_h = reinterpret_cast<const uint16_t*>(slice_ptr + kKvarnRowStepOffset);
+        const uint16_t rmin_bits = __ldg(row_min_h + tok);
+        const uint16_t rstep_bits = __ldg(row_step_h + tok);
+
+        const uint8_t* row_bytes = slice_ptr + kKvarnHeaderBytes + (size_t) tok * (size_t) (16 * BITS);
+        uint32_t raw_p;
+        if constexpr (BITS == 2) {
+            raw_p = (uint32_t) __ldg(row_bytes + lane);
+        } else if constexpr (BITS == 4) {
+            raw_p = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(row_bytes) + lane);
+        } else if constexpr (BITS == 8) {
+            raw_p = __ldg(reinterpret_cast<const uint32_t*>(row_bytes) + lane);
+        } else {
+            const uint32_t* row_words = reinterpret_cast<const uint32_t*>(row_bytes);
+            raw_p = (lane < kWords) ? __ldg(row_words + lane) : 0u;
+        }
+
+        if (group != last_g) {
+            const uint2 cs_u2 = __ldg(reinterpret_cast<const uint2*>(slice_ptr + kKvarnColScaleOffset) + lane);
+            const __half2* cs_h2 = reinterpret_cast<const __half2*>(&cs_u2);
+            const float2 f0 = __half22float2(cs_h2[0]);
+            const float2 f1 = __half22float2(cs_h2[1]);
+            // FP16 max finite value is 65504.0f, so (0 < f < 65536) is exact for positive finite FP16.
+            inv_cs[0] = (f0.x > 0.0f && f0.x < 65536.0f) ? rcp_fast(f0.x) : 0.0f;
+            inv_cs[1] = (f0.y > 0.0f && f0.y < 65536.0f) ? rcp_fast(f0.y) : 0.0f;
+            inv_cs[2] = (f1.x > 0.0f && f1.x < 65536.0f) ? rcp_fast(f1.x) : 0.0f;
+            inv_cs[3] = (f1.y > 0.0f && f1.y < 65536.0f) ? rcp_fast(f1.y) : 0.0f;
+            max_inv_cs = warp_max(fmaxf(fmaxf(inv_cs[0], inv_cs[1]), fmaxf(inv_cs[2], inv_cs[3])));
+            last_g = group;
+        }
+
+        const float rmin = __half2float(__ushort_as_half(rmin_bits));
+        const float rstep = __half2float(__ushort_as_half(rstep_bits));
+
+        // Strict affine-endpoint upper bound: avoids per-row warp_max reduction and decouples stores.
+        const float r_hi = fmaf(kFqMax, rstep, rmin);
+        const float gm = fmaxf(fabsf(rmin), fabsf(r_hi)) * max_inv_cs;
+        const float inv_gm = (gm > 0.0f && isfinite(gm)) ? rcp_fast(gm) : 0.0f;
+        const float rmin_s = rmin * inv_gm;
+        const float rstep_s = rstep * inv_gm;
+
+        uint32_t q0, q1, q2, q3;
+        if constexpr (BITS == 2) {
+            q0 = raw_p & 0x3u;
+            q1 = (raw_p >> 2) & 0x3u;
+            q2 = (raw_p >> 4) & 0x3u;
+            q3 = (raw_p >> 6) & 0x3u;
+        } else if constexpr (BITS == 4) {
+            q0 = raw_p & 0xFu;
+            q1 = (raw_p >> 4) & 0xFu;
+            q2 = (raw_p >> 8) & 0xFu;
+            q3 = (raw_p >> 12) & 0xFu;
+        } else if constexpr (BITS == 8) {
+            q0 = raw_p & 0xFFu;
+            q1 = (raw_p >> 8) & 0xFFu;
+            q2 = (raw_p >> 16) & 0xFFu;
+            q3 = raw_p >> 24;
+        } else {
+            const int bit_pos = lane * (4 * BITS);
+            const int wi = bit_pos >> 5;
+            const int bo = bit_pos & 31;
+            const uint32_t lo = __shfl_sync(0xffffffffu, raw_p, wi);
+            const int next_wi = (wi + 1 < kWords) ? (wi + 1) : (kWords - 1);
+            const uint32_t hi = __shfl_sync(0xffffffffu, raw_p, next_wi);
+            const uint32_t p = __funnelshift_r(lo, hi, bo);
+            q0 = p & kMask;
+            q1 = (p >> BITS) & kMask;
+            q2 = (p >> (2 * BITS)) & kMask;
+            q3 = (p >> (3 * BITS)) & kMask;
+        }
+
+        const float v0 = fmaf((float) q0, rstep_s, rmin_s) * inv_cs[0];
+        const float v1 = fmaf((float) q1, rstep_s, rmin_s) * inv_cs[1];
+        const float v2 = fmaf((float) q2, rstep_s, rmin_s) * inv_cs[2];
+        const float v3 = fmaf((float) q3, rstep_s, rmin_s) * inv_cs[3];
+
+        if (lane == 0) {
+            sc_base[c][sc_off] = gm;
+            sc_base[c][sc_off + 1] = gm;
+        }
+        const uint32_t h01 = pack_h2(v0, v1);
+        const uint32_t h23 = pack_h2(v2, v3);
+        *reinterpret_cast<uint2*>(kv_base + c * KVS + half_off + lane * 4) = make_uint2(h01, h23);
     }
 }
 
-__device__ __forceinline__ void load_kvarn_row_scaled_h16(const uint8_t* __restrict__ side_pool,
-                                                          int cell, int kvh, int n_head_kv, int bits,
-                                                          int lane, __half* __restrict__ dst_row,
-                                                          float sc_out[4]) {
-    const int slices_per_side = n_head_kv * kKvarnSlicesPerHead;
-    const size_t sbytes = (size_t) kvarn_slice_bytes(bits);
-    const int group = cell / kKvarnTileTokens;
-    const int tok = cell & (kKvarnTileTokens - 1);
-    const size_t base_slice = (size_t) group * (size_t) slices_per_side + (size_t) kvh * kKvarnSlicesPerHead;
-
-    float v0[4], v1[4];
-    const uint8_t* p0 = side_pool + base_slice * sbytes;
-    const uint8_t* p1 = p0 + sbytes;
-    switch (bits) {
-        case 2: unpack_kvarn_slice_rot<2>(p0, tok, lane, v0); unpack_kvarn_slice_rot<2>(p1, tok, lane, v1); break;
-        case 3: unpack_kvarn_slice_rot<3>(p0, tok, lane, v0); unpack_kvarn_slice_rot<3>(p1, tok, lane, v1); break;
-        case 4: unpack_kvarn_slice_rot<4>(p0, tok, lane, v0); unpack_kvarn_slice_rot<4>(p1, tok, lane, v1); break;
-        case 5: unpack_kvarn_slice_rot<5>(p0, tok, lane, v0); unpack_kvarn_slice_rot<5>(p1, tok, lane, v1); break;
-        case 6: unpack_kvarn_slice_rot<6>(p0, tok, lane, v0); unpack_kvarn_slice_rot<6>(p1, tok, lane, v1); break;
-        case 7: unpack_kvarn_slice_rot<7>(p0, tok, lane, v0); unpack_kvarn_slice_rot<7>(p1, tok, lane, v1); break;
-        case 8: unpack_kvarn_slice_rot<8>(p0, tok, lane, v0); unpack_kvarn_slice_rot<8>(p1, tok, lane, v1); break;
-        default:
-#pragma unroll
-            for (int k = 0; k < 4; ++k) { v0[k] = 0.0f; v1[k] = 0.0f; }
-            break;
+template <int BITS>
+__device__ __forceinline__ void stage_kvarn_warp_rows_bits(
+    const uint8_t* __restrict__ side_pool,
+    const int32_t* __restrict__ cells,
+    const uint8_t* __restrict__ is_exact,
+    bool has_exact,
+    int c_start, int c_end, int kvh, int n_head_kv, int lane,
+    __half* __restrict__ kv_base, float sc_base[CH][4]) {
+    if (!has_exact) {
+        stage_kvarn_slice_contig_h16<BITS, false>(side_pool, cells, is_exact, c_start, c_end, kvh, n_head_kv, 0, lane,
+                                                  kv_base, sc_base);
+        stage_kvarn_slice_contig_h16<BITS, false>(side_pool, cells, is_exact, c_start, c_end, kvh, n_head_kv, 1, lane,
+                                                  kv_base, sc_base);
+    } else {
+        stage_kvarn_slice_contig_h16<BITS, true>(side_pool, cells, is_exact, c_start, c_end, kvh, n_head_kv, 0, lane,
+                                                 kv_base, sc_base);
+        stage_kvarn_slice_contig_h16<BITS, true>(side_pool, cells, is_exact, c_start, c_end, kvh, n_head_kv, 1, lane,
+                                                 kv_base, sc_base);
     }
+}
 
-    // Per-128-dim slice max normalization into FP16 prevents overflow/underflow with half the shuffles/divisions.
-    float gm0 = warp_max(fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3]))));
-    float gm1 = warp_max(fmaxf(fmaxf(fabsf(v1[0]), fabsf(v1[1])), fmaxf(fabsf(v1[2]), fabsf(v1[3]))));
-    const float i0 = gm0 > 0.0f ? rcp_fast(gm0) : 0.0f;
-    const float i1 = gm1 > 0.0f ? rcp_fast(gm1) : 0.0f;
-    sc_out[0] = gm0; sc_out[1] = gm0; sc_out[2] = gm1; sc_out[3] = gm1;
-
-    dst_row[lane]       = __float2half_rn(v0[0] * i0);
-    dst_row[lane + 32]  = __float2half_rn(v0[1] * i0);
-    dst_row[lane + 64]  = __float2half_rn(v0[2] * i0);
-    dst_row[lane + 96]  = __float2half_rn(v0[3] * i0);
-    dst_row[lane + 128] = __float2half_rn(v1[0] * i1);
-    dst_row[lane + 160] = __float2half_rn(v1[1] * i1);
-    dst_row[lane + 192] = __float2half_rn(v1[2] * i1);
-    dst_row[lane + 224] = __float2half_rn(v1[3] * i1);
+__device__ __forceinline__ void stage_kvarn_warp_rows(
+    const uint8_t* __restrict__ side_pool,
+    const int32_t* __restrict__ cells,
+    const uint8_t* __restrict__ is_exact,
+    bool has_exact,
+    int c_start, int c_end, int kvh, int n_head_kv, int bits, int lane,
+    __half* __restrict__ kv_base, float sc_base[CH][4]) {
+    switch (bits) {
+        case 2: stage_kvarn_warp_rows_bits<2>(side_pool, cells, is_exact, has_exact, c_start, c_end, kvh, n_head_kv, lane, kv_base, sc_base); break;
+        case 3: stage_kvarn_warp_rows_bits<3>(side_pool, cells, is_exact, has_exact, c_start, c_end, kvh, n_head_kv, lane, kv_base, sc_base); break;
+        case 4: stage_kvarn_warp_rows_bits<4>(side_pool, cells, is_exact, has_exact, c_start, c_end, kvh, n_head_kv, lane, kv_base, sc_base); break;
+        case 5: stage_kvarn_warp_rows_bits<5>(side_pool, cells, is_exact, has_exact, c_start, c_end, kvh, n_head_kv, lane, kv_base, sc_base); break;
+        case 6: stage_kvarn_warp_rows_bits<6>(side_pool, cells, is_exact, has_exact, c_start, c_end, kvh, n_head_kv, lane, kv_base, sc_base); break;
+        case 7: stage_kvarn_warp_rows_bits<7>(side_pool, cells, is_exact, has_exact, c_start, c_end, kvh, n_head_kv, lane, kv_base, sc_base); break;
+        case 8: stage_kvarn_warp_rows_bits<8>(side_pool, cells, is_exact, has_exact, c_start, c_end, kvh, n_head_kv, lane, kv_base, sc_base); break;
+        default: break;
+    }
 }
 
 __device__ __forceinline__ void load_int8_row_h16(const int8_t* __restrict__ codes,
@@ -295,32 +374,29 @@ __device__ __forceinline__ void stage_kv_h16(bool value, int cell, int is_exact,
         load_ring_row_h16(value ? ext.v_ring : ext.k_ring, cell, ext.ring_cap, kvh, n_head_kv, lane, dst_row, sc_out);
         return;
     }
-    if constexpr (EXT_MODE == kExtKVarN) {
-        load_kvarn_row_scaled_h16(value ? ext.v_kvarn : ext.k_kvarn, cell, kvh, n_head_kv,
-                                  value ? ext.v_bits : ext.k_bits, lane, dst_row, sc_out);
-    } else if constexpr (EXT_MODE == kExtInt8) {
+    if constexpr (EXT_MODE == kExtInt8) {
         load_int8_row_h16(value ? p.v_q : p.k_q, value ? p.v_scale : p.k_scale, srow, lane, dst_row, sc_out);
     } else if constexpr (EXT_MODE == kExtQ4) {
         load_q4_row_scaled_h16(value ? p.v_q4 : p.k_q4, srow, lane, dst_row, sc_out);
-    } else {
+    } else if constexpr (EXT_MODE == kExtK8V4) {
         if (value) load_q4_row_scaled_h16(p.v_q4, srow, lane, dst_row, sc_out);
         else load_int8_row_h16(p.k_q, p.k_scale, srow, lane, dst_row, sc_out);
     }
 }
 
 struct ExtPromptSmem {
-    __half qh[16][QS];        // 8,448 B
-    __half ql[16][QS];        // 8,448 B
+    __half qh[G][QS];         // 6,336 B (3 CTAs/SM on SM86: total 32,256 B + 1,024 B driver <= 100 KB / 3)
+    __half ql[G][QS];         // 6,336 B
     __half kv[CH][KVS];       // 16,896 B (reused for inverse WHT epilogue as float[12][HD] = 12,288 B)
     float sc[CH][4];          // 512 B
-    float s[16][CH + 1];      // 2,112 B
+    float s[G][CH + 1];       // 1,584 B
     int32_t cell[CH];         // 128 B
     long long srow[CH];       // 256 B
     uint8_t is_exact[CH];     // 32 B
     float qmax[4];            // 16 B
-    float alpha[16];          // 64 B
-    float lsum[16];           // 64 B
-    float mrow[16];           // 64 B
+    float alpha[G];           // 48 B
+    float lsum[G];            // 48 B
+    float mrow[G];            // 48 B
     int32_t has_rot;          // 4 B
     int32_t has_exact;        // 4 B
     float qup;                // 4 B
@@ -362,22 +438,17 @@ __device__ __forceinline__ void load_q_tiles(ExtPromptSmem& S, const float* __re
         S.qdown = qdown;
     }
 
-    for (int h = warp; h < 16; h += 4) {
+    for (int h = warp; h < G; h += 4) {
         float r[8];
-        if (h < G) {
 #pragma unroll
-            for (int k = 0; k < 8; ++k) r[k] = __ldg(q + (size_t) h * HD + k * 32 + lane);
-            if (do_rot) {
-                if constexpr (EXT_MODE == kExtKVarN) {
-                    wht128_warp(r[0], r[1], r[2], r[3], lane);
-                    wht128_warp(r[4], r[5], r[6], r[7], lane);
-                } else if constexpr (EXT_MODE == kExtQ4) {
-                    fwht256_warp(r, lane);
-                }
+        for (int k = 0; k < 8; ++k) r[k] = __ldg(q + (size_t) h * HD + k * 32 + lane);
+        if (do_rot) {
+            if constexpr (EXT_MODE == kExtKVarN) {
+                wht128_warp(r[0], r[1], r[2], r[3], lane);
+                wht128_warp(r[4], r[5], r[6], r[7], lane);
+            } else if constexpr (EXT_MODE == kExtQ4) {
+                fwht256_warp(r, lane);
             }
-        } else {
-#pragma unroll
-            for (int k = 0; k < 8; ++k) r[k] = 0.0f;
         }
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -416,7 +487,7 @@ __global__ void __launch_bounds__(THREADS) ext_prompt_attn_kernel(
     const int gid = lane >> 2;
     const int tig = lane & 3;
 
-    if (tid < 16) {
+    if (tid < G) {
         S.mrow[tid] = -INFINITY;
         S.lsum[tid] = 0.0f;
     }
@@ -502,15 +573,37 @@ __global__ void __launch_bounds__(THREADS) ext_prompt_attn_kernel(
         }
 
         // ---- Phase 1: Stage K into S.kv (FP16) + S.sc (FP32) ----
-        for (int c = warp; c < nh; c += 4) {
-            float sc4[4];
-            stage_kv_h16<EXT_MODE>(false, S.cell[c], S.is_exact[c], S.srow[c], p, ext, kvh, n_kv_heads, lane,
-                                   S.kv[c], sc4);
-            if (lane == 0) {
-                S.sc[c][0] = sc4[0];
-                S.sc[c][1] = sc4[1];
-                S.sc[c][2] = sc4[2];
-                S.sc[c][3] = sc4[3];
+        if constexpr (EXT_MODE == kExtKVarN) {
+            const int c_start = warp * 8;
+            const int c_end = min(c_start + 8, nh);
+            if (c_start < c_end) {
+                if (has_rot) {
+                    stage_kvarn_warp_rows(ext.k_kvarn, S.cell, S.is_exact, has_exact, c_start, c_end, kvh, n_kv_heads,
+                                          ext.k_bits, lane, &S.kv[0][0], S.sc);
+                }
+                if (has_exact) {
+                    for (int c = c_start; c < c_end; ++c) {
+                        if (!S.is_exact[c]) continue;
+                        float sc4[4];
+                        load_ring_row_h16(ext.k_ring, S.cell[c], ext.ring_cap, kvh, n_kv_heads, lane, S.kv[c], sc4);
+                        if (lane == 0) {
+                            S.sc[c][0] = sc4[0]; S.sc[c][1] = sc4[1];
+                            S.sc[c][2] = sc4[2]; S.sc[c][3] = sc4[3];
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int c = warp; c < nh; c += 4) {
+                float sc4[4];
+                stage_kv_h16<EXT_MODE>(false, S.cell[c], S.is_exact[c], S.srow[c], p, ext, kvh, n_kv_heads, lane,
+                                       S.kv[c], sc4);
+                if (lane == 0) {
+                    S.sc[c][0] = sc4[0];
+                    S.sc[c][1] = sc4[1];
+                    S.sc[c][2] = sc4[2];
+                    S.sc[c][3] = sc4[3];
+                }
             }
         }
         if (nh < CH) {
@@ -526,6 +619,7 @@ __global__ void __launch_bounds__(THREADS) ext_prompt_attn_kernel(
 
         // ---- Phase 1b: Q.K Tensor Core MMA (hi + lo Q split) ----
         const int cb = warp * 8;
+        const bool hi_row = (gid + 8 < G);
         float sc_out[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
@@ -535,13 +629,13 @@ __global__ void __launch_bounds__(THREADS) ext_prompt_attn_kernel(
                 const int k0 = (g * 4 + kk) * 16;
                 uint32_t ah[4], al[4], b[2];
                 ah[0] = *reinterpret_cast<const uint32_t*>(&S.qh[gid][k0 + 2 * tig]);
-                ah[1] = *reinterpret_cast<const uint32_t*>(&S.qh[gid + 8][k0 + 2 * tig]);
+                ah[1] = hi_row ? *reinterpret_cast<const uint32_t*>(&S.qh[gid + 8][k0 + 2 * tig]) : 0u;
                 ah[2] = *reinterpret_cast<const uint32_t*>(&S.qh[gid][k0 + 2 * tig + 8]);
-                ah[3] = *reinterpret_cast<const uint32_t*>(&S.qh[gid + 8][k0 + 2 * tig + 8]);
+                ah[3] = hi_row ? *reinterpret_cast<const uint32_t*>(&S.qh[gid + 8][k0 + 2 * tig + 8]) : 0u;
                 al[0] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig]);
-                al[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]);
+                al[1] = hi_row ? *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]) : 0u;
                 al[2] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
-                al[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]);
+                al[3] = hi_row ? *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]) : 0u;
                 b[0] = *reinterpret_cast<const uint32_t*>(&S.kv[cb + gid][k0 + 2 * tig]);
                 b[1] = *reinterpret_cast<const uint32_t*>(&S.kv[cb + gid][k0 + 2 * tig + 8]);
                 mma16816(tg, ah, b);
@@ -556,10 +650,12 @@ __global__ void __launch_bounds__(THREADS) ext_prompt_attn_kernel(
         }
         {
             const int c = cb + 2 * tig;
-            S.s[gid][c]         = (c < nh)     ? (sc_out[0] * qdown) : -INFINITY;
-            S.s[gid][c + 1]     = (c + 1 < nh) ? (sc_out[1] * qdown) : -INFINITY;
-            S.s[gid + 8][c]     = (c < nh)     ? (sc_out[2] * qdown) : -INFINITY;
-            S.s[gid + 8][c + 1] = (c + 1 < nh) ? (sc_out[3] * qdown) : -INFINITY;
+            S.s[gid][c]     = (c < nh)     ? (sc_out[0] * qdown) : -INFINITY;
+            S.s[gid][c + 1] = (c + 1 < nh) ? (sc_out[1] * qdown) : -INFINITY;
+            if (hi_row) {
+                S.s[gid + 8][c]     = (c < nh)     ? (sc_out[2] * qdown) : -INFINITY;
+                S.s[gid + 8][c + 1] = (c + 1 < nh) ? (sc_out[3] * qdown) : -INFINITY;
+            }
         }
         __syncthreads();
 
@@ -606,28 +702,32 @@ __global__ void __launch_bounds__(THREADS) ext_prompt_attn_kernel(
         {
             const int r = tid >> 3;
             const int sub = tid & 7;
-            float x[4];
-            float mx = -INFINITY;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                x[j] = S.s[r][sub * 4 + j];
-                mx = fmaxf(mx, x[j]);
-            }
-#pragma unroll
-            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-            const float m_old = S.mrow[r];
-            const float m_new = fmaxf(m_old, mx);
+            float m_old = -INFINITY;
+            float m_new = -INFINITY;
             float sum = 0.0f;
+            if (r < G) {
+                float x[4];
+                float mx = -INFINITY;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float e = (x[j] == -INFINITY) ? 0.0f : exp2f(x[j] - m_new);
-                S.s[r][sub * 4 + j] = e;
-                sum += e;
+                for (int j = 0; j < 4; ++j) {
+                    x[j] = S.s[r][sub * 4 + j];
+                    mx = fmaxf(mx, x[j]);
+                }
+#pragma unroll
+                for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+                m_old = S.mrow[r];
+                m_new = fmaxf(m_old, mx);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float e = (x[j] == -INFINITY) ? 0.0f : exp2f(x[j] - m_new);
+                    S.s[r][sub * 4 + j] = e;
+                    sum += e;
+                }
+#pragma unroll
+                for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
             }
-#pragma unroll
-            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
             __syncwarp(0xffffffffu);
-            if (sub == 0) {
+            if (r < G && sub == 0) {
                 const float a = (m_old == -INFINITY) ? 0.0f : exp2f(m_old - m_new);
                 S.alpha[r] = a;
                 S.lsum[r] = fmaf(S.lsum[r], a, sum);
@@ -637,15 +737,37 @@ __global__ void __launch_bounds__(THREADS) ext_prompt_attn_kernel(
         __syncthreads();
 
         // ---- Phase 3: Stage V into S.kv (FP16) + S.sc (FP32) ----
-        for (int c = warp; c < nh; c += 4) {
-            float sc4[4];
-            stage_kv_h16<EXT_MODE>(true, S.cell[c], S.is_exact[c], S.srow[c], p, ext, kvh, n_kv_heads, lane,
-                                   S.kv[c], sc4);
-            if (lane == 0) {
-                S.sc[c][0] = sc4[0];
-                S.sc[c][1] = sc4[1];
-                S.sc[c][2] = sc4[2];
-                S.sc[c][3] = sc4[3];
+        if constexpr (EXT_MODE == kExtKVarN) {
+            const int c_start = warp * 8;
+            const int c_end = min(c_start + 8, nh);
+            if (c_start < c_end) {
+                if (has_rot) {
+                    stage_kvarn_warp_rows(ext.v_kvarn, S.cell, S.is_exact, has_exact, c_start, c_end, kvh, n_kv_heads,
+                                          ext.v_bits, lane, &S.kv[0][0], S.sc);
+                }
+                if (has_exact) {
+                    for (int c = c_start; c < c_end; ++c) {
+                        if (!S.is_exact[c]) continue;
+                        float sc4[4];
+                        load_ring_row_h16(ext.v_ring, S.cell[c], ext.ring_cap, kvh, n_kv_heads, lane, S.kv[c], sc4);
+                        if (lane == 0) {
+                            S.sc[c][0] = sc4[0]; S.sc[c][1] = sc4[1];
+                            S.sc[c][2] = sc4[2]; S.sc[c][3] = sc4[3];
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int c = warp; c < nh; c += 4) {
+                float sc4[4];
+                stage_kv_h16<EXT_MODE>(true, S.cell[c], S.is_exact[c], S.srow[c], p, ext, kvh, n_kv_heads, lane,
+                                       S.kv[c], sc4);
+                if (lane == 0) {
+                    S.sc[c][0] = sc4[0];
+                    S.sc[c][1] = sc4[1];
+                    S.sc[c][2] = sc4[2];
+                    S.sc[c][3] = sc4[3];
+                }
             }
         }
         if (nh < CH) {
@@ -660,7 +782,7 @@ __global__ void __launch_bounds__(THREADS) ext_prompt_attn_kernel(
         // ---- Phase 3b: P.V Tensor Core MMA (separate acc_rot and acc_exact with independent prescaling) ----
         {
             const float a0 = S.alpha[gid];
-            const float a1 = S.alpha[gid + 8];
+            const float a1 = hi_row ? S.alpha[gid + 8] : 0.0f;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 acc_rot[j][0] *= a0; acc_rot[j][1] *= a0; acc_rot[j][2] *= a1; acc_rot[j][3] *= a1;
@@ -696,9 +818,11 @@ __global__ void __launch_bounds__(THREADS) ext_prompt_attn_kernel(
                     const float w2 = S.sc[cB][warp] * vup * m2;
                     const float w3 = S.sc[cB + 1][warp] * vup * m3;
                     const float p00 = S.s[gid][cA] * w0,     p01 = S.s[gid][cA + 1] * w1;
-                    const float p10 = S.s[gid + 8][cA] * w0, p11 = S.s[gid + 8][cA + 1] * w1;
+                    const float p10 = hi_row ? (S.s[gid + 8][cA] * w0) : 0.0f;
+                    const float p11 = hi_row ? (S.s[gid + 8][cA + 1] * w1) : 0.0f;
                     const float p02 = S.s[gid][cB] * w2,     p03 = S.s[gid][cB + 1] * w3;
-                    const float p12 = S.s[gid + 8][cB] * w2, p13 = S.s[gid + 8][cB + 1] * w3;
+                    const float p12 = hi_row ? (S.s[gid + 8][cB] * w2) : 0.0f;
+                    const float p13 = hi_row ? (S.s[gid + 8][cB + 1] * w3) : 0.0f;
                     uint32_t ah[4], al[4];
                     ah[0] = pack_h2(p00, p01);
                     ah[1] = pack_h2(p10, p11);
@@ -751,9 +875,11 @@ __global__ void __launch_bounds__(THREADS) ext_prompt_attn_kernel(
                     const float w2 = S.sc[cB][warp] * vup * m2;
                     const float w3 = S.sc[cB + 1][warp] * vup * m3;
                     const float p00 = S.s[gid][cA] * w0,     p01 = S.s[gid][cA + 1] * w1;
-                    const float p10 = S.s[gid + 8][cA] * w0, p11 = S.s[gid + 8][cA + 1] * w1;
+                    const float p10 = hi_row ? (S.s[gid + 8][cA] * w0) : 0.0f;
+                    const float p11 = hi_row ? (S.s[gid + 8][cA + 1] * w1) : 0.0f;
                     const float p02 = S.s[gid][cB] * w2,     p03 = S.s[gid][cB + 1] * w3;
-                    const float p12 = S.s[gid + 8][cB] * w2, p13 = S.s[gid + 8][cB + 1] * w3;
+                    const float p12 = hi_row ? (S.s[gid + 8][cB] * w2) : 0.0f;
+                    const float p13 = hi_row ? (S.s[gid + 8][cB + 1] * w3) : 0.0f;
                     uint32_t ah[4], al[4];
                     ah[0] = pack_h2(p00, p01);
                     ah[1] = pack_h2(p10, p11);
@@ -831,8 +957,9 @@ __global__ void __launch_bounds__(THREADS) ext_prompt_attn_kernel(
         }
     }
 
+    const bool hi_ep = (gid + 8 < G);
     const float l0 = S.lsum[gid];
-    const float l1 = S.lsum[gid + 8];
+    const float l1 = hi_ep ? S.lsum[gid + 8] : 0.0f;
     const float i0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     const float i1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
 #pragma unroll
@@ -841,7 +968,7 @@ __global__ void __launch_bounds__(THREADS) ext_prompt_attn_kernel(
         const float r0 = (EXT_MODE == kExtInt8) ? acc_rot[j][0] : (acc_rot[j][0] + acc_exact[j][0]);
         const float r1 = (EXT_MODE == kExtInt8) ? acc_rot[j][1] : (acc_rot[j][1] + acc_exact[j][1]);
         *reinterpret_cast<float2*>(attn + (size_t) gid * HD + d) = make_float2(r0 * i0, r1 * i0);
-        if (gid + 8 < G) {
+        if (hi_ep) {
             const float r2 = (EXT_MODE == kExtInt8) ? acc_rot[j][2] : (acc_rot[j][2] + acc_exact[j][2]);
             const float r3 = (EXT_MODE == kExtInt8) ? acc_rot[j][3] : (acc_rot[j][3] + acc_exact[j][3]);
             *reinterpret_cast<float2*>(attn + (size_t) (gid + 8) * HD + d) = make_float2(r2 * i1, r3 * i1);
