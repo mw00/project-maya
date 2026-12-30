@@ -1241,6 +1241,8 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/kv_kvarn.cu
+                          src/kernels/cuda/qsa_ext_decode_attn.cu
+                          src/kernels/cuda/qsa_ext_prompt_attn.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
@@ -2624,6 +2626,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_include_directories(kv_kvarn_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(kv_kvarn_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
   add_test(NAME kv_kvarn_parity COMMAND kv_kvarn_parity)
+  # Clean-room MIT QSA KVarN + PT decode & SM80 Tensor Core prompt attention parity & timing.
+  add_executable(qsa_ext_attn_parity src/kernels/qsa_ext_attn_parity.cu)
+  target_include_directories(qsa_ext_attn_parity PRIVATE ${_maya_gpu_include_directories})
+  target_link_libraries(qsa_ext_attn_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
+  add_test(NAME qsa_ext_attn_parity COMMAND qsa_ext_attn_parity)
   add_executable(cvec_parity src/kernels/cvec_parity.cpp)
   target_include_directories(cvec_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(cvec_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
