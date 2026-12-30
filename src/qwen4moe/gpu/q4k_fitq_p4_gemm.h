@@ -43,7 +43,7 @@ Q4_HD size_t q4k_fitq_p4_gemm_lds() {
     return (8u * 128u + 8u * 64u) * sizeof(int32_t);
 }
 
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520 && __CUDA_ARCH__ < 700
 
 template <int CODE>
 static __device__ __forceinline__ void q4k_fitq_p4_gemm_kloop(
@@ -134,7 +134,7 @@ static __device__ __forceinline__ void q4k_fitq_p4_gemm_kloop(
             const int32_t xv_a[8] = {xv0.x, xv0.y, xv0.z, xv0.w, xv1.x, xv1.y, xv1.z, xv1.w};
             Q4_UNROLL for (int32_t ir = 0; ir < 4; ++ir) {
                 Q4_UNROLL for (int32_t jt = 0; jt < 8; ++jt) {
-                    acc[ir][jt] = __dp4a(wv_a[ir], xv_a[jt], acc[ir][jt]);
+                    acc[ir][jt] = q4_dp4a(wv_a[ir], xv_a[jt], acc[ir][jt]);
                 }
             }
         }
@@ -147,7 +147,7 @@ static __device__ __forceinline__ void q4k_fitq_p4_gemm_kloop(
 template <int NT>
 Q4_DEV void q4k_fitq_p4_gemm(const q4_item & it, unsigned char * lds, const q4a_fitq_p4_gemm & a) {
     static_assert(NT == 256, "q4k_fitq_p4_gemm: requires NT == 256");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520 && __CUDA_ARCH__ < 700
     const int32_t N      = a.mm.w.n_out;
     const int32_t K      = a.mm.w.n_in;
     const int32_t slab   = it.bx();

@@ -387,7 +387,7 @@ bool q4g_p4_cur_dev() {
         return cache[dev] == 2;
     }
     cudaDeviceProp p{};
-    const bool     ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.major == 6 && p.minor >= 1;
+    const bool     ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess && ((p.major == 6 && p.minor >= 1) || (p.major == 5 && p.minor >= 2));
     cache[dev]        = ok ? 2 : 1;
     return ok;
 }

@@ -33,7 +33,7 @@ Q4_HD size_t q4k_qsa_p4_lds() {
 template <int NT>
 Q4_DEV void q4k_qsa_score_p4(const q4_item & it, unsigned char * lds, const q4a_qsa_sel & a) {
     static_assert(NT == 256, "q4k_qsa_score_p4: requires NT == 256");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520 && __CUDA_ARCH__ < 700
     const q4_step & st     = *a.seq.step;
     const int       y0     = it.by() * q4k_qsa_p4_bm;
     const int       t0     = a.t0 + y0;
