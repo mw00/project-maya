@@ -13467,7 +13467,9 @@ struct Model::Impl {
     // (late_check: the least free VRAM once loaded and between requests, against the reserve), kept per GPU, pack, build and settings in <pack>/vram-late.txt (MAYA_DS4_LATE_FILE=<file>, =none:
     // not kept), and kept free beside the reserve from the next start on (keep_b); a start that finds the reserve
     // short says so, with what the next start keeps free.  MAYA_DS4_LATE_MB=<n>: n MiB a GPU instead of the
-    // measured figure (0: the reserve alone, v1.1.72's plan).
+    // measured figure (0: the reserve alone, v1.1.72's plan).  On the Intel build a discrete card also keeps 1536 MiB
+    // from the first plan (sycl_cold_late_floor_bytes): it makes room for a request by moving buffers out where little
+    // is free, and the pages it moved read as free.
     size_t keep_b(const Dev& d) const { return ((size_t) std::max<int64_t>(0, o.reserve_mib) << 20) + d.late + d.draft_reserve; }
     int reserve_short_mib = 0;   // (> 0: this start came out short of the reserve; the next keeps this many MiB beside it)
     bool mtp_warmed = false;     // built-in MTP draft materialized its runtime scratch
@@ -13496,6 +13498,7 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
             bool used_hip_floor = false;
+            bool used_sycl_floor = false;
             if (fixed != nullptr) {
                 d.late = (size_t) std::max(0LL, std::atoll(fixed)) << 20;
             } else {
@@ -13517,11 +13520,26 @@ struct Model::Impl {
                     used_hip_floor = true;
                 }
 #endif
+#if defined(MAYA_USE_SYCL)
+                // (a discrete Intel card makes room for a request by moving buffers out where little is free, and the
+                //  pages it moved read as free: the measure cannot see it - sycl_cold_late_floor_bytes)
+                const size_t sycl_floor = sycl_cold_late_floor_bytes(d.total, /*is_sycl=*/true, d.integrated, /*fixed_override=*/false);
+                if (sycl_floor > d.late) {
+                    d.late = sycl_floor;
+                    used_sycl_floor = true;
+                }
+#endif
             }
             if (used_hip_floor) {
                 std::fprintf(stderr,
                              "ds4: CUDA%d keeps %zu MiB free beside the %lld MiB reserve (HIP discrete runtime floor "
                              "for lazy code-object and workspace allocations; MAYA_DS4_LATE_MB=0 overrides)\n",
+                             d.id, d.late >> 20, (long long) o.reserve_mib);
+            } else if (used_sycl_floor) {
+                std::fprintf(stderr,
+                             "ds4: CUDA%d keeps %zu MiB free beside the %lld MiB reserve (a discrete Intel card moves "
+                             "buffers out to serve a request where little is free, and a touch of a moved buffer is a "
+                             "fault with a move; MAYA_DS4_LATE_MB=0 overrides)\n",
                              d.id, d.late >> 20, (long long) o.reserve_mib);
             } else if (d.late > 0) {
                 std::fprintf(stderr, "ds4: CUDA%d keeps %zu MiB free beside the %lld MiB reserve%s\n", d.id, d.late >> 20,

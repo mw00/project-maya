@@ -229,6 +229,20 @@ inline size_t hip_cold_late_floor_bytes(size_t reserve_b, size_t total_vram_b, b
     return std::min(raw, cap);
 }
 
+// On a discrete Intel GPU (the SYCL build) the card makes room for a request by moving buffers out to host
+// memory where little is free, and the pages it moved read as free VRAM: the measure between requests cannot
+// see what the card did, and every later touch of a moved buffer is a page fault with a move back.  On the B60
+// this was read on, every start that began with little free ended its first request with 1.1 to 1.2 GB more
+// free, and 17 of 25 of them had their compute queue reset within a few requests; with 1536 MiB kept free from
+// the first plan 12 of 12 starts ran clean.  Returns the bytes to hold beside the reserve from the first plan,
+// capped as the HIP floor is (a quarter of the card); 0 on another build, an integrated GPU, or an explicit
+// MAYA_DS4_LATE_MB.
+inline size_t sycl_cold_late_floor_bytes(size_t total_vram_b, bool is_sycl, bool is_integrated, bool fixed_override) {
+    if (!is_sycl || is_integrated || fixed_override) return 0u;
+    constexpr size_t kSyclColdFloor = (size_t) 1536u << 20;
+    return total_vram_b > 0 ? std::min(kSyclColdFloor, total_vram_b / 4u) : kSyclColdFloor;
+}
+
 // (#2162) Startup safety check for discrete HIP GPUs after load + BLAS warmup finish:
 //   2 = critical (< 192 MiB free with low reserve): refuse start cleanly with an actionable error instead of
 //       letting the first request crash with HSA_STATUS_ERROR_INVALID_CODE_OBJECT ("no kernel image");

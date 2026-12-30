@@ -546,6 +546,23 @@ void test_hip_low_reserve_late_floor_and_guard_2162() {
     }
 }
 
+void test_sycl_discrete_cold_late_floor() {
+    using namespace maya::ds4;
+    constexpr size_t kMiB = (size_t) 1u << 20;
+    constexpr size_t k16GiB = (size_t) 16384u * kMiB;
+
+    // A discrete Intel card keeps 1536 MiB free from the first plan: it makes room for a request by moving
+    // buffers out where little is free, and the pages it moved read as free, so the measure between requests
+    // cannot see it.
+    check(sycl_cold_late_floor_bytes(k16GiB, true, false, false) == 1536u * kMiB,
+          "Intel discrete keeps 1536 MiB from the first plan");
+    check(sycl_cold_late_floor_bytes(k16GiB, false, false, false) == 0u, "another build keeps no Intel floor");
+    check(sycl_cold_late_floor_bytes(k16GiB, true, true, false) == 0u, "an integrated GPU keeps no Intel floor");
+    check(sycl_cold_late_floor_bytes(k16GiB, true, false, true) == 0u, "explicit MAYA_DS4_LATE_MB bypasses the Intel floor");
+    check(sycl_cold_late_floor_bytes(4096u * kMiB, true, false, false) == 1024u * kMiB, "Intel floor capped at a quarter of the card");
+    check(sycl_cold_late_floor_bytes(0u, true, false, false) == 1536u * kMiB, "a card of unknown size keeps the whole floor");
+}
+
 }  // namespace
 
 int main() {
@@ -559,6 +576,7 @@ int main() {
     test_checkpoint_snap_default_reserve_and_warmed_drafting();
     test_dspark_auto_yield_policy();
     test_hip_low_reserve_late_floor_and_guard_2162();
+    test_sycl_discrete_cold_late_floor();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds4_draft_vram_test: %d failure(s)\n", g_fail);
         return 1;
