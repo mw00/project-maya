@@ -45,6 +45,11 @@ from serve import glm_dsa_product as G53  # noqa: E402  GLM-5.3 (744B, glm-dsa):
 
 SWITCH_FILE = ".maya-switch.json"           # the server's note to maya.py: start this config next (a switch)
 DELETE_FILE = ".maya-delete.json"           # ... and to the next server: delete this config (it was the one running)
+GLOBAL_FILE = "global-settings.json"        # Maya's own settings, not a model's: beside the configs
+# reload_on_crash: after an engine error that leaves its state broken (a GPU fault, its slots stuck: server.CRASH_ERRORS)
+# the next request starts a fresh engine instead of the broken one.  Settings > Engine recovery; MAYA_RELOAD_ON_CRASH
+# when set wins over it.
+GLOBAL_DEFAULTS = {"reload_on_crash": True}
 CONTEXTS = [8192, 32768, 65536, 131072]       # the setup's choices (a config's own size is offered too)
 DS4_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... for DeepSeek (maya.py's DS4_CONTEXTS)
 MM3_CONTEXTS = DS4_CONTEXTS                                       # ... and MiniMax (maya.py's MM3_CONTEXTS)
@@ -1522,6 +1527,42 @@ def write(path: Path, cfg: dict):
     tmp = p.with_name(p.name + ".tmp")
     tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     os.replace(tmp, p)
+
+
+def global_path(root: Path) -> Path:
+    """Where Maya's own settings are kept: global-settings.json beside the model configs."""
+    return Path(root) / GLOBAL_FILE
+
+
+def global_settings(root: Path) -> dict:
+    """Maya's own settings (Settings > Engine recovery): the defaults, then what global-settings.json says.  A file
+    that is not there, or a value of the wrong type, keeps the default."""
+    out = dict(GLOBAL_DEFAULTS)
+    try:
+        doc = json.loads(global_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return out
+    if isinstance(doc, dict):
+        for k, v in doc.items():
+            if k in GLOBAL_DEFAULTS and isinstance(v, bool):
+                out[k] = v
+    return out
+
+
+def save_global_settings(root: Path, patch: dict) -> dict:
+    """global-settings.json with `patch` written into it - a ValueError for a setting that is not known, or a value
+    that is not true / false (nothing written then).  Returns the settings as they now are."""
+    if not isinstance(patch, dict):
+        raise ValueError("the settings must be a JSON object")
+    out = global_settings(root)
+    for k, v in patch.items():
+        if k not in GLOBAL_DEFAULTS:
+            raise ValueError(f"unknown setting {k!r}")
+        if not isinstance(v, bool):
+            raise ValueError(f"{k} must be true or false")
+        out[k] = v
+    write(global_path(root), out)
+    return out
 
 
 def folder_size(pack: Path | None, cfg: dict | None = None) -> int | None:

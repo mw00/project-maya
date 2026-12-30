@@ -326,6 +326,25 @@ export async function watchReload(to) {
   }
 }
 
+// ------------------------------------------------------------------ Maya's own settings (global-settings.json)
+// Settings > Engine recovery: saved beside the configs, nothing restarts.
+export async function loadGlobalSettings() {
+  try { S.globalSettings = await api("api/settings/global"); } catch (e) { S.globalSettings = null; }
+  emit();
+  return S.globalSettings;
+}
+export async function saveGlobalSetting(key, on) {
+  try {
+    S.globalSettings = await api("api/settings/global", {method: "POST", body: {[key]: on}});
+    emit();
+    toast("success", on ? "Saved" : "Saved", on ? "The next crash error starts a fresh engine." : "A crash error leaves the engine as it is.", 4000);
+    return true;
+  } catch (e) {
+    toast("error", "Not saved", e.message, 6000);
+    return false;
+  }
+}
+
 // ------------------------------------------------------------------ the thinking budget (applies at once, no restart)
 export async function loadThinkBudget() {
   try { S.thinkBudget = await api("api/thinking-budget"); } catch (e) { S.thinkBudget = null; }

@@ -10,6 +10,7 @@ import os
 import random
 import string
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -22,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import CTX_SLACK, ByteTokenizer, carry_embeddings, died_text, EngineDied, EngineFault, MockEngine, RequestStat, Service, StrataEngine, parse_cors_origins, request_timings, serve  # noqa: E402
+from serve.server import CTX_SLACK, ByteTokenizer, carry_embeddings, died_text, engine_crashed, EngineDied, EngineFault, MockEngine, RequestStat, Service, StrataEngine, parse_cors_origins, request_timings, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CTX = 4096
@@ -1374,6 +1375,166 @@ class EngineDeath(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class ReloadOnCrash(unittest.TestCase):
+    """Reload on crash (global setting, global-settings.json): an engine error that leaves the engine's state broken (a
+    sticky CUDA fault, its sequence slots leaked) or fails every request until Maya is restarted.  The next request
+    starts a fresh engine; off, the engine stays as it is."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = str(Path(self.tmp.name) / "maya-test.json")
+        self._env = os.environ.pop("MAYA_RELOAD_ON_CRASH", None)
+        self._old = os.environ.pop("STRATA_RELOAD_ON_CRASH", None)
+
+        def restore():
+            os.environ.pop("MAYA_RELOAD_ON_CRASH", None)
+            if self._env is not None:
+                os.environ["MAYA_RELOAD_ON_CRASH"] = self._env
+
+        self.addCleanup(restore)
+
+    class CrashEngine(MockEngine):
+        """The first answer dies with the error text given; restart() counts its starts."""
+
+        def __init__(self, tok, script, why):
+            super().__init__(tok, script, max_context=CTX)
+            self.why, self.restarts, self.failed = why, 0, False
+
+        def alive(self):
+            return True                                  # (the process is still there: its state is broken)
+
+        def restart(self):
+            self.restarts += 1
+
+        def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+            if not self.failed:
+                self.failed = True
+                yield None                              # prompt progress: the stream has started
+                raise ValueError(self.why)
+            yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+    def service(self, why):
+        tok = ByteTokenizer()
+        eng = self.CrashEngine(tok, ANSWER, why)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.config_path = self.cfg
+        return svc, eng
+
+    def test_crash_error_texts(self):
+        for why in ("q4g_ctx: Q4G(MemcpyAsync)(dst, src, n, Q4G(MemcpyDefault), s): an illegal memory access was encountered",
+                    "GPU backend: 2 sequences exist already",
+                    "CUDA0: an illegal memory access was encountered",
+                    "device-side assert triggered"):
+            self.assertTrue(engine_crashed(why), why)
+        for why in ("the prompt's 5000 tokens do not fit the context", "the sampler found no token", ""):
+            self.assertFalse(engine_crashed(why), why)
+
+    def test_post_starts_a_fresh_engine(self):
+        svc, eng = self.service("q4g_ctx: Q4G(MemcpyAsync): an illegal memory access was encountered")
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}
+            req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(req, timeout=30)
+            self.assertEqual(cm.exception.code, 400)      # (ValueError: the engine's ERR line; not an EngineFault)
+            cm.exception.close()
+            self.assertTrue(svc.crash_reload)
+            self.assertEqual(eng.restarts, 0)            # (the engine is not restarted before the next request)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                self.assertEqual(r.status, 200)
+            self.assertEqual(eng.restarts, 1)             # (the next request started a fresh engine)
+            self.assertFalse(svc.crash_reload)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_sequences_exist_already_also_reloads(self):
+        svc, eng = self.service("GPU backend: 2 sequences exist already")
+        with self.assertRaises(ValueError):
+            list(svc.run(ByteTokenizer().encode("hi"), False, None, 20, {}, threading.Event()))
+        self.assertTrue(svc.crash_reload)
+        svc.ensure_engine()                              # (what the next request does, holding the FIFO)
+        self.assertEqual(eng.restarts, 1)
+        self.assertFalse(svc.crash_reload)
+
+    def test_off_keeps_the_engine(self):
+        svc, eng = self.service("an illegal memory access was encountered")
+        self.assertEqual(svc.set_global_settings({"reload_on_crash": False}), {"reload_on_crash": False})
+        with self.assertRaises(ValueError):
+            list(svc.run(ByteTokenizer().encode("hi"), False, None, 20, {}, threading.Event()))
+        self.assertFalse(svc.crash_reload)
+        svc.ensure_engine()
+        self.assertEqual(eng.restarts, 0)
+
+    def test_an_ordinary_error_is_not_a_crash(self):
+        svc, eng = self.service("the prompt's 5000 tokens do not fit the context")
+        with self.assertRaises(ValueError):
+            list(svc.run(ByteTokenizer().encode("hi"), False, None, 20, {}, threading.Event()))
+        self.assertFalse(svc.crash_reload)
+
+    def test_the_global_setting_file(self):
+        from serve import models
+        self.assertEqual(models.global_settings(Path(self.tmp.name)), {"reload_on_crash": True})
+        self.assertEqual(svc_global(self.cfg, {"reload_on_crash": False}), {"reload_on_crash": False})
+        self.assertEqual(models.global_settings(Path(self.tmp.name)), {"reload_on_crash": False})
+        with self.assertRaises(ValueError):
+            models.save_global_settings(Path(self.tmp.name), {"reload_on_crash": "yes"})
+        with self.assertRaises(ValueError):
+            models.save_global_settings(Path(self.tmp.name), {"nope": True})
+        self.assertEqual(models.global_settings(Path(self.tmp.name)), {"reload_on_crash": False})
+
+    def test_the_environment_wins(self):
+        svc, eng = self.service("an illegal memory access was encountered")
+        svc.set_global_settings({"reload_on_crash": False})
+        os.environ["MAYA_RELOAD_ON_CRASH"] = "1"
+        self.assertTrue(svc.reload_on_crash())
+        os.environ["MAYA_RELOAD_ON_CRASH"] = "0"
+        svc.set_global_settings({"reload_on_crash": True})
+        self.assertFalse(svc.reload_on_crash())
+
+    def test_the_http_setting(self):
+        svc, eng = self.service("an illegal memory access was encountered")
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            with urllib.request.urlopen(base + "/api/settings/global", timeout=30) as r:
+                self.assertEqual(json.loads(r.read()), {"reload_on_crash": True})
+            req = urllib.request.Request(base + "/api/settings/global", data=json.dumps({"reload_on_crash": False}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                self.assertEqual(json.loads(r.read()), {"reload_on_crash": False})
+            with urllib.request.urlopen(base + "/api/settings/global", timeout=30) as r:
+                self.assertEqual(json.loads(r.read()), {"reload_on_crash": False})
+            req = urllib.request.Request(base + "/api/settings/global", data=json.dumps({"nope": 1}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(req, timeout=30)
+            self.assertEqual(cm.exception.code, 400)
+            cm.exception.close()
+            # (a foreign page may not change it)
+            req = urllib.request.Request(base + "/api/settings/global", data=json.dumps({"reload_on_crash": True}).encode(),
+                                         headers={"Content-Type": "application/json", "Origin": "http://evil.example"})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(req, timeout=30)
+            self.assertEqual(cm.exception.code, 403)
+            cm.exception.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+def svc_global(cfg, patch):
+    """Save a global setting through a Service (as Settings > Engine recovery does) and return what it reports."""
+    svc = Service(MockEngine(ByteTokenizer(), ANSWER, max_context=CTX), ByteTokenizer(),
+                  ChatTemplate(ROOT / "serve/chat_template.jinja"))
+    svc.config_path = cfg
+    return svc.set_global_settings(patch)
 
 
 class EngineEndsItself(unittest.TestCase):

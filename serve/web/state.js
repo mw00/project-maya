@@ -12,6 +12,7 @@ export const S = {
   ctxInfo: null,            // GET /api/context
   portInfo: null,           // GET /api/port
   thinkBudget: null,        // GET /api/thinking-budget: {budget, supported, saved}
+  globalSettings: null,     // GET /api/settings/global: Maya's own (reload_on_crash)
   update: null,             // GET /api/update
   updateWatch: null,        // {to, down}: an update in progress
   reload: null,             // {to}: a context reload in progress (the composer waits)

@@ -566,6 +566,15 @@ back. The message says how many tokens the answer had and why it stopped: after 
 that failed and the position in the context (what the engine prints on the console as it ends); otherwise that the
 reason is in the engine's log. After a GPU's fault the engine ends, and the next request starts a fresh one.
 
+**Reload on crash** (global setting `reload_on_crash`, on by default; Settings > Engine recovery, `global-settings.json`
+beside the configs, or `MAYA_RELOAD_ON_CRASH=0` in the start script - the environment wins): some engine errors leave the
+engine's own state broken while its process stays up - a sticky CUDA fault the engine caught (`illegal memory access`,
+`device-side assert`, `unspecified launch failure`, `device uninitialized`, `cuda context is broken`) or its sequence
+slots leaked (`GPU backend: N sequences exist already`). The server then ends the engine and the next request starts a
+fresh one, instead of every request failing until Maya is restarted. Turn it off to keep the engine as it is (for a
+fault to be reported as it comes). The qwen4moe engine also ends itself (exit 3) after a sticky CUDA fault, like
+maya-ds4, so the reload works with the setting off too.
+
 ## The thinking level and the thinking budget
 
 Two config settings shape the thinking, and only one of them counts tokens:
