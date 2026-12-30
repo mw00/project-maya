@@ -508,6 +508,7 @@ members' bands against the device's kernels bit for bit.
 | --- | --- | --- |
 | `MAYA_DS4_LANE_PARITY` | off | `1`: as above (with `DS4_IQ_Q8K` on, the default); also turns on `MAYA_DS4_LAST_WINDOW` unless set to `0` |
 | `MAYA_DS4_LAST_WINDOW` | off | `1` (or `DS4_LAST_WINDOW=1`): evaluates a cold prompt's last token in its own 1-token decode window after checkpoint 1, matching prefix-reused runs bit for bit (`reasoning_content` included) instead of mixing chunked FP16 prefill with 1-token decode; auto-on under `--repeatable` or `MAYA_DS4_LANE_PARITY=1` (`0` forces off) |
+| `MAYA_DS4_SHORT_MARK` | off (0) | `1`: for 2-7 token single-conversation continuations with checkpoint 1 at `pos`, run all `n` tokens in one window (using `spec_win` compressor backups) and overlay the pre-last-token state onto checkpoint 1 instead of running two separate window passes; full-vocab logits match bit-identically (KL=0) |
 | `--repeatable` (CLI flag) | off | deterministic solo and concurrent parity across all GPUs and quant types: turns on `MAYA_DS4_LAST_WINDOW`, pins expert placement (`--no-expert-cache`, no PCIe lane split), and keeps `expert-profile.bin` read-only |
 | `MAYA_DS4_LANE_PARITY_SCALAR` | off | `1` (tests): the CPU lane's parity rows in their scalar form - the same bits, slower |
 | `DS4_LANE_PARITY_DEBUG` | off | set (debugging): the log names the first two layers that do not take the parity path, and why |
