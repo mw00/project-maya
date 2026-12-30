@@ -557,6 +557,15 @@ MTP drafting rows compare v1.2.6 with the updated Q8_0 `--mtp` drafter (draft wi
 - **Turbo and Loop guard:** one-click **Turbo** trades some quality for fastest settings (restored when turned off); loop guard is on by default where supported.
 - **Saved:** sidebar tracks estimated API savings in `token-savings.json` (editable in **Settings › Savings**).
 - **APIs and agents:** OpenAI (`/v1`), Anthropic (`/v1/messages`, e.g. `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`), Responses (`/v1/responses`, [docs/RESPONSES.md](docs/RESPONSES.md)), and Model API (`/api/tags`, `/api/chat`, `/api/pull`, etc.). Supports streaming tool calls, `"return_progress": true`, and `"cors_origins"` ([docs/SETUP.md](docs/SETUP.md#web-pages-on-another-address)).
+- **OpenAI model picker and switching:** with model management on, `/v1/models` (also `/models`) lists prepared
+  configurations using their config filenames without `.json` as stable IDs, plus the current engine's legacy ID
+  when distinct. Each entry has its own context limit and loaded/unloaded state; quantizations sharing a display
+  name remain individually selectable. Send one of these IDs as `model` to `/v1/chat/completions`, `/v1/responses`
+  or `/v1/messages` to select it. For another model, Maya's normal launcher schedules the switch and answers
+  **503 with `Retry-After: 30`**; retry the original request after loading. This is a restart, not a stream that
+  waits across model loading. Direct `serve/server.py` starts cannot switch themselves (409); remote switches
+  retain the native management API-key rule. Existing arbitrary single-engine aliases still work unless they
+  identify another installed configuration. `"model_management": false` keeps the single-engine catalog/behavior.
 - **Pictures, files, and MCP:** attach images, videos (on supported models), PDFs, and office/text docs in chat or API; optional `poppler-utils` improves PDF parsing. GLM-5.3 is text only; Intel Arc preview supports pictures on DeepSeek 1214 (GLM, Hy4, Qwen4, and Inkling 2 Mini on Arc are text only). Configure MCP servers via `"mcp_servers"` ([serve/mcp.py](serve/mcp.py)).
 - **Remote and Docker:** always set an API key when binding beyond localhost ([docs/SETUP.md](docs/SETUP.md)). No official Docker image; build recipe in [docs/DOCKER.md](docs/DOCKER.md).
 - **Tuning and options:** `./maya.sh --calibrate` tunes to your PC (time varies by model and storage). <a name="deepseek-engram-prompt-read-ahead"></a><a name="deepseek-conversations-kept"></a><a name="deepseek-loading-the-experts"></a>Per-model options (including DeepSeek Engram read-ahead, kept conversations, and expert loading): [docs/MODELS.md](docs/MODELS.md) · all settings: [docs/SETTINGS.md](docs/SETTINGS.md).
