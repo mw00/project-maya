@@ -40,7 +40,7 @@ double mib(uint64_t b) {
 }
 
 const char     FILE_MAGIC[4] = {'Q', '4', 'C', 'V'};
-const uint32_t FILE_VERSION  = 1;
+const uint32_t FILE_VERSION  = 2;                    // 2: each record carries its steering key
 
 // --- little-endian bytes ---------------------------------------------------------------------------------------
 void put_u8(std::vector<uint8_t> & o, uint8_t v) {
@@ -212,6 +212,7 @@ struct convo_pool::state {
         std::vector<kept_point>   pts;
         uint64_t                  used   = 0;
         bool                      pinned = false;
+        uint32_t                  steer  = 0;   // the steering setting it was read with (a steered conversation keeps)
 
         uint64_t bytes() const {
             uint64_t b = state.size() + hist.size() * sizeof(int32_t);
@@ -533,10 +534,11 @@ struct convo::impl {
     // Sets the live conversation aside as bytes. move: the live sequence is emptied (its points freed); else a copy
     // is kept and the live one goes on as it is.
     void set_aside(bool move) {
-        if (live.empty() || seq < 0 || steer_key != 0) {  // (a steered conversation is not set aside)
+        if (live.empty() || seq < 0) {
             return;
         }
         kept_conv c;
+        c.steer = steer_key;              // (kept for a request with the same steering; never written to the file)
         try {
             c.hist = live;
             c.pics = filter_pics_before(live_pics, (int64_t) live.size());
@@ -667,6 +669,9 @@ struct convo::impl {
         int64_t r_best = r_live;
         if (io && !cold && (steer_key == 0 || !pool->shared)) {
             for (size_t i = 0; i < kept.size(); ++i) {
+                if (kept[i].steer != steer_key) {
+                    continue;               // another steering setting: its state is not this request's
+                }
                 int64_t       at = -1;
                 const int64_t r  = reach(kept[i].hist, kept_positions(kept[i]), ids, &at,
                                          picture_reuse_cap(kept[i].pics, pics));
@@ -1006,6 +1011,7 @@ struct convo::impl {
     static void put_conv(std::vector<uint8_t> & body, const kept_conv & c) {
         put_u64(body, c.used);
         put_u8(body, c.pinned ? 1 : 0);
+        put_u32(body, c.steer);               // the steering setting it is read with (v2; 0 = none)
         put_u64(body, (uint64_t) c.hist.size());
         for (int32_t t : c.hist) {
             put_u32(body, (uint32_t) t);
@@ -1023,10 +1029,6 @@ struct convo::impl {
         if (o.file.empty() || !io) {
             return;
         }
-        if (steer_key != 0) {  // (a steered conversation is not written: its setting is not recorded in the file)
-            say("maya-nemochonk: slots: the conversation is steered: nothing is written to the file");
-            return;
-        }
         std::vector<kept_conv> all;
         if (!live.empty() && seq >= 0 && live_pics.empty()) {
             kept_conv c;
@@ -1042,6 +1044,7 @@ struct convo::impl {
                 }
                 c.used   = ++tick;
                 c.pinned = pinned;  // (PAUSE keep's pin, as the record says; a reader ignores it)
+                c.steer  = steer_key;  // v2: the record says which steering setting its bytes belong to
                 all.push_back(std::move(c));
             } catch (const std::exception & e) {
                 say(std::string("maya-nemochonk: slots: the live conversation could not be written: ") + e.what());
@@ -1191,6 +1194,7 @@ struct convo::impl {
                 reader q{b, (size_t) len};
                 q.u64();
                 q.u8();
+                c.steer = q.u32();                 // v2: the steering setting the bytes were read with
                 const uint64_t nh = q.u64();
                 if (nh == 0 || nh > (uint64_t) q.left / 4) {
                     throw error("a history of a wrong length");
@@ -1316,28 +1320,34 @@ void convo::set_steer(uint32_t key) {
     if (!P.steer_seen) {
         P.steer_seen = true;
         P.steer_key  = key;
-        if (key != 0 && !P.kept.empty() && !P.pool->shared) {  // (the file keeps no record of a conversation's setting)
-            while (!P.kept.empty()) {
-                P.kept_erase(P.kept.size() - 1);
+        size_t mismatched = 0;                 // v2: a record carries its own key; only the others are given up
+        for (size_t i = P.kept.size(); i-- > 0;) {
+            if (P.kept[i].steer != key) {
+                P.kept_erase(i);
+                ++mismatched;
             }
-            P.say("maya-nemochonk: slots: a steered request: the conversations read from the file are given up");
+        }
+        if (mismatched > 0) {
+            P.say("maya-nemochonk: slots: a steered request: gave up " + std::to_string(mismatched) +
+                  " conversation(s) read from the file of another steering setting");
         }
         return;
     }
     if (key == P.steer_key) {
         return;
     }
-    P.steer_key = key;
-    P.drop();
-    if (P.pool->shared) {  // (the shared ones were all read without steering, and only such a prompt takes one back)
-        return;
-    }
     const size_t n = P.kept.size();
-    while (!P.kept.empty()) {
-        P.kept_erase(P.kept.size() - 1);
+    P.steer_key    = key;
+    P.drop();
+    size_t given = 0;
+    for (size_t i = P.kept.size(); i-- > 0;) {
+        if (P.kept[i].steer != key) {
+            P.kept_erase(i);
+            ++given;
+        }
     }
     if (n > 0) {
-        P.say("maya-nemochonk: slots: the steering setting changed: gave up " + std::to_string(n) +
+        P.say("maya-nemochonk: slots: the steering setting changed: gave up " + std::to_string(given) +
               " kept conversation(s) and the live one");
     }
 }
