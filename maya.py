@@ -673,6 +673,8 @@ DS4_RETIRED = DS4_1017_RETIRED + DS4_1214_RETIRED
 DS4_OFFERED_QUANTS = tuple(k for k in DS4_QUANTS if k not in DS4_RETIRED)
 DS4_DEFAULT_QUANT = "exl3"
 DS4_GGUF_MIN_CC = 70
+DS4_GGUF_PASCAL_MIN_CC = 61                        # (Pascal-only rigs: maya-ds4 builds for sm_61 since #1578, its WMMA
+                                                   #  kernels sm_70+ only and the tensor-core paths off below cc 7.0)
 # (the model's own reach, natively: 1M positions - its config's max_position_embeddings, nothing scaled; 512K and 1M
 # cost VRAM from the expert cache, about 1.1 KB a position on each GPU of a tensor-parallel group, and a full prompt
 # there reads slowly: the indexer's work grows with the square of its length)
@@ -1080,6 +1082,14 @@ def nemochonk_min_cc(found: list) -> int:
     if any(int(g["arch"]) >= NEMOCHONK_MIN_CC for g in found):
         return NEMOCHONK_MIN_CC
     return NEMOCHONK_PASCAL_MIN_CC
+def ds4_gguf_min_cc(found: list) -> int:
+    """Minimum CUDA compute capability for maya-ds4's GGUF quants on this machine: as nemochonk_min_cc, keep
+    DS4_GGUF_MIN_CC (70) whenever an sm_70+ GPU is present; allow Pascal sm_61 on Pascal-only machines, where the
+    engine builds since #1578 (its two WMMA kernels compiled for sm_70+ only) and tc_ok() keeps the tensor-core
+    kernels off. sm_60 (P100) stays out: ds4_iq.cu calls __dp4a, which GP100 lacks."""
+    if any(int(g["arch"]) >= DS4_GGUF_MIN_CC for g in found):
+        return DS4_GGUF_MIN_CC
+    return DS4_GGUF_PASCAL_MIN_CC
 FAMILIES =("glm", "deepseek", "minimax", "qwen", "hy4", "ik2")
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -3036,7 +3046,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         warn("this is WSL2, which Maya does not support: WSL2's driver pins only about 1 GB of "
              "RAM for the GPU, and Maya's RAM tier pins tens of GB. Use a native Linux install.")
     found = S.gpus()
-    min_cc = ((DS4_GGUF_MIN_CC if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
+    min_cc = ((ds4_gguf_min_cc(found) if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
               else QWEN_MIN_CC if family == "qwen" else qwen4_min_cc(found) if family == "qwen4moe"
               else nemochonk_min_cc(found) if family == "nemochonk" else HY4_MIN_CC if hy4
               else IK2_MIN_CC if ik2 else MIN_CC)

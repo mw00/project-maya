@@ -71,6 +71,18 @@ class PascalSetupTests(unittest.TestCase):
         self.assertEqual(maya.choose_gpus(self.a, [p40], min_cc=maya.nemochonk_min_cc([p40]), family="nemochonk"), [p40])
         self.assertEqual(maya.choose_gpus(self.a, [v100, p400], min_cc=maya.nemochonk_min_cc([v100, p400]), family="nemochonk"), [v100])
 
+    def test_ds4_gguf_pascal_gate(self):
+        p40 = gpu(0, "61", "Tesla P40", 24)
+        v100 = gpu(0, "70", "Tesla V100-PCIE-32GB", 32)
+        p400 = gpu(1, "61", "Quadro P400", 2)
+        p100 = gpu(0, "60", "Tesla P100-PCIE-16GB", 16)
+        self.assertEqual(maya.ds4_gguf_min_cc([p40, gpu(1, "61", "Tesla P40", 24)]), 61)
+        self.assertEqual(maya.ds4_gguf_min_cc([v100, p400]), 70)
+        self.assertLess(int(p100["arch"]), maya.ds4_gguf_min_cc([p100]))   # (sm_60: no __dp4a for ds4_iq.cu)
+        self.assertEqual(maya.choose_gpus(self.a, [p40], min_cc=maya.ds4_gguf_min_cc([p40]), family="deepseek"), [p40])
+        self.assertEqual(maya.choose_gpus(self.a, [v100, p400], min_cc=maya.ds4_gguf_min_cc([v100, p400]), family="deepseek"), [v100])
+        self.assertEqual(maya.DS4_MIN_CC, 70)   # (EXL3 stays Volta and newer)
+
     def test_volta_and_newer_unchanged(self):
         self.assertEqual(maya.arch_setting([70]), "70")   # (by name: never "native", which takes every card)
         self.assertEqual(maya.arch_setting([86, 89]), "86;89")
