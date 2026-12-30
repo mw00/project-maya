@@ -16,6 +16,8 @@
 //   - HIP/SYCL clean: alignas(16) __shared__, full warp mask 0xffffffffu, only mapped CUDA runtime calls.
 
 #include "maya/kernels/kv_kvarn.hpp"
+#include "maya/kernels/kv_ext.hpp"
+#include "maya/kernels/qsa.hpp"
 
 #include <cuda_runtime.h>
 
@@ -80,6 +82,22 @@ __global__ void kv_kvarn_ring_append_kernel(uint16_t* __restrict__ k_ring,
     v_ring[dst_idx] = f16_from_f32(v_src[idx]);
 }
 
+// Device-scalar single-token ring append reading pos = step[kStepPos].
+__global__ void kv_kvarn_ring_append_step_kernel(uint16_t* __restrict__ k_ring,
+                                                 uint16_t* __restrict__ v_ring,
+                                                 const float* __restrict__ k_src,
+                                                 const float* __restrict__ v_src,
+                                                 const int32_t* __restrict__ step,
+                                                 int ring_cap, int row_elems) {
+    const int idx = (int) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= row_elems) return;
+    const int64_t pos = (int64_t) step[kStepPos];
+    const int64_t ring_row = pos % (int64_t) ring_cap;
+    const int64_t dst_idx = ring_row * (int64_t) row_elems + idx;
+    k_ring[dst_idx] = f16_from_f32(k_src[idx]);
+    v_ring[dst_idx] = f16_from_f32(v_src[idx]);
+}
+
 // Pack one 128-code row from sm_q_row[warp] into 4 * bits aligned uint32_t words.
 // Template parameter BITS in [2..8] avoids variable shifts and unrolls cleanly.
 template <int BITS>
@@ -115,15 +133,15 @@ __device__ __forceinline__ void emit_packed_row(const uint8_t* __restrict__ q_ro
     pack_row_words<BITS>(q_row, reinterpret_cast<uint32_t*>(dst_row), lane);
 }
 
-// Fused KVarN group sealer: 1 CTA (512 threads = 16 warps) per (group, slice).
-// grid.x = n_groups, grid.y = n_slices_per_side * 2 (first half K, second half V).
-__global__ void kv_kvarn_seal_groups_kernel(const uint16_t* __restrict__ k_ring,
-                                            const uint16_t* __restrict__ v_ring,
-                                            uint8_t* __restrict__ k_kvarn,
-                                            uint8_t* __restrict__ v_kvarn,
-                                            int64_t group0,
-                                            int ring_cap, int n_head_kv, int head_dim,
-                                            int k_bits, int v_bits, int iters) {
+// Core CTA helper sealing a single (g_abs, slice_all) slice. Shared by bulk and conditional kernels so
+// arithmetic and packing stay byte-for-byte identical. Caller must ensure uniform control flow across CTA.
+__device__ __forceinline__ void seal_one_group_slice(const uint16_t* __restrict__ k_ring,
+                                                     const uint16_t* __restrict__ v_ring,
+                                                     uint8_t* __restrict__ k_kvarn,
+                                                     uint8_t* __restrict__ v_kvarn,
+                                                     int64_t g_abs, int slice_all,
+                                                     int ring_cap, int n_head_kv, int head_dim,
+                                                     int k_bits, int v_bits, int iters) {
     alignas(16) __shared__ float sm_col_sum[16][128];
     alignas(16) __shared__ float sm_col_sq[16][128];
     alignas(16) __shared__ float sm_var_r[128];
@@ -142,9 +160,6 @@ __global__ void kv_kvarn_seal_groups_kernel(const uint16_t* __restrict__ k_ring,
 
     const int slices_per_head = head_dim / kKvarnSliceDim;
     const int slices_per_side = n_head_kv * slices_per_head;
-    const int64_t g_local = (int64_t) blockIdx.x;
-    const int64_t g_abs = group0 + g_local;
-    const int slice_all = (int) blockIdx.y;
     const bool is_v = slice_all >= slices_per_side;
     const int slice_idx = is_v ? (slice_all - slices_per_side) : slice_all;
     const int kv_head = slice_idx / slices_per_head;
@@ -427,6 +442,62 @@ __global__ void kv_kvarn_seal_groups_kernel(const uint16_t* __restrict__ k_ring,
     }
 }
 
+// Fused KVarN group sealer: 1 CTA (512 threads = 16 warps) per (group, slice).
+// grid.x = n_groups, grid.y = n_slices_per_side * 2 (first half K, second half V).
+__global__ void kv_kvarn_seal_groups_kernel(const uint16_t* __restrict__ k_ring,
+                                            const uint16_t* __restrict__ v_ring,
+                                            uint8_t* __restrict__ k_kvarn,
+                                            uint8_t* __restrict__ v_kvarn,
+                                            int64_t group0,
+                                            int ring_cap, int n_head_kv, int head_dim,
+                                            int k_bits, int v_bits, int iters) {
+    seal_one_group_slice(k_ring, v_ring, k_kvarn, v_kvarn,
+                         group0 + (int64_t) blockIdx.x, (int) blockIdx.y,
+                         ring_cap, n_head_kv, head_dim, k_bits, v_bits, iters);
+}
+
+// Graph-safe conditional single-group seal kernel (reads step[kStepPos] when pos_ptr != nullptr,
+// else uses explicit new_end). Always fixed topology; does NOT modify state.
+__global__ void kv_kvarn_seal_cond_kernel(const uint16_t* __restrict__ k_ring,
+                                          const uint16_t* __restrict__ v_ring,
+                                          uint8_t* __restrict__ k_kvarn,
+                                          uint8_t* __restrict__ v_kvarn,
+                                          const int32_t* __restrict__ step,
+                                          int32_t explicit_end,
+                                          const KvExtState* __restrict__ state,
+                                          int pt_tail, int max_groups,
+                                          int ring_cap, int n_head_kv, int head_dim,
+                                          int k_bits, int v_bits, int iters) {
+    const int32_t end = step ? (step[kStepPos] + 1) : explicit_end;
+    int32_t target = kv_ext_kvarn_cutoff((int) end, pt_tail) / kKvarnTileTokens;
+    if (target > max_groups) target = max_groups;
+    const int32_t sealed = state->sealed_groups;
+    if (sealed >= target) return;
+    seal_one_group_slice(k_ring, v_ring, k_kvarn, v_kvarn,
+                         (int64_t) sealed, (int) blockIdx.y,
+                         ring_cap, n_head_kv, head_dim, k_bits, v_bits, iters);
+}
+
+__global__ void kv_ext_state_commit_step_kernel(KvExtState* __restrict__ state,
+                                                const int32_t* __restrict__ step,
+                                                int pt_tail, int is_kvarn, int max_groups) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    const int32_t end = step[kStepPos] + 1;
+    state->committed_end = end;
+    if (is_kvarn) {
+        int32_t target = kv_ext_kvarn_cutoff((int) end, pt_tail) / kKvarnTileTokens;
+        if (target > max_groups) target = max_groups;
+        state->sealed_groups = target;
+    }
+}
+
+__global__ void kv_ext_state_set_kernel(KvExtState* __restrict__ state,
+                                        int32_t sealed_groups, int32_t committed_end) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    state->sealed_groups = sealed_groups;
+    state->committed_end = committed_end;
+}
+
 }  // namespace
 
 void kv_kvarn_ring_append_cuda(uint16_t* k_ring, uint16_t* v_ring,
@@ -474,6 +545,90 @@ void kv_kvarn_seal_groups_cuda(const uint16_t* k_ring, const uint16_t* v_ring,
     kv_kvarn_seal_groups_kernel<<<grid, dim3(512), 0, (cudaStream_t) stream>>>(
         k_ring, v_ring, k_kvarn, v_kvarn, group0, ring_cap, n_head_kv, head_dim, k_bits, v_bits, iters);
     kvarn_check("seal_groups launch");
+}
+
+void kv_kvarn_ring_append_step_cuda(uint16_t* k_ring, uint16_t* v_ring,
+                                    const float* k_src, const float* v_src,
+                                    const int32_t* step,
+                                    int ring_cap, int n_head_kv, int head_dim,
+                                    void* stream) {
+    if (!k_ring || !v_ring || !k_src || !v_src || !step || ring_cap <= 0 || n_head_kv <= 0 || head_dim <= 0) {
+        std::fprintf(stderr, "kv_kvarn_ring_append_step_cuda: invalid args\n");
+        std::exit(1);
+    }
+    const int row_elems = n_head_kv * head_dim;
+    constexpr int kBlock = 256;
+    const int grid = (row_elems + kBlock - 1) / kBlock;
+    kv_kvarn_ring_append_step_kernel<<<dim3((unsigned) grid), dim3(kBlock), 0, (cudaStream_t) stream>>>(
+        k_ring, v_ring, k_src, v_src, step, ring_cap, row_elems);
+    kvarn_check("ring_append_step launch");
+}
+
+void kv_kvarn_seal_step_cuda(const uint16_t* k_ring, const uint16_t* v_ring,
+                             uint8_t* k_kvarn, uint8_t* v_kvarn,
+                             const int32_t* step, const KvExtState* state,
+                             int pt_tail, int max_groups,
+                             int ring_cap, int n_head_kv, int head_dim,
+                             int k_bits, int v_bits, int iters,
+                             void* stream) {
+    if (!step || !state || max_groups <= 0) return;
+    if (ring_cap < kKvarnTileTokens || n_head_kv <= 0 || head_dim <= 0 || (head_dim % kKvarnSliceDim) != 0) {
+        std::fprintf(stderr, "kv_kvarn_seal_step_cuda: invalid geometry\n");
+        std::exit(1);
+    }
+    if (!maya_kvarn_pair_compiled(k_bits, v_bits) || !kvarn_valid_iters(iters)) {
+        std::fprintf(stderr, "kv_kvarn_seal_step_cuda: unsupported KVarN config (%d/%d iters=%d)\n",
+                     k_bits, v_bits, iters);
+        std::exit(1);
+    }
+    const int slices_per_side = n_head_kv * (head_dim / kKvarnSliceDim);
+    const dim3 grid(1u, (unsigned) (slices_per_side * 2));
+    kv_kvarn_seal_cond_kernel<<<grid, dim3(512), 0, (cudaStream_t) stream>>>(
+        k_ring, v_ring, k_kvarn, v_kvarn, step, 0, state, pt_tail, max_groups,
+        ring_cap, n_head_kv, head_dim, k_bits, v_bits, iters);
+    kvarn_check("seal_step launch");
+}
+
+void kv_kvarn_seal_until_cuda(const uint16_t* k_ring, const uint16_t* v_ring,
+                              uint8_t* k_kvarn, uint8_t* v_kvarn,
+                              const KvExtState* state, int32_t new_end,
+                              int pt_tail, int max_groups,
+                              int ring_cap, int n_head_kv, int head_dim,
+                              int k_bits, int v_bits, int iters,
+                              void* stream) {
+    if (!state || max_groups <= 0) return;
+    if (ring_cap < kKvarnTileTokens || n_head_kv <= 0 || head_dim <= 0 || (head_dim % kKvarnSliceDim) != 0) {
+        std::fprintf(stderr, "kv_kvarn_seal_until_cuda: invalid geometry\n");
+        std::exit(1);
+    }
+    if (!maya_kvarn_pair_compiled(k_bits, v_bits) || !kvarn_valid_iters(iters)) {
+        std::fprintf(stderr, "kv_kvarn_seal_until_cuda: unsupported KVarN config (%d/%d iters=%d)\n",
+                     k_bits, v_bits, iters);
+        std::exit(1);
+    }
+    const int slices_per_side = n_head_kv * (head_dim / kKvarnSliceDim);
+    const dim3 grid(1u, (unsigned) (slices_per_side * 2));
+    kv_kvarn_seal_cond_kernel<<<grid, dim3(512), 0, (cudaStream_t) stream>>>(
+        k_ring, v_ring, k_kvarn, v_kvarn, nullptr, new_end, state, pt_tail, max_groups,
+        ring_cap, n_head_kv, head_dim, k_bits, v_bits, iters);
+    kvarn_check("seal_until launch");
+}
+
+void kv_ext_state_commit_step_cuda(KvExtState* state, const int32_t* step,
+                                   int pt_tail, int is_kvarn, int max_groups,
+                                   void* stream) {
+    if (!state || !step) return;
+    kv_ext_state_commit_step_kernel<<<dim3(1u), dim3(1u), 0, (cudaStream_t) stream>>>(
+        state, step, pt_tail, is_kvarn, max_groups);
+    kvarn_check("state_commit_step launch");
+}
+
+void kv_ext_state_set_cuda(KvExtState* state, int32_t sealed_groups, int32_t committed_end,
+                           void* stream) {
+    if (!state) return;
+    kv_ext_state_set_kernel<<<dim3(1u), dim3(1u), 0, (cudaStream_t) stream>>>(
+        state, sealed_groups, committed_end);
+    kvarn_check("state_set launch");
 }
 
 }  // namespace maya::kernels

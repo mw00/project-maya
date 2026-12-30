@@ -167,6 +167,19 @@ struct KvExtConfig {
         return KvExtStdMode::None;
     }
 
+    /// Canonical KV format string for INFO/logs (e.g. `fp16`, `int8`, `q4_0`, `k8v4`, `kvarn6`, `kvarn6_v4`).
+    std::string canonical_name() const {
+        if (is_kvarn()) {
+            const int kb = k_bits();
+            const int vb = v_bits();
+            if (kb == vb) return "kvarn" + std::to_string(kb);
+            return "kvarn" + std::to_string(kb) + "_v" + std::to_string(vb);
+        }
+        if (k_fmt == KvSideFormat::Int8 && v_fmt == KvSideFormat::Q4_0) return "k8v4";
+        if (k_fmt == v_fmt) return kv_side_name(k_fmt);
+        return std::string(kv_side_name(k_fmt)) + "_" + kv_side_name(v_fmt);
+    }
+
     /// Positive default-deny validation for Qwen 3.8 Flash-Next KVarN / Precision Tail.
     /// Rejects unsupported SM, geometry, streaming mode, tail alignment, fp16+tail, mixed KVarN/non-KVarN,
     /// uncompiled KVarN pairs, and invalid Sinkhorn iteration counts cleanly before mutating state.
@@ -182,6 +195,11 @@ struct KvExtConfig {
         }
         if (kv_side_is_kvarn(k_fmt) != kv_side_is_kvarn(v_fmt)) {
             err = "kv_ext: mixed KVarN and non-KVarN K/V formats are not supported";
+            return false;
+        }
+        if (!is_kvarn() && !(k_fmt == KvSideFormat::Fp16 && v_fmt == KvSideFormat::Fp16) &&
+            std_mode() == KvExtStdMode::None) {
+            err = "kv_ext: unsupported non-KVarN K/V pair (supported: fp16, int8, q4_0, k8v4)";
             return false;
         }
         if (!is_extended()) {

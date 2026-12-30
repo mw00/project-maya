@@ -174,8 +174,8 @@ struct Options {
     int ple_inflight = 64;
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
-    std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
-    bool kv_given = false;             ///< --kv on the command line (GLM: INT8 when not, since v1.1.55)
+    std::string kv = "fp16";           ///< KV storage: fp16|int8|q4_0|q4|k8v4|kvarn2..kvarn8
+    bool kv_given = false; std::string k_fmt_opt, v_fmt_opt; int kv_tail = -1, kv_kvarn_iters = -1; bool kv_given_k = false, kv_given_v = false, kv_capabilities = false;
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     std::string kv_streaming;          ///< --kv-streaming on|off: streaming with kv_resident's window (32768 if none)
     std::string dump_residual;
@@ -421,12 +421,12 @@ void usage() {
                  "  --ple-inflight N     outstanding SSD reads (default 64)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
                  "  --ple-sync-submit    A/B arm: submit table reads on the token thread (default: an I/O thread)\n"
-                 "  --kv fp16|int8       KV storage (plan v0.3 P7): int8 codes + fp16 scale per 64 values, half the\n"
-                 "                       VRAM; default fp16 until gate G-C accepts int8\n"
-                 "  --kv q4_0            4-bit K/V after a Hadamard rotation (PR #21): half of int8's memory,\n"
-                 "                       slightly lower precision\n"
-                 "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
-                 "                       (vs int8's 1,056); not with --kv-resident\n"
+                 "  --kv <fmt>           KV format: fp16|int8|q4_0|q4|k8v4|kvarn2..kvarn8\n"
+                 "  --k/-k, --v/-v <fmt> per-side KV override (e.g. -k kvarn6 -v kvarn4; -k int8 -v q4_0)\n"
+                 "  --kv-tail N          rolling FP16 Precision Tail (mult of 128; default 128 KVarN, 0 std)\n"
+                 "  --kv-kvarn-iters N   KVarN Sinkhorn iterations: 8 or 16 (default 16)\n"
+                 "  --kv-capabilities    print JSON capabilities (compiled KVarN pairs, geometry) and exit\n"
+                 "                       (extended KV modes are VRAM-resident only; not with --kv-resident)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed. With\n"
@@ -876,8 +876,8 @@ struct ConvCheckpoint {
     uint64_t used = 0;            ///< last-use stamp for the retention policy (conv_cache.hpp)
     bool decode = false;          ///< taken inside an answer (--decode-cache-every), not at a prompt position
     std::vector<ConvCheckpoint> stage_parts;   ///< a layer split's later stages: their sessions' running state
-};
-
+    std::vector<uint8_t> kv_ring; std::vector<maya::kernels::KvExtState> kv_ext;
+}; bool kv_ext_ckpt_save(ConvCheckpoint&, const maya::core::SessionState&, const maya::core::ModelGeometry&); bool kv_ext_ckpt_restore(const ConvCheckpoint&, maya::core::SessionState&, const maya::core::ModelGeometry&);
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull) {
     const uint8_t* p = (const uint8_t*) data;
     for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
@@ -911,7 +911,7 @@ bool checkpoint_save(ConvCheckpoint& c, const maya::core::SessionState& ss, cons
         if (cudaMemcpy(c.tails.data() + (size_t) i * z.tail, ss.qsa_states[i].idx_tail, z.tail, cudaMemcpyDeviceToHost) !=
             cudaSuccess)
             return false;
-    return true;
+    return kv_ext_ckpt_save(c, ss, g);
 }
 
 /// Puts a checkpoint's running state back; the positional cells below it are the caller's to guarantee.
@@ -929,7 +929,7 @@ bool checkpoint_restore(const ConvCheckpoint& c, maya::core::SessionState& ss, c
     const size_t L = c.ids.size();
     ss.ple_prev[0] = L >= 2 ? c.ids[L - 2] : -1;
     ss.ple_prev[1] = L >= 1 ? c.ids[L - 1] : -1;
-    return cudaDeviceSynchronize() == cudaSuccess;
+    return kv_ext_ckpt_restore(c, ss, g) && cudaDeviceSynchronize() == cudaSuccess;
 }
 
 // --control-vector-scaled: llama.cpp's `common_control_vector_load` (every file's `direction.<l>` times its scale,
@@ -4753,6 +4753,128 @@ static int glm_pack_generate(const Options& o) {
     return 0;
 }
 
+bool parse_int_strict(const char* s, int& out) {
+    if (s == nullptr || *s == '\0') return false;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v < -2147483647L || v > 2147483647L) return false;
+    out = (int) v;
+    return true;
+}
+
+bool kv_ext_ckpt_save(ConvCheckpoint& c, const maya::core::SessionState& ss, const maya::core::ModelGeometry& g) {
+    const int64_t nq = g.n_qsa_layers();
+    c.kv_ring.clear();
+    c.kv_ext.clear();
+    if (nq <= 0 || !ss.qsa_states[0].kv_extended()) return true;
+    c.kv_ext.resize((size_t) nq);
+    for (int64_t i = 0; i < nq; ++i) {
+        const maya::core::QsaState& st = ss.qsa_states[i];
+        maya::kernels::KvExtState meta{};
+        if (cudaMemcpy(&meta, st.ext_state_dev, sizeof(meta), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        c.kv_ext[(size_t) i] = meta;
+        const int64_t ring_cap = st.kv_ring_cap;
+        const int64_t ring_start = st.kv_kvarn
+            ? (int64_t) meta.sealed_groups * (int64_t) maya::kernels::kKvarnTileTokens
+            : std::max<int64_t>(0, (int64_t) meta.committed_end - (int64_t) st.kv_pt_tail);
+        int64_t n_rows = (int64_t) meta.committed_end - ring_start;
+        if (n_rows < 0) n_rows = 0;
+        if (n_rows > ring_cap) return false;
+        const size_t row_bytes = (size_t) g.n_head_kv * (size_t) g.head_dim * sizeof(uint16_t);
+        const size_t side_bytes = (size_t) n_rows * row_bytes;
+        const size_t off = c.kv_ring.size();
+        c.kv_ring.resize(off + side_bytes * 2u);
+        if (n_rows == 0) continue;
+        const int64_t slot0 = ring_start % ring_cap;
+        const int64_t first = std::min<int64_t>(n_rows, ring_cap - slot0);
+        const int64_t second = n_rows - first;
+        const size_t b1 = (size_t) first * row_bytes;
+        const size_t b2 = (size_t) second * row_bytes;
+        const size_t k_off = (size_t) slot0 * row_bytes;
+        if (cudaMemcpy(c.kv_ring.data() + off, (const uint8_t*) st.k_ring + k_off, b1, cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        if (b2 > 0 && cudaMemcpy(c.kv_ring.data() + off + b1, (const uint8_t*) st.k_ring, b2, cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        if (cudaMemcpy(c.kv_ring.data() + off + side_bytes, (const uint8_t*) st.v_ring + k_off, b1, cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        if (b2 > 0 && cudaMemcpy(c.kv_ring.data() + off + side_bytes + b1, (const uint8_t*) st.v_ring, b2, cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+    }
+    return true;
+}
+
+bool kv_ext_ckpt_restore(const ConvCheckpoint& c, maya::core::SessionState& ss, const maya::core::ModelGeometry& g) {
+    const int64_t nq = g.n_qsa_layers();
+    if (nq <= 0 || !ss.qsa_states[0].kv_extended()) return true;
+    if ((int64_t) c.kv_ext.size() != nq) return false;
+    size_t off = 0;
+    for (int64_t i = 0; i < nq; ++i) {
+        maya::core::QsaState& st = ss.qsa_states[i];
+        const maya::kernels::KvExtState meta = c.kv_ext[(size_t) i];
+        const int64_t ring_cap = st.kv_ring_cap;
+        const int64_t ring_start = st.kv_kvarn
+            ? (int64_t) meta.sealed_groups * (int64_t) maya::kernels::kKvarnTileTokens
+            : std::max<int64_t>(0, (int64_t) meta.committed_end - (int64_t) st.kv_pt_tail);
+        int64_t n_rows = (int64_t) meta.committed_end - ring_start;
+        if (n_rows < 0) n_rows = 0;
+        if (n_rows > ring_cap) return false;
+        const size_t row_bytes = (size_t) g.n_head_kv * (size_t) g.head_dim * sizeof(uint16_t);
+        const size_t side_bytes = (size_t) n_rows * row_bytes;
+        if (off + side_bytes * 2u > c.kv_ring.size()) return false;
+        if (n_rows > 0) {
+            const int64_t slot0 = ring_start % ring_cap;
+            const int64_t first = std::min<int64_t>(n_rows, ring_cap - slot0);
+            const int64_t second = n_rows - first;
+            const size_t b1 = (size_t) first * row_bytes;
+            const size_t b2 = (size_t) second * row_bytes;
+            const size_t k_off = (size_t) slot0 * row_bytes;
+            if (cudaMemcpy((uint8_t*) st.k_ring + k_off, c.kv_ring.data() + off, b1, cudaMemcpyHostToDevice) != cudaSuccess)
+                return false;
+            if (b2 > 0 && cudaMemcpy((uint8_t*) st.k_ring, c.kv_ring.data() + off + b1, b2, cudaMemcpyHostToDevice) != cudaSuccess)
+                return false;
+            if (cudaMemcpy((uint8_t*) st.v_ring + k_off, c.kv_ring.data() + off + side_bytes, b1, cudaMemcpyHostToDevice) != cudaSuccess)
+                return false;
+            if (b2 > 0 && cudaMemcpy((uint8_t*) st.v_ring, c.kv_ring.data() + off + side_bytes + b1, b2, cudaMemcpyHostToDevice) != cudaSuccess)
+                return false;
+        }
+        off += side_bytes * 2u;
+        maya::kernels::kv_ext_state_set_cuda(st.ext_state_dev, meta.sealed_groups, meta.committed_end, nullptr);
+        if (st.ext_state_host) *st.ext_state_host = meta;
+    }
+    return off == c.kv_ring.size();
+}
+
+void print_kv_capabilities_json() {
+    std::printf("{\n");
+    std::printf("  \"arch\": \"qwen4exp\",\n");
+    std::printf("  \"tail_multiple\": %d,\n", maya::kernels::kKvarnTileTokens);
+    std::printf("  \"default_kvarn_tail\": %d,\n", maya::kernels::kKvarnTileTokens);
+    std::printf("  \"default_std_tail\": 0,\n");
+    std::printf("  \"kvarn_iters\": [8, 16],\n");
+    std::printf("  \"default_kvarn_iters\": %d,\n", maya::kernels::kKvarnDefaultIters);
+    std::printf("  \"streaming_supported\": false,\n");
+    std::printf("  \"geometry\": {\"n_layers\": 48, \"qsa_interval\": 4, \"n_head\": 24, \"n_head_kv\": 2, \"head_dim\": 256, \"idx_block\": 4, \"idx_key_dim\": 128, \"idx_top_k\": 2048},\n");
+    std::printf("  \"mtp_kvarn_mapping\": {\"k_bits_le_4\": \"q4_0\", \"k_bits_ge_5\": \"int8\"},\n");
+    std::printf("  \"std_formats\": [\"fp16\", \"int8\", \"q4_0\", \"k8v4\"],\n");
+#if defined(MAYA_KVARN_ALL_PAIRS)
+    std::printf("  \"kvarn_tier\": \"all_pairs\",\n");
+#elif defined(MAYA_KVARN_K_GE_V)
+    std::printf("  \"kvarn_tier\": \"k_ge_v\",\n");
+#else
+    std::printf("  \"kvarn_tier\": \"default\",\n");
+#endif
+    std::printf("  \"compiled_kvarn_pairs\": [");
+    bool first = true;
+    for (int k = maya::kernels::kKvarnMinBits; k <= maya::kernels::kKvarnMaxBits; ++k) {
+        for (int v = maya::kernels::kKvarnMinBits; v <= maya::kernels::kKvarnMaxBits; ++v) {
+            if (!maya::kernels::maya_kvarn_pair_compiled(k, v)) continue;
+            std::printf("%s[%d,%d]", first ? "" : ", ", k, v);
+            first = false;
+        }
+    }
+    std::printf("]\n}\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4902,6 +5024,27 @@ int main(int argc, char** argv) {
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
+        else if (a == "--k" || a == "-k") { o.k_fmt_opt = next(a.c_str()); o.kv_given_k = true; }
+        else if (a == "--v" || a == "-v") { o.v_fmt_opt = next(a.c_str()); o.kv_given_v = true; }
+        else if (a == "--kv-tail") {
+            const char* s = next("--kv-tail");
+            if (!parse_int_strict(s, o.kv_tail) || o.kv_tail < 0) {
+                std::fprintf(stderr, "maya generate: --kv-tail must be a non-negative integer (not %s)\n", s);
+                return 2;
+            }
+        }
+        else if (a == "--kv-pt") {
+            std::fprintf(stderr, "maya generate: --kv-pt is not supported; use --kv-tail N\n");
+            return 2;
+        }
+        else if (a == "--kv-kvarn-iters") {
+            const char* s = next("--kv-kvarn-iters");
+            if (!parse_int_strict(s, o.kv_kvarn_iters)) {
+                std::fprintf(stderr, "maya generate: --kv-kvarn-iters must be 8 or 16 (not %s)\n", s);
+                return 2;
+            }
+        }
+        else if (a == "--kv-capabilities") o.kv_capabilities = true;
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
         else if (a == "--kv-streaming") o.kv_streaming = next("--kv-streaming");
         else if (a == "--stream-token") o.stream_token = true;
@@ -5225,6 +5368,10 @@ int main(int argc, char** argv) {
         have_tokens = true;
         o.stop_eos = true;
     }
+    if (o.kv_capabilities) {
+        print_kv_capabilities_json();
+        return 0;
+    }
     if (!have_tokens) {
         std::fprintf(stderr, "maya generate: --tokens is required (this build has no tokenizer; see the "
                              "header of src/program/generate.cpp)\n");
@@ -5237,22 +5384,73 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
     }
-    if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "maya generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+    // Apply env fallbacks (CLI overrides env) for Qwen 3.8 KVarN / Precision Tail.
+    if (!o.kv_given) {
+        if (const char* e = std::getenv("MAYA_KV_TYPE"); e && *e) o.kv = e;
+    }
+    if (!o.kv_given_k) {
+        if (const char* e = std::getenv("MAYA_K_TYPE"); e && *e) { o.k_fmt_opt = e; o.kv_given_k = true; }
+    }
+    if (!o.kv_given_v) {
+        if (const char* e = std::getenv("MAYA_V_TYPE"); e && *e) { o.v_fmt_opt = e; o.kv_given_v = true; }
+    }
+    if (o.kv_tail < 0) {
+        if (const char* e = std::getenv("MAYA_KV_TAIL"); e && *e) {
+            if (!parse_int_strict(e, o.kv_tail) || o.kv_tail < 0) {
+                std::fprintf(stderr, "maya generate: MAYA_KV_TAIL must be a non-negative integer (not %s)\n", e);
+                return 2;
+            }
+        }
+    }
+    if (o.kv_kvarn_iters < 0) {
+        if (const char* e = std::getenv("MAYA_KV_KVARN_ITERS"); e && *e) {
+            if (!parse_int_strict(e, o.kv_kvarn_iters)) {
+                std::fprintf(stderr, "maya generate: MAYA_KV_KVARN_ITERS must be 8 or 16 (not %s)\n", e);
+                return 2;
+            }
+        }
+    }
+    maya::kernels::KvExtConfig kv_cfg;
+    if (!maya::kernels::kv_parse_combined_format(o.kv, kv_cfg.k_fmt, kv_cfg.v_fmt)) {
+        std::fprintf(stderr, "maya generate: unsupported --kv format '%s' "
+                             "(use fp16, int8, q4_0, q4, k8v4, or kvarn2..kvarn8; "
+                             "asymmetric pairs require -k/-v)\n", o.kv.c_str());
         return 2;
     }
-    maya::core::qsa_set_kv_int8(o.kv == "int8");
-    maya::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
-    maya::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
+    if (o.kv_given_k && !maya::kernels::kv_parse_side_format(o.k_fmt_opt, kv_cfg.k_fmt)) {
+        std::fprintf(stderr, "maya generate: unsupported --k/-k format '%s'\n", o.k_fmt_opt.c_str());
+        return 2;
+    }
+    if (o.kv_given_v && !maya::kernels::kv_parse_side_format(o.v_fmt_opt, kv_cfg.v_fmt)) {
+        std::fprintf(stderr, "maya generate: unsupported --v/-v format '%s'\n", o.v_fmt_opt.c_str());
+        return 2;
+    }
+    kv_cfg.tail_tokens = (o.kv_tail >= 0) ? o.kv_tail : (kv_cfg.is_kvarn() ? maya::kernels::kKvarnTileTokens : 0);
+    kv_cfg.kvarn_iters = (o.kv_kvarn_iters >= 0) ? o.kv_kvarn_iters : maya::kernels::kKvarnDefaultIters;
     if (o.kv_resident < 0) {
         std::fprintf(stderr, "maya generate: --kv-resident must be >= 0\n");
         return 2;
     }
-    if (o.kv == "k8v4" && o.kv_resident > 0) {
-        std::fprintf(stderr, "maya generate: --kv k8v4 does not support --kv-resident streaming (yet)\n");
+    if (o.kv_resident > 0 && (kv_cfg.std_mode() == maya::kernels::KvExtStdMode::K8V4 || kv_cfg.is_extended())) {
+        std::fprintf(stderr, "maya generate: --kv %s%s does not support --kv-resident / --kv-streaming on\n",
+                     kv_cfg.canonical_name().c_str(),
+                     kv_cfg.tail_tokens > 0 ? (" (tail=" + std::to_string(kv_cfg.tail_tokens) + ")").c_str() : "");
         return 2;
     }
+    {
+        std::string kerr;
+        const maya::core::ModelGeometry g_chk;
+        const maya::kernels::QsaShapes sh_chk = maya::kernels::qsa_real_shapes();
+        if (!kv_cfg.validate_qwen_capability(8, 0, g_chk.n_layers, g_chk.qsa_interval,
+                                             g_chk.n_head, g_chk.n_head_kv, g_chk.head_dim,
+                                             sh_chk.idx_block, g_chk.idx_key_dim, sh_chk.idx_top_k,
+                                             o.max_context, o.kv_resident > 0 ? 1 : 0, kerr)) {
+            std::fprintf(stderr, "maya generate: %s\n", kerr.c_str());
+            return 2;
+        }
+    }
+    o.kv = kv_cfg.canonical_name();
+    maya::core::qsa_set_kv_ext_config(kv_cfg);
     maya::core::qsa_set_kv_resident(o.kv_resident);
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (maya/spec/draft_policy.hpp) takes one only where it pays. Code
@@ -5543,6 +5741,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
         return 2;
+    }
+    {
+        std::string kerr;
+        if (!maya::core::qsa_kv_validate_config(maya::core::qsa_kv_ext_config(), g, o.max_context,
+                                                o.kv_resident > 0 ? 1 : 0, kerr)) {
+            std::fprintf(stderr, "maya generate: %s\n", kerr.c_str());
+            return 2;
+        }
     }
 
     void* sbuf = nullptr;
@@ -7411,6 +7617,8 @@ int main(int argc, char** argv) {
                 c.gdn = std::move((*parts)[0].gdn);
                 c.ple = std::move((*parts)[0].ple);
                 c.tails = std::move((*parts)[0].tails);
+                c.kv_ring = std::move((*parts)[0].kv_ring);
+                c.kv_ext = std::move((*parts)[0].kv_ext);
                 for (size_t i = 1; i < parts->size(); ++i) c.stage_parts.push_back(std::move((*parts)[i]));
             } else {
                 if (cudaDeviceSynchronize() != cudaSuccess || !checkpoint_save(c, ss, g)) return false;
@@ -7716,10 +7924,17 @@ int main(int argc, char** argv) {
         {
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
-            std::printf("INFO context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld spec=%d "
+            const uint64_t kv_bytes_info = maya::core::qsa_kv_pool_bytes_total(g, o.max_context);
+            const auto kv_ext_info = maya::core::qsa_kv_ext_config();
+            std::printf("INFO context=%lld kv=%s", (long long) o.max_context, o.kv.c_str());
+            if (kv_ext_info.is_extended()) {
+                std::printf(" kv_tail=%d", kv_ext_info.tail_tokens);
+                if (kv_ext_info.is_kvarn()) std::printf(" kv_kvarn_iters=%d", kv_ext_info.kvarn_iters);
+            }
+            std::printf(" kv_mib=%.1f kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f engine=" MAYA_VERSION "\n",
-                        (long long) o.max_context, o.kv.c_str(),
+                        (double) kv_bytes_info / 1048576.0,
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[0].kv_mode == 1
                                          ? ss.qsa_states[0].n_slots * 4 : 0),
                         (long long) xcache.slots(), (long long) (xcache.bytes() >> 20), o.spec, o.mtp_max_t,

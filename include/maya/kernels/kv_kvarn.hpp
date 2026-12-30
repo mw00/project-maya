@@ -29,6 +29,8 @@
 
 namespace maya::kernels {
 
+struct KvExtState;
+
 inline constexpr int kKvarnTileTokens = 128;
 inline constexpr int kKvarnSliceDim = 128;
 inline constexpr int kKvarnSlicesPerHead = 2;  // for head_dim == 256
@@ -498,5 +500,43 @@ void kv_kvarn_seal_groups_cuda(const uint16_t* k_ring, const uint16_t* v_ring,
                                int ring_cap, int n_head_kv, int head_dim,
                                int k_bits, int v_bits, int iters,
                                void* stream);
+
+/// Graph-safe single-token ring append reading logical position `pos = step[kStepPos]` on device.
+void kv_kvarn_ring_append_step_cuda(uint16_t* k_ring, uint16_t* v_ring,
+                                    const float* k_src, const float* v_src,
+                                    const int32_t* step,
+                                    int ring_cap, int n_head_kv, int head_dim,
+                                    void* stream);
+
+/// Graph-safe conditional single-group seal reading `pos = step[kStepPos]` and `state->sealed_groups`
+/// directly on device. Always launches fixed topology (no host syncs); does NOT mutate `state`.
+void kv_kvarn_seal_step_cuda(const uint16_t* k_ring, const uint16_t* v_ring,
+                             uint8_t* k_kvarn, uint8_t* v_kvarn,
+                             const int32_t* step, const KvExtState* state,
+                             int pt_tail, int max_groups,
+                             int ring_cap, int n_head_kv, int head_dim,
+                             int k_bits, int v_bits, int iters,
+                             void* stream);
+
+/// Conditional single-group seal for speculative commit (`n_keep <= 8`, so at most 1 group completes).
+/// Reads `state->sealed_groups` on device and seals group `sealed` if `sealed < min(B(new_end)/128, max_groups)`.
+/// Does NOT mutate `state`.
+void kv_kvarn_seal_until_cuda(const uint16_t* k_ring, const uint16_t* v_ring,
+                              uint8_t* k_kvarn, uint8_t* v_kvarn,
+                              const KvExtState* state, int32_t new_end,
+                              int pt_tail, int max_groups,
+                              int ring_cap, int n_head_kv, int head_dim,
+                              int k_bits, int v_bits, int iters,
+                              void* stream);
+
+/// Graph-safe 1-thread device state commit reading `pos = step[kStepPos]`.
+/// Updates `state->committed_end = pos + 1` and (when `is_kvarn != 0`) `state->sealed_groups`.
+void kv_ext_state_commit_step_cuda(KvExtState* state, const int32_t* step,
+                                   int pt_tail, int is_kvarn, int max_groups,
+                                   void* stream);
+
+/// Async 1-thread device state setter (avoids host staging races across back-to-back launches).
+void kv_ext_state_set_cuda(KvExtState* state, int32_t sealed_groups, int32_t committed_end,
+                           void* stream);
 
 }  // namespace maya::kernels

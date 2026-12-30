@@ -36,6 +36,7 @@
 #include "maya/core/weights.hpp"
 
 #include "maya/kernels/gr.hpp"
+#include "maya/kernels/kv_ext.hpp"
 #include "maya/kernels/kv_stream.hpp"
 #include "maya/kernels/ngram.hpp"
 #include "maya/kernels/ple.hpp"
@@ -217,6 +218,23 @@ struct QsaState {
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
     bool kv_hybrid = false;
+    /// Clean-room MIT KVarN (2..8 bit token-major slices) + rolling FP16 Precision Tail ring.
+    /// `kv_kvarn` selects KVarN tile pools & sealing; `kv_extended()` (`kv_kvarn || kv_pt_tail > 0`) selects
+    /// the exact FP16 ring, dual-basis attention dispatch, and bypassing external fwht256 calls.
+    bool kv_kvarn = false;
+    int kv_k_bits = 0;
+    int kv_v_bits = 0;
+    int kv_pt_tail = 0;
+    int kv_kvarn_iters = maya::kernels::kKvarnDefaultIters;
+    int64_t kv_ring_cap = 0;
+    int64_t kv_max_groups = 0;
+    uint8_t* k_kvarn = nullptr;
+    uint8_t* v_kvarn = nullptr;
+    uint16_t* k_ring = nullptr;
+    uint16_t* v_ring = nullptr;
+    maya::kernels::KvExtState* ext_state_dev = nullptr;
+    maya::kernels::KvExtState* ext_state_host = nullptr;
+    bool kv_extended() const { return kv_kvarn || kv_pt_tail > 0; }
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
     int64_t n_pages = 0;
     int64_t max_cells = 0;
@@ -285,12 +303,26 @@ bool qsa_kv_q4();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell. Not with --kv-resident.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
+/// Clean-room MIT KVarN + Precision Tail configuration (set before session_bytes/session_init).
+void qsa_set_kv_kvarn(bool enabled, int k_bits, int v_bits, int iters = maya::kernels::kKvarnDefaultIters);
+bool qsa_kv_kvarn();
+int qsa_kv_k_bits();
+int qsa_kv_v_bits();
+int qsa_kv_kvarn_iters();
+void qsa_set_kv_tail(int tail_tokens);
+int qsa_kv_tail();
+maya::kernels::KvExtConfig qsa_kv_ext_config();
+void qsa_set_kv_ext_config(const maya::kernels::KvExtConfig& cfg);
+maya::kernels::KvExtDesc qsa_kv_ext_desc(const QsaState& st, const ModelGeometry& g);
+bool qsa_kv_validate_config(const maya::kernels::KvExtConfig& cfg, const ModelGeometry& g, int64_t max_ctx,
+                            int kv_mode, std::string& err);
+uint64_t qsa_kv_pool_bytes_total(const ModelGeometry& g, int64_t max_ctx);
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4).
 inline int qsa_kv_format(const QsaState& st) {
-    // A hybrid K8V4 state is mode 0 only and never reaches the block movers; refuse rather than let it
-    // fall through to kKvF16 - a wrong layout silently applied is worse than a hard stop (PR review).
-    if (st.kv_hybrid) {
-        std::fprintf(stderr, "maya: qsa_kv_format: a hybrid K8V4 state must never reach the block movers\n");
+    // Hybrid K8V4 and KVarN states are mode 0 only and never reach the block movers; refuse rather than let
+    // them fall through to kKvF16 - a wrong layout silently applied is worse than a hard stop.
+    if (st.kv_hybrid || st.kv_kvarn) {
+        std::fprintf(stderr, "maya: qsa_kv_format: a hybrid K8V4 or KVarN state must never reach the block movers\n");
         std::exit(1);   // the kernels' own "unsupported geometry" convention (kv_q8.cu, qsa_decode_attn.cu)
     }
     return st.kv_q4 ? maya::kernels::kKvQ4 : st.kv_int8 ? maya::kernels::kKvInt8 : maya::kernels::kKvF16;

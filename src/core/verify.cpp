@@ -16,6 +16,7 @@
 #include "maya/kernels/fused_gr.hpp"
 #include "maya/kernels/cvec.hpp"
 #include "maya/kernels/gr.hpp"
+#include "maya/kernels/kv_kvarn.hpp"
 #include "maya/kernels/kv_q4.hpp"
 #include "maya/kernels/kv_q8.hpp"
 #include "maya/kernels/native_mmvq.hpp"
@@ -26,6 +27,7 @@
 #include "maya/kernels/ple.hpp"
 #include "maya/kernels/qsa.hpp"
 #include "maya/kernels/qsa_decode_attn.hpp"
+#include "maya/kernels/qsa_ext_attn.hpp"
 #include "maya/kernels/qsa_select.hpp"
 #include "maya/kernels/quantize_act.hpp"
 #include "maya/kernels/rope.hpp"
@@ -174,7 +176,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const maya::kernels::QsaShapes s = shapes_of(g);
     cap_ = maya::kernels::qsa_selection_width(maya::kernels::kTopkMaxCells, s);
     max_blocks_ = ss.qsa_states[0].max_cells / s.idx_block + 2;
-    attn_scratch_floats_ = (int64_t) maya::kernels::qsa_decode_attn_scratch_floats(cap_, s);
+    attn_scratch_floats_ = (int64_t) (qsa_kv_ext_config().is_extended()
+        ? std::max(maya::kernels::qsa_decode_attn_scratch_floats(cap_, s),
+                   maya::kernels::qsa_ext_decode_attn_scratch_floats(cap_, s))
+        : maya::kernels::qsa_decode_attn_scratch_floats(cap_, s));
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
@@ -513,7 +518,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
                 // window's rows each - row-wise identical arithmetic (MAYA_DEC_BATCH=0: token by token)
-                const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && !st.kv_q4;
+                const bool ext_kv = st.kv_extended();
+                const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() &&
+                                (!st.kv_q4 || ext_kv);
                 native_quantize_q8_1(xm, xq_, (int) N, n, cs);
                 if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, cs);
                 else for (int t = tb; t < te; ++t)
@@ -523,30 +530,44 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 native_mmvq(wv->native_type, wv->native_data, xq_, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
-                if (st.kv_q4) {   // Q4_0 KV (kv_q4.hpp): K and V rotated before they are stored
-                    fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
-                    fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
-                } else if (st.kv_hybrid) {   // K8V4: only V is rotated
-                    fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+                if (ext_kv) {
+                    // Append unrotated post-RoPE K and raw V to exact FP16 ring BEFORE any body fwht256 rotation.
+                    // Never seal KVarN groups during speculative forward!
+                    for (int t = tb; t < te; ++t) {
+                        kv_kvarn_ring_append_step_cuda(st.k_ring, st.v_ring,
+                                                       kcur_ + t * NKV * HD, vcur_ + t * NKV * HD,
+                                                       step_ + t * kStepCount,
+                                                       (int) st.kv_ring_cap, (int) NKV, (int) HD, cs);
+                    }
+                }
+                if (!st.kv_kvarn) {
+                    if (st.kv_q4) {   // Q4_0 KV (kv_q4.hpp): K and V rotated before they are stored
+                        fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+                        fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+                    } else if (st.kv_hybrid) {   // K8V4: only V is rotated
+                        fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+                    }
                 }
                 stamp(l, 8, grp);
                 if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
-                for (int t = tb; t < te; ++t) {
-                    const int32_t* step_t = step_ + t * kStepCount;
-                    if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
-                        kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t,
-                                          kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, nullptr);
-                        kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
-                                          vcur_ + t * NKV * HD, s, cs, nullptr);
-                    } else if (st.kv_q4)
-                        kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                          vcur_ + t * NKV * HD, s, cs, &st.host);
-                    else if (st.kv_int8)
-                        kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t,
-                                          kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
-                    else
-                        kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                       vcur_ + t * NKV * HD, s, cs, &st.host);
+                if (!st.kv_kvarn) {
+                    for (int t = tb; t < te; ++t) {
+                        const int32_t* step_t = step_ + t * kStepCount;
+                        if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
+                            kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t,
+                                              kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, nullptr);
+                            kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
+                                              vcur_ + t * NKV * HD, s, cs, nullptr);
+                        } else if (st.kv_q4)
+                            kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
+                                              vcur_ + t * NKV * HD, s, cs, &st.host);
+                        else if (st.kv_int8)
+                            kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t,
+                                              kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
+                        else
+                            kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kcur_ + t * NKV * HD,
+                                           vcur_ + t * NKV * HD, s, cs, &st.host);
+                    }
                 }
                 const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                 for (int t = tb; t < te; ++t)
@@ -575,7 +596,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return false;
                     }
                     norm_rope(qc, wqn, (int) NH, (int) HD, pos_ + t * NH);
-                    if (st.kv_q4) fwht256_inplace_cuda(qc, NH, cs);   // <Hq, Hk> = <q, k>
+                    if (!ext_kv && st.kv_q4) fwht256_inplace_cuda(qc, NH, cs);   // <Hq, Hk> = <q, k>
                 }
                 for (int t = tb; t < te; ++t) {
                     float* qx = qidx_ + t * IQ * ID;
@@ -593,10 +614,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
                 stamp(l, 12, grp);
                 const QsaAttnPools pools = qsa_attn_pools(st);
-                qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
-                                      s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
-                stamp(l, 13, grp);
-                if (st.kv_q4 || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                if (ext_kv) {
+                    const KvExtDesc ext_desc = qsa_kv_ext_desc(st, g);
+                    qsa_ext_decode_attn_batch(qcur_ + tb * NH * HD, pools, ext_desc, st.ext_state_dev,
+                                              sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_, s,
+                                              attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                              attn_ + tb * NH * HD, n, cs);
+                    stamp(l, 13, grp);
+                } else {
+                    qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
+                                          s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                    stamp(l, 13, grp);
+                    if (st.kv_q4 || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                }
                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
                                               (int) (n * NH), (int) HD, cs);
                 else
@@ -1218,6 +1248,34 @@ bool Verifier::commit(int n_keep, std::string& err) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+    // Seal any newly completed KVarN group and advance KvExtState on QSA layers owned by this stage [lb_, le_).
+    {
+        const int32_t new_end = (int32_t) (last_pos0_ + n_keep);
+        int64_t qi = 0;
+        for (int64_t l = 0; l < g_->n_layers; ++l) {
+            if (!is_qsa_layer(*g_, l)) continue;
+            if (l >= lb_ && l < le_) {
+                const QsaState& st = ss_->qsa_states[qi];
+                if (st.kv_extended()) {
+                    if (st.kv_kvarn) {
+                        maya::kernels::kv_kvarn_seal_until_cuda(
+                            st.k_ring, st.v_ring, st.k_kvarn, st.v_kvarn,
+                            st.ext_state_dev, new_end, st.kv_pt_tail,
+                            (int) st.kv_max_groups, (int) st.kv_ring_cap,
+                            (int) g_->n_head_kv, (int) g_->head_dim,
+                            st.kv_k_bits, st.kv_v_bits, st.kv_kvarn_iters, cs_);
+                    }
+                    const int32_t target_sealed = st.kv_kvarn
+                        ? std::min<int32_t>(maya::kernels::kv_ext_kvarn_cutoff((int) new_end, st.kv_pt_tail) /
+                                                maya::kernels::kKvarnTileTokens,
+                                            (int32_t) st.kv_max_groups)
+                        : 0;
+                    maya::kernels::kv_ext_state_set_cuda(st.ext_state_dev, target_sealed, new_end, cs_);
+                }
+            }
+            ++qi;
+        }
+    }
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
     next_pos_ = last_pos0_ + n_keep;

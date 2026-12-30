@@ -150,6 +150,16 @@ int test_equations_and_capabilities() {
     cfg.v_fmt = k::KvSideFormat::Int8;
     expect_true(!cfg.validate_qwen_capability(8, 6, 48, 4, 24, 2, 256, 4, 128, 2048, 65536, 0, err),
                 "reject mixed KVarN + non-KVarN");
+    cfg.tail_tokens = 0;
+    cfg.k_fmt = k::KvSideFormat::Q4_0;
+    cfg.v_fmt = k::KvSideFormat::Int8;
+    expect_true(!cfg.validate_qwen_capability(8, 6, 48, 4, 24, 2, 256, 4, 128, 2048, 65536, 0, err),
+                "reject unsupported non-KVarN pair (Q4_0, Int8) at tail=0");
+    cfg.k_fmt = k::KvSideFormat::Fp16;
+    cfg.v_fmt = k::KvSideFormat::Int8;
+    expect_true(!cfg.validate_qwen_capability(8, 6, 48, 4, 24, 2, 256, 4, 128, 2048, 65536, 0, err),
+                "reject unsupported non-KVarN pair (Fp16, Int8) at tail=0");
+    cfg.tail_tokens = 128;
     cfg.k_fmt = k::KvSideFormat::KVarN4;
     cfg.v_fmt = k::KvSideFormat::KVarN4;
     cfg.kvarn_iters = 12;

@@ -7,6 +7,7 @@
 #include "maya/kernels/elementwise.hpp"
 #include "maya/kernels/gdn.hpp"
 #include "maya/kernels/qsa.hpp"
+#include "maya/kernels/kv_kvarn.hpp"
 #include "maya/kernels/kv_q4.hpp"
 #include "maya/kernels/kv_q8.hpp"
 #include "maya/kernels/quantize_act.hpp"
@@ -27,6 +28,7 @@
 #include "maya/kernels/fused_gr.hpp"
 #include "maya/kernels/cvec.hpp"
 #include "maya/kernels/qsa_decode_attn.hpp"
+#include "maya/kernels/qsa_ext_attn.hpp"
 #include "maya/kernels/fused_gdn.hpp"
 #include "maya/kernels/qsa_select.hpp"
 #include <algorithm>
@@ -172,13 +174,115 @@ if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset,
 // namespace
 void layer_set_native_bf16(bool enabled) { native_bf16_projections = enabled; }
 void layer_set_native_flash_attn_short(bool enabled) { native_flash_attn_short = enabled; }
-namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_hybrid = false; }
+namespace {
+bool g_kv_int8 = false, g_kv_q4 = false, g_kv_hybrid = false;
+bool g_kv_kvarn = false;
+int g_kv_k_bits = 0, g_kv_v_bits = 0, g_kv_kvarn_iters = maya::kernels::kKvarnDefaultIters;
+int g_kv_pt_tail = 0;
+}
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
 void qsa_set_kv_q4(bool enabled) { g_kv_q4 = enabled; }
 bool qsa_kv_q4() { return g_kv_q4; }
 void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
+void qsa_set_kv_kvarn(bool enabled, int k_bits, int v_bits, int iters) {
+    g_kv_kvarn = enabled;
+    g_kv_k_bits = enabled ? k_bits : 0;
+    g_kv_v_bits = enabled ? v_bits : 0;
+    g_kv_kvarn_iters = iters;
+}
+bool qsa_kv_kvarn() { return g_kv_kvarn; }
+int qsa_kv_k_bits() { return g_kv_k_bits; }
+int qsa_kv_v_bits() { return g_kv_v_bits; }
+int qsa_kv_kvarn_iters() { return g_kv_kvarn_iters; }
+void qsa_set_kv_tail(int tail_tokens) { g_kv_pt_tail = tail_tokens > 0 ? tail_tokens : 0; }
+int qsa_kv_tail() { return g_kv_pt_tail; }
+
+maya::kernels::KvExtConfig qsa_kv_ext_config() {
+    maya::kernels::KvExtConfig cfg;
+    if (g_kv_kvarn) {
+        cfg.k_fmt = maya::kernels::kv_side_from_kvarn_bits(g_kv_k_bits);
+        cfg.v_fmt = maya::kernels::kv_side_from_kvarn_bits(g_kv_v_bits);
+    } else if (g_kv_hybrid) {
+        cfg.k_fmt = maya::kernels::KvSideFormat::Int8;
+        cfg.v_fmt = maya::kernels::KvSideFormat::Q4_0;
+    } else if (g_kv_q4) {
+        cfg.k_fmt = maya::kernels::KvSideFormat::Q4_0;
+        cfg.v_fmt = maya::kernels::KvSideFormat::Q4_0;
+    } else if (g_kv_int8) {
+        cfg.k_fmt = maya::kernels::KvSideFormat::Int8;
+        cfg.v_fmt = maya::kernels::KvSideFormat::Int8;
+    } else {
+        cfg.k_fmt = maya::kernels::KvSideFormat::Fp16;
+        cfg.v_fmt = maya::kernels::KvSideFormat::Fp16;
+    }
+    cfg.tail_tokens = g_kv_pt_tail;
+    cfg.kvarn_iters = g_kv_kvarn_iters;
+    return cfg;
+}
+
+void qsa_set_kv_ext_config(const maya::kernels::KvExtConfig& cfg) {
+    if (cfg.is_kvarn()) {
+        g_kv_kvarn = true;
+        g_kv_k_bits = cfg.k_bits();
+        g_kv_v_bits = cfg.v_bits();
+        g_kv_kvarn_iters = cfg.kvarn_iters;
+        g_kv_int8 = false;
+        g_kv_q4 = false;
+        g_kv_hybrid = false;
+    } else {
+        g_kv_kvarn = false;
+        g_kv_k_bits = 0;
+        g_kv_v_bits = 0;
+        g_kv_kvarn_iters = maya::kernels::kKvarnDefaultIters;
+        const auto sm = cfg.std_mode();
+        g_kv_hybrid = (sm == maya::kernels::KvExtStdMode::K8V4);
+        g_kv_q4 = (sm == maya::kernels::KvExtStdMode::Q4_0);
+        g_kv_int8 = (sm == maya::kernels::KvExtStdMode::Int8);
+    }
+    g_kv_pt_tail = cfg.tail_tokens > 0 ? cfg.tail_tokens : 0;
+}
+
+maya::kernels::KvExtDesc qsa_kv_ext_desc(const QsaState& st, const ModelGeometry& g) {
+    maya::kernels::KvExtDesc d;
+    d.k_kvarn = st.k_kvarn;
+    d.v_kvarn = st.v_kvarn;
+    d.k_ring = st.k_ring;
+    d.v_ring = st.v_ring;
+    d.k_bits = st.kv_k_bits;
+    d.v_bits = st.kv_v_bits;
+    d.ring_cap = (int32_t) st.kv_ring_cap;
+    d.pt_tail = st.kv_pt_tail;
+    d.kvarn_iters = st.kv_kvarn_iters;
+    d.n_head_kv = (int32_t) g.n_head_kv;
+    d.head_dim = (int32_t) g.head_dim;
+    d.is_kvarn = st.kv_kvarn ? 1 : 0;
+    if (!st.kv_kvarn) {
+        if (st.kv_hybrid) d.std_mode = (int32_t) maya::kernels::KvExtStdMode::K8V4;
+        else if (st.kv_q4) d.std_mode = (int32_t) maya::kernels::KvExtStdMode::Q4_0;
+        else if (st.kv_int8) d.std_mode = (int32_t) maya::kernels::KvExtStdMode::Int8;
+    }
+    d.max_groups = (int32_t) st.kv_max_groups;
+    return d;
+}
+
+bool qsa_kv_validate_config(const maya::kernels::KvExtConfig& cfg, const ModelGeometry& g, int64_t max_ctx,
+                            int kv_mode, std::string& err) {
+    int dev = 0, maj = 0, min = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        cudaGetLastError();
+        err = "kv_ext: failed to query active CUDA device compute capability";
+        return false;
+    }
+    const maya::kernels::QsaShapes s = maya::kernels::qsa_real_shapes();
+    return cfg.validate_qwen_capability(maj, min, g.n_layers, g.qsa_interval,
+                                        g.n_head, g.n_head_kv, g.head_dim,
+                                        s.idx_block, g.idx_key_dim, s.idx_top_k,
+                                        max_ctx, kv_mode, err);
+}
 uint64_t gdn_buffers_bytes(const ModelGeometry& g) {    const int64_t C = g.ssm_conv_channels;    const int64_t V = g.ssm_value_dim;    const uint64_t parts[] = {        q8k_bytes(g.n_embd),
 // x_q8k
 (uint64_t) (g.n_embd / 32) * 34,
@@ -521,6 +625,29 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 }
 }  // namespace
 
+uint64_t qsa_kv_pool_bytes_total(const ModelGeometry& g, int64_t max_ctx) {
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t n_qsa = g.n_qsa_layers();
+    if (n_qsa <= 0 || max_ctx <= 0) return 0;
+    const bool is_kvarn = g_kv_kvarn;
+    const int tail = g_kv_pt_tail;
+    const bool ext = is_kvarn || tail > 0;
+    const int64_t pages = (max_ctx + s.page_size - 1) / s.page_size;
+    uint64_t body = 0;
+    if (is_kvarn) {
+        body = maya::kernels::kv_ext_kvarn_body_bytes(g_kv_k_bits, g_kv_v_bits, (int) max_ctx,
+                                                      (int) n_qsa, (int) s.n_head_kv);
+    } else {
+        body = (uint64_t) n_qsa * kv_pool_bytes(s, pages, g_kv_hybrid, g_kv_int8 || g_kv_hybrid);
+    }
+    uint64_t ring = 0;
+    if (ext) {
+        const int ring_cap = maya::kernels::kv_ext_ring_capacity(tail, 8, is_kvarn);
+        ring = maya::kernels::kv_ext_ring_bytes(ring_cap, (int) n_qsa, (int) s.n_head_kv, (int) s.head_dim);
+    }
+    return body + ring;
+}
+
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
 int64_t qsa_kv_resident_min() { return 20480; }
@@ -529,9 +656,24 @@ uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const bool is_kvarn = g_kv_kvarn && ring_cells <= 0;
+    const int pt_tail = ring_cells <= 0 ? g_kv_pt_tail : 0;
+    const bool ext = is_kvarn || pt_tail > 0;
     uint64_t n = 0;
-    n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
-                       g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
+    if (is_kvarn) {
+        const uint64_t n_groups = (uint64_t) ((max_cells + maya::kernels::kKvarnTileTokens - 1) /
+                                              maya::kernels::kKvarnTileTokens);
+        n += n_groups * maya::kernels::kvarn_group_bytes_layer(g_kv_k_bits, g_kv_v_bits,
+                                                               (int) s.n_head_kv, (int) s.head_dim) + 4 * 16;
+    } else {
+        n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
+                           g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
+    }
+    if (ext) {
+        const int ring_cap = maya::kernels::kv_ext_ring_capacity(pt_tail, 8, is_kvarn);
+        n += (uint64_t) ring_cap * (uint64_t) s.n_head_kv * (uint64_t) s.head_dim * sizeof(uint16_t) * 2u + 4 * 16;
+        n += sizeof(maya::kernels::KvExtState) + 16;
+    }
     n += (uint64_t) p.pages * 4;                                               // page_table
     if (p.mode == 1) n += maya::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
@@ -550,11 +692,33 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
-    st.kv_int8 = g_kv_int8 && !g_kv_q4;
-    st.kv_q4 = g_kv_q4;
-    // Hybrid K8V4, main layers only (the drafter's state is created with the globals toggled to INT8 -
-    // mtp.cpp). Streamed mode is refused outright; generate.cpp validates it too, this is the backstop.
-    if (g_kv_hybrid && ring_cells <= 0) {
+    st.kv_int8 = g_kv_int8 && !g_kv_q4 && !g_kv_kvarn;
+    st.kv_q4 = g_kv_q4 && !g_kv_kvarn;
+    st.kv_kvarn = false;
+    st.kv_k_bits = 0;
+    st.kv_v_bits = 0;
+    st.kv_pt_tail = 0;
+    st.kv_kvarn_iters = maya::kernels::kKvarnDefaultIters;
+    st.kv_ring_cap = 0;
+    st.kv_max_groups = 0;
+    const bool want_kvarn = g_kv_kvarn && ring_cells <= 0;
+    const int want_tail = ring_cells <= 0 ? g_kv_pt_tail : 0;
+    const bool want_ext = want_kvarn || want_tail > 0;
+    if (want_ext && p.mode == 1) {
+        std::fprintf(stderr, "maya: KVarN / Precision Tail does not support --kv-resident streaming\n");
+        return 0;
+    }
+    if (want_kvarn) {
+        st.kv_kvarn = true;
+        st.kv_k_bits = g_kv_k_bits;
+        st.kv_v_bits = g_kv_v_bits;
+        st.kv_kvarn_iters = g_kv_kvarn_iters;
+        st.kv_int8 = false;
+        st.kv_q4 = false;
+        st.kv_hybrid = false;
+    } else if (g_kv_hybrid && ring_cells <= 0) {
+        // Hybrid K8V4, main layers only (the drafter's state is created with the globals toggled to INT8 -
+        // mtp.cpp). Streamed mode is refused outright; generate.cpp validates it too, this is the backstop.
         if (p.mode == 1) {
             std::fprintf(stderr, "maya: hybrid K8V4 KV does not support --kv-resident streaming\n");
             return 0;
@@ -563,11 +727,18 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
+    st.kv_pt_tail = want_tail;
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = maya::kernels::kv_q4_bytes_per_head((int) s.head_dim);
-    if (st.kv_hybrid) {
+    if (st.kv_kvarn) {
+        const uint64_t n_groups = (uint64_t) ((max_cells + maya::kernels::kKvarnTileTokens - 1) /
+                                              maya::kernels::kKvarnTileTokens);
+        st.kv_max_groups = (int64_t) n_groups;
+        st.k_kvarn = c.take_bytes(n_groups * maya::kernels::kvarn_group_bytes_side(st.kv_k_bits, (int) s.n_head_kv, (int) s.head_dim));
+        st.v_kvarn = c.take_bytes(n_groups * maya::kernels::kvarn_group_bytes_side(st.kv_v_bits, (int) s.n_head_kv, (int) s.head_dim));
+    } else if (st.kv_hybrid) {
         st.k_q = c.take<int8_t>(rows * s.head_dim);
         st.k_scale = c.take<uint16_t>(rows * (s.head_dim / maya::kernels::KV_Q8_GROUP));
         st.v_q4 = c.take<uint8_t>(rows * q4_row);
@@ -582,6 +753,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     } else {
         st.k_pool = c.take<uint16_t>(rows * s.head_dim);
         st.v_pool = c.take<uint16_t>(rows * s.head_dim);
+    }
+    if (want_ext) {
+        st.kv_ring_cap = maya::kernels::kv_ext_ring_capacity(st.kv_pt_tail, 8, st.kv_kvarn);
+        const uint64_t ring_elems = (uint64_t) st.kv_ring_cap * (uint64_t) s.n_head_kv * (uint64_t) s.head_dim;
+        st.k_ring = c.take<uint16_t>(ring_elems);
+        st.v_ring = c.take<uint16_t>(ring_elems);
+        st.ext_state_dev = c.take<maya::kernels::KvExtState>(1);
     }
     st.page_table = c.take<int32_t>((uint64_t) pages);
     st.n_pages = pages;
@@ -621,6 +799,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         return 0;   // the caller sees a zero byte count; a half-built state is worse than none
     }
     st.host_step[maya::kernels::kStepCount] = 0;
+    if (want_ext) {
+        if (cudaHostAlloc((void**) &st.ext_state_host, sizeof(maya::kernels::KvExtState),
+                          cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            return 0;
+        }
+        *st.ext_state_host = maya::kernels::KvExtState{};
+        cudaMemset(st.ext_state_dev, 0, sizeof(maya::kernels::KvExtState));
+    }
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = maya::kernels::KvHostPools{};
     if (p.mode != 0) {
@@ -681,7 +867,11 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     const size_t rows = (size_t) st.n_slots * s.n_head_kv * s.page_size;
-    if (st.kv_hybrid) {
+    if (st.kv_kvarn) {
+        const uint64_t n_groups = (uint64_t) st.kv_max_groups;
+        cudaMemsetAsync(st.k_kvarn, 0, (size_t) (n_groups * maya::kernels::kvarn_group_bytes_side(st.kv_k_bits, (int) s.n_head_kv, (int) s.head_dim)), cs);
+        cudaMemsetAsync(st.v_kvarn, 0, (size_t) (n_groups * maya::kernels::kvarn_group_bytes_side(st.kv_v_bits, (int) s.n_head_kv, (int) s.head_dim)), cs);
+    } else if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
         cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / maya::kernels::KV_Q8_GROUP) * 2, cs);
         cudaMemsetAsync(st.v_q4, 0, rows * maya::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
@@ -697,6 +887,13 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         cudaMemsetAsync(st.k_pool, 0, rows * s.head_dim * 2, cs);
         cudaMemsetAsync(st.v_pool, 0, rows * s.head_dim * 2, cs);
     }
+    if (st.kv_extended()) {
+        const size_t ring_bytes = (size_t) st.kv_ring_cap * (size_t) s.n_head_kv * (size_t) s.head_dim * sizeof(uint16_t);
+        cudaMemsetAsync(st.k_ring, 0, ring_bytes, cs);
+        cudaMemsetAsync(st.v_ring, 0, ring_bytes, cs);
+        cudaMemsetAsync(st.ext_state_dev, 0, sizeof(maya::kernels::KvExtState), cs);
+        if (st.ext_state_host) *st.ext_state_host = maya::kernels::KvExtState{};
+    }
     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
@@ -709,7 +906,8 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
 maya::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     maya::kernels::QsaAttnPools pools;
     pools.page_table = st.page_table;
-    if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
+    if (st.kv_kvarn) { /* KVarN pools live in KvExtDesc */ }
+    else if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
     else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
@@ -733,10 +931,18 @@ n += (uint64_t) g.n_head * g.head_dim * 4;
 // attn32
 n += (uint64_t) q8k_bytes(g.n_head * g.head_dim);
 // attn_q8k
-n += maya::kernels::qsa_decode_attn_scratch_floats(cap, s) * 4 + 16;
+n += (qsa_kv_ext_config().is_extended()
+          ? std::max(maya::kernels::qsa_decode_attn_scratch_floats(cap, s),
+                     maya::kernels::qsa_ext_decode_attn_scratch_floats(cap, s))
+          : maya::kernels::qsa_decode_attn_scratch_floats(cap, s)) * 4 + 16;
 // attn_scratch
 return align_up16(n) + 256;}
-uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaBuffers& b) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = maya::kernels::qsa_selection_width(maya::kernels::kTopkMaxCells, s);    Cursor c{(uint8_t*) base};    b.x_q8k = c.take_bytes(q8k_bytes(g.n_embd));    b.x_q8_0 = c.take_bytes((uint64_t) (g.n_embd / 32) * 34);    b.x_bf16 = c.take<uint16_t>((uint64_t) g.n_embd);    b.q_full = c.take<float>((uint64_t) g.n_head * 2 * g.head_dim);    b.qcur = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.kcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);    b.vcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);    b.idx_raw = c.take<float>((uint64_t) g.idx_key_dim);    b.q_idx = c.take<float>((uint64_t) g.idx_q_heads * g.idx_key_dim);    b.cell_scores = c.take<float>((uint64_t) max_cells);    b.ids = c.take<int32_t>((uint64_t) cap);    b.k_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);    b.v_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);    b.attn = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.attn16 = c.take<uint16_t>((uint64_t) g.n_head * g.head_dim);    b.attn32 = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.attn_q8k = c.take_bytes(q8k_bytes(g.n_head * g.head_dim));    b.attn_scratch = c.take<float>(maya::kernels::qsa_decode_attn_scratch_floats(cap, s));    return c.used;}
+uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaBuffers& b) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = maya::kernels::qsa_selection_width(maya::kernels::kTopkMaxCells, s);    Cursor c{(uint8_t*) base};    b.x_q8k = c.take_bytes(q8k_bytes(g.n_embd));    b.x_q8_0 = c.take_bytes((uint64_t) (g.n_embd / 32) * 34);    b.x_bf16 = c.take<uint16_t>((uint64_t) g.n_embd);    b.q_full = c.take<float>((uint64_t) g.n_head * 2 * g.head_dim);    b.qcur = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.kcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);    b.vcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);    b.idx_raw = c.take<float>((uint64_t) g.idx_key_dim);    b.q_idx = c.take<float>((uint64_t) g.idx_q_heads * g.idx_key_dim);    b.cell_scores = c.take<float>((uint64_t) max_cells);    b.ids = c.take<int32_t>((uint64_t) cap);    b.k_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);    b.v_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);    b.attn = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.attn16 = c.take<uint16_t>((uint64_t) g.n_head * g.head_dim);    b.attn32 = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.attn_q8k = c.take_bytes(q8k_bytes(g.n_head * g.head_dim));
+    const uint64_t scratch_f = qsa_kv_ext_config().is_extended()
+        ? std::max(maya::kernels::qsa_decode_attn_scratch_floats(cap, s),
+                   maya::kernels::qsa_ext_decode_attn_scratch_floats(cap, s))
+        : maya::kernels::qsa_decode_attn_scratch_floats(cap, s);
+    b.attn_scratch = c.take<float>(scratch_f);    return c.used;}
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //
 // **THE ENGINE SPENDS 1.047 ms PER LAYER WITH THE EXPERTS OFF, AND EVERY COST MODEL IN `bench/` PREDICTS LESS
@@ -891,7 +1097,14 @@ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
 // host-scalar wrappers would be correct here today and silently wrong in a graph.
-if (st.kv_hybrid) {
+if (st.kv_extended()) {
+    // Append unrotated post-RoPE K and raw V to the exact FP16 ring BEFORE any body fwht256 rotation.
+    maya::kernels::kv_kvarn_ring_append_step_cuda(st.k_ring, st.v_ring, b.kcur, b.vcur, st.step,
+                                                  (int) st.kv_ring_cap, (int) g.n_head_kv, (int) g.head_dim, stream);
+}
+if (st.kv_kvarn) {
+    // KVarN sealing happens after attention (once the current step's exact row is read); no body append here.
+} else if (st.kv_hybrid) {
     // K8V4: only V is rotated (kv_q4.hpp's H); the scores pair unrotated q with unrotated INT8 K, and the
     // output - a mix of rotated values - is rotated back after attention. Each append/gather call folds the
     // unused half's lanes onto the used pool (a bit-identical duplicate write), so no kernel variants exist.
@@ -902,7 +1115,7 @@ if (st.kv_hybrid) {
     maya::kernels::fwht256_inplace_cuda(b.kcur, g.n_head_kv, stream);   // Q4_0: rotated K and V (kv_q4.hpp)
     maya::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
     maya::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);
-} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
+} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid && !st.kv_kvarn) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid && !st.kv_kvarn) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
     try {
         native_qsa_indexer_append(b.idx_raw, st.step + kStepPos, pos_base,
             (const float*) w_ikn->data, RMS_EPS, ib, s, st.max_cells, (float) qsa_freq_base(), stream);
@@ -936,6 +1149,21 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     }
     // KV streaming: every block the selection names is made resident before anything reads it
     qsa_kv_resolve(st, g, b.ids, st.step, 1, cap, stream);
+    if (st.kv_extended()) {
+        const maya::kernels::QsaAttnPools pools = qsa_attn_pools(st);
+        const maya::kernels::KvExtDesc desc = qsa_kv_ext_desc(st, g);
+        maya::kernels::qsa_ext_decode_attn_step(b.qcur, pools, desc, st.ext_state_dev, b.ids, st.step,
+                                                cap, s, b.attn_scratch, b.attn, stream);
+        if (st.kv_kvarn) {
+            maya::kernels::kv_kvarn_seal_step_cuda(st.k_ring, st.v_ring, st.k_kvarn, st.v_kvarn,
+                                                   st.step, st.ext_state_dev, st.kv_pt_tail,
+                                                   (int) st.kv_max_groups, (int) st.kv_ring_cap,
+                                                   (int) g.n_head_kv, (int) g.head_dim,
+                                                   st.kv_k_bits, st.kv_v_bits, st.kv_kvarn_iters, stream);
+        }
+        maya::kernels::kv_ext_state_commit_step_cuda(st.ext_state_dev, st.step, st.kv_pt_tail,
+                                                     st.kv_kvarn ? 1 : 0, (int) st.kv_max_groups, stream);
+    } else {
     if (st.kv_q4) maya::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
     if (g_fast_attn && !native_flash_attn_short && dump == nullptr) {
         const maya::kernels::QsaAttnPools pools = qsa_attn_pools(st);
@@ -964,6 +1192,7 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
 } else qsa_attend_step(b.qcur, b.k_scratch, b.v_scratch, st.step, cap, s, b.attn, nullptr, stream);
     }
     if (st.kv_q4 || st.kv_hybrid) maya::kernels::fwht256_inplace_cuda(b.attn, g.n_head, stream);   // the output back: H is self-inverse
+    }
     dump_slot(dump, g, layer, b.attn, (uint64_t) 2 * g.n_embd + 2 * g.hc,                            (uint64_t) g.n_head * g.head_dim, stream);    {        const uint64_t vs = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim +                            (uint64_t) 2 * g.n_head_kv * g.head_dim;        dump_slot(dump, g, layer, (const float*) b.v_scratch, vs,                            (uint64_t) g.n_head_kv * g.head_dim / 2, stream);        dump_slot(dump, g, layer, (const float*) b.ids, vs + (uint64_t) g.n_head_kv * g.head_dim / 2, 4, stream);        dump_slot(dump, g, layer, (const float*) st.step,                            vs + (uint64_t) g.n_head_kv * g.head_dim / 2 + 4, 4, stream);    }
 // ---- 9. Gate the attention output before its projection. Native CUDA keeps F32
 // sigmoid/multiply arithmetic and uses Q8_1 for the native quantized projection.
