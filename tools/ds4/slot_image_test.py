@@ -97,26 +97,9 @@ def geni(eng, prompt: list[int], pics_path: str, max_new: int, spec: int = 0, ti
 
 
 def meta_pics(path: str) -> list[tuple[int, int]] | None:
-    """A slot's .meta (DS4META3): its pictures (start, hash) - None: not one of the engine's, or damaged."""
-    try:
-        data = open(path, "rb").read()
-        m0, il = struct.unpack_from("<QQ", data, 0)
-        if m0 != SK.META_MAGIC:
-            return None
-        size, nt = struct.unpack_from("<QQ", data, 16 + il)
-        (nc,) = struct.unpack_from("<Q", data, 32 + il + 4 * nt)
-        off = 40 + il + 4 * nt + 8 * nc
-        (np,) = struct.unpack_from("<Q", data, off)
-        off += 8
-        pics = []
-        for _ in range(np):
-            start, h = struct.unpack_from("<qQ", data, off)
-            pics.append((start, h))
-            off += 16
-        (m1,) = struct.unpack_from("<Q", data, off)
-    except (OSError, struct.error):
-        return None
-    return pics if m1 == SK.META_MAGIC else None
+    """A slot's .meta: its pictures (start, hash) - None: not one of the engine's, or damaged."""
+    m = SK.meta_read(path)
+    return m["pics"] if m else None
 
 
 def run(exe: str, gpus: list[int], pack: str, ctx: int, slots: str, keep: bool,
