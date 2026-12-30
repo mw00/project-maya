@@ -2,6 +2,7 @@
 // src/core/glm_fast_path.cu (the one-token decode path) and src/core/glm_prefill.cu (the batched prompt path).
 // Not a public header: glm_model.cu also uses it to reset request-local routing errors.
 #pragma once
+#include "glm_slot_io.hpp"
 
 #include "maya/core/glm_event_wait.hpp"
 #include "maya/core/glm_model.hpp"

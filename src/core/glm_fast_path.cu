@@ -10515,6 +10515,30 @@ std::vector<std::pair<float*, int64_t>> slot_dsa_runs(const GlmStateLayout& lay,
         if (!g.is_recr(il)) dsa((size_t) il);
     return r;
 }
+constexpr int64_t kSlotPipeChunk = (int64_t) 4 << 20;   // floats (16 MiB): double-buffered pinned staging chunk
+
+struct SlotEventPair {
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+    bool ok = false;
+    SlotEventPair() {
+        ok = (cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) == cudaSuccess &&
+              cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) == cudaSuccess);
+        if (!ok) {
+            (void) cudaGetLastError();
+            destroy();
+        }
+    }
+    ~SlotEventPair() { destroy(); }
+    void destroy() {
+        for (cudaEvent_t& e : ev) {
+            if (e) {
+                (void) cudaEventDestroy(e);
+                e = nullptr;
+            }
+        }
+    }
+};
+
 }  // namespace
 
 // AMD: slot_save's and slot_load's bounce (kSlotChunk floats), pinned once and kept.  They copied through a 64 MiB
@@ -10531,9 +10555,11 @@ float* Glm5Model::slot_bounce() {
             cudaSuccess) {
             (void) cudaGetLastError();
             slot_bounce_ = nullptr;
+            slot_bounce_floats_ = 0;
             std::fprintf(stderr, "glm slots: the pinned bounce (%lld MB) did not allocate - slots copy through pageable "
                                  "memory, as before\n", (long long) (kSlotChunk * (int64_t) sizeof(float) >> 20));
         } else {
+            slot_bounce_floats_ = kSlotChunk;
             std::fprintf(stderr, "glm slots: pinned bounce %lld MB (AMD: conversation switches free no registered "
                                  "memory)\n", (long long) (kSlotChunk * (int64_t) sizeof(float) >> 20));
         }
@@ -10542,6 +10568,55 @@ float* Glm5Model::slot_bounce() {
 #else
     return nullptr;
 #endif
+}
+
+// Double-buffered pinned staging ring (2 x 16 MiB) for both CUDA and HIP so GPU D2H/H2D DMA overlaps NVMe I/O or host
+// memcpy without per-call pageable driver bounce copies.
+bool Glm5Model::slot_bounce_pair(float* out[2], int64_t& chunk_floats) {
+    if (slot_bounce_ != nullptr && slot_bounce2_ != nullptr && slot_bounce_floats_ > 0) {
+        out[0] = slot_bounce_;
+        out[1] = slot_bounce2_;
+        chunk_floats = std::min(slot_bounce_floats_, kSlotPipeChunk);
+        return true;
+    }
+    if (slot_bounce_tried_ && (slot_bounce_ == nullptr || slot_bounce2_ == nullptr)) {
+#if defined(MAYA_USE_HIP)
+        if (slot_bounce_ != nullptr && slot_bounce2_ == nullptr) {
+            // slot_bounce() allocated slot 0 on startup; try adding slot 1 once.
+            static bool hip_pair_tried = false;
+            if (hip_pair_tried) return false;
+            hip_pair_tried = true;
+            if (cudaHostAlloc((void**) &slot_bounce2_, (size_t) kSlotPipeChunk * sizeof(float), cudaHostAllocPortable) ==
+                cudaSuccess) {
+                out[0] = slot_bounce_;
+                out[1] = slot_bounce2_;
+                chunk_floats = std::min(slot_bounce_floats_, kSlotPipeChunk);
+                return true;
+            }
+            (void) cudaGetLastError();
+            slot_bounce2_ = nullptr;
+        }
+#endif
+        return false;
+    }
+    slot_bounce_tried_ = true;
+    const size_t bytes = (size_t) kSlotPipeChunk * sizeof(float);
+    if (cudaHostAlloc((void**) &slot_bounce_, bytes, cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        slot_bounce_ = nullptr;
+        return false;
+    }
+    if (cudaHostAlloc((void**) &slot_bounce2_, bytes, cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        slot_bounce2_ = nullptr;
+        slot_bounce_floats_ = kSlotPipeChunk;
+        return false;
+    }
+    slot_bounce_floats_ = kSlotPipeChunk;
+    out[0] = slot_bounce_;
+    out[1] = slot_bounce2_;
+    chunk_floats = kSlotPipeChunk;
+    return true;
 }
 
 uint64_t Glm5Model::slot_save(const std::string& path, std::string& err) {
@@ -10553,13 +10628,18 @@ uint64_t Glm5Model::slot_save(const std::string& path, std::string& err) {
         }
         halves.push_back(m);
     }
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) {
-        err = "cannot write " + path;
-        return 0;
-    }
+    slot_io::SlotFileWriter fw;
+    if (!fw.open(path, slot_io::direct_requested(), err)) return 0;
     const int64_t n = snap_pos_;
-    const auto put = [&](const void* p, size_t bytes) { f.write((const char*) p, (std::streamsize) bytes); };
+    bool io_ok = true;
+    const auto put = [&](const void* p, size_t bytes) -> bool {
+        if (!io_ok) return false;
+        if (!fw.write(p, bytes)) {
+            io_ok = false;
+            return false;
+        }
+        return true;
+    };
     const uint32_t nh = (uint32_t) halves.size();
     const uint64_t magic = glm_slot_magic(lay_);   // glm-dsa B4.2: v3 carries the fingerprint
     put(&magic, 8);
@@ -10570,7 +10650,11 @@ uint64_t Glm5Model::slot_save(const std::string& path, std::string& err) {
     put(&nh, 4);
     put(&n, 8);
     std::vector<float> buf;
-    float* const bounce = slot_bounce();   // AMD: pinned once (nullptr: buf, as before)
+    float* ring[2] = {nullptr, nullptr};
+    int64_t pipe_chunk = kSlotPipeChunk;
+    const bool has_pair = slot_bounce_pair(ring, pipe_chunk);
+    float* const bounce = has_pair ? ring[0] : (slot_bounce_ != nullptr ? slot_bounce_ : slot_bounce());
+    const int64_t single_chunk = (bounce != nullptr && slot_bounce_floats_ > 0) ? slot_bounce_floats_ : kSlotChunk;
     double t_sync = 0, t_copy = 0, t_write = 0;
     for (Glm5Model* m : halves) {
         const Glm5Geometry& g = m->g_;
@@ -10593,50 +10677,110 @@ uint64_t Glm5Model::slot_save(const std::string& path, std::string& err) {
         const int64_t pool_rows = m->lay_.snap_pool_floats();   // glm-dsa B4.2
         if (pool_rows > 0) src.push_back({m->snap_pool_, pool_rows});
         for (const auto& r : runs) src.push_back({r.first, r.second});
-        for (const auto& s : src) {
-            constexpr int64_t kChunk = kSlotChunk;   // floats
-            for (int64_t at = 0; at < s.second; at += kChunk) {
-                const int64_t c = std::min(kChunk, s.second - at);
-                if (bounce == nullptr) buf.resize((size_t) c);
-                float* const bp = bounce != nullptr ? bounce : buf.data();
+
+        SlotEventPair evs;
+        if (has_pair && evs.ok) {
+            std::vector<std::pair<const float*, int64_t>> chunks;
+            for (const auto& s : src) {
+                for (int64_t at = 0; at < s.second; at += pipe_chunk)
+                    chunks.push_back({s.first + at, std::min(pipe_chunk, s.second - at)});
+            }
+            for (size_t k = 0; k < chunks.size(); ++k) {
+                const size_t cur = k & 1u;
                 tq = std::chrono::steady_clock::now();
-                // (Default: a streamed layer's latents are pinned host memory)
-                if (cudaMemcpy(bp, s.first + at, (size_t) c * sizeof(float), cudaMemcpyDefault) !=
-                    cudaSuccess) {
+                if (cudaMemcpyAsync(ring[cur], chunks[k].first, (size_t) chunks[k].second * sizeof(float),
+                                    cudaMemcpyDefault, m->fast_->cs) != cudaSuccess ||
+                    cudaEventRecord(evs.ev[cur], m->fast_->cs) != cudaSuccess) {
+                    (void) cudaStreamSynchronize(m->fast_->cs);
                     cudaGetLastError();
                     cudaSetDevice(dev_);
                     err = "the state did not copy back";
                     return 0;
                 }
+                t_copy += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tq).count();
+                if (k > 0) {
+                    const size_t prev = (k - 1) & 1u;
+                    const auto tw = std::chrono::steady_clock::now();
+                    if (cudaEventSynchronize(evs.ev[prev]) != cudaSuccess) {
+                        cudaGetLastError();
+                        cudaSetDevice(dev_);
+                        err = "the state did not copy back";
+                        return 0;
+                    }
+                    const auto tw2 = std::chrono::steady_clock::now();
+                    t_copy += std::chrono::duration<double, std::milli>(tw2 - tw).count();
+                    if (!put(ring[prev], (size_t) chunks[k - 1].second * sizeof(float))) {
+                        (void) cudaStreamSynchronize(m->fast_->cs);
+                        cudaSetDevice(dev_);
+                        err = "writing " + path + " failed (disk full?)";
+                        return 0;
+                    }
+                    t_write += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw2).count();
+                }
+            }
+            if (!chunks.empty()) {
+                const size_t last = (chunks.size() - 1) & 1u;
                 const auto tw = std::chrono::steady_clock::now();
-                t_copy += std::chrono::duration<double, std::milli>(tw - tq).count();
-                put(bp, (size_t) c * sizeof(float));
-                t_write += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
+                if (cudaEventSynchronize(evs.ev[last]) != cudaSuccess) {
+                    cudaGetLastError();
+                    cudaSetDevice(dev_);
+                    err = "the state did not copy back";
+                    return 0;
+                }
+                const auto tw2 = std::chrono::steady_clock::now();
+                t_copy += std::chrono::duration<double, std::milli>(tw2 - tw).count();
+                if (!put(ring[last], (size_t) chunks.back().second * sizeof(float))) {
+                    cudaSetDevice(dev_);
+                    err = "writing " + path + " failed (disk full?)";
+                    return 0;
+                }
+                t_write += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw2).count();
+            }
+        } else {
+            for (const auto& s : src) {
+                for (int64_t at = 0; at < s.second; at += single_chunk) {
+                    const int64_t c = std::min(single_chunk, s.second - at);
+                    if (bounce == nullptr) buf.resize((size_t) c);
+                    float* const bp = bounce != nullptr ? bounce : buf.data();
+                    tq = std::chrono::steady_clock::now();
+                    // (Default: a streamed layer's latents are pinned host memory)
+                    if (cudaMemcpy(bp, s.first + at, (size_t) c * sizeof(float), cudaMemcpyDefault) != cudaSuccess) {
+                        cudaGetLastError();
+                        cudaSetDevice(dev_);
+                        err = "the state did not copy back";
+                        return 0;
+                    }
+                    const auto tw = std::chrono::steady_clock::now();
+                    t_copy += std::chrono::duration<double, std::milli>(tw - tq).count();
+                    put(bp, (size_t) c * sizeof(float));
+                    t_write += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
+                }
             }
         }
     }
     cudaSetDevice(dev_);
-    if (magic == kGlmSlotMagicV3 && !mtp_slot_put(f, err)) return 0;   // glm-dsa B15.3: the MTP1 carrier trailer
+    if (magic == kGlmSlotMagicV3) {
+        std::ostringstream os(std::ios::binary);
+        if (!mtp_slot_put(os, err)) return 0;   // glm-dsa B15.3: the MTP1 carrier trailer
+        const std::string t = os.str();
+        if (!t.empty()) put(t.data(), t.size());
+    }
     if (getenv("MAYA_GLM_SLOT_TIMING"))
-        std::fprintf(stderr, "glm slots: save %lld positions - sync %.0f ms, copy %.0f ms, write %.0f ms\n",
-                     (long long) n, t_sync, t_copy, t_write);
-    f.flush();
-    if (!f) {
-        err = "writing " + path + " failed (disk full?)";
+        std::fprintf(stderr, "glm slots: save %lld positions (%s) - sync %.0f ms, copy %.0f ms, write %.0f ms\n",
+                     (long long) n, fw.is_direct() ? "O_DIRECT" : "buffered", t_sync, t_copy, t_write);
+    if (!io_ok || !fw.finish(err)) {
+        if (err.empty()) err = "writing " + path + " failed (disk full?)";
         return 0;
     }
-    return (uint64_t) f.tellp();
+    return fw.bytes_written();
 }
 
 bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& err) {
     ckpt_join();   // (ckpt_save_snapshot reads snap_ / snap_pool_)
     dflash_reset();   // another conversation's state: the drafter's cached positions are not its
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        err = "cannot read " + path;
-        return false;
-    }
-    const auto get = [&](void* p, size_t bytes) { return (bool) f.read((char*) p, (std::streamsize) bytes); };
+    slot_io::SlotFileReader fr;
+    if (!fr.open(path, slot_io::direct_requested(), err)) return false;
+    const auto get = [&](void* p, size_t bytes) { return fr.read(p, bytes); };
     uint64_t magic = 0;
     uint32_t nh = 0;
     int64_t n = 0;
@@ -10650,7 +10794,11 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
         return false;
     }
     std::vector<float> buf;
-    float* const bounce = slot_bounce();   // AMD: pinned once (nullptr: buf, as before)
+    float* ring[2] = {nullptr, nullptr};
+    int64_t pipe_chunk = kSlotPipeChunk;
+    const bool has_pair = slot_bounce_pair(ring, pipe_chunk);
+    float* const bounce = has_pair ? ring[0] : (slot_bounce_ != nullptr ? slot_bounce_ : slot_bounce());
+    const int64_t single_chunk = (bounce != nullptr && slot_bounce_floats_ > 0) ? slot_bounce_floats_ : kSlotChunk;
     for (Glm5Model* m : halves) {
         if (m->fast_ == nullptr) {
             err = "no fast path";
@@ -10696,26 +10844,65 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
             dst.push_back({m->snap_pool_, pool_rows});
         }
         for (const auto& r : runs) dst.push_back({r.first, r.second});
-        for (const auto& d : dst) {
-            constexpr int64_t kChunk = kSlotChunk;
-            for (int64_t at = 0; at < d.second; at += kChunk) {
-                const int64_t c = std::min(kChunk, d.second - at);
-                if (bounce == nullptr) buf.resize((size_t) c);
-                float* const bp = bounce != nullptr ? bounce : buf.data();
-                if (!get(bp, (size_t) c * sizeof(float)) ||
-                    cudaMemcpy(d.first + at, bp, (size_t) c * sizeof(float), cudaMemcpyDefault) !=
-                        cudaSuccess) {
+
+        SlotEventPair evs;
+        if (has_pair && evs.ok) {
+            std::vector<std::pair<float*, int64_t>> chunks;
+            for (const auto& d : dst) {
+                for (int64_t at = 0; at < d.second; at += pipe_chunk)
+                    chunks.push_back({d.first + at, std::min(pipe_chunk, d.second - at)});
+            }
+            for (size_t k = 0; k < chunks.size(); ++k) {
+                const size_t cur = k & 1u;
+                if (k >= 2 && cudaEventSynchronize(evs.ev[cur]) != cudaSuccess) {
+                    cudaGetLastError();
+                    cudaSetDevice(dev_);
+                    err = "the slot did not read back";
+                    return false;
+                }
+                if (!get(ring[cur], (size_t) chunks[k].second * sizeof(float)) ||
+                    cudaMemcpyAsync(chunks[k].first, ring[cur], (size_t) chunks[k].second * sizeof(float),
+                                    cudaMemcpyDefault, m->fast_->cs) != cudaSuccess ||
+                    cudaEventRecord(evs.ev[cur], m->fast_->cs) != cudaSuccess) {
+                    (void) cudaStreamSynchronize(m->fast_->cs);
                     cudaGetLastError();
                     cudaSetDevice(dev_);
                     err = "the slot did not read back";
                     return false;
                 }
             }
+            if (!chunks.empty() && cudaStreamSynchronize(m->fast_->cs) != cudaSuccess) {
+                cudaGetLastError();
+                cudaSetDevice(dev_);
+                err = "the slot did not read back";
+                return false;
+            }
+        } else {
+            for (const auto& d : dst) {
+                for (int64_t at = 0; at < d.second; at += single_chunk) {
+                    const int64_t c = std::min(single_chunk, d.second - at);
+                    if (bounce == nullptr) buf.resize((size_t) c);
+                    float* const bp = bounce != nullptr ? bounce : buf.data();
+                    if (!get(bp, (size_t) c * sizeof(float)) ||
+                        cudaMemcpy(d.first + at, bp, (size_t) c * sizeof(float), cudaMemcpyDefault) != cudaSuccess) {
+                        cudaGetLastError();
+                        cudaSetDevice(dev_);
+                        err = "the slot did not read back";
+                        return false;
+                    }
+                }
+            }
         }
         m->kv_stream_reset_maps();   // KV streaming: the slots held the other conversation's blocks
         m->snap_pos_ = n;
     }
-    if (v3) mtp_slot_get(f, n, true);   // glm-dsa B15.3: the carrier row of the NextN block
+    if (v3) {
+        std::string tail;
+        if (fr.read_rest(tail) && !tail.empty()) {
+            std::istringstream is(tail, std::ios::binary);
+            mtp_slot_get(is, n, true);   // glm-dsa B15.3: the carrier row of the NextN block
+        }
+    }
     cudaSetDevice(dev_);
     // the KDA states go from the snapshot into the live state, as snapshot_restore does (it also sets the position)
     if (!snapshot_restore()) {

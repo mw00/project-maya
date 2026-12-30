@@ -713,6 +713,9 @@ Glm5Model::~Glm5Model() {
         if (e) cudaEventDestroy(e), e = nullptr;
     if (slot_bounce_) (void) cudaFreeHost(slot_bounce_);
     slot_bounce_ = nullptr;
+    if (slot_bounce2_) (void) cudaFreeHost(slot_bounce2_);
+    slot_bounce2_ = nullptr;
+    slot_bounce_floats_ = 0;
     if (ht_x_h_) cudaFreeHost(ht_x_h_);
     if (ht_xq_h_) cudaFreeHost(ht_xq_h_);
     if (ht_lg_h_) cudaFreeHost(ht_lg_h_);
