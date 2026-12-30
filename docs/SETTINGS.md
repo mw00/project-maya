@@ -2805,6 +2805,9 @@ Engine options, in the config's `"args"`:
 | `--kv-tail` | `128` (KVarN) / `0` (std) | rolling unrotated FP16 Precision Tail in tokens (multiple of 128; supported with KVarN, `int8`, `k8v4`, and `q4_0`; disallowed with `fp16` and `--kv-resident`) |
 | `--kv-kvarn-iters` | `16` | KVarN Sinkhorn balancing iterations: `8` or `16` |
 | `--kv-capabilities` | off | print JSON capabilities (compiled KVarN `(k, v)` pairs, geometry, MTP mapping) and exit |
+| `--kld-tokens` | unset | binary `int32` `[n_chunk, n_ctx, tokens...]` corpus file from `tools/qwen/kld_tokens.py` |
+| `--kld-save` | unset | write compact `"_logits_"` affine-`uint16` second-half reference log-probs |
+| `--kld` | unset | score candidate second-half log-probs in FP64 against a `"_logits_"` reference |
 
 **Qwen 3.8 KVarN & Precision Tail memory and build tiers.** All 12 QSA layers store `576 + 768 * (k_bits + v_bits)` B/tok in KVarN body pools (plus `1,536 B/tok` for the FP32 sparse indexer), with a compact 128-aligned unrotated FP16 ring of `ceil_to_128(tail + 8 + (is_kvarn ? 127 : 0)) * 24,576` B. Default builds compile 17 KVarN `(k, v)` pairs; pass `-DMAYA_KVARN_K_GE_V=ON` for all 28 `k >= v` pairs or `-DMAYA_KVARN_ALL_PAIRS=ON` for all 49 ordered pairs. On the Models page, custom KVarN/PT configurations display as **Custom** and survive unrelated edits; choosing a standard preset (`fp16`, `int8`, `k8v4`, `q4_0`) clears all custom flags and env keys.
 

@@ -2173,7 +2173,11 @@
     "flag:--ppl",
     "flag:--kld",
     "flag:--kld-save",
+    "flag:--kld-tokens",
     "flag:--kld-topk",
+    "setting:--kld",
+    "setting:--kld-save",
+    "setting:--kld-tokens",
     "flag:hy4/--chunks",
     "flag:--score",
     "flag:--write-ref"

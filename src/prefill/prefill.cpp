@@ -2107,4 +2107,60 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     return true;
 }
 
+bool Prefill::lm_head_batch(const float* R_rows, int64_t n_rows, int ggml_type, const void* w_out_blocks,
+                            int64_t n_vocab, float* fallback_logits_dev,
+                            const std::function<bool(int64_t row0, int64_t count, const float* d_logits,
+                                                     std::string& err)>& on_batch,
+                            std::string& err) {
+    if (n_rows <= 0) return true;
+    Impl& m = *impl_;
+    if (m.wt == nullptr || m.g == nullptr || m.region == nullptr || w_out_blocks == nullptr || n_vocab <= 0) {
+        err = "prefill lm_head_batch: invalid state or arguments";
+        return false;
+    }
+    const core::WeightRef* wn = m.wt->find("output_hc_norm.weight");
+    const core::WeightRef* wd = m.wt->find("output_hc_down.weight");
+    const core::WeightRef* wu = m.wt->find("output_hc_up.weight");
+    if (!wn || !wd || !wu || wn->kind != core::WeightKind::F32 ||
+        wd->kind != core::WeightKind::Bf16InF32 || wu->kind != core::WeightKind::Bf16InF32) {
+        err = "prefill lm_head_batch: output_hc_* weights missing or wrong form";
+        return false;
+    }
+    const core::OnDevice on_device(m.device);
+    const uint64_t row_bytes = (uint64_t) n_vocab * sizeof(float);
+    const int64_t reg_cap = (int64_t) (m.region_bytes / row_bytes);
+    const int64_t max_b = (reg_cap >= 1) ? std::min<int64_t>(reg_cap, 64) : 1;
+    if (reg_cap < 1 && fallback_logits_dev == nullptr) {
+        err = "prefill lm_head_batch: scratch region too small for one vocab row and no fallback buffer";
+        return false;
+    }
+    float* const d_out = (reg_cap >= 1) ? reinterpret_cast<float*>(m.region) : fallback_logits_dev;
+    try {
+        for (int64_t s0 = 0; s0 < n_rows; s0 += m.T) {
+            const int64_t ns = std::min(m.T, n_rows - s0);
+            const float* Rs = R_rows + (size_t) s0 * (size_t) D;
+            gr_norm_rs(Rs, (const float*) wn->data, EPS, m.grs, m.xn16, ns, m.cs);
+            if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, ns, "output_hc_down.weight", err)) return false;
+            gr_silu(m.lo, m.lo16, ns, m.cs);
+            if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, ns, "output_hc_up.weight", err)) return false;
+            gr_mix_r(Rs, m.grs, (const float*) wn->data, m.gated, m.mixed, nullptr, ns, m.cs, m.mixed_h);
+            for (int64_t b0 = 0; b0 < ns; b0 += max_b) {
+                const int64_t nb = std::min(max_b, ns - b0);
+                m.gemm.native(m.mixed_h + (size_t) b0 * (size_t) N, ggml_type, w_out_blocks,
+                              d_out, nb, n_vocab, N);
+                const cudaError_t st = cudaStreamSynchronize(m.cs);
+                if (st != cudaSuccess) {
+                    err = std::string("prefill lm_head_batch: ") + cudaGetErrorString(st);
+                    return false;
+                }
+                if (on_batch && !on_batch(s0 + b0, nb, d_out, err)) return false;
+            }
+        }
+    } catch (const std::exception& e) {
+        err = std::string("prefill lm_head_batch: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
 }  // namespace maya::prefill

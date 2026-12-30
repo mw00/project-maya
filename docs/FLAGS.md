@@ -355,6 +355,7 @@ python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nem
   - `--kv-tail N` sets the rolling unrotated FP16 Precision Tail (multiple of 128; default `128` for KVarN, `0` for standard `int8`/`k8v4`/`q4_0`; disallowed for `fp16`).
   - `--kv-kvarn-iters 8|16` sets KVarN Sinkhorn iterations (default `16`).
   - `--kv-capabilities` prints JSON capabilities (compiled KVarN `(k, v)` pairs, geometry, MTP mapping) and exits.
+  - `--kld-tokens FILE`, `--kld-save OUT`, `--kld REF`: compact `"_logits_"` affine-`uint16` second-half KLD scoring (header + `n_chunk * n_ctx` token IDs; `float32 scale + float32 min_lp + uint16[n_vocab]` per scored row, FP64 KL/NLL/top-1 reduction; see `tools/qwen/kld_tokens.py`).
   - Environment fallbacks (CLI overrides env): `MAYA_KV_TYPE`, `MAYA_K_TYPE`, `MAYA_V_TYPE`, `MAYA_KV_TAIL`, `MAYA_KV_KVARN_ITERS`.
   - CMake pair tiers: default 17 pairs, `-DMAYA_KVARN_K_GE_V=ON` (28 pairs, `k >= v`), `-DMAYA_KVARN_ALL_PAIRS=ON` (49 ordered pairs).
 - **Drafting, vision & ablation:** `--mtp`, `--mtp-window`, `--mtp-max-t`, `--dflash GGUF`, `--spec`, `--spec-min-p P`, `--suffix-draft`, `--vision`, `--ablate GGUF` (`--ablate-layer`, `--ablate-scale`, `--ablate-default`), `--control-vector` (`--control-vector-scaled`, `--control-vector-layer-range`, `--cvec-mode`, `--cvec-dir`).

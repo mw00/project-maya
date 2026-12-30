@@ -76,6 +76,16 @@ public:
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
 
+    /// Project `n_rows` consecutive final multi-stream residual rows `R_rows` (device, n_rows x hc*n_embd)
+    /// through `output_hc_*` and native `output.weight` using this Prefill's idle `Gemm` and scratch region.
+    /// Calls `on_batch(row0, count, d_logits, err)` for each sub-batch (stream synchronized) where `d_logits`
+    /// holds `count x n_vocab` FP32 logits on the device.
+    bool lm_head_batch(const float* R_rows, int64_t n_rows, int ggml_type, const void* w_out_blocks,
+                       int64_t n_vocab, float* fallback_logits_dev,
+                       const std::function<bool(int64_t row0, int64_t count, const float* d_logits,
+                                                std::string& err)>& on_batch,
+                       std::string& err);
+
     const PrefillStats& stats() const { return stats_; }
 
     /// Plan v0.3 P6: called after every chunk with the chunk's final multi-stream residual rows (device,
