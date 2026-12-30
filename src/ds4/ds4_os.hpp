@@ -199,13 +199,28 @@ inline bool copy_direct(fd_t f, uint64_t off, uint64_t n, void* dst, std::vector
     return true;
 }
 
-/// Windows: the file opened for unbuffered reads (FILE_FLAG_NO_BUFFERING), for a file no view of this process maps -
-/// unbuffered reads of a mapped file take a slow path there (open_direct); kBadFd elsewhere
+/// Whether Engram tables use unbuffered/O_DIRECT reads (DS4_EG_DIRECT): on by default on Windows, opt-in (=1) on Linux
+inline bool eg_direct_enabled() {
+    const char* v = std::getenv("DS4_EG_DIRECT");
+#if defined(_WIN32)
+    return v == nullptr || std::atoi(v) != 0;
+#elif defined(__linux__)
+    return v != nullptr && std::atoi(v) != 0;
+#else
+    (void) v;
+    return false;
+#endif
+}
+
+/// Unbuffered reads (Windows FILE_FLAG_NO_BUFFERING, Linux O_DIRECT), for a file no view of this process maps;
+/// kBadFd elsewhere
 inline fd_t open_unbuffered(const std::string& path) {
 #if defined(_WIN32)
     HANDLE h = CreateFileW(wide(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr);
     return h == INVALID_HANDLE_VALUE ? kBadFd : (fd_t) h;
+#elif defined(__linux__)
+    return open_direct(path);
 #else
     (void) path;
     return kBadFd;
@@ -222,7 +237,7 @@ inline fd_t open_direct_par(const std::string& path) {
 #endif
 }
 /// [off, off + n) through open_unbuffered's handle (one thread's) into buf, kDirectAlign-aligned and at least
-/// direct_span(off, n) bytes: the bytes land at buf + off % kDirectAlign
+/// direct_span(off, n) bytes: the bytes land at buf + off % alignment (Windows) or buf + off % kDirectAlign (Linux)
 inline bool pread_unbuffered_aligned(fd_t f, void* buf, uint64_t n, uint64_t off, uint64_t alignment) {
 #if defined(_WIN32)
     if (alignment == 0 || off > UINT64_MAX - n) return false;
@@ -235,6 +250,9 @@ inline bool pread_unbuffered_aligned(fd_t f, void* buf, uint64_t n, uint64_t off
     ov.OffsetHigh = (DWORD) (a0 >> 32);
     DWORD got = 0;
     return ReadFile((HANDLE) f, buf, (DWORD) span, &got, &ov) && got >= delta + n;
+#elif defined(__linux__)
+    (void) alignment;
+    return pread_direct(f, buf, n, off);
 #else
     (void) f, (void) buf, (void) n, (void) off, (void) alignment;
     return false;

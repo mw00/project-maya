@@ -523,8 +523,8 @@ private:
             }
             return true;
         }
-        if (r.mx8 && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
-            os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
+        if (r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
+            os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign && (r.mx8 || r.n2 == 0)) {
             os::fd_t& u = ufds[(size_t) r.file];
             if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) r.file]);
             if (u != os::kBadFd && os::pread_unbuffered(u, al, r.n, r.off)) {
@@ -538,9 +538,13 @@ private:
                     if (!ok || std::memcmp(ref.data(), src, r.n) != 0) ++check_bad_;
                     ++check_n_;
                 }
-                for (uint32_t k = 0; k < r.n / 33; ++k) {   // [scale, 32 codes] -> codes | scales
-                    r.scales[k] = src[(size_t) k * 33];
-                    std::memcpy(r.dst + (size_t) k * 32, src + (size_t) k * 33 + 1, 32);
+                if (r.mx8) {
+                    for (uint32_t k = 0; k < r.n / 33; ++k) {   // [scale, 32 codes] -> codes | scales
+                        r.scales[k] = src[(size_t) k * 33];
+                        std::memcpy(r.dst + (size_t) k * 32, src + (size_t) k * 33 + 1, 32);
+                    }
+                } else {
+                    std::memcpy(r.dst, src, r.n);
                 }
                 return true;
             }   // (else buffered, below)
@@ -611,13 +615,22 @@ public:
             os::fd_t& u = ufds[(size_t) file];
             if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) file]);
             if (u != os::kBadFd) {
-                buf.resize((size_t) job.n + os::kDirectAlign);
+#if defined(_WIN32)
+                constexpr uint64_t align = 512;
+                const uint64_t delta = 0;
+                const size_t span = (size_t) job.n;
+#else
+                constexpr uint64_t align = os::kDirectAlign;
+                const uint64_t delta = job.off % align;
+                const size_t span = (size_t) os::direct_span(job.off, job.need);
+#endif
+                buf.resize(span + os::kDirectAlign);
                 uint8_t* dst = buf.data() + (os::kDirectAlign - (uintptr_t) buf.data() % os::kDirectAlign) % os::kDirectAlign;
-                ok = os::pread_unbuffered_aligned(u, dst, job.need, job.off, 512);
+                ok = os::pread_unbuffered_aligned(u, dst, job.need, job.off, align);
                 if (ok) {
                     for (int i : job.rows) {
                         const EgRead& r = b.reads[(size_t) i];
-                        std::memcpy(r.dst, dst + (r.off - job.off), r.n);
+                        std::memcpy(r.dst, dst + delta + (r.off - job.off), r.n);
                         b.ok[(size_t) i] = 1;
                     }
                 }

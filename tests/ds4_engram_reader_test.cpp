@@ -98,6 +98,67 @@ int main() {
         rd.stop();
     }
     std::remove(name);
+
+    // O_DIRECT path (Linux): test single-row reads (raw + mx8) and coalesced zone reads on an NVMe-backed file
+    // in the current working directory (falls back transparently to buffered on tmpfs), verifying bit-exact bytes.
+    {
+        const std::string dpath = "./maya-engram-direct-test.bin";
+        {
+            std::ofstream f(dpath, std::ios::binary | std::ios::trunc);
+            f.write((const char*) data.data(), (std::streamsize) data.size());
+        }
+        EgReader rd;
+        rd.start({dpath}, 4, {1});
+        auto b_raw = std::make_unique<EgBatch>();
+        std::vector<uint8_t> dst_raw;
+        fill(*b_raw, dst_raw, 512, 424242);
+        rd.submit(*b_raw);
+        rd.wait(*b_raw);
+        assert(same(*b_raw));
+
+        // Coalesced zone reads (exercises 512B-aligned zone offsets that are not 4 KiB-aligned under Linux O_DIRECT).
+        auto b_zone = std::make_unique<EgBatch>();
+        std::vector<uint8_t> dst_zone(256 * kRow, 0);
+        for (int i = 0; i < 256; ++i) {
+            EgRead r;
+            r.file = 0;
+            r.off = 512u + (uint64_t) i * 192u;   // starts at offset 512 (non-4K aligned), dense enough to form zones
+            r.n = kRow;
+            r.dst = dst_zone.data() + (size_t) i * kRow;
+            b_zone->reads.push_back(r);
+        }
+        rd.submit_zones(*b_zone, 65536);
+        rd.wait(*b_zone);
+        assert(same(*b_zone));
+
+        // MXFP8 33-byte [scale, 32 codes] row unpack via O_DIRECT.
+        auto b_mx = std::make_unique<EgBatch>();
+        constexpr uint32_t kMxGroups = 16;
+        constexpr uint32_t kMxRow = kMxGroups * 33;
+        std::vector<uint8_t> mx_codes(64 * kMxGroups * 32, 0), mx_scales(64 * kMxGroups, 0);
+        for (int i = 0; i < 64; ++i) {
+            EgRead r;
+            r.file = 0;
+            r.off = 777u + (uint64_t) i * 4099u;
+            r.n = kMxRow;
+            r.dst = mx_codes.data() + (size_t) i * kMxGroups * 32;
+            r.scales = mx_scales.data() + (size_t) i * kMxGroups;
+            r.mx8 = true;
+            b_mx->reads.push_back(r);
+        }
+        rd.submit(*b_mx);
+        rd.wait(*b_mx);
+        for (int i = 0; i < 64; ++i) {
+            assert(b_mx->ok[(size_t) i] == 1);
+            const uint8_t* ref = data.data() + b_mx->reads[(size_t) i].off;
+            for (uint32_t k = 0; k < kMxGroups; ++k) {
+                assert(mx_scales[(size_t) i * kMxGroups + k] == ref[(size_t) k * 33]);
+                assert(std::memcmp(mx_codes.data() + ((size_t) i * kMxGroups + k) * 32, ref + (size_t) k * 33 + 1, 32) == 0);
+            }
+        }
+        rd.stop();
+        std::remove(dpath.c_str());
+    }
     std::printf("ds4_engram_reader_test: all checks passed\n");
     return 0;
 }

@@ -7343,8 +7343,8 @@ struct Model::Impl {
             // went ~255K rows a second here); unbuffered reads of a mapped file take a slow path, so only unmapped
             // ones (DS4_EG_DIRECT=0: buffered, mapped, as before)
             std::vector<char> eg_direct(pk.files.size(), 0);
-#if defined(_WIN32)
-            if (pk.gguf && (std::getenv("DS4_EG_DIRECT") == nullptr || std::atoi(std::getenv("DS4_EG_DIRECT")) != 0)) {
+#if defined(_WIN32) || defined(__linux__)
+            if (pk.gguf && os::eg_direct_enabled()) {
                 std::vector<char> eg_file(pk.files.size(), 0), other(pk.files.size(), 0);
                 for (const auto& kt : pk.t)
                     if (kt.second.file >= 0 && (size_t) kt.second.file < pk.files.size())
