@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 59 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 935 rows of its setting tables name a setting (ds4 281, hy4 146, ik2 85, ling 1, maya 241, mm3 45, shared 136); 1 more names none and is not an item (`Models page: Refusal ablation`). 826 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (826).
+- docs/SETTINGS.md: 936 rows of its setting tables name a setting (ds4 281, hy4 146, ik2 85, ling 1, maya 241, mm3 45, shared 137); 1 more names none and is not an item (`Models page: Refusal ablation`). 827 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (827).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
 Rows: 131 (done 32, partial 23, planned 35, open 2, n/a 39).
@@ -667,7 +667,7 @@ MTP speculative decoding with the model's own head, a verify window of N drafts 
 
 NemoChonk Nano's fused index scoring with exact top-k, and the adaptive index stripe across GPUs
 
-- docs/SETTINGS.md: 10 rows: `MAYA_NC_IDX_FAST`, `MAYA_NC_IDX_FAST_ROWS`, `MAYA_NC_IDX_FAST_TPC`, `MAYA_NC_IDX_POOL_FOCUS`, `MAYA_NC_IDX_POOL_FOCUS_GPU`, `MAYA_NC_IDX_SEL_DUMP`, `MAYA_NC_IDX_STRIPE`, `MAYA_NC_IDX_STRIPE_AT`, `MAYA_NC_IDX_STRIPE_XROWS`, `MAYA_NC_IDX_TIMING`
+- docs/SETTINGS.md: 11 rows: `MAYA_NC_IDX_FAST`, `MAYA_NC_IDX_FAST_ROWS`, `MAYA_NC_IDX_FAST_TPC`, `MAYA_NC_IDX_POOL_FOCUS`, `MAYA_NC_IDX_POOL_FOCUS_GPU`, `MAYA_NC_IDX_SEL_DUMP`, `MAYA_NC_IDX_STRIPE`, `MAYA_NC_IDX_STRIPE_AT`, `MAYA_NC_IDX_STRIPE_GATHER`, `MAYA_NC_IDX_STRIPE_XROWS`, `MAYA_NC_IDX_TIMING`
 
 ### nc-idx-pool
 
@@ -2826,6 +2826,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_NC_IDX_FAST_TPC` | shared | nc-idx-fast |
 | `MAYA_NC_IDX_STRIPE` | shared | nc-idx-fast |
 | `MAYA_NC_IDX_STRIPE_AT` | shared | nc-idx-fast |
+| `MAYA_NC_IDX_STRIPE_GATHER` | shared | nc-idx-fast |
 | `MAYA_NC_IDX_STRIPE_XROWS` | shared | nc-idx-fast |
 | `MAYA_NC_IDX_POOL_FOCUS` | shared | nc-idx-fast |
 | `MAYA_NC_IDX_POOL_FOCUS_GPU` | shared | nc-idx-fast |

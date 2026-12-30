@@ -15346,6 +15346,222 @@ __global__ void nc_str_merge_kernel(const int32_t * __restrict__ la, const int32
     #undef NC_SHD_ORD
 }
 
+// Stripe gather (MAYA_NC_IDX_STRIPE_GATHER), pack: the same record as nc_str_pack_kernel. The local top-k wrote two runs,
+// each by ascending row (gt rows, then eq rows), so an entry's place by row is its place in its own run plus the number
+// of lower rows in the other one. A list with more than one descent is not of that form: it is sorted as before.
+__global__ void nc_str_pack_runs_kernel(const int32_t * __restrict__ lsel, const float * __restrict__ scores,
+                                        int score_stride, int n_vis_base, int t_base, int n_sel, int n2,
+                                        const int32_t * __restrict__ pt, int32_t * __restrict__ cand,
+                                        const int64_t * __restrict__ d_pos0) {
+    extern __shared__ int32_t s_sort[];   // [n2]
+    __shared__ int s_split, s_desc;
+    const int t     = (int) blockIdx.x;
+    const int tid   = (int) threadIdx.x;
+    const int step  = (int) blockDim.x;
+    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_loc = nc_pt_cnt(n_vis, pt);
+    const int cnt   = n_loc < n_sel ? (n_loc < 0 ? 0 : n_loc) : n_sel;
+    const int32_t * row = lsel + (size_t) t * (size_t) n_sel;
+    if (tid == 0) { s_split = n_sel; s_desc = 0; }
+    for (int i = tid; i < n2; i += step) {
+        int32_t v = INT_MAX;
+        if (i < cnt) {
+            v = (n_loc <= n_sel) ? (int32_t) i : row[i];
+            if (v < 0 || v >= n_loc) { v = INT_MAX; }
+        }
+        s_sort[i] = v;
+    }
+    __syncthreads();
+    for (int i = tid; i + 1 < n_sel; i += step) {
+        if (s_sort[i] > s_sort[i + 1]) { atomicAdd(&s_desc, 1); atomicMin(&s_split, i + 1); }
+    }
+    __syncthreads();
+    const int  split = s_split;
+    const bool runs  = s_desc <= 1;
+    if (!runs) {
+        for (int k = 2; k <= n2; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = tid; i < n2; i += step) {
+                    const int ixj = i ^ j;
+                    if (ixj > i) {
+                        const int32_t a = s_sort[i], b = s_sort[ixj];
+                        const bool    up = ((i & k) == 0);
+                        if ((a > b) == up) { s_sort[i] = b; s_sort[ixj] = a; }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+    int32_t *     c  = cand + (size_t) t * (size_t) (2 * n_sel);
+    const float * sc = scores + (size_t) t * (size_t) score_stride;
+    for (int i = tid; i < n_sel; i += step) {
+        const int32_t v = s_sort[i];
+        int at = i;
+        if (runs && split < n_sel) {
+            const bool first = i < split;
+            const int  base  = first ? split : 0;
+            int lo = base, hi = first ? n_sel : split;   // ties exist only among unused entries: first run first
+            while (lo < hi) {
+                const int mid = (lo + hi) >> 1;
+                if (s_sort[mid] < v || (!first && s_sort[mid] == v)) { lo = mid + 1; } else { hi = mid; }
+            }
+            at = (first ? i : i - split) + (lo - base);
+        }
+        if (v == INT_MAX) {
+            c[at] = INT_MAX;
+            c[n_sel + at] = 0;
+        } else {
+            c[at] = (int32_t) nc_pt_row(v, pt);
+            c[n_sel + at] = (int32_t) nc_float_to_ord(sc[v]);
+        }
+    }
+}
+
+// Stripe gather, merge: the last GPU merges every GPU's record at once (rx: n_rx lists of stride rx_stride ints, then
+// its own) and writes the selection the chain of two-list merges writes: the first n_sel of the union, [ord > pivot by
+// row][ord == pivot by row]. As nc_str_merge_kernel, with the pivot's bin found by every thread, not by one.
+// Needs (n_rx + 1) * n_sel <= 8192.
+__global__ void nc_str_gather_kernel(const int32_t * __restrict__ rx, size_t rx_stride, int n_rx,
+                                     const int32_t * __restrict__ mine, int n_vis_base, int t_base, int n_sel,
+                                     int32_t * __restrict__ sel, const int64_t * __restrict__ d_pos0) {
+    __shared__ uint32_t hist[2048];
+    __shared__ uint16_t s_pg[8192];
+    __shared__ uint16_t s_pe[8192];
+    __shared__ uint32_t s_wg[16];
+    __shared__ uint32_t s_we[16];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+    const int t     = (int) blockIdx.x;
+    const int tid   = (int) threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    int32_t * sel_out = sel + (size_t) t * (size_t) n_sel;
+    if (n_vis <= n_sel) {
+        for (int i = tid; i < n_vis; i += 512) { sel_out[i] = (int32_t) i; }
+        return;
+    }
+    const int    n_lists = n_rx + 1;
+    const int    M       = n_lists * n_sel;
+    const size_t rec     = (size_t) t * (size_t) (2 * n_sel);
+    auto list = [&](int a) -> const int32_t * { return (a < n_rx ? rx + (size_t) a * rx_stride : mine) + rec; };
+
+    if (tid == 0) { s_prefix = 0u; s_rem = (uint32_t) n_sel; }
+    __syncthreads();
+    for (int pass = 0; pass < 3; ++pass) {
+        const int      shift    = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+        const int      n_bins   = (pass == 2) ? 1024 : 2048;
+        const uint32_t bin_mask = (pass == 2) ? 1023u : 2047u;
+        const uint32_t pfx_mask = (pass == 0) ? 0u : ((pass == 1) ? 0xffe00000u : 0xfffffc00u);
+        const uint32_t pfx      = s_prefix;
+        const uint32_t rem      = s_rem;
+        for (int b = tid; b < 2048; b += 512) { hist[b] = 0u; }
+        __syncthreads();
+        for (int e = tid; e < M; e += 512) {
+            const int a = e / n_sel;
+            const uint32_t o = (uint32_t) list(a)[n_sel + e - a * n_sel];
+            if ((o & pfx_mask) == pfx) { atomicAdd(&hist[(o >> shift) & bin_mask], 1u); }
+        }
+        __syncthreads();
+        // the bins from the highest down, four a thread: the one where the running count reaches rem
+        uint32_t v[4] = {0u, 0u, 0u, 0u};
+        const int base_d = tid * 4;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) { if (base_d + k < n_bins) { v[k] = hist[n_bins - 1 - base_d - k]; } }
+        const uint32_t vsum = v[0] + v[1] + v[2] + v[3];
+        uint32_t inc = vsum;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t u = __shfl_up_sync(0xffffffffu, inc, off);
+            if (lane >= off) { inc += u; }
+        }
+        if (lane == 31) { s_wg[warp] = inc; }
+        __syncthreads();
+        uint32_t cur = inc - vsum;
+        #pragma unroll
+        for (int w = 0; w < 16; ++w) { if (w < warp) { cur += s_wg[w]; } }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t nxt = cur + v[k];
+            if (cur < rem && nxt >= rem) {
+                s_prefix = pfx | ((uint32_t) (n_bins - 1 - base_d - k) << shift);
+                s_rem    = rem - cur;
+            }
+            cur = nxt;
+        }
+        __syncthreads();
+    }
+    const uint32_t pivot = s_prefix;
+
+    const int C  = (M + 511) / 512;
+    const int e0 = tid * C < M ? tid * C : M;
+    const int e1 = (e0 + C < M) ? (e0 + C) : M;
+    uint32_t my_g = 0u, my_e = 0u;
+    for (int e = e0; e < e1; ++e) {
+        const int a = e / n_sel;
+        const uint32_t o = (uint32_t) list(a)[n_sel + e - a * n_sel];
+        if (o > pivot) { ++my_g; } else if (o == pivot) { ++my_e; }
+    }
+    uint32_t inc_g = my_g, inc_e = my_e;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t vg = __shfl_up_sync(0xffffffffu, inc_g, off);
+        const uint32_t ve = __shfl_up_sync(0xffffffffu, inc_e, off);
+        if (lane >= off) { inc_g += vg; inc_e += ve; }
+    }
+    if (lane == 31) { s_wg[warp] = inc_g; s_we[warp] = inc_e; }
+    __syncthreads();
+    uint32_t base_g = 0u, base_e = 0u, gt_tot = 0u, eq_tot = 0u;
+    #pragma unroll
+    for (int w = 0; w < 16; ++w) {
+        const uint32_t g = s_wg[w], q = s_we[w];
+        if (w < warp) { base_g += g; base_e += q; }
+        gt_tot += g; eq_tot += q;
+    }
+    {
+        uint32_t cg = base_g + inc_g - my_g, ce = base_e + inc_e - my_e;
+        for (int e = e0; e < e1; ++e) {
+            const int a = e / n_sel;
+            const uint32_t o = (uint32_t) list(a)[n_sel + e - a * n_sel];
+            s_pg[e] = (uint16_t) cg;
+            s_pe[e] = (uint16_t) ce;
+            if (o > pivot) { ++cg; } else if (o == pivot) { ++ce; }
+        }
+    }
+    __syncthreads();
+    const uint32_t eq_need = (gt_tot < (uint32_t) n_sel) ? ((uint32_t) n_sel - gt_tot) : 0u;
+    for (int e = e0; e < e1; ++e) {
+        const int a = e / n_sel;
+        const int k = e - a * n_sel;
+        const int32_t * la = list(a);
+        const uint32_t o = (uint32_t) la[n_sel + k];
+        if (o < pivot) { continue; }
+        const int32_t r = la[k];
+        uint32_t rg = 0u, re = 0u;
+        for (int b = 0; b < n_lists; ++b) {
+            int x = k;
+            if (b != a) {   // lower bound of r in list b
+                const int32_t * rb = list(b);
+                int lo = 0, hi = n_sel;
+                while (lo < hi) {
+                    const int mid = (lo + hi) >> 1;
+                    if (rb[mid] < r) { lo = mid + 1; } else { hi = mid; }
+                }
+                x = lo;
+            }
+            const int i0 = b * n_sel, i1 = i0 + x;
+            rg += ((i1 < M) ? (uint32_t) s_pg[i1] : gt_tot) - (uint32_t) s_pg[i0];
+            re += ((i1 < M) ? (uint32_t) s_pe[i1] : eq_tot) - (uint32_t) s_pe[i0];
+        }
+        if (o > pivot) {
+            if (rg < (uint32_t) n_sel) { sel_out[rg] = r; }
+        } else if (re < eq_need) {
+            sel_out[gt_tot + re] = r;
+        }
+    }
+}
+
 __global__ void nc_sel_dense_kernel(int32_t * __restrict__ sel, int topk, int n_vis0) {
     const int nv = n_vis0 + (int) blockIdx.x;
     int32_t * row = sel + (size_t) blockIdx.x * (size_t) topk;
@@ -32335,6 +32551,7 @@ class cuda_backend final : public backend {
     int64_t   str_at_ = 262144;                   // MAYA_NC_IDX_STRIPE_AT: rows on the owner before the switch
     int       str_x_ = 0;                         // records the own / merged buffers hold (rows of one exchange)
     int32_t * str_mine_[kMaxTpDevs] = {};         // this GPU's candidate records of one exchange: [row][2 * topk]
+    bool      str_gather_ = false;                // MAYA_NC_IDX_STRIPE_GATHER: small steps send every record to the last GPU
     int32_t * str_out_[kMaxTpDevs]  = {};         // merged records passed on (GPUs between the first and the last)
     int32_t * str_rx_[kMaxTpDevs]   = {};         // records from the GPU before, small steps: one per step row
     int32_t * str_rxc_[kMaxTpDevs]  = {};         // the same for a prompt chunk (may grow; never in a graph)
@@ -32854,6 +33071,7 @@ class cuda_backend final : public backend {
         str_x_ = (std::max({xr, devs_[0].ws.idx_batch_cap, kVerifyWindow, kBcRecvRows}) + 31) & ~31;
         const size_t rec_b = 2u * (size_t) topk_ * sizeof(int32_t);
         const int    last  = tp_n_ - 1;
+        str_gather_ = env_flag("MAYA_NC_IDX_STRIPE_GATHER") == 1 && tp_n_ * (int) topk_ <= 8192;
         std::string  sz;
         for (int d = 0; d < tp_n_ && ok; ++d) {
             cudaSetDevice(devs_[(size_t) d].runtime);
@@ -32865,10 +33083,11 @@ class cuda_backend final : public backend {
             }
             if (ok && d > 0) {
                 const int rows = std::max(batch_max_, 1024);
-                ok = cudaMalloc(&str_rx_[d], (size_t) kBcRecvRows * rec_b) == cudaSuccess &&
+                const int rxn = (str_gather_ && d == last) ? last : 1;   // gather: a place for each sender's records
+                ok = cudaMalloc(&str_rx_[d], (size_t) (rxn * kBcRecvRows) * rec_b) == cudaSuccess &&
                      cudaMalloc(&str_rxc_[d], (size_t) rows * rec_b) == cudaSuccess;
                 if (ok) { str_rxc_rows_[d] = rows; }
-                tot += (size_t) (kBcRecvRows + rows) * rec_b;
+                tot += (size_t) (rxn * kBcRecvRows + rows) * rec_b;
             }
             sz += strf_("%s%.0f", d ? "/" : "", (double) tot / 1048576.0);
         }
@@ -32880,6 +33099,10 @@ class cuda_backend final : public backend {
             return;
         }
         str_on_ = true;
+        if (str_gather_) {
+            std::fprintf(stderr, "nemochonk: index stripe: a decode step's candidates go straight to GPU%d, merged there at "
+                         "once (MAYA_NC_IDX_STRIPE_GATHER)\n", last);
+        }
         std::fprintf(stderr, "nemochonk: index stripe on: a conversation's index stays on its owner GPU up to %lld rows "
                      "(MAYA_NC_IDX_STRIPE_AT), or until that GPU's pool is full while another has room; new %lld-row "
                      "blocks then go to the GPU holding the fewest of its blocks; each GPU scores its own blocks, local "
@@ -43739,6 +43962,32 @@ class cuda_backend final : public backend {
     }
 #endif
 
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // the same exchange without the chain, for a step of few rows: every GPU sends its records to the last one, which
+    // waits for them all, merges them with its own and writes the selections. Same places, slots and flag words
+    // (GPU s alone writes word s) as an owner's broadcast.
+    void str_gather(const SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int t0, int n, size_t rx_row, uint32_t slot,
+                    int32_t * sel_dst, const int64_t * d_p, cudaStream_t st) {
+        const int    di     = kv.di;
+        const int    last   = tp_n_ - 1;
+        const size_t rec    = 2u * (size_t) topk_;
+        const size_t stride = (size_t) kBcRecvRows * rec;
+        if (di < last) {
+            const size_t n_int   = (size_t) n * rec;
+            const int    pblocks = (int) std::min<size_t>(512, std::max<size_t>(1, (n_int + 2047) / 2048));
+            nc_bc_push_kernel<<<pblocks, 256, 0, st>>>(
+                str_mine_[di], (int) n_int, str_rx_[last] + (size_t) di * stride + rx_row * rec, nullptr, nullptr,
+                bc_flag_[last] + di, nullptr, nullptr, bc_arrive_[di], w.d_seq, slot);
+            NCCK(cudaGetLastError());
+            return;
+        }
+        for (int s = 0; s < last; ++s) { nc_bc_wait(bc_flag_[last] + s, w.d_seq, slot, st); }
+        nc_str_gather_kernel<<<n, 512, 0, st>>>(
+            str_rx_[last] + rx_row * rec, stride, last, str_mine_[last], (int) (pos0 + t0 + 1), t0, (int) topk_, sel_dst, d_p);
+        NCCK(cudaGetLastError());
+    }
+#endif
+
     void run_sparse_attn_core(SeqGpu::KvSt & kv, Workspace & w, int H_loc, int64_t pos0, int T,
                               bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
         const int       mode     = kv_mode;
@@ -43993,14 +44242,24 @@ class cuda_backend final : public backend {
                         int n2 = 1; while (n2 < (int) topk_) { n2 <<= 1; }
                         if (tb > str_x_) { throw error("nemochonk: index stripe: batch larger than the exchange buffers"); }
                         int32_t * recs = bc_chunk ? str_rec_at(t0, tb) : str_mine_[kv.di];
-                        nc_str_pack_kernel<<<tb, 1024, (size_t) n2 * sizeof(int32_t), st>>>(
-                            w.sel, w.scores_idx, w.idx_score_stride, (int) (pos0 + t0 + 1), t0, (int) topk_, n2, pt,
-                            recs, d_p);
+                        if (str_gather_) {
+                            nc_str_pack_runs_kernel<<<tb, 1024, (size_t) n2 * sizeof(int32_t), st>>>(
+                                w.sel, w.scores_idx, w.idx_score_stride, (int) (pos0 + t0 + 1), t0, (int) topk_, n2, pt,
+                                recs, d_p);
+                        } else {
+                            nc_str_pack_kernel<<<tb, 1024, (size_t) n2 * sizeof(int32_t), st>>>(
+                                w.sel, w.scores_idx, w.idx_score_stride, (int) (pos0 + t0 + 1), t0, (int) topk_, n2, pt,
+                                recs, d_p);
+                        }
                         NCCK(cudaGetLastError());
                         if (!bc_chunk) {
                             if (bc_grp_row0_ + t0 + tb > kBcRecvRows) { throw error("nemochonk: index stripe step too large"); }
-                            str_chain(kv, w, pos0, t0, tb, str_rx_, (size_t) (bc_grp_row0_ + t0), bc_base_ + bc_k, w.sel,
-                                      d_p, st);
+                            if (str_gather_) {
+                                str_gather(kv, w, pos0, t0, tb, (size_t) (bc_grp_row0_ + t0), bc_base_ + bc_k, w.sel, d_p, st);
+                            } else {
+                                str_chain(kv, w, pos0, t0, tb, str_rx_, (size_t) (bc_grp_row0_ + t0), bc_base_ + bc_k, w.sel,
+                                          d_p, st);
+                            }
                         }
                     }
 #endif
