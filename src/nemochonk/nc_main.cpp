@@ -808,6 +808,7 @@ int run(int argc, char ** argv) {
     nc::model_load_options mopt;
     mopt.mtp_path = a.mtp;
     mopt.require_mtp = (a.drafting == "mtp" || a.drafting == "mtp+lookup");
+    mopt.gpu_types = (a.backend != "cpu");
     try { m = nc::model::load(a.model, mopt); }
     catch (const std::exception & e) { return fail(e.what(), 1); }
     nc::startup_phase("model file parsed and mapped");

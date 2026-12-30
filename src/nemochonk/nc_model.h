@@ -155,6 +155,7 @@ struct model_load_options {
     std::string mtp_path;
     bool        require_mtp = false;
     bool        discover    = true;
+    bool        gpu_types   = false;  // convert tensors the GPU backends cannot read (K-quant GGUFs) to Q8_0
 };
 
 class model {
