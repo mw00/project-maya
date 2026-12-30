@@ -1421,6 +1421,14 @@ int run(int argc, char ** argv) {
                      "(MAYA_NC_PREFIX_WAIT=0: reads it too)" : "no waiting for a read in progress (MAYA_NC_PREFIX_WAIT=0)"));
         }
     }
+    if (a.parallel > 1) {
+        so.followup_batch = (int) env_i64("MAYA_NC_FOLLOWUP_BATCH", 0, 16, 0);
+        if (so.followup_batch > 0) {
+            say(strf("maya-nemochonk: short follow-ups ride in the batched steps (MAYA_NC_FOLLOWUP_BATCH=%d): a prompt "
+                     "with at most %d new tokens after its conversation's state is appended a token a step beside the "
+                     "decoding conversations, without a prompt pass of its own", so.followup_batch, so.followup_batch));
+        }
+    }
     if (vision_proj) {
         const auto & vhp    = vision_proj->hp();
         so.vision_proj      = vision_proj;
