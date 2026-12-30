@@ -49,7 +49,7 @@ For the exhaustive list of low-level `MAYA_*` tuning variables and JSON config k
 | **`--parallel N`** (concurrent requests) | 1-8 | 1-8 | 1-8 | 1-8 (interleaved) | 1-8 (Mini only) | No (1) | Yes | Yes | No (1) |
 | **`id_slot`** (API slot pinning, v1.2.31+) | No | No | No | No | No | No | No | Yes | No |
 | **Context flag** | `--max-context` | `--max-context` | `--max-context` | `--max-context` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` |
-| **KV cache precision** | `--kv` (`fp16`, `int8`, `q4_0`, `k8v4`) | Env / auto | `--kv-cache` (`bf16`, `int8`, `fp8`, `fp4`, `K,V`) | `--kv` (`auto`, `f16`, `q8`) | Env (`IK2_KV_*`) | `--kv` (`fp16`, `q8`) | `--kv` (`f16`, `q8`) | `--kv` (`auto`, `f16`, `q8`, `f32`) | `--kv-f16`, `--kv-f32` |
+| **KV cache precision** | `--kv` (`fp16`, `int8`, `q4_0`, `k8v4`, `kvarn2..kvarn8`; Qwen 3.8 also `--k`/`--v`, `--kv-tail`, `--kv-kvarn-iters`) | Env / auto | `--kv-cache` (`bf16`, `int8`, `fp8`, `fp4`, `K,V`) | `--kv` (`auto`, `f16`, `q8`) | Env (`IK2_KV_*`) | `--kv` (`fp16`, `q8`) | `--kv` (`f16`, `q8`) | `--kv` (`auto`, `f16`, `q8`, `f32`) | `--kv-f16`, `--kv-f32` |
 | **KV streaming** (`--kv-streaming` / `--kv-resident`) | Yes | No | Yes | Yes (+ `--kv-spill`) | Yes | No | Ignored (compat) | Yes | No |
 | **RAM cap / budget flag** | Env (`MAYA_GLM_RAM_GB`) | `--ssd-cache` / `--mmap-experts` | `--cache-gb` | `--pin-experts` / `--pin-engram` | `--cache-gb` | `--pin-ram-gib`, `--ram-cap-gib` | Env | `--ram-gb` | `--expert-gb` |
 | **VRAM reserve flag** | `--vram-reserve-mib` | `--reserve-mib` | `--reserve-gb` | `--reserve-gb` | Env | `--reserve-gb` | `--reserve-gb` | `--reserve-gb` | `--expert-gb` |
@@ -348,7 +348,15 @@ python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nem
 **Binary:** `maya` (`src/program/generate.cpp`) · **Backends:** CUDA, HIP, Intel SYCL (experimental)
 
 - **Model & placement:** `--glm-pack DIR` (or `--pack DIR`), `--layer-split`, `--split-device`, `--expert-cache auto|N`, `--vram-reserve-mib N` (default `700`), `--vram-reserve-later-mib N`, `--glm-ram-resident`, `--glm-ram-slack N`, `--mmap-experts`, `--expert-profile FILE`, `--expert-profile-save FILE`, `--expert-profile-save-every N`, `--pcie-frac`, `--pcie-mode`, `--pool-workers N`.
-- **Context, KV cache & concurrency:** `--max-context N`, `--kv fp16|int8|q4_0|k8v4`, `--kv-streaming on|off`, `--kv-resident N`, `--parallel N` (`1`-`8`), `--prefill`, `--prompt-cache`, `--prompt-cache-root DIR`, `--prompt-cache-every N`.
+- **Context, KV cache & concurrency:** `--max-context N`, `--kv fp16|int8|q4_0|k8v4|kvarn2..kvarn8`, `--k/-k FMT`, `--v/-v FMT`, `--kv-tail N`, `--kv-kvarn-iters 8|16`, `--kv-capabilities`, `--kv-streaming on|off`, `--kv-resident N`, `--parallel N` (`1`-`8`), `--prefill`, `--prompt-cache`, `--prompt-cache-root DIR`, `--prompt-cache-every N`.
+- **Qwen 3.8 KVarN & Precision Tail (VRAM-resident only, not with `--kv-resident`):**
+  - `--kv kvarn2..kvarn8` selects symmetric 2–8 bit KVarN (token-major 128×128 slices, post-RoPE 128-pt WHT, Sinkhorn balancing).
+  - `--k`/`-k` and `--v`/`-v` override K and V independently (e.g. `-k kvarn6 -v kvarn4` or `-k int8 -v q4_0`); combined tokens like `kvarn_k6v4` are rejected.
+  - `--kv-tail N` sets the rolling unrotated FP16 Precision Tail (multiple of 128; default `128` for KVarN, `0` for standard `int8`/`k8v4`/`q4_0`; disallowed for `fp16`).
+  - `--kv-kvarn-iters 8|16` sets KVarN Sinkhorn iterations (default `16`).
+  - `--kv-capabilities` prints JSON capabilities (compiled KVarN `(k, v)` pairs, geometry, MTP mapping) and exits.
+  - Environment fallbacks (CLI overrides env): `MAYA_KV_TYPE`, `MAYA_K_TYPE`, `MAYA_V_TYPE`, `MAYA_KV_TAIL`, `MAYA_KV_KVARN_ITERS`.
+  - CMake pair tiers: default 17 pairs, `-DMAYA_KVARN_K_GE_V=ON` (28 pairs, `k >= v`), `-DMAYA_KVARN_ALL_PAIRS=ON` (49 ordered pairs).
 - **Drafting, vision & ablation:** `--mtp`, `--mtp-window`, `--mtp-max-t`, `--dflash GGUF`, `--spec`, `--spec-min-p P`, `--suffix-draft`, `--vision`, `--ablate GGUF` (`--ablate-layer`, `--ablate-scale`, `--ablate-default`), `--control-vector` (`--control-vector-scaled`, `--control-vector-layer-range`, `--cvec-mode`, `--cvec-dir`).
 - **Key environment variables:**
   - `MAYA_GLM_SLOT_KEEP=1` & `MAYA_GLM_SLOT_DAYS` (default `7`): Park conversations on disk across engine restarts.

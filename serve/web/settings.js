@@ -560,14 +560,21 @@ export function facts() {   // (exported for serve/test_dashboard.py)
          `${cpu ? `in RAM${eng.kv_type ? "" : ", as the CPU backend keeps it whatever --kv says"}` : "all in VRAM"}` +
          " (8 attention layers; the other 40 keep a fixed-size state)";
   } else {
-    const k = (eng.engine_kind === "mm3"   // (MiniMax's: maya-mm3's KV formats)
-      ? {bf16: "16-bit (BF16)", int8: "8-bit (INT8)", fp8: "8-bit (FP8)", fp4: "4-bit (FP4)", nvfp4: "4-bit (NVFP4)",
-         mxfp4: "4-bit (MXFP4)", q4: "4-bit"}
-      : {int8: "8-bit", q4_0: "4-bit (Hadamard-rotated)", fp16: "16-bit", bf16: "16-bit", f32: "32-bit",
-         fp4: "4-bit FP4 as DeepSeek stores it (the recent-token window FP8)"})[eng.kv] || eng.kv;
+    const kvMatch = typeof eng.kv === "string" ? eng.kv.match(/^kvarn([2-8])(?:_v([2-8]))?$/) : null;
+    const k = kvMatch
+      ? (kvMatch[2] ? `KVarN K${kvMatch[1]}/V${kvMatch[2]}` : `KVarN ${kvMatch[1]}-bit`)
+      : (eng.engine_kind === "mm3"   // (MiniMax's: maya-mm3's KV formats)
+        ? {bf16: "16-bit (BF16)", int8: "8-bit (INT8)", fp8: "8-bit (FP8)", fp4: "4-bit (FP4)", nvfp4: "4-bit (NVFP4)",
+           mxfp4: "4-bit (MXFP4)", q4: "4-bit"}
+        : {int8: "8-bit", q4_0: "4-bit (Hadamard-rotated)", k8v4: "K8/V4 (INT8 K, rotated Q4_0 V)", fp16: "16-bit", bf16: "16-bit", f32: "32-bit",
+           fp4: "4-bit FP4 as DeepSeek stores it (the recent-token window FP8)"})[eng.kv] || eng.kv;
+    const extra = [];
+    if (eng.kv_tail != null && +eng.kv_tail > 0) extra.push(`tail ${fmt(+eng.kv_tail)}`);
+    if (eng.kv_kvarn_iters != null && +eng.kv_kvarn_iters > 0) extra.push(`${fmt(+eng.kv_kvarn_iters)} iters`);
+    if (eng.kv_mib != null && eng.kv_mib !== "" && Number.isFinite(+eng.kv_mib)) extra.push(`${fmt(+eng.kv_mib, 1)} MiB`);
     // (DeepSeek's engine says a window as long as its context: all of it in VRAM)
     const win = +eng.kv_resident > 0 && +eng.kv_resident < (eng.max_context || Infinity) ? +eng.kv_resident : 0;
-    kv = k ? `${k}${win ? `, streamed: ${fmt(win)} positions per layer in VRAM, the rest in RAM` : ", all in VRAM"}` : null;
+    kv = k ? `${k}${extra.length ? ` (${extra.join(", ")})` : ""}${win ? `, streamed: ${fmt(win)} positions per layer in VRAM, the rest in RAM` : ", all in VRAM"}` : null;
   }
   const gpus = hw.gpus || [];
   const link = (g) => `Gen${g.pcie_gen_max || g.pcie_gen || "?"}${g.pcie_width ? ` x${g.pcie_width}` : ""}`;

@@ -329,14 +329,15 @@ function AutoOr({label, k, d, dflt, unit, subLabel}) {
 // trained for: GET /api/models' context_range), with the same line under it (server.js' ctxHint). `cost`: the cache's
 // bytes per token as the draft sets it (ctxHint's win / whole / ram / vram); `keys`: the settings that change it - while
 // none does, the running model's line is the engine's own measurement, as in Settings
-function contextRow(m, d, ch, cost, keys = [], extra = null, note = null) {
+function contextRow(m, d, ch, cost, keys = [], extra = null, note = null, hintOverride = null) {
   const s = m.settings, r = m.context_range || {min: 4096, max: 262144, tested: 262144};
   const n = Number(d.context), now = Number(s.context), stops = ctxStopsIn(r, now, n);
   const warn = [n !== now && n > r.tested ? `Beyond ${ctxfmt(r.tested)} is untested on this engine.` : null, extra].filter(Boolean).join(" ");
+  const hint = hintOverride != null ? hintOverride : ctxHint(n, {live: m.running && !ch(...keys), now, ...cost});
   return html`<${Row} label="Context size" flag="--max-context" changed=${ch("context")} warn=${warn || null}
     hint=${[m.running ? "The same setting as Settings › Chat defaults › Context size: changed alone, the model reloads with it in place." : null, note].filter(Boolean).join(" ") || null}
     below=${html`<${CtxSlider} id=${`mdl-ctx-${m.file}`} label="" value=${n} now=${now} stops=${stops}
-      hint=${ctxHint(n, {live: m.running && !ch(...keys), now, ...cost})} onChange=${(v) => setDraft({context: v})}/>`}/>`;
+      hint=${hint} onChange=${(v) => setDraft({context: v})}/>`}/>`;
 }
 
 // refusal ablation's default for this model (requests that leave `ablate` out; each chat and app can still choose):
@@ -537,14 +538,42 @@ function mm3Fields(m, d, s, ch, images, gpus) {
 // layers' K and V plus the sparse attention's pooled keys (maya.py's QWEN_KV_BYTES for FP16)
 const QWEN_KV = [{id: "fp16", label: "FP16", bytes: 26112}, {id: "int8", label: "INT8", bytes: 14208},
                  {id: "k8v4", label: "K8 V4", bytes: 11328}, {id: "q4_0", label: "Q4_0", bytes: 8448}];
+function qwenKvTotalBytes(info, n) {
+  if (!info || !(n > 0)) return null;
+  const isKvarn = info.k_bits > 0 && info.v_bits > 0;
+  const body = isKvarn
+    ? Math.ceil(n / 128) * (73728 + 98304 * (info.k_bits + info.v_bits))
+    : n * ((info.bytes_per_token || 0) - 1536);
+  return body + n * 1536 + (info.ring_bytes || 0);
+}
 function qwenFields(m, d, s, ch, gpus) {
   const mtp = m.choices.draft.includes("mtp");
-  const kv = QWEN_KV.find((f) => f.id === d.kv) || QWEN_KV[0];
+  const preset = QWEN_KV.find((f) => f.id === d.kv);
+  const customInfo = d.kv === "custom" ? (m.qwen_kv_info || null) : null;
+  const kvOptions = ((m.choices && m.choices.kv) || QWEN_KV.map((f) => f.id)).map((id) => {
+    const f = QWEN_KV.find((x) => x.id === id);
+    return {id, label: id === "custom" ? "Custom" : f ? f.label : id.toUpperCase()};
+  });
+  const kvCost = preset ? {vram: preset.bytes} : {};
+  let customHint = null;
+  if (d.kv === "custom" && customInfo) {
+    const n = Number(d.context), now = Number(s.context);
+    const total = qwenKvTotalBytes(customInfo, n), totalNow = qwenKvTotalBytes(customInfo, now);
+    const diff = total != null && totalNow != null && n !== now ? (total - totalNow) / 2 ** 30 : 0;
+    const ringMib = (customInfo.ring_bytes || 0) / 1048576;
+    customHint = `≈ ${fmt(total / 2 ** 30, 2)} GB of GPU memory for the context${ringMib > 0 ? ` (incl. ${fmt(ringMib, 1)} MiB FP16 ring)` : ""}, taken from the experts` +
+      (diff ? ` · ${fmt(Math.abs(diff), 1)} GB ${diff > 0 ? "more" : "less"} than now.` : ".");
+  }
+  const kvRowHint = d.kv === "custom"
+    ? (customInfo
+      ? `Custom KV profile (${customInfo.kv}${customInfo.tail ? `, tail ${customInfo.tail}` : ""}): ${fmt(customInfo.bytes_per_token)} B/tok${customInfo.ring_bytes ? ` + ${fmt(customInfo.ring_bytes / 1048576, 1)} MiB FP16 ring` : ""}. Choosing a preset replaces all custom KV options.`
+      : "Custom KV cache options are preserved. Choosing a preset replaces all custom KV options.")
+    : "The attention cache's format: INT8 the setup's (the model card's own), FP16 exact, K8 V4 and Q4_0 smaller - more VRAM for experts at long contexts.";
   const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 8000, unit: "experts", subLabel: "Experts in the GPU's pool"});
   const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 4096, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, {vram: kv.bytes}, ["kv"]),
+      contextRow(m, d, ch, kvCost, ["kv"], null, null, d.kv === "custom" && customInfo && !(m.running && !ch("kv")) ? customHint : (d.kv === "custom" && customInfo && !S.ctxInfo?.kv_gb ? customHint : null)),
       html`<${Row} label="Images" flag="vision" changed=${ch("images")}
         hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
           : "This model was set up without its image encoder: the setup adds it."}>
@@ -570,9 +599,9 @@ function qwenFields(m, d, s, ch, gpus) {
       html`<${Row} label="Prompt chunk" flag="--prefill" changed=${ch("prefill")}
         hint="Auto takes the largest chunk the expert pool can lend."
         below=${pf.below} warn=${whole(d.prefill) ? null : "A whole number, or Auto."}>${pf.ctl}<//>`,
-      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint="The attention cache's format: INT8 the setup's (the model card's own), FP16 exact, K8 V4 and Q4_0 smaller - more VRAM for experts at long contexts.">
-        <${Seg} label="KV cache" value=${kv.id} options=${QWEN_KV.map((f) => ({id: f.id, label: f.label}))}
+      html`<${Row} label="KV cache" flag=${d.kv === "custom" ? null : "--kv"} changed=${ch("kv")}
+        hint=${kvRowHint}>
+        <${Seg} label="KV cache" value=${d.kv} options=${kvOptions}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
   ];
 }
