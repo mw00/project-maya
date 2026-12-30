@@ -13,7 +13,7 @@ export async function loadHealth() {
     // the server's recommended settings for this model (its run config) replace the built-in defaults, and are what the
     // chat uses until its user picks settings of their own
     const d = h.defaults || {};
-    setFamily(h.model);                            // (its thinking levels: MiniMax's are not GLM's)
+    setFamily(h.model, h.thinking_levels);         // (its thinking levels: MiniMax's are not GLM's)
     if (THINKING.includes(d.reasoning_effort)) DEFAULTS.thinking = d.reasoning_effort;   // (the run config's level)
     if (d.temperature !== undefined) DEFAULTS.temperature = d.temperature;
     if (d.top_p !== undefined) DEFAULTS.top_p = d.top_p;

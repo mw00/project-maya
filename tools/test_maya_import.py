@@ -136,6 +136,195 @@ class ImportTests(unittest.TestCase):
         _, missing = MI.report_lines(self.cat, placed, self.models)
         self.assertEqual(missing, [("Model-A", ["a-00002.safetensors", "config.json", "mm.gguf"])])
 
+    def test_round12_record_protects_symlink_hardlink_and_bad_books(self):
+        """R11 #41 & #47: import move and same-file match never overwrite a linked/hard-linked/non-dict book."""
+        dest_dir = self.models / "Model-A"
+        dest_dir.mkdir(parents=True)
+        # 1) Symlinked .maya-verified.json on move and on same-file match
+        ext = self.root / "unrelated.txt"
+        ext.write_text("KEEP-UNRELATED", encoding="utf-8")
+        vpath = dest_dir / MI.VERIFIED
+        try:
+            vpath.symlink_to(ext)
+        except (OSError, NotImplementedError):
+            self.skipTest("no symlinks here")
+        self.put("move-me.bin", BIG)
+        self.run_import()
+        self.assertEqual(ext.read_text(encoding="utf-8"), "KEEP-UNRELATED")
+        # Same-file match against already-present destination
+        dest = dest_dir / "a-00001.safetensors"
+        MI.place(dest, dest, len(BIG), [self.cat[0]], self.models, True, lambda *a: None)
+        self.assertEqual(ext.read_text(encoding="utf-8"), "KEEP-UNRELATED")
+
+        # 2) Hard-linked .maya-verified.json
+        vpath.unlink()
+        ext2 = self.root / "backup.txt"
+        ext2.write_text("KEEP-HARDLINK", encoding="utf-8")
+        os.link(ext2, vpath)
+        MI.record(dest, sha(BIG))
+        self.assertEqual(ext2.read_text(encoding="utf-8"), "KEEP-HARDLINK")
+
+        # 3) Non-dict JSON book and non-dict entry left byte-identical
+        vpath.unlink()
+        for raw in ("[]", '{"a-00001.safetensors": "bad"}'):
+            vpath.write_text(raw, encoding="utf-8")
+            MI.record(dest, sha(BIG))
+            self.assertEqual(vpath.read_text(encoding="utf-8"), raw)
+
+    def test_round12_copy_uses_exclusive_temp_and_protects_siblings(self):
+        """R11 #42: copied import never writes through or deletes a pre-existing, symlinked, or hard-linked
+        <dest>.maya-import sibling, on both successful and failed copies."""
+        import shutil
+
+        a = self.put("src.bin", BIG)
+        dest_dir = self.models / "Model-A"
+        dest_dir.mkdir(parents=True)
+        dest = dest_dir / "a-00001.safetensors"
+        sib = dest.with_name(dest.name + ".maya-import")
+
+        # 1) Pre-existing regular sibling survives success and failure
+        sib.write_bytes(b"KEEP-SIBLING")
+        with patch.object(MI, "same_drive", return_value=False):
+            self.run_import(copy=True)
+        self.assertEqual(sib.read_bytes(), b"KEEP-SIBLING")
+        self.assertEqual(dest.read_bytes(), BIG)
+
+        dest.unlink()
+        real_fdopen = os.fdopen
+        def fail_fdopen(fd, *args, **kwargs):
+            f = real_fdopen(fd, *args, **kwargs)
+            class _BoomFile:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    f.close()
+                    return False
+                def write(self, _data):
+                    raise OSError("disk full")
+            return _BoomFile()
+        with patch.object(MI, "same_drive", return_value=False), \
+             patch.object(os, "fdopen", side_effect=fail_fdopen):
+            self.run_import(copy=True)
+        self.assertEqual(sib.read_bytes(), b"KEEP-SIBLING")
+        self.assertFalse(dest.exists())
+
+        # 2) Symlinked sibling survives success and failure
+        sib.unlink()
+        target = self.root / "symlink-target.txt"
+        target.write_text("KEEP-SYMLINK-TARGET", encoding="utf-8")
+        try:
+            sib.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("no symlinks here")
+        with patch.object(MI, "same_drive", return_value=False):
+            self.run_import(copy=True)
+        self.assertTrue(sib.is_symlink())
+        self.assertEqual(target.read_text(encoding="utf-8"), "KEEP-SYMLINK-TARGET")
+        self.assertEqual(dest.read_bytes(), BIG)
+
+        # 3) Hard-linked backup sibling survives failure
+        dest.unlink()
+        sib.unlink()
+        bak = self.root / "hardlink-backup.txt"
+        bak.write_text("KEEP-HARDLINK-BACKUP", encoding="utf-8")
+        os.link(bak, sib)
+        with patch.object(MI, "same_drive", return_value=False), \
+             patch.object(os, "fdopen", side_effect=fail_fdopen):
+            self.run_import(copy=True)
+        self.assertEqual(bak.read_text(encoding="utf-8"), "KEEP-HARDLINK-BACKUP")
+        self.assertFalse(dest.exists())
+        self.assertTrue(a.exists())
+
+    def test_round13_find_place_race_keyboard_interrupt_and_summary(self):
+        """R12 #50, #54, #56: replacement between find and place is rejected; KeyboardInterrupt cleans up random
+        temp copy; linked cache warns honestly and wholly failed import exits 1."""
+        # 1) #50: same-length replacement between find() and place() on move and copy
+        src_f = self.put("race.bin", BIG)
+        got = MI.find(self.src, self.cat)
+        placed, _ = MI.choose(got["found"])
+        path, real, size, hits = placed[0]
+        vstat = got["stats"][os.path.normcase(str(real))][1]
+        tmp_rep = self.root / "replacement.bin"
+        tmp_rep.write_bytes(b"Z" * len(BIG))
+        os.replace(tmp_rep, real)
+        r_move = MI.place(path, real, size, hits, self.models, False, lambda *a: None, verified_stat=vstat)
+        self.assertEqual(r_move["moved"], 0)
+        self.assertEqual(r_move["recorded"], 0)
+        self.assertFalse((self.models / "Model-A/a-00001.safetensors").exists())
+        with patch.object(MI, "same_drive", return_value=False):
+            r_copy = MI.place(path, real, size, hits, self.models, True, lambda *a: None, verified_stat=vstat)
+        self.assertEqual(r_copy["copied"], 0)
+        self.assertEqual(r_copy["recorded"], 0)
+        self.assertFalse((self.models / "Model-A/a-00001.safetensors").exists())
+        src_f.unlink()
+
+        # 2) #54: KeyboardInterrupt removes exclusive temp copy and keeps source + sibling intact
+        a = self.put("ki.bin", BIG)
+        dest_dir = self.models / "Model-A"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        sib = dest_dir / "a-00001.safetensors.maya-import"
+        sib.write_bytes(b"KEEP-SIB")
+        real_fdopen = os.fdopen
+        def interrupt_fdopen(fd, *args, **kwargs):
+            f = real_fdopen(fd, *args, **kwargs)
+            class _KiFile:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    f.close()
+                    return False
+                def write(self, data):
+                    f.write(data[:64])
+                    raise KeyboardInterrupt()
+            return _KiFile()
+        with patch.object(MI, "same_drive", return_value=False), \
+             patch.object(os, "fdopen", side_effect=interrupt_fdopen):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_import(copy=True)
+        self.assertEqual(sib.read_bytes(), b"KEEP-SIB")
+        self.assertTrue(a.exists())
+        self.assertEqual(list(dest_dir.glob("*.maya-import")), [sib])
+
+        # 3) #56: linked cache reports skipped verification cache; wholly failed copy returns exit 1
+        ext = self.root / "ext-r13.txt"
+        ext.write_text("UNTOUCHED", encoding="utf-8")
+        vpath = dest_dir / MI.VERIFIED
+        try:
+            vpath.symlink_to(ext)
+        except (OSError, NotImplementedError):
+            self.skipTest("no symlinks here")
+        ok_msgs = []
+        args_ns = argparse.Namespace(models_dir=str(self.models), copy=True, yes=True)
+        with patch.object(maya, "import_catalog", return_value=self.cat), patch.object(maya, "configs", return_value=[]), \
+             patch.object(maya, "say"), patch.object(maya, "ok", side_effect=ok_msgs.append), patch.object(maya, "warn"):
+            code_ok = maya.import_model(args_ns, str(self.src))
+        self.assertEqual(code_ok, 0)
+        self.assertTrue(any("verification cache was skipped" in m and "no second check" not in m for m in ok_msgs), ok_msgs)
+        self.assertEqual(ext.read_text(encoding="utf-8"), "UNTOUCHED")
+
+        # Wholly failed copy -> exit code 1
+        (dest_dir / "a-00001.safetensors").unlink()
+        self.put("boom.bin", BIG)
+        def boom_fdopen(fd, *args, **kwargs):
+            f = real_fdopen(fd, *args, **kwargs)
+            class _Boom:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    f.close()
+                    return False
+                def write(self, _d):
+                    raise OSError("boom")
+            return _Boom()
+        ok_msgs2 = []
+        with patch.object(MI, "same_drive", return_value=False), \
+             patch.object(os, "fdopen", side_effect=boom_fdopen), \
+             patch.object(maya, "import_catalog", return_value=self.cat), patch.object(maya, "configs", return_value=[]), \
+             patch.object(maya, "say"), patch.object(maya, "ok", side_effect=ok_msgs2.append), patch.object(maya, "warn"):
+            code_fail = maya.import_model(args_ns, str(self.src))
+        self.assertEqual(code_fail, 1)
+        self.assertEqual(ok_msgs2, [])
+
 
 if __name__ == "__main__":
     unittest.main()

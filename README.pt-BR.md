@@ -15,6 +15,7 @@ Converse no navegador ou conecte suas ferramentas pelas APIs da OpenAI e da Anth
 <a href="https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/inkling-small.svg" alt="Inkling 2 Small downloads"></a>
 <a href="https://huggingface.co/peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/minimax.svg" alt="MiniMax-M3.1-Flash Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm.svg" alt="GLM-5.3-Flash Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/hy41.svg" alt="Hy4.1-Flash Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/hy4.svg" alt="Hy4-Flash Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/CYBER-FROST-3.8-PS-GUFF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/qwen38.svg" alt="Qwen3.8-Flash-Next downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/ling.svg" alt="Ling-3.2-air Maya downloads"></a>
@@ -180,7 +181,7 @@ NVIDIA e AMD. [Configurações](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost)
 
 </details>
 
-<details><summary><b>Mistral 5 Nano</b> · 95 B · a partir de 38,6 GB · até 1M · imagens</summary>
+<details><summary><b>Mistral 5 Nano</b> · 95 B · a partir de 28,4 GB · até 1M · imagens</summary>
 
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · 7 B ativos · drafter MTP integrado, imagens sob demanda, ablação de recusa opcional · NVIDIA, AMD e Intel Arc (Windows e Linux).
 
@@ -189,6 +190,7 @@ NVIDIA e AMD. [Configurações](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost)
 | **[Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (sem perdas, recomendado onde cabe) · `nemochonk-maya-l` | 60,0 GB (+ 3,3 GB visão) | Pesos originais: 2-3x GPUs de 32 GB, Halo de 96-192 GB, Radeon de 24 GB + RAM ou Intel Arc (12 GB + RAM/SSD) |
 | **[Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ3_S) · `nemochonk-maya-m` | 45,9 GB (+ 3,3 GB visão) | ~56-64 GB de RAM + VRAM, duas GPUs de 24-32 GB ou APU de 64-96 GB (KL 0,0197 vs Maya-L) |
 | **[Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ2_M) · `nemochonk-maya-s` | 38,6 GB (+ 3,3 GB visão) | ~48-56 GB de RAM + VRAM (KL 0,0444 vs Maya-L) |
+| **[Maya-XS](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ2_XXS, GPUs de 8 GB) · `nemochonk-maya-xs` | 28,4 GB (+ 3,3 GB visão) | ~40 GB de RAM + VRAM recomendados (GPU de 8 GB + 32 GB de RAM; também roda em 8 GB + 24 GB com >= 20 GB livres; KL 0,1172 vs Maya-L) |
 
 </details>
 
@@ -224,7 +226,7 @@ Medida a partir dos pesos divulgados de cada modelo em comparação com o origin
 - **GLM-5.3-Flash · quantizações Maya:** 97,7-99,2% da precisão zero-shot do FP8; 83-90% mesmo próximo token (Maya-L: 99,2%, 90%) - [MAYA-S](bench/results/MAYA-S.md), [MAYA-S24](bench/results/MAYA-S24.md), [MAYA-M](bench/results/MAYA-M.md), [MAYA-L](bench/results/MAYA-L.md).
 - **Hy4-Flash · quantizações Maya:** 88,5% (Maya-XS) a 96,6% (Maya-L) mesmo próximo token; divergência KL de 0,16 até 0,012 - [cartão do modelo](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF).
 - **Ling-3.2-air · quantizações Maya:** 88,1% (Maya-S), 91,1% (Maya-M) e 93,8% (Maya-L) mesmo próximo token.
-- **Mistral 5 Nano · quantizações Maya:** o Maya-L mantém os pesos originais; a divergência KL vs Maya-L é de 0,0197 (Maya-M) e 0,0444 (Maya-S) - [cartão do modelo](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF).
+- **Mistral 5 Nano · quantizações Maya:** o Maya-L mantém os pesos originais; a divergência KL vs Maya-L é de 0,0197 (Maya-M), 0,0444 (Maya-S) e 0,1172 (Maya-XS) - [cartão do modelo](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF).
 
 ## Qual é a velocidade?
 

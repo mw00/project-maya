@@ -338,10 +338,10 @@ __device__ __forceinline__ void ds4_st_f16x8(uint16_t* __restrict__ dst, const f
     const __half2 h1 = __float22half2_rn(make_float2(lo.z, lo.w));
     const __half2 h2 = __float22half2_rn(make_float2(hi.x, hi.y));
     const __half2 h3 = __float22half2_rn(make_float2(hi.z, hi.w));
-    std::memcpy(&pack.x, &h0, 4);
-    std::memcpy(&pack.y, &h1, 4);
-    std::memcpy(&pack.z, &h2, 4);
-    std::memcpy(&pack.w, &h3, 4);
+    memcpy(&pack.x, &h0, 4);
+    memcpy(&pack.y, &h1, 4);
+    memcpy(&pack.z, &h2, 4);
+    memcpy(&pack.w, &h3, 4);
     *reinterpret_cast<uint4*>(dst) = pack;
 }
 
@@ -6671,8 +6671,8 @@ __global__ void __launch_bounds__(256) hc_post_inplace4_inv_vec8_kernel(
             if constexpr (kF16Y) {
                 const uint4 yh = *reinterpret_cast<const uint4*>(yt_h + e);
                 __half2 h0, h1, h2, h3;
-                std::memcpy(&h0, &yh.x, 4); std::memcpy(&h1, &yh.y, 4);
-                std::memcpy(&h2, &yh.z, 4); std::memcpy(&h3, &yh.w, 4);
+                memcpy(&h0, &yh.x, 4); memcpy(&h1, &yh.y, 4);
+                memcpy(&h2, &yh.z, 4); memcpy(&h3, &yh.w, 4);
                 const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
                 const float2 f2 = __half22float2(h2), f3 = __half22float2(h3);
                 ya = make_float4(f0.x, f0.y, f1.x, f1.y);
@@ -8092,18 +8092,41 @@ void topk(const float* vals, long long stride, int T, const Rows& r, const int* 
             if (cap == 0) {
                 int optin = 0;
                 cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+                cudaFuncAttributes attr{};
+                const size_t static_smem =
+                    cudaFuncGetAttributes(&attr, topk_merge_kernel) == cudaSuccess ? attr.sharedSizeBytes : (size_t) 0;
 #if defined(MAYA_USE_SYCL)
                 cudaDeviceProp prop{};
                 const size_t hw_slm = cudaGetDeviceProperties(&prop, dev) == cudaSuccess ? prop.sharedMemPerBlock
                                                                                           : (size_t) optin;
-                cap = topk_merge_cap_for(hw_slm, optin > 0 ? (size_t) optin : (size_t) MAYA_SYCL_DYN_SHARED_BYTES);
+                const TopkMergeCapPlan plan =
+                    plan_topk_merge_cap(hw_slm, static_smem, false,
+                                        optin > 0 ? (size_t) optin : (size_t) MAYA_SYCL_DYN_SHARED_BYTES);
+#elif defined(__HIP_PLATFORM_AMD__)
+                const TopkMergeCapPlan plan =
+                    plan_topk_merge_cap(optin > 0 ? (size_t) optin : (size_t) 0, static_smem, true);
 #else
-                cap = topk_merge_cap_for(optin > 0 ? (size_t) optin : (size_t) 0);
+                const TopkMergeCapPlan plan =
+                    plan_topk_merge_cap(optin > 0 ? (size_t) optin : (size_t) 0, static_smem, false);
 #endif
-                if (cudaFuncSetAttribute(topk_merge_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                cap = plan.cap;
+                if (plan.need_optin_attr &&
+                    cudaFuncSetAttribute(topk_merge_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          (int) topk_merge_smem_bytes(cap)) != cudaSuccess) {
-                    cudaGetLastError();
-                    cap = std::min(cap, 4096);
+                    (void) cudaGetLastError();
+                    int fallback = topk_merge_step_down_cap(plan.max_dyn_bytes, cap, 256);
+                    if (fallback >= cap) fallback = (cap > 256) ? ((cap - 1) & ~255) : cap;
+                    bool ok = false;
+                    for (int try_cap = fallback; try_cap >= 4096 && try_cap < cap; try_cap -= 256) {
+                        if (cudaFuncSetAttribute(topk_merge_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                 (int) topk_merge_smem_bytes(try_cap)) == cudaSuccess) {
+                            cap = try_cap;
+                            ok = true;
+                            break;
+                        }
+                        (void) cudaGetLastError();
+                    }
+                    if (!ok) cap = std::min(cap, 4096);
                 }
                 merge_cap[dev & 63].store(cap, std::memory_order_relaxed);
             }

@@ -10,14 +10,24 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <string>
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -539,6 +549,185 @@ static inline std::string nc_resolve_profile_path(const char * env_val, const st
         return model_first_file + ".nc_eprof";
     }
     return {};
+}
+
+// Resolve MAYA_NC_PROFILE path for a run. In repeatable mode, automatic adjacent .nc_eprof files are
+// ignored so placement stays deterministic across starts; only an explicitly selected custom path is
+// loaded (and treated as immutable by callers).
+static inline std::string nc_resolve_profile_path_for_run(const char * env_val,
+                                                          const std::string & model_first_file,
+                                                          bool repeatable) {
+    if (repeatable) {
+        std::string custom;
+        if (nc_profile_env_is_custom_path(env_val, custom)) {
+            return custom;
+        }
+        return {};
+    }
+    return nc_resolve_profile_path(env_val, model_first_file);
+}
+
+// Write a complete file to a unique sibling temporary file, flush and close with checked status, then
+// atomically replace dest_path without deleting the previous destination first. Leaves any existing
+// destination untouched on failure.
+static inline bool nc_write_file_atomic(const std::string & dest_path, const void * data, size_t nbytes) {
+    if (dest_path.empty() || (nbytes > 0u && data == nullptr)) {
+        return false;
+    }
+    static std::atomic<uint64_t> s_tmp_seq{0ull};
+    const uint64_t stamp = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+#if defined(_WIN32)
+    const unsigned long pid = (unsigned long) GetCurrentProcessId();
+    std::string tmp;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const uint64_t seq = s_tmp_seq.fetch_add(1ull, std::memory_order_relaxed);
+        tmp = dest_path + ".tmp." + std::to_string(pid) + "." + std::to_string(stamp) + "." + std::to_string(seq);
+        h = CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            break;
+        }
+        if (GetLastError() != ERROR_FILE_EXISTS) {
+            return false;
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const uint8_t * p = static_cast<const uint8_t *>(data);
+    size_t left = nbytes;
+    bool ok = true;
+    while (left > 0u) {
+        const DWORD chunk = (left > 0x40000000u) ? 0x40000000u : (DWORD) left;
+        DWORD written = 0u;
+        if (!WriteFile(h, p, chunk, &written, nullptr) || written == 0u) {
+            ok = false;
+            break;
+        }
+        p += written;
+        left -= (size_t) written;
+    }
+    if (ok && !FlushFileBuffers(h)) {
+        ok = false;
+    }
+    if (!CloseHandle(h)) {
+        ok = false;
+    }
+    if (!ok) {
+        DeleteFileA(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExA(tmp.c_str(), dest_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileA(tmp.c_str());
+        return false;
+    }
+    return true;
+#else
+    const unsigned long pid = (unsigned long) ::getpid();
+    std::string tmp;
+    int fd = -1;
+    int open_flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_CLOEXEC
+    open_flags |= O_CLOEXEC;
+#endif
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const uint64_t seq = s_tmp_seq.fetch_add(1ull, std::memory_order_relaxed);
+        tmp = dest_path + ".tmp." + std::to_string(pid) + "." + std::to_string(stamp) + "." + std::to_string(seq);
+        fd = ::open(tmp.c_str(), open_flags, 0644);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != EEXIST) {
+            return false;
+        }
+    }
+    if (fd < 0) {
+        return false;
+    }
+    const uint8_t * p = static_cast<const uint8_t *>(data);
+    size_t left = nbytes;
+    bool ok = true;
+    while (left > 0u) {
+        const ssize_t w = ::write(fd, p, left);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        if (w == 0) {
+            ok = false;
+            break;
+        }
+        p += (size_t) w;
+        left -= (size_t) w;
+    }
+    if (ok && ::fsync(fd) != 0 && errno != EINVAL && errno != EROFS
+#ifdef ENOTSUP
+        && errno != ENOTSUP
+#endif
+    ) {
+        ok = false;
+    }
+    if (::close(fd) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        (void) ::unlink(tmp.c_str());
+        return false;
+    }
+    if (::rename(tmp.c_str(), dest_path.c_str()) != 0) {
+        (void) ::unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+#endif
+}
+
+// Per-device integrated UMA usage without double-counting directly mapped file weights.
+static inline uint64_t nc_calc_uma_used_bytes(uint64_t dev_local_alloc_bytes,
+                                              bool uma_direct,
+                                              uint64_t uma_reg_pool_bytes) noexcept {
+    if (!uma_direct || uma_reg_pool_bytes == 0ull) {
+        return dev_local_alloc_bytes;
+    }
+    const uint64_t mx = std::numeric_limits<uint64_t>::max();
+    return (uma_reg_pool_bytes > mx - dev_local_alloc_bytes) ? mx : (dev_local_alloc_bytes + uma_reg_pool_bytes);
+}
+
+// Choose SYCL (batch_max, wave_pair_cap) strictly inside the backend memory fit check.
+static inline bool nc_choose_sycl_batch_and_wave(int checked_bm, int env_bm, int64_t embd,
+                                                 const std::function<bool(int bm, int wave)> & fits,
+                                                 int & out_bm, int & out_wave) {
+    const int kMinBm = 16;
+    const int kMaxBm = 2048;
+    const int def_cap = (embd >= 2048) ? kMaxBm : std::max(kMinBm, checked_bm);
+    const int target_bm = (env_bm >= kMinBm && env_bm <= kMaxBm) ? env_bm : def_cap;
+    const int bm_cands[] = {2048, 1024, 512, 256, 128, 64, 32, 16};
+    const int wave_cands[] = {2048, 1024, 512, 256, 128, 64, 32, 16};
+    auto try_bm = [&](int bm) -> bool {
+        if (bm < kMinBm || bm > kMaxBm) { return false; }
+        for (int wc : wave_cands) {
+            if (wc < bm) { continue; }
+            if (fits(bm, wc)) {
+                out_bm = bm;
+                out_wave = wc;
+                return true;
+            }
+        }
+        return false;
+    };
+    if (env_bm >= kMinBm && env_bm <= kMaxBm) {
+        if (try_bm(env_bm)) { return true; }
+    }
+    for (int bm : bm_cands) {
+        if (bm > target_bm) { continue; }
+        if (try_bm(bm)) { return true; }
+    }
+    out_bm = kMinBm;
+    out_wave = kMinBm;
+    return false;
 }
 
 // Load and validate an NCEPROF1 expert profile snapshot (including optional MTP row).

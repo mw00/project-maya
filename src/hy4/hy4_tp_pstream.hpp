@@ -70,4 +70,36 @@ inline TpPstreamAsyncPass plan_tp_pstream_async_pass(bool async_ps, size_t p0, i
     };
 }
 
+// Canonical per-device async DMA stream/event state for HY4_TP_PSTREAM_ASYNC=1.
+// Staggered prompt chunks (window_tp / helper views) copy Gpu structs by value via view();
+// binding view copies' ref pointer back to the canonical G[gi].ps_own prevents per-chunk
+// stream/event leaks and preserves the cross-half pending fence guarding hs_pmap reuse,
+// between-request HY4_TP_HOT synchronization, and ~Impl() teardown.
+template <typename StreamT, typename EventT>
+struct TpPstreamAsyncState {
+    StreamT s = nullptr;
+    EventT ev_route = nullptr;
+    EventT ev_done = nullptr;
+    bool pending = false;
+};
+
+template <typename StreamT, typename EventT>
+inline TpPstreamAsyncState<StreamT, EventT>& tp_pstream_async_state(
+    TpPstreamAsyncState<StreamT, EventT>& own,
+    TpPstreamAsyncState<StreamT, EventT>* ref) {
+    return ref != nullptr ? *ref : own;
+}
+
+template <typename StreamT, typename EventT>
+inline void bind_tp_pstream_view(
+    const TpPstreamAsyncState<StreamT, EventT>& parent_own,
+    TpPstreamAsyncState<StreamT, EventT>* parent_ref,
+    TpPstreamAsyncState<StreamT, EventT>& view_own,
+    TpPstreamAsyncState<StreamT, EventT>*& view_ref) {
+    view_ref = parent_ref != nullptr
+                   ? parent_ref
+                   : const_cast<TpPstreamAsyncState<StreamT, EventT>*>(&parent_own);
+    view_own = TpPstreamAsyncState<StreamT, EventT>{};
+}
+
 }  // namespace hy4

@@ -263,4 +263,28 @@ inline double dfly_bytes(double file, double head, long long layers, long long w
            (double) win * (double) (8 * n_embd + 3 * ff) * 4 + (double) (8u << 20);
 }
 
+/// Diagnostic when Hy4 VRAM placement fails at zero VRAM experts (#2279).
+/// When an explicit --chunk caused the overflow (the base chunk fits), name --chunk directly.
+inline std::string chunk_oom_error(int requested_chunk, bool base_fits, long long max_ctx, bool q8_auto) {
+    if (requested_chunk > 0 && base_fits) {
+        return "requested --chunk " + std::to_string(requested_chunk) +
+               " does not fit in VRAM; omit --chunk for auto or pass a smaller value";
+    }
+    constexpr long long kLeastCtx = 4096;
+    std::string msg = std::string("the model's dense parts and caches do not fit in the GPUs' VRAM even with every routed "
+                                  "expert on the CPU") +
+                      (q8_auto ? " and the latent cache in 8-bit rows" : "");
+    if (max_ctx > kLeastCtx) {
+        msg += requested_chunk > 0
+                   ? " (a smaller --chunk or --max-context, a smaller size of the model, or more GPUs)"
+                   : " (--max-context smaller, a smaller size of the model, or more GPUs)";
+    } else {
+        msg += requested_chunk > 0
+                   ? " (a smaller --chunk, a smaller size of the model, a card with more VRAM, or more GPUs)"
+                   : " (at the smallest context, 4096 tokens: a smaller size of the model, a card with more VRAM, "
+                     "or more GPUs)";
+    }
+    return msg;
+}
+
 }  // namespace hy4

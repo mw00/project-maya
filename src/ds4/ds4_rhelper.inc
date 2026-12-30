@@ -93,6 +93,8 @@
     float* rh_hres = nullptr;
     uint8_t* rh_base = nullptr;
     size_t rh_bytes = 0;
+    bool rh_registered = false;
+    bool rh_shm_created = false;
     RhHdr* rh_hdr = nullptr;
     RhJob* rh_jobs = nullptr;
     uint8_t* rh_bits = nullptr;   // [nl][n_exp]: 1 the helper's
@@ -131,6 +133,15 @@
         off += al(R * (size_t) g.dim * 4);
         self->rh_off_end = off;
     }
+    void rh_unmap(bool unlink_shm) {
+        const bool do_unlink = unlink_shm && rh_shm_created;
+        rh_unmap_shm(rh_base, rh_bytes, rh_registered, rh_name, do_unlink,
+                     [](void* ptr) { (void) cudaHostUnregister(ptr); (void) cudaGetLastError(); });
+        rh_hdr = nullptr;
+        rh_jobs = nullptr;
+        rh_bits = nullptr;
+        if (do_unlink) rh_shm_created = false;
+    }
     bool rh_map(bool make, std::string& err) {
 #ifdef _WIN32
         (void) make;
@@ -148,9 +159,11 @@
             }
             ::usleep(200000);   // (the lead waits for the helper engine, which makes the block once it is loaded)
         }
+        if (make) rh_shm_created = true;
         if (make && ::ftruncate(fd, (off_t) rh_bytes) != 0) {
             ::close(fd);
             err = "a helper in another engine: shared memory of " + std::to_string(rh_bytes >> 20) + " MiB";
+            rh_unmap(make);
             return false;
         }
         struct stat sb{};
@@ -169,19 +182,23 @@
         ::close(fd);
         if (v == MAP_FAILED) {
             err = "a helper in another engine: mmap errno " + std::to_string(errno);
+            rh_unmap(make);
             return false;
         }
         rh_base = (uint8_t*) v;
         rh_hdr = (RhHdr*) rh_base;
         rh_jobs = (RhJob*) (rh_base + 4096);
         rh_bits = rh_base + 4096 + ((sizeof(RhJob) * kRhJobs + 4095) & ~(size_t) 4095);
-        if (cudaHostRegister(rh_base, rh_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess) {
+        const cudaError_t ce = cudaHostRegister(rh_base, rh_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+        if (ce != cudaSuccess) {
             (void) cudaGetLastError();
             if (make || !rh_staged) {   // (the helper's kernels read the block through this mapping; a staged lead's never do)
-                err = "a helper in another engine: registering its shared memory with the GPU";
+                err = rh_register_error_msg(cudaGetErrorString(ce));
+                rh_unmap(make);
                 return false;
             }
         }
+        rh_registered = true;
         if (make) {
             std::memset(rh_base, 0, rh_off_reqs);
             rh_hdr->nl = (unsigned) g.nl;
@@ -193,12 +210,14 @@
             while (*(volatile unsigned*) &rh_hdr->magic != kRhMagic) {
                 if (now_ms() - t0 > 900000.0) {
                     err = "a helper in another engine: no helper";
+                    rh_unmap(false);
                     return false;
                 }
                 ::usleep(100000);
             }
             if (rh_hdr->nl != (unsigned) g.nl || rh_hdr->n_exp != (unsigned) g.n_exp || rh_hdr->dim != (unsigned) g.dim) {
                 err = "a helper in another engine: it loaded another model";
+                rh_unmap(false);
                 return false;
             }
         }
@@ -972,7 +991,10 @@
         std::fprintf(stderr, "ds4: helper engine %s: %.1f MiB block, waiting for a lead%s\n", rh_name.c_str(),
                      rh_bytes / 1048576.0, many ? " (a layer split: each layer's job on its layer's GPU)" : "");
         while (rh_hdr->lead_ready == 0) {
-            if (rh_hdr->quit) return true;
+            if (rh_hdr->quit) {
+                rh_unmap(true);
+                return true;
+            }
             std::this_thread::sleep_for(std::chrono::microseconds(20000));
         }
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -1058,6 +1080,7 @@
             if (helper_dead.load()) {
                 rh_hdr->dead = 1;
                 err = "DS4_RHELPER_SERVE: a launch failed";
+                rh_unmap(true);
                 return false;
             }
         }
@@ -1068,8 +1091,6 @@
                                  "request's wait and take), %lld timed\n", rh_comp_ms / rh_timed, rh_gap_ms / rh_timed,
                          rh_timed);
         for (const RhScratch& s : sc) cudaStreamSynchronize(s.st);
-#ifndef _WIN32
-        ::shm_unlink(rh_name.c_str());
-#endif
+        rh_unmap(true);
         return true;
     }

@@ -95,7 +95,11 @@ def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E
                     mtp_sidecar: pathlib.Path | None = None,
                     mtp_include_globals: bool = False,
                     mtp_perturb_embd: bool = False,
-                    *, kvarn: bool = False) -> dict:
+                    *, kvarn: bool = False,
+                    mtp_native: bool = False,
+                    mtp_pattern_key: str = "nemochonk.params.hybrid_layer_pattern",
+                    mtp_omit_tensor: str | None = None,
+                    mtp_global_embd_name: str | None = None) -> dict:
     sharing = ",".join("full" if c == "*" else "off" for c in pattern)
     params = S.make_params(
         pattern=pattern, sharing=sharing,
@@ -192,6 +196,98 @@ def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E
         wr.add_bool("tokenizer.ggml.add_eos_token", False)
         wr.add_string("tokenizer.chat_template", "{{ messages }}")
         wr.add_uint32("nemochonk.vocab_size", V)
+
+    def add_native_header(wr: GGUFWriter, pat_key: str):
+        wr.add_string("general.architecture", "nemochonk")
+        wr.add_string("general.name", "NemoChonk tiny synthetic native mtp")
+        wr.add_uint32("general.file_type", 38)
+        wr.add_uint32("general.quantization_version", 2)
+        wr.add_uint32("nemochonk.vocab_size", V)
+        wr.add_uint32("nemochonk.context_length", int(params["max_position_embeddings"]))
+        wr.add_uint32("nemochonk.embedding_length", H)
+        wr.add_float32("nemochonk.attention.layer_norm_rms_epsilon", float(params["norm_eps"]))
+        wr.add_uint32("nemochonk.attention.head_count", int(params["n_heads"]))
+        wr.add_uint32("nemochonk.attention.head_count_kv", int(params["n_kv_heads"]))
+        wr.add_uint32("nemochonk.attention.key_length", int(params["head_dim"]))
+        wr.add_uint32("nemochonk.attention.value_length", int(params["head_dim"]))
+        wr.add_uint32("nemochonk.feed_forward_length", int(params["hidden_dim"]))
+        wr.add_uint32("nemochonk.expert_count", E)
+        wr.add_uint32("nemochonk.expert_used_count", int(moe["num_experts_per_tok"]))
+        wr.add_uint32("nemochonk.expert_shared_count", int(moe["num_shared_experts"]))
+        wr.add_uint32("nemochonk.expert_feed_forward_length", int(moe["expert_hidden_dim"]))
+        wr.add_float32("nemochonk.expert_weights_scale", float(moe["routed_scale"]))
+        wr.add_string(pat_key, pattern)
+        wr.add_bool("nemochonk.params.mtp.is_moe", bool(params["mtp"]["is_moe"]))
+        wr.add_float32("nemochonk.params.dsa.norm_eps", float(dsa["norm_eps"]))
+        wr.add_uint32("nemochonk.params.dsa.n_heads", int(dsa["n_heads"]))
+        wr.add_uint32("nemochonk.params.dsa.head_dim", int(dsa["head_dim"]))
+        wr.add_uint32("nemochonk.params.dsa.topk", int(dsa["topk"]))
+        wr.add_uint32("nemochonk.params.moe.expert_latent_dim", int(moe["expert_latent_dim"]))
+        wr.add_string("nemochonk.params.moe.router_bias_space", moe["router_bias_space"])
+        wr.add_string("nemochonk.params.moe.renorm_strategy", "NORMALIZED_SIGMOID")
+        wr.add_uint32("nemochonk.params.gdp.conv_kernel_size", ck)
+        wr.add_uint32("nemochonk.params.gdp.n_qk_heads", hk)
+        wr.add_uint32("nemochonk.params.gdp.qk_head_dim", dk)
+        wr.add_uint32("nemochonk.params.gdp.n_v_heads", hv)
+        wr.add_uint32("nemochonk.params.gdp.v_head_dim", dv)
+        wr.add_uint32("nemochonk.params.residual.wide_residual.num_residuals", streams)
+        toks = ["<unk>", "<s>", "</s>"] + [f"<t{i}>" for i in range(3, V)]
+        wr.add_string("tokenizer.ggml.model", "gpt2")
+        wr.add_string("tokenizer.ggml.pre", "tekken-num3")
+        wr.add_array("tokenizer.ggml.tokens", toks, STRING)
+        wr.add_array("tokenizer.ggml.merges", [], STRING)
+        wr.add_array("tokenizer.ggml.token_type", [3, 3, 3] + [1] * (V - 3), INT32)
+        wr.add_uint32("tokenizer.ggml.bos_token_id", 1)
+        wr.add_uint32("tokenizer.ggml.eos_token_id", 2)
+        wr.add_uint32("tokenizer.ggml.unknown_token_id", 0)
+        wr.add_uint32("tokenizer.ggml.padding_token_id", 11 if V > 11 else 0)
+        wr.add_bool("tokenizer.ggml.add_bos_token", True)
+        wr.add_bool("tokenizer.ggml.add_eos_token", False)
+        wr.add_string("tokenizer.chat_template", "{{ messages }}")
+
+    def add_native_mtp_tensors(wr: GGUFWriter, omit: str | None = None):
+        mp = "mtp_layers.0."
+        def af32(name, arr):
+            if omit and name == omit:
+                return
+            wr.add_tensor(name, np.ascontiguousarray(arr, dtype=np.float32))
+        af32("mtp_norm_e.weight", f32_of(tensors, "mtp_norm_e.weight"))
+        af32("mtp_norm_h.weight", f32_of(tensors, "mtp_norm_h.weight"))
+        af32("mtp_linear.weight", f32_of(tensors, "mtp_linear.weight"))
+        af32("mtp_norm.weight", f32_of(tensors, "mtp_norm.weight"))
+        af32(mp + "attention_norm.weight", f32_of(tensors, mp + "attention_norm.weight"))
+        af32(mp + "attention.wq.weight", f32_of(tensors, mp + "attention.wq.weight"))
+        af32(mp + "attention.wk.weight", f32_of(tensors, mp + "attention.wk.weight"))
+        af32(mp + "attention.wv.weight", f32_of(tensors, mp + "attention.wv.weight"))
+        af32(mp + "attention.wo.weight", f32_of(tensors, mp + "attention.wo.weight"))
+        af32(mp + "attention.indexer.q_input_norm.weight", f32_of(tensors, mp + "attention.indexer.q_input_norm.weight"))
+        af32(mp + "attention.indexer.q_input_norm.bias", f32_of(tensors, mp + "attention.indexer.q_input_norm.bias"))
+        af32(mp + "attention.indexer.k_norm.weight", f32_of(tensors, mp + "attention.indexer.k_norm.weight"))
+        af32(mp + "attention.indexer.k_norm.bias", f32_of(tensors, mp + "attention.indexer.k_norm.bias"))
+        af32(mp + "attention.indexer.wq_b.weight", f32_of(tensors, mp + "attention.indexer.wq_b.weight"))
+        af32(mp + "attention.indexer.wk.weight", f32_of(tensors, mp + "attention.indexer.wk.weight"))
+        af32(mp + "attention.indexer.weights_proj.weight", f32_of(tensors, mp + "attention.indexer.weights_proj.weight"))
+        af32(mp + "ffn_norm.weight", f32_of(tensors, mp + "ffn_norm.weight"))
+        af32(mp + "shortcut_moe_pre_norm.weight", f32_of(tensors, mp + "shortcut_moe_pre_norm.weight"))
+        af32(mp + "gate.weight", f32_of(tensors, mp + "gate.weight"))
+        af32(mp + "router_biases", f32_of(tensors, mp + "router_biases"))
+        af32(mp + "routed_expert_down_proj.weight", f32_of(tensors, mp + "routed_expert_down_proj.weight"))
+        af32(mp + "routed_expert_up_proj.weight", f32_of(tensors, mp + "routed_expert_up_proj.weight"))
+        af32(mp + "routed_expert_norm.weight", f32_of(tensors, mp + "routed_expert_norm.weight"))
+        af32(mp + "shared_experts.w1.weight", f32_of(tensors, mp + "shared_experts.w1.weight"))
+        af32(mp + "shared_experts.w2.weight", f32_of(tensors, mp + "shared_experts.w2.weight"))
+        latent = int(moe["expert_latent_dim"])
+        ffe = int(moe["expert_hidden_dim"])
+        up, dn = [], []
+        for e in range(E):
+            upb, _ = mxfp4_gguf_bytes(tensors, mp + f"experts.{e}.w1.weight", mp + f"experts.{e}.w1.weight_scale")
+            dnb, _ = mxfp4_gguf_bytes(tensors, mp + f"experts.{e}.w2.weight", mp + f"experts.{e}.w2.weight_scale")
+            up.append(upb.reshape(-1))
+            dn.append(dnb.reshape(-1))
+        if omit != mp + "experts.w1.weight":
+            wr.add_tensor(mp + "experts.w1.weight", np.concatenate(up, axis=0), ggml_type="MXFP4", ne=(latent, ffe, E))
+        if omit != mp + "experts.w2.weight":
+            wr.add_tensor(mp + "experts.w2.weight", np.concatenate(dn, axis=0), ggml_type="MXFP4", ne=(ffe, latent, E))
 
     def add_mtp_tensors(wr: GGUFWriter, blk_idx: int):
         p = f"blk.{blk_idx}."
@@ -332,14 +428,21 @@ def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E
     w.write(out_path)
     if mtp and mtp_sidecar is not None:
         mw = GGUFWriter()
-        add_header(mw, True)
+        if mtp_native:
+            add_native_header(mw, mtp_pattern_key)
+        else:
+            add_header(mw, True)
         if mtp_include_globals:
             te = np.ascontiguousarray(f32_of(tensors, "tok_embeddings.weight"), dtype=np.float32).copy()
             if mtp_perturb_embd:
                 te[0, 0] += 0.25
-            mw.add_tensor("token_embd.weight", te)
+            embd_name = mtp_global_embd_name or ("tok_embeddings.weight" if mtp_native else "token_embd.weight")
+            mw.add_tensor(embd_name, te)
             mw.add_tensor("output.weight", np.ascontiguousarray(f32_of(tensors, "output.weight"), dtype=np.float32))
-        add_mtp_tensors(mw, n_trunk)
+        if mtp_native:
+            add_native_mtp_tensors(mw, omit=mtp_omit_tensor)
+        else:
+            add_mtp_tensors(mw, n_trunk)
         mtp_sidecar.parent.mkdir(parents=True, exist_ok=True)
         mw.write(mtp_sidecar)
     params_path = out_path.with_suffix(".params.json")
@@ -356,12 +459,25 @@ def main():
     ap.add_argument("--checkpoint", default=None, help="also write the matching safetensors checkpoint dir")
     ap.add_argument("--mtp", action="store_true", help="include inline MTP block")
     ap.add_argument("--mtp-sidecar", default=None, help="write MTP block to separate mtp-*.gguf")
+    ap.add_argument("--mtp-native", action="store_true", help="write Mistral-native metadata and tensor names in sidecar")
+    ap.add_argument("--mtp-pattern-key", default="nemochonk.params.hybrid_layer_pattern",
+                    help="metadata key for hybrid layer pattern in native sidecar")
+    ap.add_argument("--mtp-include-globals", action="store_true", help="include embedding/output tensors in sidecar")
+    ap.add_argument("--mtp-perturb-embd", action="store_true", help="perturb sidecar embedding bytes")
+    ap.add_argument("--mtp-omit-tensor", default=None, help="omit named tensor from native sidecar")
+    ap.add_argument("--mtp-global-embd-name", default=None, help="override embedding tensor name in sidecar")
     a = ap.parse_args()
     p = write_tiny_gguf(pathlib.Path(a.out), a.seed, a.pattern,
                         pathlib.Path(a.checkpoint) if a.checkpoint else None,
                         mtp=a.mtp or bool(a.mtp_sidecar),
                         mtp_sidecar=pathlib.Path(a.mtp_sidecar) if a.mtp_sidecar else None,
-                        kvarn=a.kvarn)
+                        mtp_include_globals=a.mtp_include_globals,
+                        mtp_perturb_embd=a.mtp_perturb_embd,
+                        kvarn=a.kvarn,
+                        mtp_native=a.mtp_native,
+                        mtp_pattern_key=a.mtp_pattern_key,
+                        mtp_omit_tensor=a.mtp_omit_tensor,
+                        mtp_global_embd_name=a.mtp_global_embd_name)
     print("wrote", a.out)
 
 

@@ -559,7 +559,10 @@ class RevisionFallback(unittest.TestCase):
                 patch.object(maya.shutil, "which", return_value="/usr/bin/curl"), \
                 patch.object(maya, "sha256_checked", return_value=True):
             r = maya.offer_download(a, "q", tmp, [s], m)
-        return r, got, s
+        _, stage_s, _ = maya._download_target_info(s)
+        if r:
+            self.assertEqual(s.read_bytes(), b"x" * 1000)
+        return r, got, stage_s
 
     def test_same_bytes_on_main_accepted(self):
         head, asked = self.heads()

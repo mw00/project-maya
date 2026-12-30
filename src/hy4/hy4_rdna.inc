@@ -7,13 +7,8 @@
 namespace {
 
 #if defined(MAYA_RDNA_WMMA)
-__device__ __forceinline__ maya::kernels::wmma_h16 hy4_rm_frag(const uint16_t* p) {
-    maya::kernels::wmma_h16 v;
-    const uint4* q = (const uint4*) p;
-    const uint4 a = q[0], b = q[1];
-    __builtin_memcpy(&v, &a, 16);
-    __builtin_memcpy(((char*) &v) + 16, &b, 16);
-    return v;
+__device__ __forceinline__ HyFrag hy4_rm_frag(const uint16_t* p) {
+    return hy_load((const uint4*) p);
 }
 #endif
 
@@ -106,13 +101,13 @@ hy4_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long 
             }
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
-                const wmma_h16 a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
-                const wmma_h16 a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
+                const HyFrag a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
+                const HyFrag a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
-                    const wmma_h16 b = hy4_rm_frag(Ws + (64 * wn + 16 * ni + (lane & 15)) * LD + kk * 16);
-                    acc[0][ni] = wmma_f16(a0, b, acc[0][ni]);
-                    acc[1][ni] = wmma_f16(a1, b, acc[1][ni]);
+                    const HyFrag b = hy4_rm_frag(Ws + (64 * wn + 16 * ni + (lane & 15)) * LD + kk * 16);
+                    acc[0][ni] = hy_mma(a0, b, acc[0][ni]);
+                    acc[1][ni] = hy_mma(a1, b, acc[1][ni]);
                 }
             }
         }
@@ -255,14 +250,14 @@ hy4_rdna_gemm_f16_64_kernel(const uint16_t* __restrict__ W, int ldW, long long s
         lds_sync();
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-            const wmma_h16 a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 b0 = hy4_rm_frag(Ws + (32 * wn + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 b1 = hy4_rm_frag(Ws + (32 * wn + 16 + (lane & 15)) * LD + kk * 16);
-            acc[0][0] = wmma_f16(a0, b0, acc[0][0]);
-            acc[0][1] = wmma_f16(a0, b1, acc[0][1]);
-            acc[1][0] = wmma_f16(a1, b0, acc[1][0]);
-            acc[1][1] = wmma_f16(a1, b1, acc[1][1]);
+            const HyFrag a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
+            const HyFrag a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
+            const HyFrag b0 = hy4_rm_frag(Ws + (32 * wn + (lane & 15)) * LD + kk * 16);
+            const HyFrag b1 = hy4_rm_frag(Ws + (32 * wn + 16 + (lane & 15)) * LD + kk * 16);
+            acc[0][0] = hy_mma(a0, b0, acc[0][0]);
+            acc[0][1] = hy_mma(a0, b1, acc[0][1]);
+            acc[1][0] = hy_mma(a1, b0, acc[1][0]);
+            acc[1][1] = hy_mma(a1, b1, acc[1][1]);
         }
         lds_sync();
     }
@@ -389,13 +384,13 @@ hy4_rdna_gemm_f16_nn_128_kernel(const uint16_t* __restrict__ A, int ldA,
         }
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
-            const wmma_h16 a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
+            const HyFrag a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
+            const HyFrag a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
-                const wmma_h16 b = hy4_rm_frag(Ws + (64 * wn + 16 * ni + (lane & 15)) * LD + kk * 16);
-                acc[0][ni] = wmma_f16(a0, b, acc[0][ni]);
-                acc[1][ni] = wmma_f16(a1, b, acc[1][ni]);
+                const HyFrag b = hy4_rm_frag(Ws + (64 * wn + 16 * ni + (lane & 15)) * LD + kk * 16);
+                acc[0][ni] = hy_mma(a0, b, acc[0][ni]);
+                acc[1][ni] = hy_mma(a1, b, acc[1][ni]);
             }
         }
     }
@@ -501,14 +496,14 @@ hy4_rdna_gemm_f16_nn_64_kernel(const uint16_t* __restrict__ A, int ldA,
         lds_sync();
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-            const wmma_h16 a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 b0 = hy4_rm_frag(Ws + (32 * wn + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 b1 = hy4_rm_frag(Ws + (32 * wn + 16 + (lane & 15)) * LD + kk * 16);
-            acc[0][0] = wmma_f16(a0, b0, acc[0][0]);
-            acc[0][1] = wmma_f16(a0, b1, acc[0][1]);
-            acc[1][0] = wmma_f16(a1, b0, acc[1][0]);
-            acc[1][1] = wmma_f16(a1, b1, acc[1][1]);
+            const HyFrag a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
+            const HyFrag a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
+            const HyFrag b0 = hy4_rm_frag(Ws + (32 * wn + (lane & 15)) * LD + kk * 16);
+            const HyFrag b1 = hy4_rm_frag(Ws + (32 * wn + 16 + (lane & 15)) * LD + kk * 16);
+            acc[0][0] = hy_mma(a0, b0, acc[0][0]);
+            acc[0][1] = hy_mma(a0, b1, acc[0][1]);
+            acc[1][0] = hy_mma(a1, b0, acc[1][0]);
+            acc[1][1] = hy_mma(a1, b1, acc[1][1]);
         }
         lds_sync();
     }
@@ -846,7 +841,7 @@ hy4_rdna_gemm_bf16_tn_32_kernel(const uint16_t* __restrict__ W, int ldW,
 
 __global__ void __launch_bounds__(256)
 hy4_pack_heads_f32_to_f16_kernel(const float* __restrict__ x, size_t ldt, size_t ldh, int T, int H, int K,
-                                 uint16_t* __restrict__ dst, int ldd) {
+                                 uint16_t* __restrict__ dst, int ldd, int T_tot, int t0) {
     const int k4 = K >> 2;
     const size_t hk4 = (size_t) H * (size_t) k4;
     const size_t total = (size_t) T * hk4;
@@ -862,13 +857,13 @@ hy4_pack_heads_f32_to_f16_kernel(const float* __restrict__ x, size_t ldt, size_t
         uint2 u;
         __builtin_memcpy(&u.x, &h0, 4);
         __builtin_memcpy(&u.y, &h1, 4);
-        *(uint2*) (dst + ((size_t) h * (size_t) T + (size_t) t) * (size_t) ldd + (size_t) c4 * 4) = u;
+        *(uint2*) (dst + ((size_t) h * (size_t) T_tot + (size_t) (t0 + t)) * (size_t) ldd + (size_t) c4 * 4) = u;
     }
 }
 
 __global__ void __launch_bounds__(256)
 hy4_pack_heads_f16_to_f16_kernel(const uint16_t* __restrict__ x, size_t ldt, size_t ldh, int T, int H, int K,
-                                 uint16_t* __restrict__ dst, int ldd) {
+                                 uint16_t* __restrict__ dst, int ldd, int T_tot, int t0) {
     const int k8 = K >> 3;
     const size_t hk8 = (size_t) H * (size_t) k8;
     const size_t total = (size_t) T * hk8;
@@ -878,7 +873,7 @@ hy4_pack_heads_f16_to_f16_kernel(const uint16_t* __restrict__ x, size_t ldt, siz
         const size_t rem = idx - (size_t) t * hk8;
         const int h = (int) (rem / (size_t) k8);
         const int c8 = (int) (rem - (size_t) h * (size_t) k8);
-        *(uint4*) (dst + ((size_t) h * (size_t) T + (size_t) t) * (size_t) ldd + (size_t) c8 * 8) =
+        *(uint4*) (dst + ((size_t) h * (size_t) T_tot + (size_t) (t0 + t)) * (size_t) ldd + (size_t) c8 * 8) =
             *(const uint4*) (x + (size_t) t * ldt + (size_t) h * ldh + (size_t) c8 * 8);
     }
 }
@@ -1198,17 +1193,18 @@ bool rdna_gemm_f16_nn_out16(const uint16_t* A, int ldA, int N, int K,
 }
 
 void pack_heads_f16(const void* x, bool in_f16, size_t ldt, size_t ldh, int T, int H, int K, uint16_t* dst, int ldd,
-                    cudaStream_t s) {
+                    cudaStream_t s, int T_tot, int t0) {
     if (T <= 0 || H <= 0 || K <= 0) return;
+    if (T_tot <= 0) T_tot = T, t0 = 0;
     if (in_f16) {
         const size_t total = (size_t) H * (size_t) T * (size_t) (K >> 3);
         const unsigned nb = (unsigned) std::min<size_t>(4096, (total + 255) / 256);
-        hy4_pack_heads_f16_to_f16_kernel<<<nb, 256, 0, s>>>((const uint16_t*) x, ldt, ldh, T, H, K, dst, ldd);
+        hy4_pack_heads_f16_to_f16_kernel<<<nb, 256, 0, s>>>((const uint16_t*) x, ldt, ldh, T, H, K, dst, ldd, T_tot, t0);
         check("pack_heads_f16_to_f16");
     } else {
         const size_t total = (size_t) H * (size_t) T * (size_t) (K >> 2);
         const unsigned nb = (unsigned) std::min<size_t>(4096, (total + 255) / 256);
-        hy4_pack_heads_f32_to_f16_kernel<<<nb, 256, 0, s>>>((const float*) x, ldt, ldh, T, H, K, dst, ldd);
+        hy4_pack_heads_f32_to_f16_kernel<<<nb, 256, 0, s>>>((const float*) x, ldt, ldh, T, H, K, dst, ldd, T_tot, t0);
         check("pack_heads_f32_to_f16");
     }
 }

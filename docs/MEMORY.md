@@ -13,7 +13,7 @@ model on the GPU, the rest in RAM, and reads anything that doesn't fit from your
 Sizes in GB. "Whole model" is the memory the setup counts to keep every part of the model in VRAM + RAM; "Recommended"
 adds room for the system and the default context. "AMD" in the table means the AMD GPUs Maya's HIP build supports:
 RX 7900 XT / XTX (`gfx1100`), RX 9070 / AI PRO R9700 (`gfx1201`), Strix Halo / Gorgon Halo (`gfx1151`), plus
-experimental RX 9060 XT (`gfx1200`), RX 6700 XT (`gfx1031`), RX 6800 / 6900 (`gfx1030`) (not validated yet) and Instinct / Vega 20 — see [What you need](../README.md#what-you-need) and
+experimental RX 9060 XT (`gfx1200`), RX 6700 XT (`gfx1031`), RX 6800 / 6900 (`gfx1030`) (not validated yet) and Instinct / Vega 20 - see [What you need](../README.md#what-you-need) and
 [docs/AMD_MAYA.md](AMD_MAYA.md).
 
 | Model | Quant | Download | Whole model | **Recommended (VRAM + RAM)** | Runs on |
@@ -57,6 +57,7 @@ experimental RX 9060 XT (`gfx1200`), RX 6700 XT (`gfx1031`), RX 6800 / 6900 (`gf
 | **Mistral 5 Nano** (`NemoChonk-Nano-95B-A7B-Preview`), text & pictures | Maya-L (lossless) | 60.0 (+ 3.34 vision) | ~60 (55.8 GiB weights + MTP & context; vision on demand, 0 GiB resident) | **72-80** (two or three 32 GB GPUs in VRAM; a 24 GB GPU + 64 GB RAM; a 96-192 GB Strix/Gorgon Halo; or Halo + RX 7900 XTX; also runs on 12 GB Intel Arc + 64 GB RAM with SSD spill) | NVIDIA (CUDA `sm_70+`; tested on Tesla V100 1/2/3 cards, and by `@needmorevram` on RTX 3090 + RTX 5060 Ti), AMD (tested on Gorgon Halo, Halo + RX 7900 XTX, RX 7900 XTX), Intel Arc (tested on Arc B580 Windows 11 and Linux / WSL2) |
 | | Maya-M (`IQ3_S`, KL `0.0197` vs Maya-L) | 45.9 (+ 3.34 vision) | ~46 (42.8 GiB weights + MTP & context; vision on demand, 0 GiB resident) | **56-64** (two 24-32 GB GPUs in VRAM; a 64-96 GB Strix/Gorgon Halo; a 24 GB GPU + 32-48 GB RAM; or a 12 GB GPU + 64 GB RAM with no SSD spill) | NVIDIA (CUDA `sm_70+`; tested on Tesla V100 1/2/3 cards and NVIDIA L4 `sm_89`), AMD (tested on Gorgon Halo, Halo + RX 7900 XTX, RX 7900 XTX), Intel Arc (SYCL; tested on Arc B580 Windows 11) |
 | | Maya-S (`IQ2_M`, KL `0.0444` vs Maya-L) | 38.6 (+ 3.34 vision) | ~39 (36.0 GiB weights + MTP & context; vision on demand, 0 GiB resident) | **48-56** (a 48-64 GB APU; two 24 GB GPUs in VRAM; a 24 GB GPU + 32 GB RAM; or a 12-16 GB GPU + 48 GB RAM) | NVIDIA (CUDA `sm_70+`; tested on Tesla V100 1/2/3 cards), AMD (tested on Gorgon Halo, Halo + RX 7900 XTX, RX 7900 XTX), Intel Arc (SYCL) |
+| | Maya-XS (`IQ2_XXS`, KL `0.1172` vs Maya-L) | 28.4 (+ 3.34 vision) | ~29 (26.5 GiB weights + MTP & context; vision on demand, 0 GiB resident) | **40** (recommended: an 8 GB GPU + 32 GB RAM; on 8 GB GPU + 24 GB RAM it is the smallest fallback tier and may read experts from NVMe unless tuned with explicit `--ram-gb`, Q8 KV, and context; unified-memory/APU in-memory range starts around 48 GB) | NVIDIA (CUDA `sm_70+` and Pascal `sm_6x`), AMD (HIP), Intel Arc (SYCL) |
 
 \* Mac (Apple Silicon) support is experimental, GLM-5.3-Flash's GGUF quants only.
 ¹ DeepSeek's download includes its n-gram (Engram) tables, which always stay on the SSD and never count toward memory.

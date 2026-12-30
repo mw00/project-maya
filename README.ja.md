@@ -15,6 +15,7 @@
 <a href="https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/inkling-small.svg" alt="Inkling 2 Small downloads"></a>
 <a href="https://huggingface.co/peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/minimax.svg" alt="MiniMax-M3.1-Flash Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm.svg" alt="GLM-5.3-Flash Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/hy41.svg" alt="Hy4.1-Flash Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/hy4.svg" alt="Hy4-Flash Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/CYBER-FROST-3.8-PS-GUFF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/qwen38.svg" alt="Qwen3.8-Flash-Next downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/ling.svg" alt="Ling-3.2-air Maya downloads"></a>
@@ -180,7 +181,7 @@ NVIDIA と AMD。[設定](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost)
 
 </details>
 
-<details><summary><b>Mistral 5 Nano</b> · 95 B · 38.6 GB から · 最大 1M · 画像対応</summary>
+<details><summary><b>Mistral 5 Nano</b> · 95 B · 28.4 GB から · 最大 1M · 画像対応</summary>
 
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · アクティブ 7 B · 内蔵 MTP ドラフター、オンデマンド画像、オプトイン拒否アブレーション · NVIDIA、AMD、Intel Arc (Windows と Linux)。
 
@@ -189,6 +190,7 @@ NVIDIA と AMD。[設定](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost)
 | **[Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (ロスレス、収まる場合に推奨) · `nemochonk-maya-l` | 60.0 GB (+ 3.3 GB 画像) | 元の重み: 32 GB GPU 2-3 枚、96-192 GB Halo、24 GB Radeon + RAM、または Intel Arc (12 GB + RAM/SSD) |
 | **[Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ3_S) · `nemochonk-maya-m` | 45.9 GB (+ 3.3 GB 画像) | RAM + VRAM 約 56-64 GB、24-32 GB GPU 2 枚、または 64-96 GB APU (Maya-L 比 KL 0.0197) |
 | **[Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ2_M) · `nemochonk-maya-s` | 38.6 GB (+ 3.3 GB 画像) | RAM + VRAM 約 48-56 GB (Maya-L 比 KL 0.0444) |
+| **[Maya-XS](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ2_XXS、8 GB GPU 向け) · `nemochonk-maya-xs` | 28.4 GB (+ 3.3 GB 画像) | RAM + VRAM 約 40 GB 推奨 (8 GB GPU + 32 GB RAM; 空き RAM 20 GB 以上で 8 GB + 24 GB でも動作; Maya-L 比 KL 0.1172) |
 
 </details>
 
@@ -224,7 +226,7 @@ NVIDIA と AMD。[設定](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost)
 - **GLM-5.3-Flash · Maya 量子化:** FP8 モデルのゼロショット精度の 97.7-99.2%; 83-90% の次トークン一致 (Maya-L: 99.2%、90%) - [MAYA-S](bench/results/MAYA-S.md), [MAYA-S24](bench/results/MAYA-S24.md), [MAYA-M](bench/results/MAYA-M.md), [MAYA-L](bench/results/MAYA-L.md)。
 - **Hy4-Flash · Maya 量子化:** 88.5% (Maya-XS) から 96.6% (Maya-L) の次トークン一致; KL ダイバージェンス 0.16 から 0.012 - [モデルカード](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF)。
 - **Ling-3.2-air · Maya 量子化:** 88.1% (Maya-S)、91.1% (Maya-M)、93.8% (Maya-L) の次トークン一致。
-- **Mistral 5 Nano · Maya 量子化:** Maya-L は元の重みをそのまま保持; Maya-L 比の KL ダイバージェンスは 0.0197 (Maya-M)、0.0444 (Maya-S) - [モデルカード](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)。
+- **Mistral 5 Nano · Maya 量子化:** Maya-L は元の重みをそのまま保持; Maya-L 比の KL ダイバージェンスは 0.0197 (Maya-M)、0.0444 (Maya-S)、0.1172 (Maya-XS) - [モデルカード](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)。
 
 ## どれくらい速い?
 

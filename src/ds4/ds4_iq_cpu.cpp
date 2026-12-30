@@ -1974,6 +1974,27 @@ static bool iq1v_check_exact(int type, Fn&& fn, int nt = 3) {
             dot(n, &want, 0, w.data() + (size_t) r * rb, 0, ap[(size_t) t], 0, 1);
             if (std::memcmp(&got[(size_t) t * rows + r], &want, 4) != 0) return false;
         }
+    if (type == GGML_TYPE_IQ1_M) {
+        // Force a halfway case in the final delta add. With gradual underflow the
+        // two sums are 1 and 4 units of the least positive float. Multiplying
+        // the latter by 1/8 rounds to zero before a separate add, but a fused
+        // add rounds 1.5 units to 2. Let the linked ggml dot choose the form.
+        block_iq1_m weight{};
+        weight.qs[0] = 14;         // grid entry starts with 1, 0
+        weight.scales[1] = 0x10;   // FP16 scale 0x0001, unit group multipliers
+        block_q8_K act{};
+        act.d = 0x1p-125f;
+        act.qs[0] = 1;
+        act.qs[1] = 3;
+        act.bsums[0] = 4;
+        const void* in[] = {&act};
+        float observed = 0.f, expected = 0.f;
+        float* result[] = {&observed};
+        std::memcpy(w.data(), &weight, sizeof(weight));   // reuse the rows' buffer including prefetch space
+        fn(w.data(), sizeof(weight), QK_K, in, 1, result, 0, 1);
+        dot(QK_K, &expected, 0, w.data(), 0, &act, 0, 1);
+        if (std::memcmp(&observed, &expected, sizeof(expected)) != 0) return false;
+    }
     return true;
 }
 

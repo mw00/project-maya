@@ -165,13 +165,18 @@ bool check_backend(const std::string & label, nc::backend & be, const std::vecto
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        std::cerr << "usage: nc_test_mtp <model.gguf> [mtp.gguf] [--dump-row FILE]\n";
+        std::cerr << "usage: nc_test_mtp <model.gguf> [mtp.gguf] [--dump-row FILE] [--expect-dedup] "
+                     "[--expect-distinct] [--expect-native-mtp] [--expect-fail [SUBSTR]] [--cpu-only]\n";
         return 2;
     }
     nc::model_load_options opt;
     std::string dump_row;
-    bool expect_dedup    = false;
-    bool expect_distinct = false;
+    bool expect_dedup      = false;
+    bool expect_distinct   = false;
+    bool expect_native_mtp = false;
+    bool expect_fail       = false;
+    bool cpu_only          = false;
+    std::string expect_fail_substr;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--dump-row" && i + 1 < argc) {
@@ -180,18 +185,50 @@ int main(int argc, char ** argv) {
             expect_dedup = true;
         } else if (arg == "--expect-distinct") {
             expect_distinct = true;
+        } else if (arg == "--expect-native-mtp") {
+            expect_native_mtp = true;
+        } else if (arg == "--expect-fail") {
+            expect_fail = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                expect_fail_substr = argv[++i];
+            }
+        } else if (arg == "--cpu-only") {
+            cpu_only = true;
         } else if (opt.mtp_path.empty()) {
             opt.mtp_path = arg;
         }
     }
     opt.require_mtp = true;
+    if (expect_fail) {
+        try {
+            (void) nc::model::load(argv[1], opt);
+            std::cerr << "expected model load to fail, but it succeeded\n";
+            return 1;
+        } catch (const nc::error & e) {
+            const std::string msg = e.what();
+            if (!expect_fail_substr.empty() && msg.find(expect_fail_substr) == std::string::npos) {
+                std::cerr << "expected error containing '" << expect_fail_substr << "', got: " << msg << "\n";
+                return 1;
+            }
+            std::cout << "nc_test_mtp: expected failure observed (" << msg << ")\n";
+            return 0;
+        }
+    }
     std::unique_ptr<nc::model> m = nc::model::load(argv[1], opt);
     if (!m->has_mtp()) {
         std::cerr << "model has no MTP\n";
         return 1;
     }
+    if (expect_native_mtp) {
+        const nc::layer_tensors & mtp_l = m->layers[m->hp.n_layer];
+        if (!mtp_l.attn_norm || mtp_l.attn_norm->name != "mtp_layers.0.attention_norm.weight" ||
+            !mtp_l.nextn_eh_proj || mtp_l.nextn_eh_proj->name != "mtp_linear.weight") {
+            std::cerr << "expected native Mistral MTP layer tensors to be loaded\n";
+            return 1;
+        }
+    }
     if (expect_dedup && (m->mtp_token_embd != m->token_embd || m->mtp_output != m->output)) {
-        std::cerr << "expected identical sidecar token_embd/output to deduplicate to trunk tensors (#2052)\n";
+        std::cerr << "expected identical or inherited sidecar token_embd/output to share trunk tensors (#2052)\n";
         return 1;
     }
     if (expect_distinct && (m->mtp_token_embd == m->token_embd || m->mtp_output != m->output)) {
@@ -222,31 +259,35 @@ int main(int argc, char ** argv) {
     }
 
 #if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP) || defined(NC_WITH_SYCL)
+    if (!cpu_only) {
 #if defined(NC_WITH_HIP)
-    const char * gpu_label = "hip";
+        const char * gpu_label = "hip";
 #elif defined(NC_WITH_SYCL)
-    const char * gpu_label = "sycl";
+        const char * gpu_label = "sycl";
 #else
-    const char * gpu_label = "cuda";
+        const char * gpu_label = "cuda";
 #endif
-    nc::cuda_backend_options gopt;
-    gopt.devices = {0};
-    gopt.n_ctx   = 64;
-    gopt.kv      = "f32";
-    gopt.mtp     = true;
-    auto gpu_be = nc::make_cuda_backend(*m, gopt);
+        nc::cuda_backend_options gopt;
+        gopt.devices = {0};
+        gopt.n_ctx   = 64;
+        gopt.kv      = "f32";
+        gopt.mtp     = true;
+        auto gpu_be = nc::make_cuda_backend(*m, gopt);
 
-    std::vector<float>   gpu_row;
-    std::vector<int32_t> gpu_drafts;
-    if (!check_backend(gpu_label, *gpu_be, prompt, gpu_row, gpu_drafts)) {
-        return 1;
+        std::vector<float>   gpu_row;
+        std::vector<int32_t> gpu_drafts;
+        if (!check_backend(gpu_label, *gpu_be, prompt, gpu_row, gpu_drafts)) {
+            return 1;
+        }
+        const float diff = max_abs_diff(cpu_row, gpu_row);
+        std::cout << "cpu vs " << gpu_label << " mtp draft_row maxdiff=" << diff << "\n";
+        if (diff > 1e-3f || cpu_drafts != gpu_drafts) {
+            std::cerr << "CPU vs " << gpu_label << " MTP parity failed! diff=" << diff << "\n";
+            return 1;
+        }
     }
-    const float diff = max_abs_diff(cpu_row, gpu_row);
-    std::cout << "cpu vs " << gpu_label << " mtp draft_row maxdiff=" << diff << "\n";
-    if (diff > 1e-3f || cpu_drafts != gpu_drafts) {
-        std::cerr << "CPU vs " << gpu_label << " MTP parity failed! diff=" << diff << "\n";
-        return 1;
-    }
+#else
+    (void) cpu_only;
 #endif
     std::cout << "nc_test_mtp: PASS\n";
     return 0;

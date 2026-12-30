@@ -420,6 +420,102 @@ void test_default_mode_unchanged() {
           "default mode should track measured draft_ms");
 }
 
+void test_mtp_lockout_bounded_cooldown_and_recovery() {
+    // Mixed lead+helper timings (e.g. RX 7900 XTX + Gorgon Halo): plain v1=13.0ms (~77 tok/s),
+    // v2=15.0ms, v4=18.5ms, dstep=2.5ms. A hard-entropy stretch briefly dips mtp_tps below
+    // 0.94 * plain_v and triggers lockout; once cooldown (16 plain rounds) expires, a 4-round
+    // high-acceptance re-probe must unlock MTP and keep it active on the next segment.
+    nc::draft_policy pol;
+    for (int i = 0; i < 4; ++i) {
+        pol.observe_verify(1, 13.0);
+        pol.observe_verify(2, 15.0);
+        pol.observe_verify(4, 18.5);
+    }
+    const float sp_low[2] = {0.40f, 0.35f};
+    for (int i = 0; i < 16; ++i) {
+        pol.observe_mtp(sp_low, 1, 0, 1, 1, 2.5, 15.0);  // 1 tok / 17.5ms = 57.1 tok/s < 72.3 tok/s
+    }
+    check(pol.plan_mtp_ask(6, 0) == 0, "hard-entropy stretch should engage temporary MTP lockout");
+
+    // Lockout holds during the 16-round cooldown.
+    for (int i = 0; i < 15; ++i) {
+        pol.observe_verify(1, 13.0);
+    }
+    check(pol.plan_mtp_ask(6, 0) == 0, "MTP lockout should hold before cooldown expires");
+
+    // On round 16 of cooldown, re-probe opens instead of waiting 256 rounds.
+    pol.observe_verify(1, 13.0);
+    check(pol.plan_mtp_ask(6, 0) >= 1, "MTP re-probe must open once 16-round cooldown expires");
+
+    // 4-round segment-2 coding burst (~95+ tok/s) unlocks MTP and refreshes EMA so it stays unlocked.
+    const float sp_hi[3] = {0.92f, 0.88f, 0.84f};
+    for (int i = 0; i < 4; ++i) {
+        check(pol.plan_mtp_ask(6, 0) >= 1, "re-probe must stay open for full 4-round probe burst");
+        pol.observe_mtp(sp_hi, 3, 2, 3, 3, 7.5, 18.5);  // 3 tok / 26.0ms = 115.4 tok/s
+    }
+    check(pol.plan_mtp_ask(6, 0) >= 2, "successful re-probe must unlock MTP with multi-token ask");
+    // Must not immediately re-lock on the next normal round.
+    pol.observe_mtp(sp_hi, 3, 2, 3, 3, 7.5, 18.5);
+    check(pol.plan_mtp_ask(6, 0) >= 2, "unlocked MTP must stay active after recovery");
+}
+
+void test_mtp_lockout_backoff_on_unprofitable_hardware() {
+    // Heavy CPU-offload timings where even 100%-accepted MTP loses to plain decode:
+    // plain v1=40ms (25 tok/s), v2=95ms, dstep=15ms -> 2 tok / 110ms = 18.2 tok/s < 23.5 tok/s.
+    nc::draft_policy pol;
+    for (int i = 0; i < 4; ++i) {
+        pol.observe_verify(1, 40.0);
+        pol.observe_verify(2, 95.0);
+    }
+    const float sp[1] = {0.95f};
+    for (int i = 0; i < 16; ++i) {
+        pol.observe_mtp(sp, 1, 1, 1, 1, 15.0, 95.0);
+    }
+    check(pol.plan_mtp_ask(4, 0) == 0, "unprofitable hardware should lock out MTP");
+
+    // Expire initial 16-round cooldown, run 4-round re-probe that still loses -> backs off to 32 rounds.
+    for (int i = 0; i < 16; ++i) {
+        pol.observe_verify(1, 40.0);
+    }
+    check(pol.plan_mtp_ask(4, 0) >= 1, "initial cooldown expiry should allow re-probe");
+    for (int i = 0; i < 4; ++i) {
+        pol.observe_mtp(sp, 1, 1, 1, 1, 15.0, 95.0);
+    }
+    check(pol.plan_mtp_ask(4, 0) == 0, "failed re-probe must re-lock MTP");
+    for (int i = 0; i < 24; ++i) {
+        pol.observe_verify(1, 40.0);
+    }
+    check(pol.plan_mtp_ask(4, 0) == 0, "backed-off 32-round cooldown must still hold at round 24");
+    for (int i = 0; i < 8; ++i) {
+        pol.observe_verify(1, 40.0);
+    }
+    check(pol.plan_mtp_ask(4, 0) >= 1, "backed-off 32-round cooldown should re-probe at round 32");
+}
+
+void test_mtp_outlier_spike_and_warmup_do_not_lockout() {
+    nc::draft_policy pol;
+    for (int i = 0; i < 4; ++i) {
+        pol.observe_verify(1, 13.0);
+        pol.observe_verify(2, 15.0);
+        pol.observe_verify(4, 18.5);
+    }
+    const float sp[3] = {0.90f, 0.85f, 0.80f};
+    for (int i = 0; i < 16; ++i) {
+        pol.observe_mtp(sp, 3, 2, 3, 3, 7.0, 18.5);
+    }
+    // Inject a warmup step (verify_ms=0) and a large transient latency spike (500ms).
+    pol.observe_mtp(sp, 3, 0, 3, 3, 50.0, 0.0);
+    pol.observe_mtp(sp, 3, 2, 3, 3, 7.0, 500.0);
+    check(pol.plan_mtp_ask(6, 0) >= 2, "transient spike and warmup step must not falsely lock out MTP");
+
+    // A short burst of 0-draft rounds while empirical mtp_tps is still profitable must tighten
+    // burst depth to k=1 rather than silently returning 0 without engaging cooldown recovery.
+    for (int i = 0; i < 6; ++i) {
+        pol.observe_mtp(nullptr, 0, 0, 1, 3, 2.5, 13.0);
+    }
+    check(pol.plan_mtp_ask(6, 0) >= 1, "profitable MTP must tighten to k>=1 instead of silent 0-freeze");
+}
+
 }  // namespace
 
 int main() {
@@ -427,6 +523,9 @@ int main() {
     test_repeatable_still_responds_to_acceptance();
     test_default_mode_unchanged();
     test_sampled_mtp_confidence_boundaries();
+    test_mtp_lockout_bounded_cooldown_and_recovery();
+    test_mtp_lockout_backoff_on_unprofitable_hardware();
+    test_mtp_outlier_spike_and_warmup_do_not_lockout();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "nc_test_draft_policy: %d failure(s)\n", g_fail);
