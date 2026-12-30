@@ -164,4 +164,26 @@ bool exl3_cpu_has_vbmi2() { return false; }
 bool exl3_cpu_vbmi2_k8() { return false; }
 void exl3_cpu_set_vbmi2_k8(bool) {}
 
+// The two generic float reductions maya-ds4's CPU lane runs: the weighted sum of the expert outputs sitting in
+// this token's slots back into the token's row, and the sum of a token's pieces.  These are not EXL3 decoding.
+// On x86 they live in exl3_cpu.cpp, where an AVX-512 or AVX2 tier runs first and these very loops are the
+// fallback under it; since v1.2.44 ds4_model.cu calls them on every platform, and a non-x86 host - which builds
+// this file instead of that one - had no definition to link against.  The arithmetic order is the x86 file's, so
+// both hosts add the same numbers in the same sequence.  The EXL3 quant entries above still answer "not here".
+void exl3_cpu_reduce_sum(const float* base, size_t stride, int count, float* out) {
+    for (int cc = 0; cc < 128; ++cc) out[cc] = 0.0f;
+    for (int q = 0; q < count; ++q) {
+        const float* p = base + (size_t) q * stride;
+        for (int cc = 0; cc < 128; ++cc) out[cc] += p[cc];
+    }
+}
+
+void exl3_cpu_weighted_sum(const float* const* ys, const float* ws, int count, int len, float* out) {
+    for (int e = 0; e < len; ++e) {
+        float a = 0.0f;
+        for (int i = 0; i < count; ++i) a += ws[i] * ys[i][e];
+        out[e] = a;
+    }
+}
+
 }  // namespace maya::kernels::cpu
