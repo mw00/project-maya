@@ -91,6 +91,10 @@ public:
         std::function<uint8_t*(void*, size_t)> map_chunk;   // optional: pin & map chunk for GPU zero-copy -> device ptr
         std::function<void(void*)> unmap_chunk;             // optional: unpin chunk before os::anon_free
         size_t pin_budget = 0;                              // optional max bytes to pin (0: unlimited)
+        int huge_pages = 0;                                 // 0: off, 1: try 2 MB large pages with fallback
+        bool large_for_pinned = true;                       // false if GPU host-register rejects large-page chunks
+        size_t large_budget = ~size_t{0};                   // optional non-pageable large-page cap (~0: unlimited, 0: disallow)
+        std::vector<int> reader_cpus;                       // optional multi-core affinity mask for reader threads
     };
     /// counters (any thread): asks served from a slot, asks read (or not: no_slot), the lookahead's guesses (asked for
     /// later, given up unasked, dropped unread), slots given up for another expert, reads failed, experts put, bytes
@@ -130,13 +134,13 @@ public:
         for (std::thread& t : th_) t.join();   // (a read under way ends first: it writes into a chunk)
         for (const Chunk& c : retired_pinned_) {
             if (c.dev_ptr != nullptr && cfg_.unmap_chunk) cfg_.unmap_chunk(c.ptr);
-            os::anon_free(c.ptr, c.bytes);
+            os::anon_free(c.ptr, c.alloc_bytes);
         }
         retired_pinned_.clear();
         for (const SClass& sc : classes_) {
             for (const Chunk& c : sc.chunks) {
                 if (c.dev_ptr != nullptr && cfg_.unmap_chunk) cfg_.unmap_chunk(c.ptr);
-                os::anon_free(c.ptr, c.bytes);
+                os::anon_free(c.ptr, c.alloc_bytes);
             }
         }
     }
@@ -261,7 +265,10 @@ public:
             where_[l].assign((size_t) std::max(0, geo_[l].n_exp), -1);
             heat_[l].assign((size_t) std::max(0, geo_[l].n_exp), 0.0f);
         }
-        for (int i = 0; i < std::max(1, cfg_.readers); ++i) th_.emplace_back([this] { reader(); });
+        for (int i = 0; i < std::max(1, cfg_.readers); ++i) {
+            th_.emplace_back([this] { reader(); });
+            if (!cfg_.reader_cpus.empty()) os::pin_thread_mask(th_.back(), cfg_.reader_cpus);
+        }
         return true;
     }
 
@@ -293,6 +300,7 @@ public:
                 for (size_t i = 0; i < sc.nalloc; ++i) slots_[sc.first + i].dev_base = nullptr;
             }
             pinned_bytes_.store(0, std::memory_order_relaxed);
+            pinned_large_bytes_.store(0, std::memory_order_relaxed);
         }
         if (cfg_.unmap_chunk)
             for (uint8_t* p : ptrs) cfg_.unmap_chunk(p);
@@ -313,11 +321,12 @@ public:
         }
         for (const Chunk& ch : unmap_list) {
             if (ch.dev_ptr != nullptr && cfg_.unmap_chunk) cfg_.unmap_chunk(ch.ptr);
-            os::anon_free(ch.ptr, ch.bytes);
+            os::anon_free(ch.ptr, ch.alloc_bytes);
         }
         while (pending_pin_n_.load(std::memory_order_acquire) > 0) {
             uint8_t* ptr = nullptr;
-            size_t bytes = 0;
+            size_t bytes = 0, alloc_bytes = 0;
+            bool is_large = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (!pin_ok_ || !cfg_.map_chunk) {
@@ -327,11 +336,14 @@ public:
                 bool found = false;
                 for (SClass& sc : classes_) {
                     for (Chunk& ch : sc.chunks) {
-                        if (ch.dev_ptr == nullptr &&
+                        const size_t pb = ch.large_pages ? ch.alloc_bytes : ch.bytes;
+                        if (ch.dev_ptr == nullptr && (!ch.large_pages || cfg_.large_for_pinned) &&
                             (cfg_.pin_budget == 0 ||
-                             pinned_bytes_.load(std::memory_order_relaxed) + ch.bytes <= cfg_.pin_budget)) {
+                             pinned_bytes_.load(std::memory_order_relaxed) + pb <= cfg_.pin_budget)) {
                             ptr = ch.ptr;
                             bytes = ch.bytes;
+                            alloc_bytes = ch.alloc_bytes;
+                            is_large = ch.large_pages;
                             pinning_ptr_ = ptr;
                             found = true;
                             break;
@@ -344,7 +356,8 @@ public:
                     break;
                 }
             }
-            uint8_t* dp = cfg_.map_chunk(ptr, bytes);
+            const size_t pin_bytes = is_large ? alloc_bytes : bytes;
+            uint8_t* dp = cfg_.map_chunk(ptr, pin_bytes);
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 pinning_ptr_ = nullptr;
@@ -357,13 +370,14 @@ public:
                 for (SClass& sc : classes_) {
                     size_t off = 0;
                     for (Chunk& ch : sc.chunks) {
-                        const size_t c_slots = ch.bytes / sc.slot_bytes;
+                        const size_t c_slots = ch.n_slots;
                         if (ch.ptr == ptr) {
                             ch.dev_ptr = dp;
                             const size_t base_idx = sc.first + off;
                             for (size_t i = 0; i < c_slots; ++i)
                                 slots_[base_idx + i].dev_base = dp + i * sc.slot_bytes;
-                            pinned_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+                            pinned_bytes_.fetch_add(pin_bytes, std::memory_order_relaxed);
+                            if (is_large) pinned_large_bytes_.fetch_add(pin_bytes, std::memory_order_relaxed);
                             attached = true;
                             break;
                         }
@@ -372,12 +386,13 @@ public:
                     if (attached) break;
                 }
                 if (!attached) {
-                    retired_pinned_.push_back({ptr, bytes, dp});
+                    retired_pinned_.push_back({ptr, bytes, dp, 0, alloc_bytes, is_large});
                     retired_n_.store(retired_pinned_.size(), std::memory_order_release);
                 }
             }
         }
     }
+    size_t large_bytes() const { return large_bytes_.load(std::memory_order_relaxed); }
     size_t slots_max() const { return nmax_; }
     size_t slots_now() const {   // (allocated)
         std::lock_guard<std::mutex> lk(mu_);
@@ -737,7 +752,7 @@ public:
             const size_t cb = std::max<size_t>(1, max_chunk_bytes_);
             if (av < cfg_.floor) {
                 size_t pending_free = 0;
-                for (const Chunk& ch : retired_pinned_) pending_free += ch.bytes;
+                for (const Chunk& ch : retired_pinned_) pending_free += ch.alloc_bytes;
                 const size_t want = (size_t) (cfg_.floor - av);
                 if (want > pending_free) gave = shrink(want - pending_free, free_unpinned, free_pinned);
                 grow_ok_ = false;
@@ -747,9 +762,9 @@ public:
         }
         for (const Chunk& ch : free_pinned) {
             if (ch.dev_ptr != nullptr && cfg_.unmap_chunk) cfg_.unmap_chunk(ch.ptr);
-            os::anon_free(ch.ptr, ch.bytes);
+            os::anon_free(ch.ptr, ch.alloc_bytes);
         }
-        for (const Chunk& ch : free_unpinned) os::anon_free(ch.ptr, ch.bytes);
+        for (const Chunk& ch : free_unpinned) os::anon_free(ch.ptr, ch.alloc_bytes);
         return gave;
     }
 
@@ -773,6 +788,9 @@ private:
         uint8_t* ptr = nullptr;
         size_t bytes = 0;
         uint8_t* dev_ptr = nullptr;
+        size_t n_slots = 0;
+        size_t alloc_bytes = 0;
+        bool large_pages = false;
     };
     struct SClass {
         size_t tr[3] = {0, 0, 0};
@@ -920,18 +938,46 @@ private:
             grow_ok_ = false;   // (until watch() sees the room)
             return false;
         }
-        uint8_t* p = (uint8_t*) os::anon_alloc(bytes, -1, 1);
+        const size_t rounded = (bytes + os::kHuge2M - 1) / os::kHuge2M * os::kHuge2M;
+        const size_t cur_pin = pinned_bytes_.load(std::memory_order_relaxed);
+        const size_t cur_large = large_bytes_.load(std::memory_order_relaxed);
+        const bool want_pin = pin_ok_ && cfg_.map_chunk &&
+                              (cfg_.pin_budget == 0 || cur_pin + bytes <= cfg_.pin_budget);
+        const bool large_fits_pin = !want_pin || (cfg_.large_for_pinned && (cfg_.pin_budget == 0 || cur_pin + rounded <= cfg_.pin_budget));
+        const size_t cur_pin_large = pinned_large_bytes_.load(std::memory_order_relaxed);
+        const size_t nonpage_now = cur_pin + cur_large - std::min(cur_pin_large, std::min(cur_pin, cur_large));
+        const bool large_fits_budget = cfg_.large_budget == ~size_t{0} || nonpage_now + rounded <= cfg_.large_budget;
+        uint8_t* p = nullptr;
+        size_t alloc_bytes = bytes;
+        bool got_large = false;
+        if (cfg_.huge_pages > 0 && large_fits_pin && large_fits_budget) {
+            if (av == ~uint64_t{0} || av >= (uint64_t) rounded + cfg_.grow_room) {
+                size_t got = 0;
+                p = (uint8_t*) os::huge_alloc(bytes, -1, 1, &got);
+                if (p != nullptr) {
+                    alloc_bytes = got > 0 ? got : rounded;
+                    got_large = true;
+                }
+            }
+        }
+        if (p == nullptr) {
+            p = (uint8_t*) os::anon_alloc(bytes, -1, 1);
+            alloc_bytes = bytes;
+        }
         if (p == nullptr) {
             grow_ok_ = false;
             return false;
         }
+        if (got_large) large_bytes_.fetch_add(alloc_bytes, std::memory_order_relaxed);
         uint8_t* dp = nullptr;
-        if (pin_ok_ && cfg_.map_chunk &&
-            (cfg_.pin_budget == 0 || pinned_bytes_.load(std::memory_order_relaxed) + bytes <= cfg_.pin_budget)) {
+        const size_t pin_bytes = got_large ? alloc_bytes : bytes;
+        if (want_pin && (!got_large || cfg_.large_for_pinned) &&
+            (cfg_.pin_budget == 0 || cur_pin + pin_bytes <= cfg_.pin_budget)) {
             if (!runtime_mode_) {
-                dp = cfg_.map_chunk(p, bytes);
+                dp = cfg_.map_chunk(p, pin_bytes);
                 if (dp != nullptr) {
-                    pinned_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+                    pinned_bytes_.fetch_add(pin_bytes, std::memory_order_relaxed);
+                    if (got_large) pinned_large_bytes_.fetch_add(pin_bytes, std::memory_order_relaxed);
                 } else {
                     pin_ok_ = false;
                 }
@@ -939,7 +985,7 @@ private:
                 pending_pin_n_.fetch_add(1, std::memory_order_release);
             }
         }
-        sc.chunks.push_back({p, bytes, dp});
+        sc.chunks.push_back({p, bytes, dp, n, alloc_bytes, got_large});
         const size_t base_idx = sc.first + sc.nalloc;
         for (size_t i = n; i-- > 0;) {   // (the lowest first out of free)
             Slot& sp = slots_[base_idx + i];
@@ -1006,7 +1052,7 @@ private:
                 if (sc.chunks.empty()) continue;
                 const size_t c = sc.chunks.size() - 1;
                 if (sc.chunks[c].ptr == pinning_ptr_) continue;
-                const size_t c_slots = sc.chunks[c].bytes / sc.slot_bytes;
+                const size_t c_slots = sc.chunks[c].n_slots;
                 const size_t first_off = sc.nalloc - c_slots;
                 bool busy = false;
                 for (size_t i = first_off; i < sc.nalloc && !busy; ++i) {
@@ -1023,7 +1069,7 @@ private:
             SClass& sc = classes_[(size_t) pick];
             const size_t c = sc.chunks.size() - 1;
             const Chunk ch = sc.chunks[c];
-            const size_t c_slots = ch.bytes / sc.slot_bytes;
+            const size_t c_slots = ch.n_slots;
             const size_t first_off = sc.nalloc - c_slots;
             const size_t first_sid = sc.first + first_off;
             const size_t end_sid = sc.first + sc.nalloc;
@@ -1038,8 +1084,11 @@ private:
                 slots_[sid].base = nullptr;
                 slots_[sid].dev_base = nullptr;
             }
+            if (ch.large_pages) large_bytes_.fetch_sub(ch.alloc_bytes, std::memory_order_relaxed);
             if (ch.dev_ptr != nullptr && cfg_.unmap_chunk) {
-                pinned_bytes_.fetch_sub(ch.bytes, std::memory_order_relaxed);
+                const size_t sub_pb = ch.large_pages ? ch.alloc_bytes : ch.bytes;
+                pinned_bytes_.fetch_sub(sub_pb, std::memory_order_relaxed);
+                if (ch.large_pages) pinned_large_bytes_.fetch_sub(sub_pb, std::memory_order_relaxed);
                 if (runtime_mode_) {
                     retired_pinned_.push_back(ch);
                     retired_n_.store(retired_pinned_.size(), std::memory_order_release);
@@ -1052,7 +1101,7 @@ private:
             sc.chunks.pop_back();
             sc.nalloc = first_off;
             nalloc_ -= c_slots;
-            reclaimed += ch.bytes;
+            reclaimed += ch.alloc_bytes;
             ++done;
             counts_.shrunk.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1142,6 +1191,8 @@ private:
     std::atomic<size_t> retired_n_{0};
     std::atomic<size_t> pending_pin_n_{0};
     std::atomic<size_t> pinned_bytes_{0};
+    std::atomic<size_t> large_bytes_{0};
+    std::atomic<size_t> pinned_large_bytes_{0};
     mutable std::mutex mu_;   // (the slots' bookkeeping; before q_mu_ when both)
     std::mutex q_mu_;
     std::condition_variable q_cv_;

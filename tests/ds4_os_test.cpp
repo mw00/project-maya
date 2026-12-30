@@ -129,11 +129,58 @@ void test_live_host_api() {
 #endif
 }
 
+void test_win_group_mask_for_cpus() {
+    using namespace maya::ds4::os::detail;
+    uint16_t grp = 99;
+    uint64_t mask = 0;
+    check(win_group_mask_for_cpus({64, 66, 70}, grp, mask) && grp == 1 &&
+              mask == ((uint64_t{1} << 0) | (uint64_t{1} << 2) | (uint64_t{1} << 6)),
+          "group 1 cpus map cleanly into single GROUP_AFFINITY mask");
+    check(win_group_mask_for_cpus({-1, 65, 2, 67}, grp, mask) && grp == 1 &&
+              mask == ((uint64_t{1} << 1) | (uint64_t{1} << 3)),
+          "mixed-group cpu list keeps target group of first valid cpu");
+    check(!win_group_mask_for_cpus({}, grp, mask), "empty cpu list rejected");
+    check(!win_group_mask_for_cpus({-5, 64 * 64}, grp, mask), "invalid cpu list rejected");
+}
+
+void test_win_l3_domains_multigroup_equal_masks() {
+    using namespace maya::ds4::os::detail;
+    // Dual-socket >64-CPU host where Group 0 and Group 1 have identical 0xFFFF bitmasks per CCD.
+    // Dedup must compare full (group, mask) so Group 1 CCDs are NOT dropped as duplicates of Group 0.
+    std::vector<WinL3Record> caches = {
+        {32ULL << 20, {{0, 0xFFFFULL}}},
+        {32ULL << 20, {{0, 0xFFFFULL}}},   // true duplicate inside Group 0
+        {96ULL << 20, {{0, 0xFFFF0000ULL}}},   // 3D V-Cache CCD in Group 0 (must sort first)
+        {32ULL << 20, {{1, 0xFFFFULL}}},   // same bitmask 0xFFFF in Group 1!
+        {32ULL << 20, {{1, 0xFFFF0000ULL}}},
+    };
+    std::vector<WinCoreRecord> cores;
+    for (uint16_t g = 0; g < 2; ++g) {
+        for (int c = 0; c < 16; ++c) cores.push_back({1, {{g, uint64_t{3} << (2 * c)}}});
+    }
+    auto doms = build_win_l3_domains(caches, cores, /*single_group=*/true, /*pgrp=*/1, ~uint64_t{0}, ~uint64_t{0});
+    check(doms.size() == 4, "dual-socket equal-mask L3 domains keep all 4 CCDs across Groups 0 and 1");
+    if (doms.size() == 4) {
+        check(doms[0].cache_bytes == (96ULL << 20) && doms[0].cores.size() == 8 && doms[0].cores[0].cpus[0] == 16,
+              "96 MB V-Cache CCD sorts first");
+        check(doms[1].cores.size() == 8 && doms[1].cores[0].cpus[0] == 0, "Group 0 CCD0 follows");
+        check(doms[2].cores.size() == 8 && doms[2].cores[0].cpus[0] == 64, "Group 1 CCD0 preserved at cpu 64");
+        check(doms[3].cores.size() == 8 && doms[3].cores[0].cpus[0] == 80, "Group 1 CCD1 preserved at cpu 80");
+    }
+    // Explicit single-group affinity restriction (start /affinity 0x0F in Group 0): only 2 cores in Group 0 remain.
+    auto rdoms = build_win_l3_domains(caches, cores, /*single_group=*/true, /*pgrp=*/0, 0x0FULL, ~uint64_t{0});
+    check(rdoms.size() == 1 && rdoms[0].cores.size() == 2 && rdoms[0].cores[0].cpus[0] == 0 &&
+              rdoms[0].cores[1].cpus[0] == 2,
+          "explicit single-group affinity restricts L3 domains to allowed Group 0 cores");
+}
+
 }  // namespace
 
 int main() {
     test_cpu_affinity_mapping();
+    test_win_group_mask_for_cpus();
     test_dual_socket_128_cpu_group1_inheritance();
+    test_win_l3_domains_multigroup_equal_masks();
     test_single_numa_node_over_64_cpus();
     test_explicit_single_group_affinity_restriction();
     test_live_host_api();

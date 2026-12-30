@@ -751,6 +751,74 @@ int main(int argc, char** argv) {
     test_put(m);
     test_size_classes(dir);
     test_pin_and_runtime_drain(m);
+    {   // Chunk::n_slots & large_pages fallback + large_for_pinned=false runtime pin guard
+        Mk k;
+        k.slots = 12;
+        k.chunk = 4;
+        k.readers = 2;
+        uint64_t avail = (uint64_t) 64 << 30;
+        k.avail = [&] { return avail; };
+        ExpertStore::Cfg cfg;
+        cfg.budget = k.slots * ExpertStore::slot_layout(m.geo);
+        cfg.chunk_slots = k.chunk;
+        cfg.readers = k.readers;
+        cfg.policy = ExpertStore::kLfu;
+        cfg.ram_avail = k.avail;
+        cfg.floor = (size_t) 4 << 30;
+        cfg.grow_room = (size_t) 1 << 30;
+        cfg.huge_pages = 1;
+        cfg.large_for_pinned = false;
+        int map_calls = 0;
+        cfg.map_chunk = [&](void* p, size_t) -> uint8_t* {
+            ++map_calls;
+            return (uint8_t*) p;
+        };
+        cfg.unmap_chunk = [&](void*) {};
+        ExpertStore st;
+        std::string err_hp;
+        EXPECT(st.init(cfg, m.geo, m.plain, err_hp));
+        for (int e = 0; e < 4; ++e) {
+            ExpertStore::Hold h;
+            st.begin(0, &e, 1, h);
+            std::vector<int> out;
+            while (st.next(h, out, true)) {}
+            st.release(h);
+        }
+        st.set_runtime_mode();
+        for (int e = 0; e < 4; ++e) {
+            ExpertStore::Hold h;
+            st.begin(1, &e, 1, h);
+            std::vector<int> out;
+            while (st.next(h, out, true)) {}
+            st.release(h);
+        }
+        st.drain_gpu_work();
+        EXPECT(map_calls >= 1);
+        avail = (uint64_t) 1 << 30;   // force shrink across chunks with explicit n_slots
+        EXPECT(st.watch() >= 1);
+        st.drain_gpu_work();
+        st.unpin_all();
+        EXPECT(st.pinned_bytes() == 0);
+    }
+    {   // large_budget == 0 strictly disallows 2 MB large pages (not unlimited)
+        ExpertStore::Cfg cfg;
+        cfg.budget = 8 * ExpertStore::slot_layout(m.geo);
+        cfg.chunk_slots = 4;
+        cfg.readers = 1;
+        cfg.huge_pages = 1;
+        cfg.large_budget = 0;
+        ExpertStore st;
+        std::string err_lb;
+        EXPECT(st.init(cfg, m.geo, m.plain, err_lb));
+        for (int e = 0; e < 4; ++e) {
+            ExpertStore::Hold h;
+            st.begin(0, &e, 1, h);
+            std::vector<int> out;
+            while (st.next(h, out, true)) {}
+            st.release(h);
+        }
+        EXPECT(st.large_bytes() == 0);
+    }
     if (failures == 0) std::fprintf(stderr, "ds4_store_test: ALL OK\n");
     else std::fprintf(stderr, "ds4_store_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;
