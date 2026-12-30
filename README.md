@@ -558,6 +558,22 @@ MTP drafting rows compare v1.2.6 with the updated Q8_0 `--mtp` drafter (draft wi
 - **Saved:** sidebar tracks estimated API savings in `token-savings.json` (editable in **Settings › Savings**).
 - **APIs and agents:** OpenAI (`/v1`), Anthropic (`/v1/messages`, e.g. `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`), Responses (`/v1/responses`, [docs/RESPONSES.md](docs/RESPONSES.md)), and Model API (`/api/tags`, `/api/chat`, `/api/pull`, etc.). Supports streaming tool calls, `"return_progress": true`, and `"cors_origins"` ([docs/SETUP.md](docs/SETUP.md#web-pages-on-another-address)).
 - **Pictures, files, and MCP:** attach images, videos (on supported models), PDFs, and office/text docs in chat or API; optional `poppler-utils` improves PDF parsing. GLM-5.3 is text only; Intel Arc preview supports pictures on DeepSeek 1214 (GLM, Hy4, Qwen4, and Inkling 2 Mini on Arc are text only). Configure MCP servers via `"mcp_servers"` ([serve/mcp.py](serve/mcp.py)).
+  DeepSeek image parts can include a `uuid` alongside their data. Later requests can send
+  `{"type":"image_url","image_url":null,"uuid":"frame-1"}` to reuse that picture. The server keeps the
+  64 most recently used UUIDs in memory. A retained UUID keeps its original picture. After a server restart
+  or eviction, the client can register it again with its data. A missing UUID returns HTTP 400 with `Cache miss for image at index N but data is not provided.`
+  so the client can retry with the image data.
+  UUID lookup is isolated by the **authenticated API key** (Bearer and `x-api-key` use the same namespace).
+  Another key cannot resolve or overwrite that key's UUID, even when it knows the ID. Clients sharing one key
+  share its namespace; use separate keys for separate tenants.
+  With no configured API key, each conversation uses a separate 256-bit bearer token: retain the
+  `X-Maya-Image-Session` response header and send it on subsequent requests in that conversation.
+  Omit it to start a new conversation. Treat this token as a secret; an image UUID or a JSON conversation ID
+  alone cannot open its namespace. Clients that do not retain the header must resend image data each time.
+  The token is available on JSON and streaming responses and exposed to allowed CORS origins. UUID entries
+  use a bounded **64-entry total LRU**, keyed by namespace and ID, not 64 entries multiplied by client count.
+  Prepared RGB pictures are stored in host RAM, not VRAM. The limit is 64 IDs, not a byte budget:
+  memory depends on resized dimensions, and the ordinary 32-picture content cache shares references where possible.
 - **Remote and Docker:** always set an API key when binding beyond localhost ([docs/SETUP.md](docs/SETUP.md)). No official Docker image; build recipe in [docs/DOCKER.md](docs/DOCKER.md).
 - **Tuning and options:** `./maya.sh --calibrate` tunes to your PC (time varies by model and storage). <a name="deepseek-engram-prompt-read-ahead"></a><a name="deepseek-conversations-kept"></a><a name="deepseek-loading-the-experts"></a>Per-model options (including DeepSeek Engram read-ahead, kept conversations, and expert loading): [docs/MODELS.md](docs/MODELS.md) · all settings: [docs/SETTINGS.md](docs/SETTINGS.md).
 
