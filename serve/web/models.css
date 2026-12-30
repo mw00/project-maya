@@ -213,3 +213,8 @@
   .mdl-facts { grid-template-columns: 1fr; gap: 2px; }
   .mdl-facts dd { margin-bottom: 8px; }
 }
+
+/* disabled (grayed out) setting rows: not available for this model */
+.mdl-field--off { opacity: .55; }
+.mdl-field--off .mdl-field__ctl { pointer-events: none; }
+
