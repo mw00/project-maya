@@ -1588,10 +1588,12 @@ struct Model::Impl {
             }
             // (#1026) ... beside it what this PC's start and requests allocated after the residency before (the default
             // reserve keeps v1.1.73's residency unless the measured figure uses it up)
+            bool integrated = false;   // (the device's memory is the machine's: one pool, counted twice)
             {
                 if (late.gpus.size() != D.size()) late.init("mm3", o.pack, "MAYA_MM3_LATE_FILE", "MAYA_MM3_LATE_MB", D.size());
                 cudaDeviceProp pr{};
                 if (cudaGetDeviceProperties(&pr, d.id) != cudaSuccess) (void) cudaGetLastError();
+                integrated = pr.integrated != 0;
                 char kb[256];
                 std::snprintf(kb, sizeof kb, "|gpu %d %s %x:%x %zu MiB|ctx %d seqs %d staging %d cap %d dspark %d vision %d",
                               d.id, pr.name, (unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID, tot >> 20, o.max_ctx,
@@ -1601,7 +1603,23 @@ struct Model::Impl {
                 late.set_reserve(di, reserve - late.gpus[di].g.late);
                 late.set_room(di, fr > reserve ? fr - reserve : 0);   // (the experts' room: all of it can give way)
             }
-            size_t budget = fr > reserve ? fr - reserve : 0;
+            // (the residency is not the last thing this GPU is asked for: the copy's two pinned buffers and the driver's
+            //  staging behind a pageable one, the graphs, the BLAS workspace, the next request's alignment - and on a
+            //  device that reports itself integrated every one of those comes from the same physical memory the OS is
+            //  counting as RAM.  To size this from `fr` down to the last byte is what ended a start whose plan had
+            //  fitted: 59 layers took the whole pool, the 60th was refused even a single 13 MB expert, and the copy
+            //  that followed then had no memory left to copy with.  So keep a floor under it.  On an integrated device
+            //  it is the headroom this engine already holds back for the RAM tier - a tenth of the RAM, 4 to 16 GB -
+            //  because the two tiers spend one memory and maya-ds4 seats its experts exactly that way: it loads 95.76
+            //  GB of them on this machine and reports 4080 MiB still free.  On a card of its own, a sixteenth of what
+            //  is free, never under 2 GB.  MAYA_MM3_RESID_FLOOR_MB: this PC's number, 0 to go back to spending it all)
+            size_t slack = std::max<size_t>((size_t) 2 << 30, (fr > reserve ? fr - reserve : 0) / 16);
+            if (integrated) slack = std::max(slack, (size_t) ram_headroom());
+            if (const char* fv = ::mm3::env("MM3_RESID_FLOOR_MB")) {
+                const long v = std::atol(fv);
+                if (v >= 0) slack = (size_t) v << 20;
+            }
+            size_t budget = fr > reserve + slack ? fr - reserve - slack : 0;
             std::vector<int> nres(moe_layers.size(), 0);
             const int cap = o.resident_cap < 0 ? g.n_exp : std::min(o.resident_cap, g.n_exp);
             std::vector<std::vector<int>> chosen(moe_layers.size());
@@ -1636,11 +1654,45 @@ struct Model::Impl {
                     }
                 }
             }
+            bool dry = false;   // (a refusal of a single expert: this pool is gone, and every later layer's ask is a number the driver has already said no to)
+            int shed = 0;       // (layers seated below what the plan asked for)
+            long long gave_up = 0;   // (their experts left outside VRAM)
             for (size_t i = 0; i < moe_layers.size(); ++i) {
                 Layer& l = L[(size_t) moe_layers[i]];
                 l.res_slot.assign((size_t) g.n_exp, -1);
                 l.res_ids.clear();
-                if (nres[i] > 0 && !dalloc(d.id, l.res_base, (size_t) nres[i] * l.blob, err)) return false;
+                if (dry) { nres[i] = 0; continue; }
+                // Ask for this layer's resident pool; if the driver refuses, keep the hotter half and ask again, down
+                // to none.  The order chosen above is by routing counts, so halving sheds the coldest experts first,
+                // and keeping none is a state the rest of the engine already runs: the layer reads its experts from
+                // the pack in place.  Either way the model loads and says what it gave up.
+                const int planned = nres[i];
+                int keep = planned;
+                while (keep > 0) {
+                    std::string why;
+                    if (dalloc(d.id, l.res_base, (size_t) keep * l.blob, why)) break;
+                    const int half = keep / 2;
+                    std::fprintf(stderr, "maya-mm3: NOTE: CUDA%d: %d resident experts in layer %d (%zu MiB) "
+                                         "would not allocate (%s); keeping %d and reading the rest from the "
+                                         "pack in place\n",
+                                 d.id, keep, moe_layers[i], ((size_t) keep * l.blob) >> 20, why.c_str(), half);
+                    keep = half;
+                }
+                if (keep < planned) {
+                    // The plan sized this ask from `fr`, read before any of these allocations. A refusal says that
+                    // figure was already worth more than this driver will hand over, so from here the device's own
+                    // word sizes what is left - and a refusal of one expert means there is nothing left to take, so
+                    // no later layer asks again (the old log was a seven-line ladder in every remaining layer, each
+                    // line ending in the same 0).
+                    ++shed;
+                    gave_up += planned - keep;
+                    size_t fr2 = 0, tot2 = 0;
+                    budget = cudaMemGetInfo(&fr2, &tot2) == cudaSuccess && fr2 > reserve + slack ? fr2 - reserve - slack
+                                                                                                  : 0;
+                    (void) cudaGetLastError();
+                    dry = keep == 0;
+                }
+                nres[i] = keep;
                 for (int sl = 0; sl < nres[i]; ++sl) {
                     const int e = have_prof ? chosen[i][(size_t) sl] : sl;
                     l.res_slot[(size_t) e] = sl;
@@ -1649,6 +1701,13 @@ struct Model::Impl {
                 st.resident += nres[i];
                 st.vram_gb += (double) ((size_t) nres[i] * l.blob) / (1u << 30);
             }
+            if (shed > 0)
+                info.push_back("CUDA" + std::to_string(d.id) + ": " + std::to_string(shed) + " of " +
+                               std::to_string(moe_layers.size()) +
+                               " MoE layers kept fewer experts resident than the plan asked for - " +
+                               std::to_string(gave_up) + " of them outside VRAM, read from the pack in place when " +
+                               "routed to; " + std::to_string(slack >> 20) +
+                               " MiB kept free for the copies and the caches beside them");
         }
         st.experts = 0;
         for (const Layer& l : L)
@@ -1713,8 +1772,36 @@ struct Model::Impl {
             }
             for (auto& t : th) t.join();
             if (bad) {
-                err = "copying the resident experts failed";
-                return false;
+                // Out of memory part-way through the copy. Every region here was asked for and given: what came back
+                // refused is the copy's own machinery - a pinned buffer, or the driver's staging behind a pageable
+                // copy - on a pool the residency above had already filled.  A model with no expert resident is a state
+                // the rest of the engine runs (the layers that could not be seated above read their experts from the
+                // pack in place), so hand the memory back, say it in words a person can act on, and start: a slower
+                // answer beats a start that ends in a number of megabytes.
+                std::fprintf(stderr, "maya-mm3: NOTE: out of memory while copying the experts into VRAM: keeping no "
+                                     "experts resident, so every routed expert is read from the model as a token needs "
+                                     "it (slower, but the model loads). To keep some resident: --resident-cap N, or a "
+                                     "shorter --max-context, or MAYA_MM3_RESID_FLOOR_MB to leave more free.\n");
+                for (Layer& l : L) {
+                    if (!l.moe || l.res_base == nullptr) continue;
+                    Dev& dv = D[(size_t) l.dev];
+                    cudaSetDevice(dv.id);
+                    for (size_t i = 0; i < owned.size(); ++i)
+                        if (owned[i] == (void*) l.res_base) {
+                            owned.erase(owned.begin() + (long) i);
+                            owned_dev.erase(owned_dev.begin() + (long) i);
+                            break;
+                        }
+                    cudaFree(l.res_base);
+                    acct[dv.id][kAAct] -= std::min(acct[dv.id][kAAct],
+                                                   std::max<size_t>((size_t) l.res_ids.size() * l.blob, 16));
+                    l.res_base = nullptr;
+                    std::fill(l.res_slot.begin(), l.res_slot.end(), -1);
+                    l.res_ids.clear();
+                }
+                st.resident = 0;
+                st.vram_gb = 0.0;
+                (void) cudaGetLastError();   // (the refused copy's error, now accounted for)
             }
         }
         // the pinned pool: the experts not in VRAM assembled once (a staging copy is then one DMA, the CPU lane reads them

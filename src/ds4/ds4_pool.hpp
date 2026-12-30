@@ -24,10 +24,23 @@
 namespace maya::ds4 {
 
 inline void cpu_relax() {
-#if defined(_MSC_VER)
+#if defined(__x86_64__) || defined(_M_X64) || defined(_M_IX86)
+    // (the x86 test names the architecture, not the compiler: MSVC on Windows on arm64 defines _MSC_VER too, and
+    //  its <intrin.h> has no _mm_pause there.  x86 first and the compiler test nested inside it, because
+    //  tools/test_port_portability.py reads these guards to work out which branches Windows compiles, and it only
+    //  takes "not _MSC_VER" as proof when it is the test closest to the GNU builtin.)
+  #if defined(_MSC_VER)
     _mm_pause();
-#elif defined(__x86_64__) || defined(_M_X64)
+  #else
     __builtin_ia32_pause();
+  #endif
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    //  (this header reaches both clang-cl and the cl.exe that hosts nvcc, so both spellings of the ARM hint)
+#if defined(_MSC_VER)
+    __yield();
+#else
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
 #elif defined(__powerpc64__) || defined(__ppc64__) || defined(__PPC64__)
     __asm__ __volatile__("or 27,27,27" ::: "memory");   // POWER9: the low-priority spin hint
 #endif

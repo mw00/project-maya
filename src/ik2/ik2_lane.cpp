@@ -8,7 +8,13 @@
 #include "ik2_off.cuh"
 #include "maya/kernels/cpu/pool.hpp"
 
-#include <immintrin.h>
+#include "maya/platform/cpu_relax.hpp"   // (the spin hint, per architecture: _mm_pause on x86, yield on aarch64)
+
+#if defined(__x86_64__) || defined(_M_X64)
+// (Windows on arm64 builds this with clang-cl, whose <immintrin.h> refuses ARM: there the lane runs ik2_exact.h's
+//  reference rows - detect() says scalar - and only the vector forms below are left out)
+#include <immintrin.h>   // (x86: the AVX-512 / AVX2 rows further down, taken only where detect() finds them)
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -20,7 +26,8 @@
 #include <sstream>
 #include <string>
 
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+// (the x86 `__cpuid` detect() uses: clang-cl on Windows on ARM defines _MSC_VER too, and its <intrin.h> has no __cpuid)
 #include <intrin.h>
 #endif
 #if defined(__linux__)
@@ -50,7 +57,8 @@ namespace {
 // ---- the CPU's forms
 enum Form { kScalar = 0, kAvx2 = 1, kAvx512 = 2 };
 int detect() {
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    // (clang-cl on Windows on ARM: _MSC_VER, but no __cpuid and no x86 form - the reference rows below)
     int r[4];
     __cpuid(r, 0);
     const int max_leaf = r[0];
@@ -81,6 +89,7 @@ int form() {
     return g_form;
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
 // ---- the 16-lane sums (ik2_exact.h's tree16)
 IK2L_T256 float tree256(__m256 lo, __m256 hi) {   // lanes 0-7 and 8-15
     const __m256 t8 = _mm256_add_ps(lo, hi);
@@ -234,11 +243,15 @@ IK2L_T256 void q8_256(const uint8_t* W, int K, int r0, int r1, const float* x, f
     }
 }
 
+#endif  // x86-64's vectorized rows
+
+// the reference: ik2_exact.h's own row_dot, the same bits as the vector forms (they are only faster)
 void rows_scalar(int ty, const uint8_t* W, int K, int r0, int r1, const float* x, float* out) {
     const size_t rb = x::row_bytes(ty, K);
     for (int r = r0; r < r1; ++r) out[r - r0] = x::row_dot(ty, W + (size_t) r * rb, K, x);
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
 // ---- the IQ types (IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M, Inkling 2 Small): the exact weights q d of ik2_exact.h's
 // iq_parts (IQ2: the grid's values with their signs; IQ1: 8 g plus the delta's sign), then the same chains and sums
 // as NVFP4's rows
@@ -577,7 +590,9 @@ void iq_rows(int f, int ty, const uint8_t* W, int K, int r0, int r1, const float
     }
     rows_scalar(ty, W, K, r0, r1, x, out);
 }
+#endif  // x86-64's iq kernels: AVX-512 / AVX2, taken only where detect() finds them
 
+#if defined(__x86_64__) || defined(_M_X64)
 // ---- EXL3 experts (ik2_exact_x3.h).  AVX-512: a tile's 4 K2 words in two registers (K2 <= 8), a tile row's 16
 // outputs at once - each lane's state cut from its two words by the position's shifts (a table a K2), the weights
 // byte-summed by two multiply-adds and rounded to FP16 by the conversion instructions (to nearest even, every value a
@@ -686,6 +701,8 @@ IK2L_T512 void x3_finish_512(const float* parts, const uint16_t* svh, int n0, fl
         _mm512_storeu_ps(y + i, _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(z + i), sc),
                                               _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*) (svh + n0 + i)))));
 }
+#endif  // x86-64's x3 kernels: the same AVX-512 island, named here because the compiler does not stop at the
+        // guard above - x3_rot_in/x3_chain/x3_finish below reach for these names on every architecture
 // the scalar forms (x3x's reference: chain j of col_z's sums)
 void x3_chain_scalar(const uint32_t* tr, int k, int n, int K2, const float* xr, int n0, int j, float* part) {
     const int nw = 4 * K2;
@@ -708,16 +725,22 @@ void x3_finish_scalar(const float* parts, const uint16_t* svh, int n0, float* y)
 }  // namespace
 
 void x3_rot_in(const float* x, const uint16_t* suh, int k, float* xr) {
+#if defined(__x86_64__) || defined(_M_X64)
     if (form() == kAvx512) return x3_rot_in_512(x, suh, k, xr);
-    x3x::rot_in(x, suh, k, xr);
+#endif
+    x3x::rot_in(x, suh, k, xr);   // (arm64: the header's scalar reference form, which is what x3_rot_in_512 mirrors)
 }
 bool x3_fast(int K2) { return form() == kAvx512 && K2 >= 2 && K2 <= 8; }
 void x3_chain(const uint32_t* tr, int k, int n, int K2, const float* xr, int n0, int j, float* part) {
+#if defined(__x86_64__) || defined(_M_X64)
     if (x3_fast(K2)) return x3_chain_512(tr, k, n, K2, xr, n0, j, part);
+#endif
     x3_chain_scalar(tr, k, n, K2, xr, n0, j, part);
 }
 void x3_finish(const float* parts, const uint16_t* svh, int n0, float* y) {
+#if defined(__x86_64__) || defined(_M_X64)
     if (form() == kAvx512) return x3_finish_512(parts, svh, n0, y);
+#endif
     x3_finish_scalar(parts, svh, n0, y);
 }
 void x3_block(const uint32_t* tr, const uint16_t* svh, int k, int n, int K2, const float* xr, int n0, float* y) {
@@ -743,9 +766,12 @@ void x3_expert(const LayerW& L, const uint8_t* b, const float* x, int C, int F, 
 
 void rows(int ty, const uint8_t* W, int K, int r0, int r1, const float* x, float* out) {
     const int f = form();
+#if defined(__x86_64__) || defined(_M_X64)
+    // (upstream's iq kernels are AVX-512 / AVX2: on arm64 the IQ types take ik2_exact.h's scalar row_dot below)
     if (x::iq_type(ty)) return iq_rows(f, ty, W, K, r0, r1, x, out);
     if (f == kAvx512) return ty == x::kNVFP4 ? nvfp4_512(W, K, r0, r1, x, out) : q8_512(W, K, r0, r1, x, out);
     if (f == kAvx2) return ty == x::kNVFP4 ? nvfp4_256(W, K, r0, r1, x, out) : q8_256(W, K, r0, r1, x, out);
+#endif
     rows_scalar(ty, W, K, r0, r1, x, out);
 }
 const char* rows_form() {
@@ -1110,7 +1136,7 @@ void Server::loop() {
         //  then nap, longer once idle for a second)
         const double idle = std::chrono::duration<double>(std::chrono::steady_clock::now() - idle_since).count();
         if (idle < 0.02) {
-            _mm_pause();
+            maya_cpu_pause();
         } else {
             std::this_thread::sleep_for(std::chrono::microseconds(idle < 1.0 ? 50 : 500));
         }

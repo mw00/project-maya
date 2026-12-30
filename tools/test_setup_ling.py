@@ -289,7 +289,11 @@ class Steps(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows' CPU feature bit")
     def test_avx2_check_asks_windows(self):
-        self.assertEqual(maya.ling_avx2_available(), maya.S.cpu_info()[1])
+        #  (the same question, asked of the right architecture: an x86 Windows PC is asked for its AVX2 bit,
+        #  exactly as here; a Windows-on-ARM PC has none, and its CPU expert lane is portable C that the engine
+        #  verifies against ggml-cpu itself - maya.ling_avx2_available().  On x86 arm64_host() is False, so the
+        #  comparison below is the one it was.)
+        self.assertEqual(maya.ling_avx2_available(), maya.S.cpu_info()[1] or maya.S.arm64_host())
 
     def small_table(self, revision=""):
         """The table with a small file in the size's place: its real size and sha256."""
