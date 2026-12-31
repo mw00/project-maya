@@ -2881,6 +2881,7 @@ struct Model::Impl {
     };
     std::vector<uint8_t*> ram_slots, ram_chunks;
     std::vector<size_t> ram_chunk_bytes;
+    std::vector<char> ram_chunk_host;   // (a chunk that is the runtime's host memory, pinned as it is)
     bool ram_pinned = false;   // the slots are pinned memory (the prompt path DMAs them from where they lie)
     bool ln_zc = false;        // the stream lane pulls the CPU lane's copied experts in place (zc_pin)
     // the one-GPU decode path (one_gpu_path, at load): the copies pulled in place (DS4_STREAM_ZC), a verify window's
@@ -3739,6 +3740,10 @@ struct Model::Impl {
         for (auto& c : chunks)
             if (c) c->io.reset();
         for (size_t i = 0; i < ram_chunks.size(); ++i) {
+            if (i < ram_chunk_host.size() && ram_chunk_host[i]) {   // (the runtime's host memory)
+                cudaFreeHost(ram_chunks[i]);
+                continue;
+            }
             if (i < zc_chunk.size() && zc_chunk[i]) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
         }
@@ -10456,6 +10461,7 @@ struct Model::Impl {
     // the reads (in order, each into its staging slot once that slot's last DMA is done) and the DMAs (in order, each
     // into its ring slot once that slot's last use is queued: the copy stream waits for it) as far as they can go now
     bool flow_pump(Chunk& c, std::string& err) {
+        rh_p_poll();   // (a helper engine's prompt job, once its rows have landed: DS4_RHELPER_OVERLAP)
         const size_t end = c.base + c.items.size();
         IoQueue::Job jobs[3 * kMaxNH];   // (3 matrices, each from up to kMaxNH copy parts)
         while (c.n_read < end) {
@@ -12792,6 +12798,7 @@ struct Model::Impl {
                 if (c == nullptr) break;
                 ram_chunks.push_back(c);
                 ram_chunk_bytes.push_back(n * maxb);
+                ram_chunk_host.push_back(0);
                 for (size_t i = 0; i < n; ++i) ram_slots.push_back(c + i * maxb);
             }
             ram_held = ram_slots.empty() ? 0 : (int) ram_slots.size() - 1;
@@ -13264,9 +13271,20 @@ struct Model::Impl {
         double budget = strict_ram ? all
                                    : (o.mmap_experts == 0 || auto_part ? std::min(all, can) : auto_all ? all : 0.0);
         // the prompt path DMAs the copies from where they lie: DS4_FLOW_COPY_DMA=0/1; unset: on for auto's part copy
-        // (the configuration #1075 measured), off otherwise as before
+        // (the configuration #1075 measured) and where the copies are the runtime's host memory, off otherwise as
+        // before (the SYCL build: its compatibility layer refuses cudaHostRegister, so a pin of the ordinary arena
+        // fails in every start - the copies are the runtime's host memory there, pinned as they are; DS4_COPY_PIN=0
+        // and DS4_COPY_HOST=0 keep the arena and the staging)
+        const bool cp_host_on = copy_host_on(
+#if defined(MAYA_USE_SYCL)
+            true,
+#else
+            false,
+#endif
+            nh, huge, tri_of(ds4_env("DS4_COPY_HOST")),
+            copy_pin_decide_host((int) devs.size(), ds4_env("DS4_COPY_PIN")).pin);
         const int dma_env = tri_of(ds4_env("DS4_FLOW_COPY_DMA"));
-        flow_copy_dma = dma_env >= 0 ? dma_env != 0 : auto_part;
+        flow_copy_dma = dma_env >= 0 ? dma_env != 0 : auto_part || cp_host_on;
         if (auto_all)
             std::fprintf(stderr, "ds4: --mmap-experts auto: the CPU lane's experts (%.1f GB) fit the RAM this process can "
                                  "get (%.1f GB): copied into RAM (--mmap-experts on keeps them in the files)\n",
@@ -13321,8 +13339,12 @@ struct Model::Impl {
         // transparent huge pages for the arena only with MAYA_DS4_ARENA_THP=1: with the page cache full, each fault
         // in a huge-page arena compacts memory while the copy fills the cache, which slows the copy several times
         const bool arena_thp = tri_of(ds4_env("DS4_ARENA_THP")) == 1;
-        std::fprintf(stderr, "ds4: copy arena: transparent huge pages %s\n",
-                     arena_thp ? "requested (MAYA_DS4_ARENA_THP=1)" : "not requested (MAYA_DS4_ARENA_THP=1 requests them)");
+        if (cp_host_on)
+            std::fprintf(stderr, "ds4: copy arena: the runtime's host memory, pinned for the cards (DS4_COPY_PIN=0 and "
+                                 "DS4_COPY_HOST=0: the ordinary arena, staged)\n");
+        else
+            std::fprintf(stderr, "ds4: copy arena: transparent huge pages %s\n",
+                         arena_thp ? "requested (MAYA_DS4_ARENA_THP=1)" : "not requested (MAYA_DS4_ARENA_THP=1 requests them)");
         // each layer's slots: one block per node of (copies + spare) parts
         bool huge_short = false;   // (the pool ran out: said once)
         double huge_got = 0;       // (the bytes on huge pages)
@@ -13344,12 +13366,23 @@ struct Model::Impl {
                                          "vm.nr_hugepages=N) - the rest in the ordinary arena\n");
                     huge_short = true;
                 }
+                bool host_mem = false;   // (this part: the runtime's host memory)
+                if (base[(size_t) X] == nullptr && cp_host_on) {
+                    void* host_p = nullptr;
+                    if (cudaHostAlloc(&host_p, bytes, cudaHostAllocDefault) == cudaSuccess && host_p != nullptr) {
+                        base[(size_t) X] = (uint8_t*) host_p;
+                        host_mem = true;
+                    } else {
+                        cudaGetLastError();   // (this part in the ordinary arena)
+                    }
+                }
                 if (base[(size_t) X] == nullptr) base[(size_t) X] = (uint8_t*) node_map(bytes, X, NH, arena_thp);
-                else huge_got += (double) got;
+                else if (!host_mem) huge_got += (double) got;
                 ok = base[(size_t) X] != nullptr;
                 if (ok) {
                     ram_chunks.push_back(base[(size_t) X]);
                     ram_chunk_bytes.push_back(got);
+                    ram_chunk_host.push_back(host_mem ? 1 : 0);
                 }
             }
             if (!ok) {
@@ -13953,6 +13986,7 @@ struct Model::Impl {
 #endif
         const size_t nc = ram_chunks.size();
         zc_chunk.resize(nc, 0);
+        const auto is_host = [&](size_t c) { return c < ram_chunk_host.size() && ram_chunk_host[c] != 0; };
         std::vector<char> mine(nc, 0);   // (1: this call pinned it, 2: it failed)
         const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable);
         std::atomic<size_t> next{0};
@@ -13960,14 +13994,14 @@ struct Model::Impl {
         for (int t = 0; t < 8; ++t)   // (pinning is the kernel's walk of the pages, ~0.6 GB/s a thread)
             th.emplace_back([&] {
                 for (size_t c; (c = next.fetch_add(1)) < nc;)
-                    if (!zc_chunk[c])
+                    if (!zc_chunk[c] && !is_host(c))
                         mine[c] = cudaHostRegister(ram_chunks[c], ram_chunk_bytes[c], pin_fl) == cudaSuccess ? 1 : 2;
             });
         for (auto& t : th) t.join();
         double gb = 0;
         bool all = true;
         for (size_t c = 0; c < nc; ++c) {
-            all = all && (zc_chunk[c] || mine[c] == 1);
+            all = all && (zc_chunk[c] || mine[c] == 1 || is_host(c));
             gb += (double) ram_chunk_bytes[c] / 1e9;
         }
         if (!all) {
@@ -14020,11 +14054,18 @@ struct Model::Impl {
             }
         }
 #endif
-        for (size_t c = 0; c < nc; ++c)
-            if (mine[c] == 1) zc_chunk[c] = 1;
+        double host_gb = 0;
+        for (size_t c = 0; c < nc; ++c) {
+            if (mine[c] == 1 || is_host(c)) zc_chunk[c] = 1;
+            if (is_host(c)) host_gb += (double) ram_chunk_bytes[c] / 1e9;
+        }
         cp_dma = true;
-        std::fprintf(stderr, "ds4: the copied experts pinned (%.1f GB in %.1f s%s): the prompt path DMAs them in place\n", gb,
-                     (now_ms() - t0) / 1000.0, pin_dec.reason == CopyPinReason::EnvOn ? ", DS4_COPY_PIN=1" : "");
+        if (host_gb >= gb)
+            std::fprintf(stderr, "ds4: the copied experts are the runtime's host memory (%.1f GB): the prompt path DMAs "
+                                 "them in place\n", gb);
+        else
+            std::fprintf(stderr, "ds4: the copied experts pinned (%.1f GB in %.1f s%s): the prompt path DMAs them in place\n", gb,
+                         (now_ms() - t0) / 1000.0, pin_dec.reason == CopyPinReason::EnvOn ? ", DS4_COPY_PIN=1" : "");
     }
     // #589: Windows (WDDM) caps the memory one process may lock, and with 160 GB of RAM pinning 131.8 GB of copied
     // experts succeeded and left too little for the prompt path's own pinned staging (cudaHostAlloc 385 MiB failed:
@@ -28140,6 +28181,7 @@ struct Model::Impl {
         const CpuPrefillGroupPlan cpu_plan = plan_group_cpu_prefill(cpcfg, cp_members.data(), nm);
         const bool cpu_ok = cpu_plan.use_cpu && grp.cpre != nullptr && T <= grp.cpre->C;
         const bool rhp = mi == 0 && rh_p_ok(L0, c, T);
+        const bool rh_p_ov = rhp && rh_p_overlap() && c.flow;   // (DS4_RHELPER_OVERLAP: the rows out on the rows' stream, the job posted once they have landed)
         if (rh_cold && rhp != c.rh_hold) {
             err = "a helper in another engine: it stopped between a prompt chunk's stream and its layer";
             return false;
@@ -28552,7 +28594,9 @@ struct Model::Impl {
         }
         if (c.ev_bounds != nullptr) CK(cudaEventRecord(c.ev_bounds, s));
         // (MAYA_MIXED_HELPER, DS4_RHELPER_PROMPT: the helper's share of the chunk's experts out before the shared expert)
-        if (rhp && !rh_p_early(c, L0, T, n_vs, s, rh_vt, rh_sq, err)) return false;
+        // (rh_p_ov: the shared expert is queued meanwhile, so the card does not stand idle while the rows cross)
+        if (rhp && !rh_p_ov && !rh_p_early(c, L0, T, n_vs, s, rh_vt, rh_sq, err)) return false;
+        if (rh_p_ov && !rh_p_hold_early(c, T, s, d.st2 != nullptr ? d.st2 : s, err)) return false;
         // the shared expert into acc while the host waits for the bounds
         bool sh_f16_done = false;
 #if defined(MAYA_USE_HIP)
@@ -28651,6 +28695,7 @@ struct Model::Impl {
             }
         }
         if (c.flow) {
+            if (rh_p_ov) rh_sq = rh_p_push(L0, T, b, rh_vt, false);   // (posted once the rows have landed: rh_p_poll, rh_p_post)
             if (!flow_layer(d, c, L0, mi, wp.k, T, b, err, rhp ? &rh_vt : nullptr) ||
                 (rhp && !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err)) ||
                 (hp_ran && !hp_join(*stage, d, c, T, err)))

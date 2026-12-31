@@ -2326,6 +2326,33 @@ read before - the 8K prompt 26.6 to 26.8 s against 55.4 to 56.0, the 2K prompt 1
 The lead's own experts are not pinned for its cards there (the copies are ordinary memory on that build), so its
 prompt path stages them: an 8K prompt's compute on the card with the display still waits about 6 s for them.
 
+On the Intel build the copies are the runtime's own host memory, pinned as they are (`DS4_COPY_HOST`), and the prompt
+path has the cards copy them in place instead of staging them through the CPU: the same 8K prompt's first token 25.9
+and 25.4 s against 27.0 and 26.6 with the copies staged, and the compute on the card with the display, which waited
+about 6 s for them, waits none.
+
+The lead hands the helper engine each chunk's rows on a stream of its own, and the host waited for them before the
+shared expert was queued: about 2 s of an 8K prompt in the stage of the routing and the shared expert on each card.
+With `DS4_RHELPER_OVERLAP` the shared expert and the lead's own experts are computed meanwhile and the job is posted
+once the rows have landed - the same bytes, the same answers. The stage of an 8K prompt takes 1020 and 1043 ms against
+2085 and 2076, that of a 2K prompt 375 and 311 against 756 and 716; most of what it loses moves into the experts'
+stage, so the first token gains 0.1 to 0.3 s (25.9 and 25.4 s against 26.0 and 25.7), at the edge of the spread from
+one start to the next.
+
+A cold lead hands the helper engine every chunk of a prompt, from one row on. Before, a chunk under
+`DS4_RHELPER_PMIN` rows was the lead's alone, and the prompt skip's cut could leave such a chunk. Maya's server asks
+by default for a restore point 512 tokens before a prompt's end (`MAYA_DS4_RESTORE_TAIL`), the engine caps the skip
+at that point less its kept rows, and for a prompt of 8,196 tokens that left 448 rows of the layers 20-39 in the
+second of its three chunks. The lead read those rows' share of the helper engine's experts from the files, 18 GB,
+and the prompt's first token came after 45 to 51 s instead of 29; in the bench's gate its 8K cell went from 43.0 to
+28.8 s. The floor keeps its meaning for a hot lead, whose stream carries those experts anyway.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `DS4_COPY_HOST` | on (the Intel build) | the copies of the CPU lane's experts are the runtime's own host memory, pinned for the cards, where they are pinned, lie in one NUMA part and not on the 2 MB pool: the prompt path has the cards copy them in place; `0`: the ordinary arena, staged through the CPU as before |
+| `DS4_RHELPER_OVERLAP` | on (1) | beside a helper engine that takes a prompt chunk (`DS4_RHELPER_PROMPT`): the chunk's rows for it leave on a second stream right after the routing, the shared expert and the lead's own experts are computed meanwhile, and the job is posted once the rows have landed; `0`: the rows on the compute stream and the host waits for them first, as before |
+| `DS4_RHELPER_PMIN` | 512 rows | a hot lead hands the helper engine only the chunks of at least this many rows; a cold lead (`DS4_RHELPER_COLD`) hands over every chunk |
+
 ## DeepSeek: the experts' RAM copies on 2 MB huge pages
 
 The copies of the CPU lane's experts in RAM (`--mmap-experts auto` when they all fit, or `off`) are ordinary memory

@@ -113,6 +113,17 @@ inline bool copy_hugetlb_on(int env, uint64_t pool, uint64_t need) {
     if (env >= 0) return env != 0;
     return pool > 0 && need > 0 && pool >= need;
 }
+
+// ---- the copies as the runtime's own host memory, pinned as they are: the cards DMA from where they lie, as after a
+// pin (cp_pin).  The SYCL build's compatibility layer refuses cudaHostRegister, so there a pin of ordinary memory fails
+// in every start and the prompt path stages every copy.  One NUMA part, as the DMA in place needs; not on the 2 MB
+// pool (copy_hugetlb_on); only where the pin is on (copy_pin_decision).  DS4_COPY_HOST says it by hand on that build
+// (-1 unset, 0 off, 1 on)
+inline bool copy_host_on(bool sycl_build, int numa_parts, bool huge, int host_env, bool pin) {
+    if (!sycl_build || numa_parts != 1 || huge || !pin) return false;
+    return host_env < 0 || host_env != 0;
+}
+
 inline uint64_t round_up(uint64_t bytes, uint64_t page) { return page == 0 ? bytes : (bytes + page - 1) / page * page; }
 
 // ---- an integrated GPU's room (Linux, NVIDIA): the driver's free figure counts only MemFree there, while the page

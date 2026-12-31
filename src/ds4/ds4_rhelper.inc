@@ -547,7 +547,7 @@
     long long rh_pjobs = 0, rh_prows = 0, rh_pall = 0, rh_plate = 0;
     // DS4_RHELPER_PSHARE (0.45): the share of a chunk's routed rows the helper takes at most (its experts, busiest
     // first; where the link is staged and the lead is cold: all of them, 1.0); DS4_RHELPER_PMIN (512): fewer rows a
-    // chunk - the lead alone
+    // chunk - the lead alone (a cold lead holds none of the helper's experts: there every chunk is the helper's)
     double rh_pshare = std::getenv("DS4_RHELPER_PSHARE")
                            ? std::atof(std::getenv("DS4_RHELPER_PSHARE"))
                            : (rh_staged && rh_cold ? 1.0 : 0.45);
@@ -563,7 +563,7 @@
         return rh_lead && (rh_hot || rh_staged) && rh_pon && !rh_pdead && rh_ppos.size() == devs.size() &&
                L0.helper_tab != nullptr &&
                !L0.helper.empty() && L0.nm == 1 && !(c.acc64 != nullptr && chunk_par()) && (c.flow || L0.host_list.empty()) &&
-               T >= rh_pmin && T <= kRhPRows && !helper_dead.load(std::memory_order_relaxed);
+               T >= (rh_cold ? 1 : rh_pmin) && T <= kRhPRows && !helper_dead.load(std::memory_order_relaxed);
     }
     bool rh_p_alloc(std::string& err) {   // (the lead, rh_reqs: its add's rows and weights)
         if (!rh_pon) return true;
@@ -589,7 +589,7 @@
             if (rh_staged) devs[di].allocs.push_back(rh_dpin[di]);
         }
         std::fprintf(stderr, "ds4: helper engine: prompt chunks of %d-%d rows give it its experts (at most %.0f %% of "
-                             "the rows; DS4_RHELPER_PROMPT)\n", rh_pmin, kRhPRows, rh_pshare * 100.0);
+                             "the rows; DS4_RHELPER_PROMPT)\n", rh_cold ? 1 : rh_pmin, kRhPRows, rh_pshare * 100.0);
         return true;
     }
     // (before the routing's sync) the chunk's rows and picks into the block
@@ -604,14 +604,14 @@
     bool rh_p_chunk(const Layer& L0, const Chunk& c, int T) const {
         return rh_staged && rh_lead && rh_cold && rh_pon && rh_ppos.size() == devs.size() &&
                L0.helper_tab != nullptr && !L0.helper.empty() && L0.nm == 1 && !(c.acc64 != nullptr && chunk_par()) &&
-               T >= rh_pmin && T <= kRhPRows && !helper_dead.load(std::memory_order_relaxed);
+               T >= (rh_cold ? 1 : rh_pmin) && T <= kRhPRows && !helper_dead.load(std::memory_order_relaxed);
     }
     // (the chunk's rows of expert e are the helper's: the lead leaves that expert out)
     bool rh_p_hold(const Layer& L0, const Chunk& c, int e) const {
         return c.rh_hold && L0.helper[(size_t) e] != nullptr;
     }
     // (after it, the bounds b known) the helper's experts, busiest first, up to its share; vt[v] = 1: its slot v
-    unsigned rh_p_push(const Layer& L0, int T, const std::vector<int>& b, std::vector<char>& vt) {
+    unsigned rh_p_push(const Layer& L0, int T, const std::vector<int>& b, std::vector<char>& vt, bool post = true) {
         const int ne = L0.n_exp;
         vt.assign(b.size(), 0);
         std::vector<std::pair<int, int>> own;   // (rows, expert)
@@ -647,7 +647,8 @@
         j.seq = sq;
         j.pad = 1;   // (a prompt job)
         std::atomic_thread_fence(std::memory_order_release);
-        rh_hdr->head = h + 1;
+        if (post) rh_hdr->head = h + 1;
+        else rh_phead = h, rh_punpost = true;   // (rh_p_post: once the rows have landed)
         ++rh_pjobs;
         return sq;
     }
@@ -692,6 +693,56 @@
         rh_pheld = true;
         return true;
     }
+    // (DS4_RHELPER_OVERLAP: on unless 0.  rh_p_early puts a chunk's rows, picks and weights on the lead's own stream
+    // and the host waits for them before the shared expert is queued, so the card stood idle while they crossed - on
+    // the card the display is drawn on (a 2.4 GB/s link) most of a second an 8K prompt.  Now they leave
+    // on the rows' stream as soon as the routing wrote them, the shared expert and the lead's own experts are queued
+    // meanwhile, and the job is posted the moment they have landed - asked wherever the host pumps the experts
+    // (rh_p_poll), waited for where the sums are joined (rh_p_post))
+    inline static thread_local cudaEvent_t rh_pev_go = nullptr;   // (the routing's point on the lead's stream)
+    inline static thread_local unsigned long long rh_phead = 0;   // (the job written for the helper engine, not posted)
+    inline static thread_local bool rh_punpost = false;
+    bool rh_p_overlap() {
+        static const bool on = tri_of(ds4_env("DS4_RHELPER_OVERLAP")) != 0;
+        return on;
+    }
+    // the rows, picks and weights out on the rows' stream without a wait
+    bool rh_p_out_early(const Chunk& c, int T, cudaStream_t s, cudaStream_t s2, std::string& err) {
+        if (rh_pev == nullptr) CK(cudaEventCreateWithFlags(&rh_pev, cudaEventDisableTiming));
+        if (rh_pev_go == nullptr) CK(cudaEventCreateWithFlags(&rh_pev_go, cudaEventDisableTiming));
+        CK(cudaEventRecord(rh_pev_go, s));
+        if (s2 != s) CK(cudaStreamWaitEvent(s2, rh_pev_go, 0));
+        CK(cudaMemcpyAsync(rh_base + rh_off_px, c.x, (size_t) T * g.dim * 4, cudaMemcpyDeviceToHost, s2));
+        CK(cudaMemcpyAsync(rh_base + rh_off_pidx, c.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s2));
+        CK(cudaMemcpyAsync(rh_base + rh_off_pw, c.rw, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s2));
+        CK(cudaEventRecord(rh_pev, s2));
+        return true;
+    }
+    // rh_p_early's hold on the block, from the rows out to the sums in
+    bool rh_p_hold_early(const Chunk& c, int T, cudaStream_t s, cudaStream_t s2, std::string& err) {
+        RhPRelease rel{true};
+        rh_pmu().lock();
+        if (!rh_p_out_early(c, T, s, s2, err)) return false;
+        rel.held = false;
+        rh_pheld = true;
+        return true;
+    }
+    // (the job posted once the rows have landed: asked - an error is rh_p_post's to say - or waited for)
+    void rh_p_poll() {
+        if (rh_punpost && cudaEventQuery(rh_pev) == cudaSuccess) {
+            std::atomic_thread_fence(std::memory_order_release);
+            rh_hdr->head = rh_phead + 1;
+            rh_punpost = false;
+        }
+    }
+    bool rh_p_post(std::string& err) {
+        if (!rh_punpost) return true;
+        CK(cudaEventSynchronize(rh_pev));
+        std::atomic_thread_fence(std::memory_order_release);
+        rh_hdr->head = rh_phead + 1;
+        rh_punpost = false;
+        return true;
+    }
     // the lead's own experts of the chunk: the runs of slots the helper does not take
     bool rh_p_lead(Dev& d, Chunk& c, const Layer& L0, const Layer& l, const std::vector<int>& b,
                    const std::vector<char>& vt, int v0, int n, int T, std::string& err) {
@@ -708,6 +759,7 @@
     // its sums waited for (the host: no answer in kHelperWaitMs - the lead computes those experts itself from then on)
     bool rh_p_join(Dev& d, Chunk& c, const Layer& L0, const Layer& l, const std::vector<int>& b,
                    const std::vector<char>& vt, unsigned sq, int T, std::string& err) {
+        if (!rh_p_post(err)) return false;   // (the overlap form: the job is the helper's before its answer is waited for)
         const double t0 = now_ms();
         bool late = false;
         while ((int) (*(volatile unsigned*) &rh_hdr->pdone - sq) < 0) {
