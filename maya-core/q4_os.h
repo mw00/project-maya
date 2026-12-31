@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/modules.md
 // Project Maya - Maya-Core
 //
 // The engine's operating-system layer (plan 2.5). Everything the engine asks of the operating system goes through
@@ -300,6 +302,11 @@ int    cpu_count();         // logical CPUs to size a thread pool by; at least 1
                             // group when the machine has more than one processor group
 int    cpu_count_online();  // logical CPUs online in the machine; at least 1
 uint64_t l1d_cache_bytes(); // a core's level-1 data cache as the system reports it, in bytes; 0 when it does not say
+uint64_t l3_cache_bytes();  // unified/data level-3 cache size in bytes as reported by the OS; 0 when unknown
+bool     thp_defrag_safe(); // Linux: true only when THP defrag is [defer] or [never] (avoids MADV_HUGEPAGE stalls); true elsewhere
+// Pure parsers exposed for unit tests (sysfs cache size like "98304K"/"96M", Linux THP defrag file contents).
+uint64_t parse_sysfs_cache_size(const std::string & text);
+bool     parse_thp_defrag_safe(const std::string & text);
 double cpu_quota();         // Linux cgroup CPU limit in CPUs (cpu.max, or cfs quota / period); 0 when none or unknown
 int    current_cpu();       // the CPU the calling thread runs on now; -1 when unknown
 int    current_numa_node(); // the NUMA node of that CPU (Linux getcpu, Windows GetNumaProcessorNodeEx); -1 when unknown

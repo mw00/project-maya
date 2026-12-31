@@ -38,7 +38,7 @@ enum class SprintIsa : uint8_t {
     Avx512 = 3,
 };
 
-// Cross-platform MSVC-safe non-temporal / L2-L3 prefetch hint (T2 locality).
+// Cross-platform MSVC-safe L2-L3 prefetch hint (T2 locality).
 inline void prefetch_t2(const void * ptr) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
     __builtin_prefetch(ptr, 0, 1);
@@ -47,6 +47,30 @@ inline void prefetch_t2(const void * ptr) noexcept {
 #else
     (void) ptr;
 #endif
+}
+
+// Cross-platform non-temporal prefetch hint (NTA locality) so cold DRAM weight sweeps do not evict warm L3 residents.
+inline void prefetch_nta(const void * ptr) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(ptr, 0, 0);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(reinterpret_cast<const char *>(ptr), _MM_HINT_NTA);
+#else
+    (void) ptr;
+#endif
+}
+
+// Selects non-temporal prefetch when streaming cold weights larger than `fill_frac` (75%) of unified L3.
+inline bool should_stream_nta(size_t active_weight_bytes, uint64_t l3_bytes) noexcept {
+    return l3_bytes > 0u && active_weight_bytes > static_cast<size_t>((l3_bytes * 3ull) / 4ull);
+}
+
+inline void prefetch_weight(const void * ptr, bool non_temporal) noexcept {
+    if (non_temporal) {
+        prefetch_nta(ptr);
+    } else {
+        prefetch_t2(ptr);
+    }
 }
 
 // Resolves the actual ISA that will execute on this host for the requested level.

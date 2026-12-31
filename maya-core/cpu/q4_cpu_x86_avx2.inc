@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // The AVX2 kernels of the CPU lane, shared by q4_cpu_avx2.cpp (the avx2 lane) and q4_cpu_avx512.cpp (which uses the
@@ -316,13 +318,23 @@ struct h_k4 {
 K_INL void head_k4(const uint8_t * b, h_k4 & h, float & fd, float & fm, __m256i & mn) {
     fd = k_fp16_at(b);
     fm = k_fp16_at(b + 2);
-    int m[8];
-    for (int j = 0; j < 8; ++j) {
-        scale_min_k4(b + 4, j, h.sc[j], m[j]);
-    }
-    mn = _mm256_setr_epi16((short) m[0], (short) m[0], (short) m[1], (short) m[1], (short) m[2], (short) m[2],
-                           (short) m[3], (short) m[3], (short) m[4], (short) m[4], (short) m[5], (short) m[5],
-                           (short) m[6], (short) m[6], (short) m[7], (short) m[7]);
+    const uint32_t d0    = k_le32(b + 4);
+    const uint32_t d1    = k_le32(b + 8);
+    const uint32_t d2    = k_le32(b + 12);
+    const uint32_t sc_lo = d0 & 0x3F3F3F3Fu;
+    const uint32_t mn_lo = d1 & 0x3F3F3F3Fu;
+    const uint32_t sc_hi = (d2 & 0x0F0F0F0Fu) | ((d0 >> 2) & 0x30303030u);
+    const uint32_t mn_hi = ((d2 >> 4) & 0x0F0F0F0Fu) | ((d1 >> 2) & 0x30303030u);
+    h.sc[0]              = (int) (sc_lo & 0xFFu);
+    h.sc[1]              = (int) ((sc_lo >> 8) & 0xFFu);
+    h.sc[2]              = (int) ((sc_lo >> 16) & 0xFFu);
+    h.sc[3]              = (int) ((sc_lo >> 24) & 0xFFu);
+    h.sc[4]              = (int) (sc_hi & 0xFFu);
+    h.sc[5]              = (int) ((sc_hi >> 8) & 0xFFu);
+    h.sc[6]              = (int) ((sc_hi >> 16) & 0xFFu);
+    h.sc[7]              = (int) ((sc_hi >> 24) & 0xFFu);
+    const __m128i mn_b   = _mm_set_epi32(0, 0, (int) mn_hi, (int) mn_lo);
+    mn                   = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(mn_b, mn_b));
 }
 
 // the nibbles of chunk j of a 128-byte K-quant nibble area (chunk 2c: low nibbles of bytes 32c.., 2c + 1: high)

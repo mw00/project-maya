@@ -15,8 +15,10 @@
 #include "cpu/q4_cpu_hybrid_sprint.h"
 #include "q4_fitq.h"
 #include "q4_gguf.h"
+#include "q4_os.h"
 #include "q4_quant.h"
 #include "q4_threads.h"
+#include "src/exec/expert_pool.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -24,6 +26,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -633,6 +636,56 @@ void test_json_benchmark() {
     std::cout << "  PASS JSON microbenchmark output verification (T=1 DRAM ceiling & T=4 batched)\n";
 }
 
+void test_warm_l3_and_nta_helpers() {
+    alignas(64) uint8_t line[64] = {};
+    cpu::prefetch_nta(line);
+    cpu::prefetch_weight(line, true);
+    cpu::prefetch_weight(line, false);
+
+    constexpr uint64_t k96MiB = 96ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t k72MiB = 72ULL * 1024ULL * 1024ULL;
+    require(!cpu::should_stream_nta(k96MiB, 0u), "zero L3 must not trigger NTA");
+    require(!cpu::should_stream_nta(k72MiB, k96MiB), "exactly 75% L3 stays warm");
+    require(cpu::should_stream_nta(k72MiB + 1u, k96MiB), ">75% L3 switches to NTA");
+
+    constexpr size_t k4MiB = 4ULL * 1024ULL * 1024ULL;
+    require(maya::exec::warm_l3_expert_budget(k96MiB, k4MiB, 0.75) == 18u, "96 MiB * 0.75 / 4 MiB == 18");
+    require(maya::exec::warm_l3_expert_budget(0u, k4MiB, 0.75) == 0u, "zero L3 budget");
+    require(maya::exec::warm_l3_expert_budget(k96MiB, 0u, 0.75) == 0u, "zero expert size budget");
+    require(maya::exec::warm_l3_expert_budget(k96MiB, k4MiB, 0.0) == 0u, "zero fill_frac budget");
+    require(maya::exec::warm_l3_expert_budget(k96MiB, k4MiB, 1.5) == 0u, "fill_frac > 1 budget");
+    require(maya::exec::warm_l3_expert_budget(k96MiB, k4MiB, std::numeric_limits<double>::quiet_NaN()) == 0u,
+            "NaN fill_frac budget");
+    require(maya::exec::warm_l3_expert_budget(k4MiB, k96MiB, 0.75) == 0u, "expert larger than L3 budget");
+
+    std::vector<std::pair<int32_t, int32_t>> ranked;
+    for (int32_t l = 0; l < 4; ++l) {
+        for (int32_t e = 0; e < 8; ++e) {
+            ranked.emplace_back(l, e);
+        }
+    }
+    // Insert an out-of-bounds entry and a duplicate right after the 4 VRAM slots.
+    ranked.insert(ranked.begin() + 4, {-1, 0});
+    ranked.insert(ranked.begin() + 6, ranked[5]);
+    const size_t k12MiB = 12ULL * 1024ULL * 1024ULL;
+    const std::vector<uint8_t> mask =
+        maya::exec::select_warm_l3_experts(4, 8, ranked, /*vram_slots=*/4, k96MiB, k12MiB, 0.75);
+    require(mask.size() == 32u, "warm L3 mask size must be n_layers * n_expert");
+    for (int32_t e = 0; e < 4; ++e) {
+        require(mask[static_cast<size_t>(e)] == 0u, "VRAM-resident experts must not be marked warm-L3");
+    }
+    size_t ones = 0u;
+    for (uint8_t v : mask) {
+        ones += (v != 0u) ? 1u : 0u;
+    }
+    require(ones == 6u, "96 MiB * 0.75 / 12 MiB must select exactly 6 unique warm-L3 experts");
+    require(mask[4] == 1u && mask[5] == 1u && mask[6] == 1u && mask[7] == 1u && mask[8] == 1u && mask[9] == 1u,
+            "warm L3 mask must select the first 6 valid non-VRAM experts");
+    require(mask[10] == 0u, "experts past warm L3 budget must stay cold DRAM");
+    std::cout << "  PASS warm-L3 tier selection & NTA prefetch helpers (detected L3="
+              << (q4::os::l3_cache_bytes() / (1024ULL * 1024ULL)) << " MiB)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -645,6 +698,7 @@ int main() {
         test_iq2v_iq1v_sign_packing(rng);
         test_quant_gemm_parity(rng, pool);
         test_fitq_gemm_parity(rng, pool);
+        test_warm_l3_and_nta_helpers();
         test_json_benchmark();
 
         std::cout << "q4_h8_cpu_hybrid_sprint: ALL PASS\n";

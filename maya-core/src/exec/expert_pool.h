@@ -146,6 +146,19 @@ bool parse_reserve_covers_external_env(const char *val = nullptr);
 VramBudgetBreakdown compute_vram_budget(const q4_dev_info &di, const q4::os::memory_info &mi,
                                         const ExternalVramReserve &ext, uint64_t vram_cap = 0);
 
+// Number of whole CPU-offloaded experts that fit into `fill_frac` (default 75%) of unified L3
+// (e.g. ~72 MiB of 96 MiB 3D V-Cache on Zen 5 X3D).
+size_t warm_l3_expert_budget(uint64_t l3_bytes, size_t expert_bytes, double fill_frac = 0.75) noexcept;
+
+// 3-tier residency helper (VRAM -> warm L3 -> cold DRAM): given `ranked` (descending heat,
+// where the first `vram_slots` live in VRAM), marks the next `warm_l3_expert_budget(...)`
+// non-VRAM experts with 1 in an `n_layers * n_expert` mask so CPU kernels keep warm experts
+// in L3 (_MM_HINT_T0) and stream cold DRAM experts non-temporally (_MM_HINT_NTA).
+std::vector<uint8_t> select_warm_l3_experts(int64_t n_layers, int64_t n_expert,
+                                            const std::vector<std::pair<int32_t, int32_t>> &ranked,
+                                            int64_t vram_slots, uint64_t l3_bytes, size_t expert_bytes,
+                                            double fill_frac = 0.75);
+
 // #2162: Low-reserve late VRAM allocation guard classification & decision record.
 enum class LateAllocKind : uint8_t {
     KvGrow         = 0,

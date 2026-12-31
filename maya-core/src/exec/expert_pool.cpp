@@ -631,6 +631,50 @@ VramBudgetBreakdown compute_vram_budget(const q4_dev_info &di, const q4::os::mem
     return out;
 }
 
+size_t warm_l3_expert_budget(uint64_t l3_bytes, size_t expert_bytes, double fill_frac) noexcept {
+    if (l3_bytes == 0u || expert_bytes == 0u || !(fill_frac > 0.0) || fill_frac > 1.0) {
+        return 0u;
+    }
+    const double usable = static_cast<double>(l3_bytes) * fill_frac;
+    if (!(usable >= static_cast<double>(expert_bytes))) {
+        return 0u;
+    }
+    return static_cast<size_t>(usable / static_cast<double>(expert_bytes));
+}
+
+std::vector<uint8_t> select_warm_l3_experts(int64_t n_layers, int64_t n_expert,
+                                            const std::vector<std::pair<int32_t, int32_t>> &ranked,
+                                            int64_t vram_slots, uint64_t l3_bytes, size_t expert_bytes,
+                                            double fill_frac) {
+    if (n_layers <= 0 || n_expert <= 0) {
+        return {};
+    }
+    const uint64_t total_u64 = static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(n_expert);
+    if (total_u64 / static_cast<uint64_t>(n_layers) != static_cast<uint64_t>(n_expert)) {
+        return {};
+    }
+    std::vector<uint8_t> mask(static_cast<size_t>(total_u64), 0u);
+    const size_t budget = warm_l3_expert_budget(l3_bytes, expert_bytes, fill_frac);
+    if (budget == 0u || ranked.empty()) {
+        return mask;
+    }
+    const size_t start = vram_slots > 0 ? static_cast<size_t>(vram_slots) : 0u;
+    size_t selected = 0u;
+    for (size_t i = start; i < ranked.size() && selected < budget; ++i) {
+        const int64_t l = static_cast<int64_t>(ranked[i].first);
+        const int64_t e = static_cast<int64_t>(ranked[i].second);
+        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
+            continue;
+        }
+        const size_t idx = static_cast<size_t>(l * n_expert + e);
+        if (mask[idx] == 0u) {
+            mask[idx] = 1u;
+            ++selected;
+        }
+    }
+    return mask;
+}
+
 // ---- ExpertPoolPolicy -------------------------------------------------------
 
 uint32_t ExpertPoolPolicy::add_group(const GroupSpec &spec) {

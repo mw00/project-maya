@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // The AVX-512 kernels of the CPU lane (q4_cpu.h; the arithmetic and the rules of this file: q4_cpu_kernels.h; the
@@ -11,10 +13,12 @@
 //                    negated under the mask, vpmaddubsw + vpmaddwd (or, with AVX512-VNNI, vpdpbusd: the same exact
 //                    int32 sums), the sums of 16 blocks gathered into one register, the FP32 operations of the contract
 //                    on 16 lanes, then added to the 8 partial sums in block order (blocks j, then j + 8).
-//   Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ1_S
-//                    q8_256 activations, 64 values per register: |w|, the sign mask, vpmaddubsw, and vpmaddwd with the
-//                    multipliers of the four 16-value groups (vpermw from the block's 16 multipliers); exact int32
-//                    sums, then the scalar FP32 operations of the contract.
+//   Q3_K, Q4_K, Q5_K, Q6_K, IQ3_S, IQ2_XXS, IQ2_XS, IQ1_S
+//                    q8_256 activations, 64 values per register: unsigned weights (or |w| + sign mask for IQ*),
+//                    vpmaddubsw, and vpmaddwd + vpaddd (or, with AVX512-VNNI, fused vpdpwssd) with the multipliers of
+//                    the four 16-value groups (vpermw from the block's 16 multipliers); Q3_K and Q6_K fold their
+//                    constant weight bias (-4 / -32) via the precomputed 16-value activation sums; exact int32 sums,
+//                    then the scalar FP32 operations of the contract.
 // A gemm of one token (every matvec) takes the type's matvec kernel: the 512-bit dot for IQ4_NL and Q6_K, the shared
 // 256-bit dot of q4_cpu_x86_avx2.inc (compiled here) for the others, where it measured faster on Skylake-SP and Zen 5;
 // the 512-bit tiles serve two tokens and more (prefill). All are bit-identical, so the pairs stay consistent.
@@ -93,6 +97,7 @@ K_INL __m512i neg_q(__m512i q, __mmask64 k) { return _mm512_mask_sub_epi8(q, k, 
 
 #if defined(Q4_CPU_CC_AVX512VNNI)
 K_VNNI static __m512i vnni_dot(__m512i u, __m512i q) { return _mm512_dpbusd_epi32(_mm512_setzero_si512(), u, q); }
+K_VNNI static __m512i vnni_dpwssd(__m512i s, __m512i a, __m512i b) { return _mm512_dpwssd_epi32(s, a, b); }
 #endif
 
 // |w| . q in int32: per 4 bytes (vpdpbusd) or per 4 bytes as two vpmaddubsw pairs widened by vpmaddwd (both exact)
@@ -298,31 +303,33 @@ K_VNNI_ENTRY void zgemm32v_iq4_nl(const void * w, size_t rb, int64_t nr, const a
 // multipliers of the 16-value groups; mn: the 8 mins, each twice, for vpmaddwd with the activation sums) and
 // pair(b, h, c, u, neg): values 64 c .. 64 c + 63 as |w| (or w when unsigned) and the mask of the negative ones.
 
-K_INL void scale_min_k4(const uint8_t * s, int j, int & sc, int & mn) {
-    if (j < 4) {
-        sc = s[j] & 63;
-        mn = s[j + 4] & 63;
-    } else {
-        sc = (s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4);
-        mn = (s[j + 4] >> 4) | ((s[j] >> 6) << 4);
-    }
-}
+// Namespace-scope constexpr multiplier-spread tables (zero function-local static guard overhead).
+alignas(64) constexpr int16_t kZmulIdx[4][32] = {
+    {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3},
+    {4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7},
+    {8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11},
+    {12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13,
+     14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15},
+};
 
 struct h_none {
     int unused;
 };
 
-K_INL void head_k4(const uint8_t * b, float & fd, float & fm, __m256i & mn, int16_t * mul) {
+K_INL void head_k4(const uint8_t * b, float & fd, float & fm, __m256i & mn, __m256i & mul) {
     fd = k_fp16_at(b);
     fm = k_fp16_at(b + 2);
-    int16_t m2[16];
-    for (int j = 0; j < 8; ++j) {
-        int sc, m;
-        scale_min_k4(b + 4, j, sc, m);
-        mul[2 * j] = mul[2 * j + 1] = (int16_t) sc;
-        m2[2 * j] = m2[2 * j + 1] = (int16_t) m;
-    }
-    mn = ld256(m2);
+    const uint32_t d0    = k_le32(b + 4);
+    const uint32_t d1    = k_le32(b + 8);
+    const uint32_t d2    = k_le32(b + 12);
+    const uint32_t sc_lo = d0 & 0x3F3F3F3Fu;
+    const uint32_t mn_lo = d1 & 0x3F3F3F3Fu;
+    const uint32_t sc_hi = (d2 & 0x0F0F0F0Fu) | ((d0 >> 2) & 0x30303030u);
+    const uint32_t mn_hi = ((d2 >> 4) & 0x0F0F0F0Fu) | ((d1 >> 2) & 0x30303030u);
+    const __m128i  sc_b  = _mm_set_epi32(0, 0, (int) sc_hi, (int) sc_lo);
+    const __m128i  mn_b  = _mm_set_epi32(0, 0, (int) mn_hi, (int) mn_lo);
+    mul                  = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(sc_b, sc_b));
+    mn                   = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(mn_b, mn_b));
 }
 
 // the 64 nibbles of bytes 32 c .. 32 c + 31 of a K-quant nibble area: low nibbles first
@@ -331,13 +338,50 @@ K_INL __m512i knib64(const uint8_t * qs, int c) {
     return _mm512_and_si512(join(q, _mm256_srli_epi16(q, 4)), _mm512_set1_epi8(0x0F));
 }
 
+// Register-resident unsigned-bias AVX-512BW Q3_K kernel: w = (q2 + 4*hbit) - 4 => sum(sc * u * q) - 4*sum(sc * s).
+struct z_q3_K {
+    using ytype                    = y::t_q3_K;
+    static constexpr bool    YMV   = false;
+    static constexpr int64_t bytes = 110;
+    static constexpr bool    SGN   = false, MINS = false;
+    static constexpr int32_t BIAS  = 4;
+    using hdr                      = h_none;
+    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, __m256i & mul) {
+        fd                = k_fp16_at(b + 108);
+        fm                = 0.0f;
+        const uint32_t s0 = k_le32(b + 96);
+        const uint32_t s1 = k_le32(b + 100);
+        const uint32_t s2 = k_le32(b + 104);
+        const uint32_t w0 = (s0 & 0x0F0F0F0Fu) | ((s2 & 0x03030303u) << 4);
+        const uint32_t w1 = (s1 & 0x0F0F0F0Fu) | (((s2 >> 2) & 0x03030303u) << 4);
+        const uint32_t w2 = ((s0 >> 4) & 0x0F0F0F0Fu) | (((s2 >> 4) & 0x03030303u) << 4);
+        const uint32_t w3 = ((s1 >> 4) & 0x0F0F0F0Fu) | (((s2 >> 6) & 0x03030303u) << 4);
+        const __m128i  sc = _mm_setr_epi32((int) w0, (int) w1, (int) w2, (int) w3);
+        mul               = _mm256_sub_epi16(_mm256_cvtepu8_epi16(sc), _mm256_set1_epi16(32));
+        mn                = mul;
+    }
+    static K_INL void pair(const uint8_t * b, const hdr &, int c, __m512i & u, __mmask64 & neg) {
+        const int       h   = c >> 1;
+        const int       e   = c & 1;
+        const __m256i   qs  = ld256(b + 32 + 32 * h);
+        const __m512i   q2  = _mm512_and_si512(join(_mm256_srli_epi16(qs, 4 * e), _mm256_srli_epi16(qs, 4 * e + 2)),
+                                               _mm512_set1_epi8(3));
+        const __m512i   hm  = _mm512_broadcast_i64x4(ld256(b));
+        const __m512i   sel = join(_mm256_set1_epi8((char) (1 << (2 * c))), _mm256_set1_epi8((char) (2 << (2 * c))));
+        const __mmask64 hb  = _mm512_test_epi8_mask(hm, sel);
+        u                   = _mm512_mask_add_epi8(q2, hb, q2, _mm512_set1_epi8(4));
+        neg                 = 0;
+    }
+};
+
 struct z_q4_K {
     using ytype                  = y::t_q4_K;  // its 256-bit kernels (matvec when YMV)
-    static constexpr bool    YMV = true;
+    static constexpr bool    YMV = false;
     static constexpr int64_t bytes = 144;
     static constexpr bool    SGN = false, MINS = true;
+    static constexpr int32_t BIAS = 0;
     using hdr                    = h_none;
-    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, int16_t * mul) {
+    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, __m256i & mul) {
         head_k4(b, fd, fm, mn, mul);
     }
     static K_INL void pair(const uint8_t * b, const hdr &, int c, __m512i & u, __mmask64 & neg) {
@@ -348,11 +392,12 @@ struct z_q4_K {
 
 struct z_q5_K {
     using ytype                  = y::t_q5_K;  // its 256-bit kernels (matvec when YMV)
-    static constexpr bool    YMV = true;
+    static constexpr bool    YMV = false;
     static constexpr int64_t bytes = 176;
     static constexpr bool    SGN = false, MINS = true;
+    static constexpr int32_t BIAS = 0;
     using hdr                    = h_none;
-    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, int16_t * mul) {
+    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, __m256i & mul) {
         head_k4(b, fd, fm, mn, mul);
     }
     static K_INL void pair(const uint8_t * b, const hdr &, int c, __m512i & u, __mmask64 & neg) {
@@ -365,19 +410,19 @@ struct z_q5_K {
     }
 };
 
+// Unsigned-bias Q6_K: w = (lo | hi) - 32 => sum(sc * u * q) - 32*sum(sc * s) (exact int32; avoids abs/movemask/neg_q).
 struct z_q6_K {
     using ytype                  = y::t_q6_K;  // its 256-bit kernels (matvec when YMV)
     static constexpr bool    YMV = false;
     static constexpr int64_t bytes = 210;
-    static constexpr bool    SGN = true, MINS = false;
+    static constexpr bool    SGN = false, MINS = false;
+    static constexpr int32_t BIAS = 32;
     using hdr                    = h_none;
-    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, int16_t * mul) {
-        fd = k_fp16_at(b + 208);
-        fm = 0.0f;
-        mn = _mm256_setzero_si256();
-        for (int g = 0; g < 16; ++g) {
-            mul[g] = (int16_t) (int8_t) b[192 + g];
-        }
+    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, __m256i & mul) {
+        fd  = k_fp16_at(b + 208);
+        fm  = 0.0f;
+        mul = _mm256_cvtepi8_epi16(ld128(b + 192));
+        mn  = mul;
     }
     // pair c = 2 h + e: chunks 4 h + 2 e and 4 h + 2 e + 1, i.e. the low (e = 0) or high nibbles of ql[64 h ..] for the
     // values 128 h + 64 e .. + 31 and of ql[64 h + 32 ..] for the next 32, with the qh bit pairs 4 e and 4 e + 2
@@ -389,9 +434,8 @@ struct z_q6_K {
         const __m256i qh  = ld256(b + 128 + 32 * h);
         const __m512i qh2 = join(_mm256_srli_epi16(qh, 4 * e), _mm256_srli_epi16(qh, 4 * e + 2));
         const __m512i hi  = _mm512_slli_epi16(_mm512_and_si512(qh2, _mm512_set1_epi8(3)), 4);
-        const __m512i w   = _mm512_sub_epi8(_mm512_or_si512(lo, hi), _mm512_set1_epi8(32));
-        u                 = _mm512_abs_epi8(w);
-        neg               = _mm512_movepi8_mask(w);
+        u                 = _mm512_or_si512(lo, hi);
+        neg               = 0;
     }
 };
 
@@ -401,17 +445,20 @@ struct z_iq3_s {
     static constexpr bool    YMV   = false;  // execute 512-bit AVX-512BW kernel for both vec_dot and gemm
     static constexpr int64_t bytes = 110;
     static constexpr bool    SGN   = true, MINS = false;
+    static constexpr int32_t BIAS  = 0;
     using hdr                      = h_none;
-    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, int16_t * mul) {
+    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, __m256i & mul) {
         fd = k_fp16_at(b);
         fm = 0.0f;
         mn = _mm256_setzero_si256();
+        int16_t m[16];
         for (int p = 0; p < 4; ++p) {
-            const int s0   = b[106 + p] & 0xF;
-            const int s1   = b[106 + p] >> 4;
-            mul[4 * p + 0] = mul[4 * p + 1] = (int16_t) (1 + 2 * s0);
-            mul[4 * p + 2] = mul[4 * p + 3] = (int16_t) (1 + 2 * s1);
+            const int s0 = b[106 + p] & 0xF;
+            const int s1 = b[106 + p] >> 4;
+            m[4 * p + 0] = m[4 * p + 1] = (int16_t) (1 + 2 * s0);
+            m[4 * p + 2] = m[4 * p + 3] = (int16_t) (1 + 2 * s1);
         }
+        mul = ld256(m);
     }
     static K_INL void pair(const uint8_t * b, const hdr &, int c, __m512i & u, __mmask64 & neg) {
         const int       j0  = 2 * c;
@@ -448,14 +495,17 @@ struct z_iq2_xxs {
     static constexpr bool    YMV = true;
     static constexpr int64_t bytes = 66;
     static constexpr bool    SGN = true, MINS = false;
+    static constexpr int32_t BIAS = 0;
     using hdr                    = h_none;
-    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, int16_t * mul) {
+    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, __m256i & mul) {
         fd = k_fp16_at(b) * 0.125f;
         fm = 0.0f;
         mn = _mm256_setzero_si256();
+        int16_t m[16];
         for (int ib = 0; ib < 8; ++ib) {
-            mul[2 * ib] = mul[2 * ib + 1] = (int16_t) (2 * (int) (b[2 + 8 * ib + 7] >> 4) + 1);
+            m[2 * ib] = m[2 * ib + 1] = (int16_t) (2 * (int) (b[2 + 8 * ib + 7] >> 4) + 1);
         }
+        mul = ld256(m);
     }
     static K_INL void pair(const uint8_t * b, const hdr &, int c, __m512i & u, __mmask64 & neg) {
         const uint8_t * g0 = b + 2 + 16 * c;
@@ -477,15 +527,18 @@ struct z_iq2_xs {
     static constexpr bool    YMV = true;
     static constexpr int64_t bytes = 74;
     static constexpr bool    SGN = true, MINS = false;
+    static constexpr int32_t BIAS = 0;
     using hdr                    = h_none;
-    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, int16_t * mul) {
+    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, __m256i & mul) {
         fd = k_fp16_at(b) * 0.125f;
         fm = 0.0f;
         mn = _mm256_setzero_si256();
+        int16_t m[16];
         for (int ib = 0; ib < 8; ++ib) {
-            mul[2 * ib]     = (int16_t) (2 * (b[66 + ib] & 0xF) + 1);
-            mul[2 * ib + 1] = (int16_t) (2 * (b[66 + ib] >> 4) + 1);
+            m[2 * ib]     = (int16_t) (2 * (b[66 + ib] & 0xF) + 1);
+            m[2 * ib + 1] = (int16_t) (2 * (b[66 + ib] >> 4) + 1);
         }
+        mul = ld256(m);
     }
     static K_INL void pair(const uint8_t * b, const hdr &, int c, __m512i & u, __mmask64 & neg) {
         int v[8];
@@ -508,14 +561,17 @@ struct z_iq1_s {
     static constexpr bool    YMV = true;
     static constexpr int64_t bytes = 50;
     static constexpr bool    SGN = true, MINS = false;
+    static constexpr int32_t BIAS = 0;
     using hdr                    = h_none;
-    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, int16_t * mul) {
+    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, __m256i & mul) {
         fd = k_fp16_at(b) * 0.125f;
         fm = 0.0f;
         mn = _mm256_setzero_si256();
+        int16_t m[16];
         for (int ib = 0; ib < 8; ++ib) {
-            mul[2 * ib] = mul[2 * ib + 1] = (int16_t) (2 * ((k_le16(b + 34 + 2 * ib) >> 12) & 7) + 1);
+            m[2 * ib] = m[2 * ib + 1] = (int16_t) (2 * ((k_le16(b + 34 + 2 * ib) >> 12) & 7) + 1);
         }
+        mul = ld256(m);
     }
     static K_INL void pair(const uint8_t * b, const hdr &, int c, __m512i & u, __mmask64 & neg) {
         const int       h0 = k_le16(b + 34 + 4 * c), h1 = k_le16(b + 36 + 4 * c);
@@ -545,31 +601,39 @@ struct z256 {
 
 // the multipliers of pair c for vpmaddwd: the 16-bit lanes 8 g' .. 8 g' + 7 take group 4 c + g'
 K_INL __m512i zmul(__m512i mul, int c) {
-    const __m512i base = _mm512_set_epi64(0x0003000300030003LL, 0x0003000300030003LL, 0x0002000200020002LL,
-                                          0x0002000200020002LL, 0x0001000100010001LL, 0x0001000100010001LL, 0, 0);
-    return _mm512_permutexvar_epi16(_mm512_add_epi16(base, _mm512_set1_epi16((short) (4 * c))), mul);
+    return _mm512_permutexvar_epi16(_mm512_load_si512(static_cast<const void *>(kZmulIdx[c])), mul);
 }
 
 template <class T> K_INL void zdec256(const uint8_t * b, z256 & o) {
     typename T::hdr h;
-    int16_t         mul[16];
+    __m256i         mul;
     T::head(b, h, o.fd, o.fm, o.mn, mul);
-    const __m512i mv = _mm512_castsi256_si512(ld256(mul));
+    const __m512i mv = _mm512_castsi256_si512(mul);
     for (int c = 0; c < 4; ++c) {
         T::pair(b, h, c, o.u[c], o.neg[c]);
         o.m[c] = zmul(mv, c);
     }
 }
 
-template <class T> K_INL __m512i zchunk(__m512i u, __mmask64 neg, __m512i m, const int8_t * q) {
+template <class T, bool V> K_INL __m512i zchunk_acc(__m512i s, __m512i u, __mmask64 neg, __m512i m, const int8_t * q) {
     __m512i qv = ld512(q);
     if constexpr (T::SGN) {
         qv = neg_q(qv, neg);
     }
-    return _mm512_madd_epi16(_mm512_maddubs_epi16(u, qv), m);
+    const __m512i p16 = _mm512_maddubs_epi16(u, qv);
+#if defined(Q4_CPU_CC_AVX512VNNI)
+    if constexpr (V) {
+        return vnni_dpwssd(s, p16, m);
+    }
+#endif
+    return _mm512_add_epi32(s, _mm512_madd_epi16(p16, m));
 }
 
 template <class T> K_INL float zfin(int32_t isum, __m256i mn, float fd, float fm, const int16_t * s16, float dx) {
+    if constexpr (T::BIAS != 0) {
+        const int32_t bsum = hsum_i32(_mm256_madd_epi16(ld256(s16), mn));
+        isum               = isum - bsum * T::BIAS;
+    }
     float r = (fd * dx) * (float) isum;
     if constexpr (T::MINS) {
         const int32_t msum = hsum_i32(_mm256_madd_epi16(ld256(s16), mn));
@@ -578,7 +642,7 @@ template <class T> K_INL float zfin(int32_t isum, __m256i mn, float fd, float fm
     return r;
 }
 
-template <class T> float zdot256(const void * w, const act_row & a, int64_t n) {
+template <class T, bool V> K_INL float zdot256_impl(const void * w, const act_row & a, int64_t n) {
     const uint8_t * p      = static_cast<const uint8_t *>(w);
     const int64_t   nb     = n / 256;
     float           acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -587,16 +651,15 @@ template <class T> float zdot256(const void * w, const act_row & a, int64_t n) {
         const int8_t *  q = a.q + 256 * i;
         typename T::hdr h;
         float           fd, fm;
-        __m256i         mn;
-        int16_t         mul[16];
+        __m256i         mn, mul;
         T::head(b, h, fd, fm, mn, mul);
-        const __m512i mv = _mm512_castsi256_si512(ld256(mul));
+        const __m512i mv = _mm512_castsi256_si512(mul);
         __m512i       s  = _mm512_setzero_si512();
         for (int c = 0; c < 4; ++c) {
             __m512i   u;
             __mmask64 neg;
             T::pair(b, h, c, u, neg);
-            s = _mm512_add_epi32(s, zchunk<T>(u, neg, zmul(mv, c), q + 64 * c));
+            s = zchunk_acc<T, V>(s, u, neg, zmul(mv, c), q + 64 * c);
         }
         acc[i & 7] = acc[i & 7] + zfin<T>(hsum512(s), mn, fd, fm, a.s + 16 * i, a.d[i]);
     }
@@ -607,15 +670,21 @@ template <class T> float zmv256(const void * w, const act_row & a, int64_t n) {
     if constexpr (T::YMV) {
         return y::dot256<typename T::ytype>(w, a, n);
     } else {
-        return zdot256<T>(w, a, n);
+        return zdot256_impl<T, false>(w, a, n);
     }
 }
 
-template <class T>
-void zgemm256(const void * w, size_t rb, int64_t nr, const act_row * a, int64_t nt, int64_t n, float * y, int64_t ys) {
-    if (nt == 1) {  // one token (a matvec): the fused decode of zdot256, nothing stored
+template <class T, bool V>
+K_INL void zgemm256_impl(const void * w, size_t rb, int64_t nr, const act_row * a, int64_t nt, int64_t n, float * y,
+                         int64_t ys) {
+    if (nt == 1) {  // one token (a matvec): fused single-row decode (best L1/prefetch behavior)
         for (int64_t r = 0; r < nr; ++r) {
-            y[r] = zmv256<T>(static_cast<const uint8_t *>(w) + (size_t) r * rb, a[0], n);
+            const uint8_t * row = static_cast<const uint8_t *>(w) + (size_t) r * rb;
+            if constexpr (T::YMV) {
+                y[r] = y::dot256<typename T::ytype>(row, a[0], n);
+            } else {
+                y[r] = zdot256_impl<T, V>(row, a[0], n);
+            }
         }
         return;
     }
@@ -629,12 +698,41 @@ void zgemm256(const void * w, size_t rb, int64_t nr, const act_row * a, int64_t 
             std::memset(acc, 0, sizeof acc);
             for (int64_t i = 0; i < nb; ++i) {
                 zdec256<T>(p + i * T::bytes, o);
-                for (int64_t t = 0; t < tn; ++t) {
+                int64_t t = 0;
+                for (; t + 4 <= tn; t += 4) {
+                    const act_row & a0 = a[t0 + t + 0];
+                    const act_row & a1 = a[t0 + t + 1];
+                    const act_row & a2 = a[t0 + t + 2];
+                    const act_row & a3 = a[t0 + t + 3];
+                    const int8_t *  q0 = a0.q + 256 * i;
+                    const int8_t *  q1 = a1.q + 256 * i;
+                    const int8_t *  q2 = a2.q + 256 * i;
+                    const int8_t *  q3 = a3.q + 256 * i;
+                    __m512i         s0 = _mm512_setzero_si512();
+                    __m512i         s1 = _mm512_setzero_si512();
+                    __m512i         s2 = _mm512_setzero_si512();
+                    __m512i         s3 = _mm512_setzero_si512();
+                    for (int c = 0; c < 4; ++c) {
+                        const __m512i   uc   = o.u[c];
+                        const __mmask64 negc = o.neg[c];
+                        const __m512i   mc   = o.m[c];
+                        s0 = zchunk_acc<T, V>(s0, uc, negc, mc, q0 + 64 * c);
+                        s1 = zchunk_acc<T, V>(s1, uc, negc, mc, q1 + 64 * c);
+                        s2 = zchunk_acc<T, V>(s2, uc, negc, mc, q2 + 64 * c);
+                        s3 = zchunk_acc<T, V>(s3, uc, negc, mc, q3 + 64 * c);
+                    }
+                    const int64_t bi = i & 7;
+                    acc[t + 0][bi] = acc[t + 0][bi] + zfin<T>(hsum512(s0), o.mn, o.fd, o.fm, a0.s + 16 * i, a0.d[i]);
+                    acc[t + 1][bi] = acc[t + 1][bi] + zfin<T>(hsum512(s1), o.mn, o.fd, o.fm, a1.s + 16 * i, a1.d[i]);
+                    acc[t + 2][bi] = acc[t + 2][bi] + zfin<T>(hsum512(s2), o.mn, o.fd, o.fm, a2.s + 16 * i, a2.d[i]);
+                    acc[t + 3][bi] = acc[t + 3][bi] + zfin<T>(hsum512(s3), o.mn, o.fd, o.fm, a3.s + 16 * i, a3.d[i]);
+                }
+                for (; t < tn; ++t) {
                     const act_row & at = a[t0 + t];
                     const int8_t *  q  = at.q + 256 * i;
                     __m512i         s  = _mm512_setzero_si512();
                     for (int c = 0; c < 4; ++c) {
-                        s = _mm512_add_epi32(s, zchunk<T>(o.u[c], o.neg[c], o.m[c], q + 64 * c));
+                        s = zchunk_acc<T, V>(s, o.u[c], o.neg[c], o.m[c], q + 64 * c);
                     }
                     acc[t][i & 7] = acc[t][i & 7] + zfin<T>(hsum512(s), o.mn, o.fd, o.fm, at.s + 16 * i, at.d[i]);
                 }
@@ -645,6 +743,23 @@ void zgemm256(const void * w, size_t rb, int64_t nr, const act_row * a, int64_t 
         }
     }
 }
+
+template <class T>
+void zgemm256(const void * w, size_t rb, int64_t nr, const act_row * a, int64_t nt, int64_t n, float * y, int64_t ys) {
+    zgemm256_impl<T, false>(w, rb, nr, a, nt, n, y, ys);
+}
+
+#if defined(Q4_CPU_CC_AVX512VNNI)
+template <class T> K_VNNI_ENTRY float zdot256v(const void * w, const act_row & a, int64_t n) {
+    return zdot256_impl<T, true>(w, a, n);
+}
+
+template <class T>
+K_VNNI_ENTRY void zgemm256v(const void * w, size_t rb, int64_t nr, const act_row * a, int64_t nt, int64_t n, float * y,
+                            int64_t ys) {
+    zgemm256_impl<T, true>(w, rb, nr, a, nt, n, y, ys);
+}
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------
 // FITQ 1.0 AVX-512 (and optional AVX-512 VNNI) 16-row strip kernels
@@ -1070,6 +1185,7 @@ void register_avx512(kernel_table & t, const cpu_features & f, char * extras, si
     t.type[wt::Q4_0]    = {zmv32<z_q4_0, false>, zgemm32<z_q4_0, false>};
     t.type[wt::Q8_0]    = {zmv32<z_q8_0, false>, zgemm32<z_q8_0, false>};
     t.type[wt::IQ4_NL]  = {zmv32<z_iq4_nl, false>, zgemm32<z_iq4_nl, false>};
+    t.type[wt::Q3_K]    = {zmv256<z_q3_K>, zgemm256<z_q3_K>};
     t.type[wt::Q4_K]    = {zmv256<z_q4_K>, zgemm256<z_q4_K>};
     t.type[wt::Q5_K]    = {zmv256<z_q5_K>, zgemm256<z_q5_K>};
     t.type[wt::Q6_K]    = {zmv256<z_q6_K>, zgemm256<z_q6_K>};
@@ -1080,10 +1196,18 @@ void register_avx512(kernel_table & t, const cpu_features & f, char * extras, si
     t.fitq_strip        = fitq_strip_avx512;
 #if defined(Q4_CPU_CC_AVX512VNNI)
     if (f.avx512vnni) {
-        t.type[wt::Q4_0]   = {zdot32v_q4_0, zgemm32v_q4_0};
-        t.type[wt::Q8_0]   = {zdot32v_q8_0, zgemm32v_q8_0};
-        t.type[wt::IQ4_NL] = {zdot32v_iq4_nl, zgemm32v_iq4_nl};
-        t.fitq_strip       = fitq_strip_avx512vnni;
+        t.type[wt::Q4_0]    = {zdot32v_q4_0, zgemm32v_q4_0};
+        t.type[wt::Q8_0]    = {zdot32v_q8_0, zgemm32v_q8_0};
+        t.type[wt::IQ4_NL]  = {zdot32v_iq4_nl, zgemm32v_iq4_nl};
+        t.type[wt::Q3_K]    = {zdot256v<z_q3_K>, zgemm256v<z_q3_K>};
+        t.type[wt::Q4_K]    = {zdot256v<z_q4_K>, zgemm256v<z_q4_K>};
+        t.type[wt::Q5_K]    = {zdot256v<z_q5_K>, zgemm256v<z_q5_K>};
+        t.type[wt::Q6_K]    = {zdot256v<z_q6_K>, zgemm256v<z_q6_K>};
+        t.type[wt::IQ3_S]   = {zdot256v<z_iq3_s>, zgemm256v<z_iq3_s>};
+        t.type[wt::IQ2_XXS] = {zmv256<z_iq2_xxs>, zgemm256v<z_iq2_xxs>};
+        t.type[wt::IQ2_XS]  = {zmv256<z_iq2_xs>, zgemm256v<z_iq2_xs>};
+        t.type[wt::IQ1_S]   = {zmv256<z_iq1_s>, zgemm256v<z_iq1_s>};
+        t.fitq_strip        = fitq_strip_avx512vnni;
         if (extras != nullptr && extras_size > 4) {
             std::memcpy(extras, "vnni", 5);
         }
