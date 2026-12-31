@@ -2530,7 +2530,7 @@ struct Model::Impl {
                                    // 32), 3 Q5_K (superblocks of 256), 4 FITQ int8row, 5 FITQ packedrow t4, 0 FP8/MXFP8
     std::vector<float> eg_fitq_unit;   // Engram layer li's FITQ packedrow unit scale (used when eg_q6k[li] == 5)
     std::vector<std::unique_ptr<fq::FitqMatDesc>> fitq_descs;   // owned FITQ device descriptors referenced by x3::Mat::raw
-                                   // 32), 0 FP8
+    std::mutex fitq_descs_mu;   // parallel loaders share the descriptor owners
     std::atomic<int64_t> eg_rows_n{0}, eg_hits_n{0}, eg_reads_n{0}, eg_wait_ns{0}, eg_io_ns{0};
     std::atomic<int64_t> eg_pf_rows_n{0}, eg_pf_hits_n{0}, eg_pf_reads_n{0}, eg_pf_wait_ns{0}, eg_pf_io_ns{0};
     uint16_t* h_emb = nullptr;        // the window's embedding rows
@@ -4556,8 +4556,8 @@ struct Model::Impl {
         m = x3::Mat{};
         m.fmt = fq::kFmtFITQ;
         m.raw = desc.get();
-        m.k   = k;
-        m.n   = n;
+        m.k   = k; m.n = n;
+        std::lock_guard<std::mutex> lock(fitq_descs_mu);
         fitq_descs.push_back(std::move(desc));
         return true;
     }
