@@ -30162,7 +30162,7 @@ struct Model::Impl {
                     if (x.dev != di) continue;
                     for (int e = 0; e < l.n_exp; ++e) {
                         if (l.slot[(size_t) e] < l.pv_n) continue;
-                        if (l.hh[(size_t) e][0] == nullptr) {
+                        if (l.lay.fmt != fq::kFmtFITQ && l.hh[(size_t) e][0] == nullptr) {
                             err = "early borrow restore: missing RAM copy";
                             return false;
                         }
