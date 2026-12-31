@@ -1,6 +1,7 @@
 // Project Maya - Maya-Core
 // SPDX-License-Identifier: Apache-2.0
 // Spec: docs/maya-core/SPEC.md
+// Spec: docs/maya-core/spec/gguf-quant-blocks.md
 //
 // FITQ 1.0 format foundation: code tables, ring/tile decoders, Hadamard transforms, SHA-256,
 // strict JSON parser, container reader, and exact FP32 canonical matmul.
@@ -2502,6 +2503,16 @@ fitq_matrix_desc fitq_file::make_matrix_desc(const fitq_record & rec) const {
     }
 
     rec.span(d.span_base, d.span_bytes);
+    uint64_t lo = UINT64_MAX;
+    for (const auto & kv : rec.parts) {
+        if (kv.second.offset < lo) {
+            lo = kv.second.offset;
+        }
+    }
+    if (lo != UINT64_MAX) {
+        d.span_off  = payload_off_ + lo;
+        d.file_path = &file_path_;
+    }
     d.off_streams   = (uint64_t) (p_str->ptr - d.span_base);
     d.off_s_row     = (uint64_t) (p_sr->ptr - d.span_base);
     d.off_out_signs = p_os != nullptr ? (uint64_t) (p_os->ptr - d.span_base) : UINT64_MAX;

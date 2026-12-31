@@ -1,6 +1,7 @@
 // Project Maya - Maya-Core
 // SPDX-License-Identifier: Apache-2.0
 // Spec: docs/maya-core/SPEC.md
+// Spec: docs/maya-core/spec/gguf-quant-blocks.md
 //
 // FITQ 1.0 format foundation: trellis code parameters, exact ring/tile decoders, Hadamard rotation,
 // SHA-256 integrity verification, strict JSON parser, FITQ container reader, and backend-agnostic
@@ -122,6 +123,8 @@ struct fitq_matrix_desc {
     // for variable-span device staging/tiering without hardware constants.
     const uint8_t *  span_base     = nullptr;
     uint64_t         span_bytes    = 0;
+    uint64_t         span_off      = 0;            // byte offset of span_base in file_path (0 when unknown)
+    const std::string * file_path  = nullptr;      // container file holding the span, when mapped
     uint64_t         off_streams   = 0;
     uint64_t         off_s_row     = 0;
     uint64_t         off_out_signs = UINT64_MAX;   // UINT64_MAX when out_signs == nullptr
