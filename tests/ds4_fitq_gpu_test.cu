@@ -338,6 +338,65 @@ int main() {
         CK(cudaMalloc(&dblobs, hblobs.size()));
         CK(cudaMemcpy(dblobs, hblobs.data(), hblobs.size(), cudaMemcpyHostToDevice));
 
+        // Compare the activation before down projection and its second A8 rounding.
+        // Reuse the signed blob. A width of one ignores the corresponding sign words.
+        {
+            constexpr int rows = 33;
+            std::vector<float> x(rows * D, 0.0f), y(D), got(FF);
+            // An impulse has no ambiguous half-integer A8 rounding after the input FWHT.
+            for (int r = 0; r < rows; ++r) x[r * D + 7] = 32.0f;
+            const unsigned long long ptr = (unsigned long long) dblobs;
+            unsigned long long* dptr = nullptr;
+            int* dbounds = nullptr;
+            float *dx = nullptr, *dh = nullptr;
+            uint16_t* dh16 = nullptr;
+            CK(cudaMalloc(&dptr, sizeof(ptr)));
+            CK(cudaMalloc(&dbounds, 2 * sizeof(int)));
+            CK(cudaMalloc(&dx, x.size() * sizeof(float)));
+            CK(cudaMalloc(&dh, FF * sizeof(float)));
+            CK(cudaMalloc(&dh16, rows * FF * sizeof(uint16_t)));
+            CK(cudaMemcpy(dptr, &ptr, sizeof(ptr), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            const int widths[][2] = {{64, 128}, {32, 128}, {128, 64}, {1, 128}, {64, 1}};
+            for (const auto& pair : widths) {
+                const int gate = pair[0], up = pair[1];
+                auto host = hlay, dev = dlay;
+                host.rot_out[0] = dev.rot_out[0] = gate;
+                host.rot_out[1] = dev.rot_out[1] = up;
+                const float* xp = x.data();
+                float* yp = y.data();
+                fq::CpuExpertScratch scr;
+                fq::cpu_expert_blob(host, hblobs.data(), D, FF, 10.0f, &xp, 1, &yp, scr);
+                fq::MoeArgs ma{};
+                ma.plan_ptr = dptr; ma.lay = dev; ma.k = 1; ma.n_embd = D; ma.n_ff = FF;
+                fq::moe_gate_up(ma, dx, dh, s);
+                CK(cudaStreamSynchronize(s));
+                CK(cudaMemcpy(got.data(), dh, FF * sizeof(float), cudaMemcpyDeviceToHost));
+                CHECK(rel_rmse(got, scr.act) < 1e-5, "moe_gate_up rot_out=%d/%d", gate, up);
+
+                // Exercise the 16-, 32- and 64-row kernels, including partial tiles.
+                for (int n : {7, 17, rows}) {
+                    const int bounds[] = {0, n};
+                    CK(cudaMemcpy(dbounds, bounds, sizeof(bounds), cudaMemcpyHostToDevice));
+                    fq::SetArgs sa{};
+                    sa.wbase = dblobs; sa.stride = stride; sa.lay = dev;
+                    sa.n_exp = 1; sa.bounds = dbounds; sa.nrows = sa.max_rows = n;
+                    sa.n_embd = D; sa.n_ff = FF;
+                    CK(cudaMemsetAsync(dh16, 0, n * FF * sizeof(uint16_t), s));
+                    fq::set_gate_up(sa, dx, D, nullptr, dh16, FF, s);
+                    CK(cudaStreamSynchronize(s));
+                    std::vector<uint16_t> result(n * FF);
+                    CK(cudaMemcpy(result.data(), dh16, result.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                    for (int r = 0; r < n; ++r) {
+                        for (int j = 0; j < FF; ++j) got[j] = fq::fp16_to_f32(result[r * FF + j]);
+                        CHECK(rel_rmse(got, scr.act) < 1e-3, "set_gate_up rot_out=%d/%d row %d/%d", gate, up, r, n);
+                    }
+                }
+            }
+            cudaFree(dptr); cudaFree(dbounds); cudaFree(dx); cudaFree(dh); cudaFree(dh16);
+        }
+
         // --- Test 4: moe_gate_up + moe_down (k=6 with 1 CPU pick, sh_out, cpu_part) ---
         {
             std::vector<float> hx(D), hsh(D), hcpu(D), href(D, 0.0f), hgpu(D, 0.0f);
