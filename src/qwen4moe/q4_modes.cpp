@@ -989,6 +989,7 @@ encode_image_result run_encode_image(const encode_image_options & o) {
     std::unique_ptr<mmproj> mp = mmproj::load(o.mmproj);
     vision_options          vo;
     vo.n_threads = o.n_threads;
+    vo.gpu_device = o.gpu_device;
     vision_tower tw(*mp, vo);
 
     const std::vector<uint8_t> bytes = read_whole_file(o.image, "--encode-image");

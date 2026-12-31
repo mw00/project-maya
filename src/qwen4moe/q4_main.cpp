@@ -265,6 +265,7 @@ struct args {
     int                  parallel      = 1;
     int                  prompt_cache  = -1;  // restore points kept (-1: MAYA_Q4_SNAPSHOTS)
     std::string          backend       = "cpu";
+    bool                 vision_cpu    = false;  // --vision-cpu: the vision tower on the CPU even with a GPU backend
     std::string          cal_file;
     std::string          profile;              // --profile: the expert profile beside the store (a GPU backend's)
     bool                 ignore_cal  = false;  // --ignore-cal: the store is neither read nor written
@@ -439,6 +440,8 @@ const char * const USAGE =
     "  --size WxH               with --encode-image: a raw RGB file's width and height\n"
     "  --mmproj FILE            the model's vision projector (clip.*, qwen3vl_merger): pictures in a chat with --serve,\n"
     "                           or one picture through the tower alone with --encode-image\n"
+    "  --vision-cpu             run the vision tower on the CPU even with a GPU backend (MAYA_Q4_VISION_CPU=1 does\n"
+    "                           the same); a GPU backend otherwise runs it on the GPU, when the build carries one\n"
     "  --backends               the compute backends this build carries: cpu, then the GPU one it was built with\n"
     "                           (cuda or hip; nothing there when it was built without one), and exit\n"
     "  --version, --help        the version and the engine's Attribution Notice, or this text, then exit\n"
@@ -759,6 +762,8 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return "--backend needs cpu, cuda, hip, sycl or metal";
             }
             a.backend = v;
+        } else if (f == "--vision-cpu") {
+            a.vision_cpu = true;
         } else if (f == "--cal-file") {
             if (!value(a.cal_file)) {
                 return "--cal-file needs a file";
@@ -1094,12 +1099,36 @@ int64_t env_i64(const char * name, int64_t lo, int64_t hi, int64_t def, bool * g
     return n;
 }
 
+// The GPU the vision tower runs on (-1: the CPU path): a GPU backend, no --vision-cpu or MAYA_Q4_VISION_CPU=1, and
+// a build that carries a GPU vision encoder (the hook run() sets only then). The first card of --gpus, as the
+// other engines' towers take.
+int vision_gpu_device(const args & a) {
+#if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP)
+    if (a.backend == "cpu" || a.vision_cpu) {
+        return -1;
+    }
+    const char * env = std::getenv("MAYA_Q4_VISION_CPU");
+    if (env != nullptr && std::string(env) == "1") {
+        return -1;
+    }
+    return a.gpus_wanted.empty() ? 0 : a.gpus_wanted.front();
+#else
+    (void) a;
+    return -1;
+#endif
+}
+
 int run(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--check-file") {
             return q4::check::main_check_file(argc, argv);  // plan 8.0: reads headers only, loads no model
         }
     }
+#if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP)
+    // the vision tower's GPU encoder (gpu/q4_vision.cu), as maya-nemochonk's is: the engine's main sets it, the
+    // tower's run() hands a picture to it when it was asked for a GPU (vision_options::gpu_device)
+    q4::vision_set_gpu_encoder(&q4::vision_encode_gpu);
+#endif
     args              a;
     const std::string bad = parse_args(argc, argv, a);
     if (a.help) {
@@ -1331,6 +1360,7 @@ int run(int argc, char ** argv) {
             eo.height     = (int32_t) a.enc_height;
             eo.dump_image = a.dump_image;
             eo.n_threads  = threads;
+            eo.gpu_device = vision_gpu_device(a);
             const q4::encode_image_result r = q4::run_encode_image(eo);
             say(strf("maya-qwen4moe: vision: %d x %d pixels, %d x %d encoded, %lld rows of %d in %.1f ms (%.1f ms "
                      "warm); text position %d, the text after it continues at %d; row 0 at (t, y, x, z) %d, %d, %d, "
@@ -2077,6 +2107,7 @@ int run(int argc, char ** argv) {
             so.vision_min_pixels = mh.image_min_pixels;
             so.vision_max_pixels = mh.image_max_pixels;
             so.vision_threads    = threads;
+            so.vision_gpu_device = vision_gpu_device(a);
             const auto id_of = [&](const char * text) -> int32_t {
                 for (size_t i = 0; i < vf.tokens.size(); ++i) {
                     if (vf.tokens[i] == text) {

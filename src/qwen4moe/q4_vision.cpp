@@ -707,6 +707,15 @@ std::vector<mmi1_picture> vision_read_mmi1(const std::string & path) {
 
 // --- the tower -----------------------------------------------------------------------------------------------------------
 
+namespace {
+// The GPU backend's encoder, set by the engine's main when the build carries one (q4_main.cpp); null: the CPU path
+// is the only one. A function pointer, as maya-nemochonk's vision encoder is, because q4_core (this file) is built
+// without the GPU library's Q4_WITH_CUDA define.
+vision_gpu_encode_fn g_gpu_encode = nullptr;
+}  // namespace
+
+void vision_set_gpu_encoder(vision_gpu_encode_fn fn) { g_gpu_encode = fn; }
+
 struct vision_tower::impl {
     struct layer {
         vecf  ln1_w, ln1_b, qkv_b, o_b, ln2_w, ln2_b, up_b, down_b;
@@ -886,6 +895,20 @@ vision_output vision_tower::impl::run(const rgb_image & f0, const rgb_image & f1
     const auto stopped = [&]() { return cancel != nullptr && *cancel && (*cancel)(); };
     if (stopped()) {
         throw vision_stopped();
+    }
+    // the GPU encoder, when the engine set one and asked for it: the same rows by another arithmetic (gpu/
+    // q4_vision.cu). False - a tower it cannot take, no memory - leaves the CPU path below to run. (The dump and the
+    // stop callback are the CPU path's; a GPU encode is seconds, not the tens of seconds that needed stopping.)
+    if (g_gpu_encode && opt.gpu_device >= 0) {
+        const rgb_image      fr[2] = {f0, f1};
+        const vision_gpu_request rq{mp, fr, video ? 2 : 1, p0, opt.gpu_device};
+        vision_output        out;
+        std::string          err;
+        if (g_gpu_encode(rq, out, err)) {
+            return out;
+        }
+        std::fprintf(stderr, "maya-qwen4moe: the vision tower's GPU encode declined (%s); the CPU path runs\n",
+                     err.empty() ? "no reason given" : err.c_str());
     }
     const int32_t W  = f0.width;
     const int32_t H  = f0.height;

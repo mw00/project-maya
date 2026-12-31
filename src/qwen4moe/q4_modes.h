@@ -214,6 +214,7 @@ struct encode_image_options {
     int32_t     height = 0;
     std::string dump_image;       // the rows: nx * ny rows of n_embd float32, little endian ("" none)
     int         n_threads = 0;    // 0: std::thread::hardware_concurrency()
+    int         gpu_device = -1;  // >= 0: the tower runs on that GPU when the engine set a GPU encoder
 };
 
 struct encode_image_result {

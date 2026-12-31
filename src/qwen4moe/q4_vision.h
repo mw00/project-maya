@@ -145,6 +145,7 @@ std::vector<mmi1_picture> vision_read_mmi1(const std::string & path);
 struct vision_options {
     int  n_threads     = 0;     // 0: std::thread::hardware_concurrency()
     bool ggml_rounding = true;  // round as llama.cpp's CPU backend (see the top of this file); false: plain FP32
+    int  gpu_device    = -1;    // >= 0: run the tower on that GPU when the engine set a GPU encoder (below)
 };
 
 // One named activation, reported as mtmd's graph names it (cb(cur, name, il): "name-il" inside block il, "name"
@@ -195,6 +196,23 @@ struct vision_output {
 
     int64_t n_rows() const { return (int64_t) nx * ny; }
 };
+
+// A GPU encode of what the tower computes on the CPU: the engine's main sets an encoder when the build carries one
+// (q4_main.cpp, as maya-nemochonk does), and run() hands the request to it when gpu_device says so. The encoder fills
+// `out` exactly as the CPU path does - the same rows, the same positions - or returns false and the CPU path runs
+// instead (a tower it cannot take: quantised weights, no memory). The pictures arrive prepared (sides multiples of
+// factor()); `frames` holds n_frames of them (1 a still, 2 a video pair, frame 0 through the first temporal kernel).
+struct vision_gpu_request {
+    const mmproj &   mp;
+    const rgb_image *frames;
+    int              n_frames;
+    int32_t          p0;
+    int              gpu_device;
+};
+using vision_gpu_encode_fn = bool (*)(const vision_gpu_request &, vision_output &, std::string &);
+// The GPU backend's encoder (gpu/q4_vision.cu); declared here, defined only where a GPU build exists.
+bool vision_encode_gpu(const vision_gpu_request & rq, vision_output & out, std::string & err);
+void vision_set_gpu_encoder(vision_gpu_encode_fn fn);
 
 class vision_tower {
 public:

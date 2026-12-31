@@ -958,8 +958,9 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     }
     if (opt.vision_proj) {
         // what the server needs to write a picture's tokens and its pixels' size (3.3, serve/qwen4moe_vision.py)
-        l += strf(" vision_patch=%d vision_merge=%d vision_min_pixels=%d vision_max_pixels=%d", opt.vision_patch,
-                  opt.vision_merge, opt.vision_min_pixels, opt.vision_max_pixels);
+        l += strf(" vision_patch=%d vision_merge=%d vision_min_pixels=%d vision_max_pixels=%d vision_gpu=%d",
+                  opt.vision_patch, opt.vision_merge, opt.vision_min_pixels, opt.vision_max_pixels,
+                  opt.vision_gpu_device >= 0 ? 1 : 0);
         if (opt.image_token >= 0) {
             l += strf(" image_token=%d image_start=%d image_end=%d", opt.image_token, opt.image_start,
                       opt.image_end);
@@ -1669,6 +1670,7 @@ struct serve_session::impl {
             }
             vision_options vo;
             vo.n_threads = opt.vision_threads > 0 ? opt.vision_threads : be.info().n_threads;
+            vo.gpu_device = opt.vision_gpu_device;
             tower_.reset(new vision_tower(*opt.vision_proj, vo));
         }
         return *tower_;

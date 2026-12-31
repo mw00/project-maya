@@ -153,6 +153,7 @@ struct serve_options {
     int32_t image_end         = -1;
     std::string vision_off;         // why a --mmproj this start was given leaves pictures off ("" : none was given)
     int                       vision_threads = 0;  // the tower's threads (0: the backend's)
+    int                       vision_gpu_device = -1;  // >= 0: the tower runs on that GPU when the build carries one
 };
 
 // --- what q4_main decides at the start (here, where test_serve reaches it) -----------------------------------------
