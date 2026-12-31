@@ -13329,8 +13329,12 @@ struct Model::Impl {
         std::atomic<bool> bad{false};
         std::atomic<int64_t> done_b{0};
         const bool drop_cache = load_drop_cache();
+        // DS4_COPY_DIRECT_THREADS: the threads that copy the CPU lane's experts into RAM (default 12).
+        // With DS4_COPY_DIRECT=1 fewer can read the drive faster: 12 compete for its queue and for the cores.
+        int copy_threads = 12;
+        if (const char* v = std::getenv("DS4_COPY_DIRECT_THREADS")) copy_threads = std::clamp(std::atoi(v), 1, 64);
         std::vector<std::thread> th;
-        for (int t = 0; t < 12 && !jobs.empty(); ++t)
+        for (int t = 0; t < copy_threads && !jobs.empty(); ++t)
             th.emplace_back([&] {
                 std::vector<uint8_t> direct_staging;   // thread-local scratch; never aliases NUMA model storage
                 for (size_t i; (i = ji.fetch_add(1)) < jobs.size() && !bad.load();) {
@@ -13396,8 +13400,8 @@ struct Model::Impl {
         for (const Job& j : jobs) cb += (double) L[(size_t) j.layer].blob;
         char hp[64] = "";
         if (huge_got > 0) std::snprintf(hp, sizeof hp, ", %.1f GB on 2 MB huge pages", huge_got / 1e9);
-        std::fprintf(stderr, "ds4: %zu of the CPU lane's %zu experts copied into RAM (%.1f GB, %d NUMA part%s%s) in %.1f s%s\n",
-                     jobs.size(), hot.size(), cb / 1e9, NH, NH > 1 ? "s" : "", hp, (now_ms() - t0) / 1000.0,
+        std::fprintf(stderr, "ds4: %zu of the CPU lane's %zu experts copied into RAM (%.1f GB, %d NUMA part%s%s) in %.1f s by %d threads%s\n",
+                     jobs.size(), hot.size(), cb / 1e9, NH, NH > 1 ? "s" : "", hp, (now_ms() - t0) / 1000.0, (int) th.size(),
                      jobs.size() < hot.size() ? "; the others read in place" : "");
         return true;
     }
