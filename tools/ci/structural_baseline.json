@@ -479,7 +479,7 @@
     "tests/maya-core/test_v2_phase5_app_hardening_r8.py": "2a310d0ef6c6224fd14117344f160b33e10eab7096021e3cfd152682f194c6a2",
     "tests/maya-core/test_v2_phase5_app_hardening_r9.py": "de883658ed865285386148f805c7c79f5d9f774e5d0ecbc1e235d1313260e9b8",
     "tests/maya-core/test_v2_phase5a_paired_pass.py": "823fd93f95d14c6c79c042e73033ca3f94232e09594a043ad78d7f08fdc9296d",
-    "tests/maya-core/test_v2_phase5a_paired_r2.py": "40961a4d417ac61a0faf7acff3e9bb52420bd81e4f858399765a00779eed4461",
+    "tests/maya-core/test_v2_phase5a_paired_r2.py": "87ad97856c2dd38ec6fb72eefc6ccd3c9305d516482c859ab81d7be31e2ced32",
     "tests/maya-core/test_v2_prep_cutover_retirement.py": "24e5b7e8f1d470035e21e4958f38bbada680e4c34f3592e7870f8c30cf881729",
     "tests/maya-core/test_vision.cpp": "cf8ae7e16216c2afb85e5954ecb9e2111a1579620e4bfe464c6fd06a32bae706",
     "tests/maya-core/tiny_manifest.json": "421ed4de7448cd435270fad669a14a3765d9ebae90270f0bc0eb714b3cad7147",

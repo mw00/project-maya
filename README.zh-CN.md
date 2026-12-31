@@ -448,12 +448,11 @@ Project Maya 免费且开源。每个版本在发布前都会在我们自己的 
 
 ## <a name="credits-and-license"></a>致谢与许可证
 
-- **人员：** Project Maya 由 Peasant Smith ([@mw00](https://github.com/mw00)、[X](https://x.com/PeasantSmith)) 创建并主导，他拥有该项目、其名称和 Maya 模型。[@needmorevram](https://github.com/needmorevram) ([X](https://x.com/needmorevram)) 是共同维护者，贡献了主要功能：DFlash2 草稿、EXL3 支持、KV 流式传输、会话检查点、层拆分搜索、专家画像和 CPU 专家内核，以及为 DeepSeek 贡献的 3.5 位 EXL3 选项、4 / 8 块 GPU 上的张量并行和多线程的专家缓存交换 (#276)。同时感谢所有贡献代码和速度报告的人 ([贡献者](https://github.com/mw00/MayaEngine/graphs/contributors))。
-- **基于 [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)** (MIT License，Copyright (c) 2023-2026 The ggml authors)：量化格式、CPU 点积以及提示处理路径的 MMQ 内核，均由固定的提交构建 (`third_party/ggml/LICENSE`)。
-- **EXL3 支持**遵循 [exllamav3](https://github.com/turboderp-org/exllamav3) 的格式、码本、CPU 专家内核和分块的张量核心解码 (MIT License，Copyright (c) 2025 Turboderp；`third_party/exllamav3/LICENSE`)。**DFlash2 草稿模型的前向计算**遵循 [beellama.cpp](https://github.com/Anbeeld/beellama.cpp) 的实现 (MIT License，Copyright (c) 2023-2026 The ggml authors、Anbeeld；`third_party/beellama.cpp/LICENSE`)。
-- 模型：[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) 来自 zai-org (MIT)；Maya 的量化版本和图片编码器文件由 zai-org 公开发布的权重制作，沿用其许可证。[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) 来自 Mistral AI (Mistral 5 Ecosystem Open-Weight License)；Maya 的量化版本和视觉文件由 Mistral AI 公开发布的权重制作，沿用其许可证。[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) 来自 DeepSeek (MIT)；Maya 的量化版本、其 n-gram 表、草稿模型和视觉塔由 DeepSeek 公开发布的权重制作，沿用其许可证；其他 1214 GGUF 选项来自 [unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF)。[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) 来自 DeepSeek (MIT)；Maya 的量化版本、其 Engram 表和草稿模型由 DeepSeek 公开发布的权重制作，沿用其许可证；视觉塔来自 DeepSeek 的检查点，GGUF 选项来自 [unsloth 的 GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)，EXL3 选项来自 turboderp ([2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw)) 和 LibertAIDAI ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) 和 [3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw))。可选的 DFlash2 草稿模型 ([GLM-5.3-Flash-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF)，作者 Anbeeld) 采用 CC BY-NC-ND 4.0，仅限非商业使用，只有在你选择时才会下载。
-- 仪表盘的字体：Outfit (SIL Open Font License 1.1，`maya_app/web/fonts/OFL.txt`)；图标：[Lucide](https://lucide.dev) (ISC License，`maya_app/web/LICENSE.lucide.txt`)；UI 库：[Preact](https://preactjs.com) (MIT License) 和 [htm](https://github.com/developit/htm) (Apache License 2.0)，连同它们的声明一起打包在 `maya_app/web/preact.js` 中。
-- **许可证划分：** **MayaEngine (`maya-core/`, `models/`)** 采用 **[Apache License, Version 2.0](maya-core/LICENSE)** (`Apache-2.0`)，附带 [NOTICE](NOTICE) 和 [TRADEMARKS.md](TRADEMARKS.md)。应用程序 (`maya_app/`)、公开 C ABI SDK 头文件 (不含 `maya_gpu.h`)、Web 界面、打包脚本和通用工具采用 **[MIT License](LICENSE)**。完整路径与第三方声明见 [LICENSES.md](LICENSES.md)。
+MayaEngine 由 **Peasant Smith**（[@mw00](https://github.com/mw00)、[X 上的 @PeasantSmith](https://x.com/PeasantSmith)）创建并主导开发。感谢共同维护者 [@needmorevram](https://github.com/needmorevram) 和[所有贡献者](https://github.com/mw00/MayaEngine/graphs/contributors)。
+
+引擎（`maya-core/`）和内置模型模块（`models/`）采用 [Apache 2.0 许可证](maya-core/LICENSE)。应用程序、SDK 的公开头文件（`maya_gpu.h` 除外）和打包脚本采用 [MIT 许可证](LICENSE)。
+
+[NOTICE](NOTICE) · [商标](TRADEMARKS.md) · [各路径下的许可证、第三方声明和模型权重许可证](LICENSES.md)
 
 ---
 

@@ -4221,12 +4221,18 @@ class TestC1ToC7MCPHardening(unittest.TestCase):
 
 class TestT1AndL1ToL5(unittest.TestCase):
     def test_t1_readable_turboderp_in_de_and_es_readmes(self) -> None:
-        for name in ("README.de.md", "README.es.md"):
-            txt = (REPO_ROOT / name).read_text(encoding="utf-8")
-            self.assertNotIn("%74urboderp", txt)
-            self.assertIn("https://github.com/turboderp-org/exllamav3", txt)
-            self.assertIn("https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw", txt)
-            self.assertIn("Turboderp", txt)
+        for name in ("README.md", "README.pt-BR.md", "README.zh-CN.md", "README.ja.md", "README.es.md", "README.de.md"):
+            with self.subTest(name=name):
+                txt = (REPO_ROOT / name).read_text(encoding="utf-8")
+                self.assertNotIn("%74urboderp", txt.lower())
+                heading = "## Credits and license" if name == "README.md" else '<a name="credits-and-license"></a>'
+                self.assertIn("](LICENSES.md)", txt.partition(heading)[2])
+
+        notices = (REPO_ROOT / "LICENSES.md").read_text(encoding="utf-8")
+        self.assertNotIn("%74urboderp", notices.lower())
+        self.assertIn("Turboderp", notices)
+        self.assertIn("https://github.com/turboderp-org/exllamav3", notices)
+        self.assertIn("https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw", notices)
 
     def test_l1_launch_forwards_language_into_automatic_first_run_wizard(self) -> None:
         with tempfile.TemporaryDirectory(prefix="maya-r2-l1-") as td:

@@ -2776,7 +2776,7 @@ def check_licences(repo, texts, rep, enforce=False):
 # ------------------------------------------------------------------------------------------------------------------
 
 CORPUS_SHA256 = "32acb8ca4136925bcb9450b353c50ae98a6ad2f807c067fa6c2c5eb2029999fb"
-STRUCTURAL_BASELINE_SHA256 = "4f271365a566f34d2526a7faf13c6309c87677ababa0a9f0687b912ae104df53"
+STRUCTURAL_BASELINE_SHA256 = "86adf33d26b0b95a795cd831aa64c586ed76d321f1535e865a6ba6b4137589a5"
 # The unified engine implements these built-in backends itself, including three
 # retired families. Only R7's textual name check needs this distinction. The
 # include graph still forbids crossing the core/module boundary for every ID.
