@@ -230,6 +230,24 @@ class backend {
     virtual backend_memory       memory() const = 0;
     virtual backend_counters     counters() const = 0;
 
+    // --- the GPU vision tower's room ------------------------------------------------------------------------------
+    // borrow_vision_room(dev, need) hands the tower `need` contiguous bytes on `dev` to encode one picture into. The
+    // GPU backend lends it VRAM the expert tiers had staged experts in: it takes those experts back (spare_out), gives
+    // the tower the room, and release_vision_room returns it - the experts stage again on their own afterwards. This
+    // lets a card whose VRAM the experts hold entirely still run the GPU tower instead of falling back to the CPU.
+    // nullptr when there is no room to lend; the tower then allocates its own. Backends with no spare VRAM answer
+    // nullptr (the default).
+    virtual uint8_t * borrow_vision_room(int dev, size_t need) {
+        (void) dev;
+        (void) need;
+        return nullptr;
+    }
+    virtual void release_vision_room(int dev, uint8_t * room, size_t need) {
+        (void) dev;
+        (void) room;
+        (void) need;
+    }
+
     // --- sequences ----------------------------------------------------------------------------------------------
     // A new empty sequence, its id. Throws when n_seq_max sequences exist.
     virtual int32_t seq_new() = 0;

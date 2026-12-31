@@ -589,7 +589,12 @@ bool vision_encode_gpu(const vision_gpu_request & rq, vision_output & out, std::
 
     VQ(cudaSetDevice(rq.gpu_device));
     uint8_t *owned = nullptr;
-    {
+    bool      borrowed = false;
+    if (g_vision_room.acquire) {  // borrow the room from the backend: it lends the VRAM the expert tiers staged in
+        owned = g_vision_room.acquire(rq.gpu_device, need);
+        borrowed = (owned != nullptr);
+    }
+    if (owned == nullptr) {
         const cudaError_t e_ = cudaMalloc((void **) &owned, need);
         if (e_ != cudaSuccess) {
             err = "vision gpu: no memory for a room of " + std::to_string(need) + " bytes: " +
@@ -602,13 +607,25 @@ bool vision_encode_gpu(const vision_gpu_request & rq, vision_output & out, std::
         uint8_t     *mem  = nullptr;
         cublasHandle_t blas = nullptr;
         cudaStream_t s    = nullptr;
+        bool          borrowed = false;  // the room came from the backend's provider: hand it back, don't cudaFree
+        int           dev = 0;
+        size_t        need = 0;
         ~Cleanup() {
             if (blas != nullptr) cublasDestroy(blas);
             if (s != nullptr) cudaStreamDestroy(s);
-            if (mem != nullptr) cudaFree(mem);
+            if (mem != nullptr) {
+                if (borrowed && g_vision_room.release) {
+                    g_vision_room.release(dev, mem, need);
+                } else {
+                    cudaFree(mem);
+                }
+            }
         }
     } cl;
     cl.mem = owned;
+    cl.borrowed = borrowed;
+    cl.dev = rq.gpu_device;
+    cl.need = need;
     VQ(cudaStreamCreateWithFlags(&cl.s, cudaStreamNonBlocking));
     VB(cublasCreate(&cl.blas));
     VB(cublasSetStream(cl.blas, cl.s));

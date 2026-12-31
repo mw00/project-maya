@@ -1055,6 +1055,33 @@ class dev_backend final : public q4::backend {
         return c;
     }
 
+    // The GPU vision tower's room. The expert tiers stage copies of RAM-held experts in spare VRAM (the forward
+    // buffers' unused tail and the attention cache's unreached pages); that VRAM is what the tower borrows. Taking
+    // the staged experts back (spare_out) frees their room for the picture; they stage again on their own the next
+    // steps, so nothing is lost for good. The room itself is device memory from this backend's allocator.
+    uint8_t * borrow_vision_room(int dev, size_t need) override {
+        if (tiers_ != nullptr && dev >= 0 && dev < (int) parts_.size()) {
+            q4_launch & l = parts_[(size_t) dev].L;
+            tiers_->spare_out_group(l, dev, 0);  // the forward buffers' scratch blocks
+            tiers_->spare_out_group(l, dev, 1);  // the attention cache's pages
+        }
+        try {
+            return static_cast<uint8_t *>(ops_->alloc(dev, need, q4_mem::device));
+        } catch (const std::exception &) {
+            return nullptr;  // no room after all - the tower allocates its own or falls back to the CPU
+        }
+    }
+    void release_vision_room(int dev, uint8_t * room, size_t need) override {
+        (void) need;
+        if (room != nullptr) {
+            ops_->release(dev, room, q4_mem::device);
+        }
+        if (tiers_ != nullptr && dev >= 0 && dev < (int) parts_.size()) {
+            tiers_->spare_in_group(dev, 0);  // the blocks may hold experts again; they stage on the next steps
+            tiers_->spare_in_group(dev, 1);
+        }
+    }
+
     int32_t seq_new() override {
         for (int32_t s = 0; s < n_s_; ++s) {
             if (!seqs_[(size_t) s].used) {

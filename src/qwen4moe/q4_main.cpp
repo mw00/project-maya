@@ -1718,6 +1718,13 @@ int run(int argc, char ** argv) {
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
     }
+    // Let the GPU vision tower borrow its room from this backend (gpu/q4_vision.cu reads g_vision_room): the backend
+    // lends it the VRAM the expert tiers had staged experts in, so a card the experts hold entirely can still run it.
+    q4::backend * be_ptr = be.get();
+    q4::vision_set_vision_room(q4::vision_room_provider{
+        [be_ptr](int dev, size_t need) -> uint8_t * { return be_ptr->borrow_vision_room(dev, need); },
+        [be_ptr](int dev, uint8_t * room, size_t need) { be_ptr->release_vision_room(dev, room, need); },
+    });
     const q4::backend_info   bi = be->info();
     if (a.dflash_tree && bi.gpus != 1) {
         return fail("--dflash-tree needs one GPU (select one with --gpus)", 2);

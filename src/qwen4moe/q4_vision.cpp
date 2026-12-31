@@ -716,6 +716,11 @@ vision_gpu_encode_fn g_gpu_encode = nullptr;
 
 void vision_set_gpu_encoder(vision_gpu_encode_fn fn) { g_gpu_encode = fn; }
 
+// The room provider (q4_vision.h): the engine's main sets it so the GPU tower borrows its room from the backend.
+// Defined here, read by the GPU encoder in gpu/q4_vision.cu.
+vision_room_provider g_vision_room;
+void vision_set_vision_room(vision_room_provider provider) { g_vision_room = std::move(provider); }
+
 struct vision_tower::impl {
     struct layer {
         vecf  ln1_w, ln1_b, qkv_b, o_b, ln2_w, ln2_b, up_b, down_b;

@@ -214,6 +214,19 @@ using vision_gpu_encode_fn = bool (*)(const vision_gpu_request &, vision_output 
 bool vision_encode_gpu(const vision_gpu_request & rq, vision_output & out, std::string & err);
 void vision_set_gpu_encoder(vision_gpu_encode_fn fn);
 
+// The GPU tower's room. By default the encoder cudaMallocs the room it encodes into; the engine's main can instead
+// set a provider so the tower borrows the room from the backend, which lends it the VRAM the expert tiers had
+// staged experts in (a card whose VRAM the experts hold entirely can then still run the GPU tower). acquire returns
+// `need` bytes on `dev`, or nullptr when the backend has no room to lend; release returns them after the encode.
+// Both null (the default): the encoder allocates and frees its own room.
+struct vision_room_provider {
+    std::function<uint8_t *(int dev, size_t need)>        acquire;
+    std::function<void(int dev, uint8_t * room, size_t need)> release;
+};
+void vision_set_vision_room(vision_room_provider provider);
+// The room provider the engine's main set (q4_main.cpp); the GPU encoder reads it. Empty when no provider was set.
+extern vision_room_provider g_vision_room;
+
 class vision_tower {
 public:
     // The mmproj must outlive the tower. Throws q4::error when the options cannot be used.
