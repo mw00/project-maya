@@ -192,9 +192,18 @@ __device__ __forceinline__ void iq_load_tab(uint32_t * s_tab) {
     __syncthreads();
 }
 
-// Warp-broadcast helper: lane 0 loads the per-superblock FP16 scale(s) once per warp.
+// Warp-broadcast helper: on CUDA lane 0 loads FP16 scale(s) and shuffles.
+// On HIP gfx1100, a direct uniform load coalesces in L1D inside the same s_clause as weight loads,
+// eliminating the divergent lane-0 vmcnt(0) stall + ds_bpermute_b32 on every super-block!
 template <uint32_t TYPE>
 __device__ __forceinline__ float iq_warp_load_d(const uint8_t * __restrict__ blk, int lane) {
+#if defined(MAYA_USE_HIP)
+    (void) lane;
+    if constexpr (TYPE == T_Q2_K)      { return iq_load_f16(blk + 80); }
+    else if constexpr (TYPE == T_Q3_K) { return iq_load_f16(blk + 108); }
+    else if constexpr (TYPE == T_Q6_K) { return iq_load_f16(blk + 208); }
+    else                               { return iq_load_f16(blk); }
+#else
     float d0 = 0.0f;
     if (lane == 0) {
         if constexpr (TYPE == T_Q2_K)      { d0 = iq_load_f16(blk + 80); }
@@ -203,6 +212,7 @@ __device__ __forceinline__ float iq_warp_load_d(const uint8_t * __restrict__ blk
         else                               { d0 = iq_load_f16(blk); }
     }
     return __shfl_sync(0xffffffffu, d0, 0);
+#endif
 }
 
 template <uint32_t TYPE>
@@ -211,12 +221,18 @@ __device__ __forceinline__ float iq_warp_load_dmin(const uint8_t * __restrict__ 
         (void) blk; (void) lane;
         return 0.0f;
     } else {
+#if defined(MAYA_USE_HIP)
+        (void) lane;
+        if constexpr (TYPE == T_Q2_K) { return iq_load_f16(blk + 82); }
+        else                          { return iq_load_f16(blk + 2); }
+#else
         float m0 = 0.0f;
         if (lane == 0) {
             if constexpr (TYPE == T_Q2_K) { m0 = iq_load_f16(blk + 82); }
             else                          { m0 = iq_load_f16(blk + 2); }
         }
         return __shfl_sync(0xffffffffu, m0, 0);
+#endif
     }
 }
 
@@ -579,6 +595,49 @@ __device__ __forceinline__ void iq_moe_up_chunk(const uint8_t * __restrict__ r, 
     const int32_t * xq_i32 = reinterpret_cast<const int32_t *>(xq);
     const size_t    xq_st  = (size_t) (n_in >> 2);
     const size_t    xd_st  = (size_t) (n_in >> 5);
+#if defined(MAYA_USE_HIP)
+    if constexpr (CM == 1 && !UseSmemTab) {
+        const size_t          off_q = (size_t) toks[0] * xq_st;
+        const size_t          off_d = (size_t) toks[0] * xd_st;
+        const int32_t *       xqt   = xq_i32 + off_q;
+        const float *         xdt   = xd + off_d;
+        int b = 0;
+        for (; b + 1 < nb; b += 2) {
+            const uint8_t * blk0 = r + (size_t) b * (size_t) IqTraits<TYPE>::B;
+            const uint8_t * blk1 = blk0 + (size_t) IqTraits<TYPE>::B;
+            const float d0_raw = iq_warp_load_d<TYPE>(blk0, lane);
+            const float m0_raw = iq_warp_load_dmin<TYPE>(blk0, lane);
+            const float d1_raw = iq_warp_load_d<TYPE>(blk1, lane);
+            const float m1_raw = iq_warp_load_dmin<TYPE>(blk1, lane);
+            int32_t wlo0 = 0, whi0 = 0, wlo1 = 0, whi1 = 0;
+            float   db0 = 0.0f, mv0 = 0.0f, db1 = 0.0f, mv1 = 0.0f;
+            iq_decode8_d<TYPE, false>(blk0, nullptr, d0_raw, m0_raw, ib, l, wlo0, whi0, db0, mv0);
+            iq_decode8_d<TYPE, false>(blk1, nullptr, d1_raw, m1_raw, ib, l, wlo1, whi1, db1, mv1);
+            const int bi0 = b * 8 + ib;
+            const int bi1 = bi0 + 8;
+            const int32_t xlo0 = __ldg(&xqt[(size_t) bi0 * 8u + (size_t) (2 * l)]);
+            const int32_t xhi0 = __ldg(&xqt[(size_t) bi0 * 8u + (size_t) (2 * l) + 1u]);
+            const float   xsc0 = __ldg(&xdt[bi0]);
+            const int32_t xlo1 = __ldg(&xqt[(size_t) bi1 * 8u + (size_t) (2 * l)]);
+            const int32_t xhi1 = __ldg(&xqt[(size_t) bi1 * 8u + (size_t) (2 * l) + 1u]);
+            const float   xsc1 = __ldg(&xdt[bi1]);
+            acc[0] += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo0, whi0, db0, mv0, xlo0, xhi0, xsc0);
+            acc[0] += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo1, whi1, db1, mv1, xlo1, xhi1, xsc1);
+        }
+        if (b < nb) {
+            const uint8_t * blk = r + (size_t) b * (size_t) IqTraits<TYPE>::B;
+            const float d_raw    = iq_warp_load_d<TYPE>(blk, lane);
+            const float dmin_raw = iq_warp_load_dmin<TYPE>(blk, lane);
+            int32_t wlo = 0, whi = 0;
+            float   db = 0.0f, min_v = 0.0f;
+            iq_decode8_d<TYPE, false>(blk, nullptr, d_raw, dmin_raw, ib, l, wlo, whi, db, min_v);
+            const int    bi    = b * 8 + ib;
+            const size_t q_off = (size_t) bi * 8u + (size_t) (2 * l);
+            acc[0] += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo, whi, db, min_v,
+                __ldg(&xqt[q_off]), __ldg(&xqt[q_off + 1u]), __ldg(&xdt[bi]));
+        }
+    } else
+#endif
     for (int b = 0; b < nb; ++b) {
         const uint8_t * blk = r + (size_t) b * (size_t) IqTraits<TYPE>::B;
         const float     d_raw    = iq_warp_load_d<TYPE>(blk, lane);
@@ -612,8 +671,8 @@ __device__ __forceinline__ void iq_moe_up_chunk(const uint8_t * __restrict__ r, 
     }
 }
 
-#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-// Ultra-lean T=1 (max_u <= 16) CUDA grouped IQ up kernel: zero CM>1 register arrays, zero SMEM, 100% occupancy.
+#if !defined(MAYA_USE_SYCL)
+// Ultra-lean T=1 (max_u <= 16) CUDA/HIP grouped IQ up kernel: zero CM>1 register arrays, zero SMEM, high occupancy.
 template <uint32_t TYPE>
 __global__ void moe_up_iq_grouped_dp4a_t1_kernel(const uint8_t * __restrict__ W,
                                                  const uint8_t * const * __restrict__ table,
@@ -770,6 +829,48 @@ __device__ __forceinline__ void iq_moe_down_chunk(const uint8_t * __restrict__ r
     const int32_t * xq_i32 = reinterpret_cast<const int32_t *>(xq);
     const size_t    xq_st  = (size_t) (n_in >> 2);
     const size_t    xd_st  = (size_t) (n_in >> 5);
+#if defined(MAYA_USE_HIP)
+    if constexpr (CM == 1 && !UseSmemTab) {
+        const size_t    in_idx = wave_local ? (size_t) c0 : (size_t) pairs[0];
+        const int32_t * xqp    = xq_i32 + in_idx * xq_st;
+        const float *   xdp    = xd + in_idx * xd_st;
+        int b = 0;
+        for (; b + 1 < nb; b += 2) {
+            const uint8_t * blk0 = r + (size_t) b * (size_t) IqTraits<TYPE>::B;
+            const uint8_t * blk1 = blk0 + (size_t) IqTraits<TYPE>::B;
+            const float d0_raw = iq_warp_load_d<TYPE>(blk0, lane);
+            const float m0_raw = iq_warp_load_dmin<TYPE>(blk0, lane);
+            const float d1_raw = iq_warp_load_d<TYPE>(blk1, lane);
+            const float m1_raw = iq_warp_load_dmin<TYPE>(blk1, lane);
+            int32_t wlo0 = 0, whi0 = 0, wlo1 = 0, whi1 = 0;
+            float   db0 = 0.0f, mv0 = 0.0f, db1 = 0.0f, mv1 = 0.0f;
+            iq_decode8_d<TYPE, false>(blk0, nullptr, d0_raw, m0_raw, ib, l, wlo0, whi0, db0, mv0);
+            iq_decode8_d<TYPE, false>(blk1, nullptr, d1_raw, m1_raw, ib, l, wlo1, whi1, db1, mv1);
+            const int bi0 = b * 8 + ib;
+            const int bi1 = bi0 + 8;
+            const int32_t xlo0 = __ldg(&xqp[(size_t) bi0 * 8u + (size_t) (2 * l)]);
+            const int32_t xhi0 = __ldg(&xqp[(size_t) bi0 * 8u + (size_t) (2 * l) + 1u]);
+            const float   xsc0 = __ldg(&xdp[bi0]);
+            const int32_t xlo1 = __ldg(&xqp[(size_t) bi1 * 8u + (size_t) (2 * l)]);
+            const int32_t xhi1 = __ldg(&xqp[(size_t) bi1 * 8u + (size_t) (2 * l) + 1u]);
+            const float   xsc1 = __ldg(&xdp[bi1]);
+            acc[0] += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo0, whi0, db0, mv0, xlo0, xhi0, xsc0);
+            acc[0] += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo1, whi1, db1, mv1, xlo1, xhi1, xsc1);
+        }
+        if (b < nb) {
+            const uint8_t * blk = r + (size_t) b * (size_t) IqTraits<TYPE>::B;
+            const float d_raw    = iq_warp_load_d<TYPE>(blk, lane);
+            const float dmin_raw = iq_warp_load_dmin<TYPE>(blk, lane);
+            int32_t wlo = 0, whi = 0;
+            float   db = 0.0f, min_v = 0.0f;
+            iq_decode8_d<TYPE, false>(blk, nullptr, d_raw, dmin_raw, ib, l, wlo, whi, db, min_v);
+            const int    bi    = b * 8 + ib;
+            const size_t q_off = (size_t) bi * 8u + (size_t) (2 * l);
+            acc[0] += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo, whi, db, min_v,
+                __ldg(&xqp[q_off]), __ldg(&xqp[q_off + 1u]), __ldg(&xdp[bi]));
+        }
+    } else
+#endif
     for (int b = 0; b < nb; ++b) {
         const uint8_t * blk = r + (size_t) b * (size_t) IqTraits<TYPE>::B;
         const float     d_raw    = iq_warp_load_d<TYPE>(blk, lane);
@@ -803,7 +904,7 @@ __device__ __forceinline__ void iq_moe_down_chunk(const uint8_t * __restrict__ r
     }
 }
 
-#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+#if !defined(MAYA_USE_SYCL)
 template <uint32_t TYPE>
 __global__ void moe_down_slot_iq_grouped_dp4a_t1_kernel(const uint8_t * __restrict__ W,
                                                         const uint8_t * const * __restrict__ table,
@@ -2315,7 +2416,7 @@ void launch_up_grouped_dp4a_impl(const uint8_t * W, const uint8_t * const * tabl
                                  const int32_t * sorted_pairs, const int32_t * d_n_uniq,
                                  const int8_t * xq, const float * xd, float * y,
                                  bool wave_local, cudaStream_t st, int T_hint) {
-#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+#if !defined(MAYA_USE_SYCL)
     const dim3 grid((unsigned) iq_grid_for(n_out, 8), (unsigned) max_u, 1u);
     const bool use_t1    = (T_hint > 0) ? (T_hint == 1) : (max_u <= 16);
     const bool use_small = (T_hint > 0) ? (T_hint <= 8) : (max_u <= 128);
@@ -2345,7 +2446,7 @@ void launch_down_grouped_dp4a_impl(const uint8_t * W, const uint8_t * const * ta
                                    const int32_t * sorted_pairs, const int32_t * d_n_uniq,
                                    const float * wts, const int8_t * xq, const float * xd,
                                    float * slot_out, bool wave_local, cudaStream_t st, int T_hint) {
-#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+#if !defined(MAYA_USE_SYCL)
     const dim3 grid((unsigned) iq_grid_for(n_out, 8), (unsigned) max_u, 1u);
     const bool use_t1    = (T_hint > 0) ? (T_hint == 1) : (max_u <= 16);
     const bool use_small = (T_hint > 0) ? (T_hint <= 8) : (max_u <= 128);
@@ -2359,11 +2460,6 @@ void launch_down_grouped_dp4a_impl(const uint8_t * W, const uint8_t * const * ta
         moe_down_slot_iq_grouped_dp4a_kernel<TYPE, TAB_WORDS><<<grid, 256, 0, st>>>(
             W, table, expert_stride, n_in, n_out, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, slot_out, wave_local);
     }
-#elif defined(MAYA_USE_HIP)
-    (void) T_hint;
-    const dim3 grid((unsigned) iq_grid_for(n_out, 16), (unsigned) max_u, 1u);
-    moe_down_slot_iq_grouped_dp4a_kernel<TYPE, TAB_WORDS><<<grid, 256, 0, st>>>(
-        W, table, expert_stride, n_in, n_out, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, slot_out, wave_local);
 #else
     (void) T_hint;
     const dim3 grid((unsigned) iq_grid_for(n_out, 8), (unsigned) max_u, 1u);

@@ -2951,6 +2951,58 @@ void gemv_bf16_coop_2r_sw4_kernel(const uint16_t * __restrict__ W, const float *
     }
 }
 
+// Exact n_in=768 (n8=96) BF16 GEMV: 1 warp handles R rows with 3 back-to-back 512B uint4 bursts,
+// zero idle warps, zero cross-warp barrier.
+template <int R, bool RELU2 = false, bool USE_NT = true>
+__global__ __launch_bounds__(256)
+void gemv_bf16_n768_1w_kernel(const uint16_t * __restrict__ W, const float * __restrict__ x,
+                              float * __restrict__ y, int n_out) {
+    __shared__ float4 sm_x4[192];  // 768 / 4
+    const float4 * x4g = reinterpret_cast<const float4 *>(x);
+    if ((int) threadIdx.x < 192) { sm_x4[threadIdx.x] = x4g[threadIdx.x]; }
+    __syncthreads();
+    const int warp = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const int row0 = ((int) blockIdx.x * 8 + warp) * R;
+    const float4 x00 = sm_x4[2 * lane];
+    const float4 x01 = sm_x4[2 * lane + 1];
+    const float4 x10 = sm_x4[2 * (lane + 32)];
+    const float4 x11 = sm_x4[2 * (lane + 32) + 1];
+    const float4 x20 = sm_x4[2 * (lane + 64)];
+    const float4 x21 = sm_x4[2 * (lane + 64) + 1];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + r;
+        if (row < n_out) {
+            const uint4 * rp = reinterpret_cast<const uint4 *>(W + (size_t) row * 768u);
+            const uint4 w0 = USE_NT ? nc_ld_u4_nt(rp + lane)      : __ldg(rp + lane);
+            const uint4 w1 = USE_NT ? nc_ld_u4_nt(rp + lane + 32) : __ldg(rp + lane + 32);
+            const uint4 w2 = USE_NT ? nc_ld_u4_nt(rp + lane + 64) : __ldg(rp + lane + 64);
+            float a0 = nc_bf16_lo_u32(w0.x) * x00.x + nc_bf16_hi_u32(w0.x) * x00.y +
+                       nc_bf16_lo_u32(w0.y) * x00.z + nc_bf16_hi_u32(w0.y) * x00.w +
+                       nc_bf16_lo_u32(w0.z) * x01.x + nc_bf16_hi_u32(w0.z) * x01.y +
+                       nc_bf16_lo_u32(w0.w) * x01.z + nc_bf16_hi_u32(w0.w) * x01.w;
+            float a1 = nc_bf16_lo_u32(w1.x) * x10.x + nc_bf16_hi_u32(w1.x) * x10.y +
+                       nc_bf16_lo_u32(w1.y) * x10.z + nc_bf16_hi_u32(w1.y) * x10.w +
+                       nc_bf16_lo_u32(w1.z) * x11.x + nc_bf16_hi_u32(w1.z) * x11.y +
+                       nc_bf16_lo_u32(w1.w) * x11.z + nc_bf16_hi_u32(w1.w) * x11.w;
+            float a2 = nc_bf16_lo_u32(w2.x) * x20.x + nc_bf16_hi_u32(w2.x) * x20.y +
+                       nc_bf16_lo_u32(w2.y) * x20.z + nc_bf16_hi_u32(w2.y) * x20.w +
+                       nc_bf16_lo_u32(w2.z) * x21.x + nc_bf16_hi_u32(w2.z) * x21.y +
+                       nc_bf16_lo_u32(w2.w) * x21.z + nc_bf16_hi_u32(w2.w) * x21.w;
+            float s = nc_warp_sum((a0 + a1) + a2);
+            if (lane == 0) {
+                if constexpr (RELU2) {
+                    const float tv = 16.0f * tanhf(s / 16.0f);
+                    const float rv = fmaxf(tv, 0.0f);
+                    s = rv * rv;
+                }
+                y[row] = s;
+            }
+        }
+    }
+}
+
 // 4 groups x 2 warps x 4 rows = 16 rows/block cooperative GEMV (947 GB/s on 3072x1024 latent_up).
 template <bool RELU2 = false, bool USE_NT = true>
 __global__ __launch_bounds__(256)
@@ -20786,8 +20838,10 @@ __global__ void router_topk_256_pack_t1_kernel(const float * __restrict__ logits
                                                int32_t * __restrict__ n_uniq_out = nullptr,
                                                int32_t * __restrict__ lat_xq = nullptr,
                                                float * __restrict__ lat_xd = nullptr) {
-    __shared__ float   s_wk[8], s_ws[8];
-    __shared__ int32_t s_wi[8];
+    __shared__ float   s_wk[128], s_ws[128];
+    __shared__ int32_t s_wi[128];
+    __shared__ int32_t s_ids[16];
+    __shared__ float   s_wts[16];
     __shared__ int32_t s_best_id;
     const int tid  = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -20810,59 +20864,206 @@ __global__ void router_topk_256_pack_t1_kernel(const float * __restrict__ logits
         if (isnan(k1)) { k1 = 3.402823466e+38f; }
     }
 
-    float sum = 0.0f;
-    for (int j = 0; j < k; ++j) {
-        float   lk = k0;
-        int32_t li = (e0 < n_exp) ? e0 : 0x7fffffff;
-        float   ls = s0;
-        if (e1 < n_exp && (li == 0x7fffffff || k1 > lk || (k1 == lk && e1 < li))) {
-            lk = k1; li = e1; ls = s1;
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float   rk = __shfl_down_sync(0xffffffffu, lk, off);
-            const int32_t ri = __shfl_down_sync(0xffffffffu, li, off);
-            const float   rs = __shfl_down_sync(0xffffffffu, ls, off);
-            if (ri != 0x7fffffff && (li == 0x7fffffff || rk > lk || (rk == lk && ri < li))) {
-                lk = rk; li = ri; ls = rs;
+    if (k <= 16 && n_exp <= 512) {
+        // Prefetch seq_in at cycle 0 in tid==0 to hide coherent PCIe read latency behind top-k + out4.
+        const uint32_t pre_seq = (tid == 0) ? ((seq_in != nullptr) ? (nc_sys_load_u32(seq_in) + seq_off) : seq) : 0u;
+        // Exact warp-local top-k (0 block barriers) + single cross-warp merge (2 barriers total vs 21).
+        for (int j = 0; j < k; ++j) {
+            float   lk = k0;
+            int32_t li = (e0 < n_exp) ? e0 : 0x7fffffff;
+            float   ls = s0;
+            if (e1 < n_exp && (li == 0x7fffffff || k1 > lk || (k1 == lk && e1 < li))) {
+                lk = k1; li = e1; ls = s1;
             }
-        }
-        if (lane == 0) {
-            s_wk[warp] = lk;
-            s_wi[warp] = li;
-            s_ws[warp] = ls;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float   rk = __shfl_down_sync(0xffffffffu, lk, off);
+                const int32_t ri = __shfl_down_sync(0xffffffffu, li, off);
+                const float   rs = __shfl_down_sync(0xffffffffu, ls, off);
+                if (ri != 0x7fffffff && (li == 0x7fffffff || rk > lk || (rk == lk && ri < li))) {
+                    lk = rk; li = ri; ls = rs;
+                }
+            }
+            const int32_t best = __shfl_sync(0xffffffffu, li, 0);
+            if (lane == 0) {
+                const int idx = warp * k + j;
+                s_wk[idx] = lk;
+                s_wi[idx] = li;
+                s_ws[idx] = ls;
+            }
+            if (best == e0) { k0 = -3.402823466e+38f; }
+            else if (best == e1) { k1 = -3.402823466e+38f; }
         }
         __syncthreads();
         if (warp == 0) {
-            float   bk = (lane < 8) ? s_wk[lane] : -3.402823466e+38f;
-            int32_t bi = (lane < 8) ? s_wi[lane] : 0x7fffffff;
-            float   bs = (lane < 8) ? s_ws[lane] : 0.0f;
+            const int total_cand = 8 * k;
+            float   ck[4], cs[4];
+            int32_t ci[4];
             #pragma unroll
-            for (int off = 4; off > 0; off >>= 1) {
-                const float   rk = __shfl_down_sync(0xffffffffu, bk, off);
-                const int32_t ri = __shfl_down_sync(0xffffffffu, bi, off);
-                const float   rs = __shfl_down_sync(0xffffffffu, bs, off);
-                if (ri != 0x7fffffff && (bi == 0x7fffffff || rk > bk || (rk == bk && ri < bi))) {
-                    bk = rk; bi = ri; bs = rs;
+            for (int m = 0; m < 4; ++m) {
+                const int idx = lane + m * 32;
+                if (idx < total_cand) {
+                    ck[m] = s_wk[idx]; ci[m] = s_wi[idx]; cs[m] = s_ws[idx];
+                } else {
+                    ck[m] = -3.402823466e+38f; ci[m] = 0x7fffffff; cs[m] = 0.0f;
+                }
+            }
+            float sum = 0.0f;
+            for (int j = 0; j < k; ++j) {
+                float   lk = ck[0];
+                int32_t li = ci[0];
+                float   ls = cs[0];
+                #pragma unroll
+                for (int m = 1; m < 4; ++m) {
+                    if (ci[m] != 0x7fffffff && (li == 0x7fffffff || ck[m] > lk || (ck[m] == lk && ci[m] < li))) {
+                        lk = ck[m]; li = ci[m]; ls = cs[m];
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float   rk = __shfl_down_sync(0xffffffffu, lk, off);
+                    const int32_t ri = __shfl_down_sync(0xffffffffu, li, off);
+                    const float   rs = __shfl_down_sync(0xffffffffu, ls, off);
+                    if (ri != 0x7fffffff && (li == 0x7fffffff || rk > lk || (rk == lk && ri < li))) {
+                        lk = rk; li = ri; ls = rs;
+                    }
+                }
+                const int32_t best = __shfl_sync(0xffffffffu, li, 0);
+                if (lane == 0) {
+                    ids[j]   = li;
+                    s_ids[j] = li;
+                    s_wts[j] = ls;
+                    sum += ls;
+                }
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    if (ci[m] == best) { ck[m] = -3.402823466e+38f; ci[m] = 0x7fffffff; }
                 }
             }
             if (lane == 0) {
-                s_best_id = bi;
-                ids[j]    = bi;
-                wts[j]    = bs;
-                sum += bs;
+                const float norm = sum > 0.0f ? (scale / sum) : 0.0f;
+                for (int j = 0; j < k; ++j) {
+                    const float wn = s_wts[j] * norm;
+                    s_wts[j] = wn;
+                    wts[j]   = wn;
+                }
+            }
+        }
+        // Write out[0..2*k-1] + out[2*k..] + lat_xq/lat_xd, then a single __threadfence_system().
+        if (((k & 1) == 0) && ((n_lat & 3) == 0)) {
+            uint4 *       out4 = reinterpret_cast<uint4 *>(out + 2 * k);
+            const uint4 * lat4 = reinterpret_cast<const uint4 *>(lat);
+            const int n_lat4 = n_lat >> 2;
+            for (int i = tid; i < n_lat4; i += 256) {
+                out4[i] = lat4[i];
+            }
+        } else {
+            for (int i = tid; i < n_lat; i += 256) {
+                uint32_t v = 0;
+                nc_dev_memcpy(&v, lat + i, 4);
+                out[2 * k + i] = v;
+            }
+        }
+        if (lat_xq != nullptr && lat_xd != nullptr && (n_lat & 31) == 0) {
+            const int nb = n_lat >> 5;
+            for (int b = warp; b < nb; b += 8) {
+                const float v  = lat[(size_t) b * 32u + lane];
+                const float mx = nc_warp_max(fabsf(v));
+                const float d  = mx / 127.0f;
+                const float id = mx > 1e-30f ? (127.0f / mx) : 0.0f;
+                int qi = (int) rintf(v * id);
+                if (qi > 127) { qi = 127; }
+                if (qi < -127) { qi = -127; }
+                uint32_t u = ((uint32_t) (uint8_t) (int8_t) qi) << ((lane & 3) * 8);
+                u |= __shfl_xor_sync(0xffffffffu, u, 1);
+                u |= __shfl_xor_sync(0xffffffffu, u, 2);
+                if ((lane & 3) == 0) { lat_xq[(size_t) b * 8u + (lane >> 2)] = static_cast<int32_t>(u); }
+                if (lane == 0) { lat_xd[b] = d; }
             }
         }
         __syncthreads();
-        const int32_t best = s_best_id;
-        if (best == e0) { k0 = -3.402823466e+38f; }
-        else if (best == e1) { k1 = -3.402823466e+38f; }
+        if (tid < k) {
+            out[tid] = static_cast<uint32_t>(s_ids[tid]);
+        } else if (tid < 2 * k) {
+            uint32_t v = 0;
+            const float wv = s_wts[tid - k];
+            nc_dev_memcpy(&v, &wv, 4);
+            out[tid] = v;
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            nc_sys_store_u32(done_flag, pre_seq);
+            if (owner_table != nullptr && uniq_eids != nullptr) {
+                int u = 0;
+                exp_off[0] = 0;
+                for (int j = 0; j < k; ++j) {
+                    const int32_t eid = s_ids[j];
+                    if (eid >= 0 && eid < n_exp && owner_table[eid] != nullptr) {
+                        uniq_eids[u]    = eid;
+                        sorted_pairs[u] = j;
+                        exp_off[u + 1]  = u + 1;
+                        ++u;
+                    }
+                }
+                *n_uniq_out = u;
+            }
+        }
+        return;
     }
-    if (tid == 0) {
-        const float norm = sum > 0.0f ? (scale / sum) : 0.0f;
-        for (int j = 0; j < k; ++j) { wts[j] *= norm; }
-    }
-    __syncthreads();
+        float sum = 0.0f;
+        for (int j = 0; j < k; ++j) {
+            float   lk = k0;
+            int32_t li = (e0 < n_exp) ? e0 : 0x7fffffff;
+            float   ls = s0;
+            if (e1 < n_exp && (li == 0x7fffffff || k1 > lk || (k1 == lk && e1 < li))) {
+                lk = k1; li = e1; ls = s1;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float   rk = __shfl_down_sync(0xffffffffu, lk, off);
+                const int32_t ri = __shfl_down_sync(0xffffffffu, li, off);
+                const float   rs = __shfl_down_sync(0xffffffffu, ls, off);
+                if (ri != 0x7fffffff && (li == 0x7fffffff || rk > lk || (rk == lk && ri < li))) {
+                    lk = rk; li = ri; ls = rs;
+                }
+            }
+            if (lane == 0) {
+                s_wk[warp] = lk;
+                s_wi[warp] = li;
+                s_ws[warp] = ls;
+            }
+            __syncthreads();
+            if (warp == 0) {
+                float   bk = (lane < 8) ? s_wk[lane] : -3.402823466e+38f;
+                int32_t bi = (lane < 8) ? s_wi[lane] : 0x7fffffff;
+                float   bs = (lane < 8) ? s_ws[lane] : 0.0f;
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    const float   rk = __shfl_down_sync(0xffffffffu, bk, off);
+                    const int32_t ri = __shfl_down_sync(0xffffffffu, bi, off);
+                    const float   rs = __shfl_down_sync(0xffffffffu, bs, off);
+                    if (ri != 0x7fffffff && (bi == 0x7fffffff || rk > bk || (rk == bk && ri < bi))) {
+                        bk = rk; bi = ri; bs = rs;
+                    }
+                }
+                if (lane == 0) {
+                    s_best_id = bi;
+                    ids[j]    = bi;
+                    wts[j]    = bs;
+                    sum += bs;
+                }
+            }
+            __syncthreads();
+            const int32_t best = s_best_id;
+            if (best == e0) { k0 = -3.402823466e+38f; }
+            else if (best == e1) { k1 = -3.402823466e+38f; }
+        }
+        if (tid == 0) {
+            const float norm = sum > 0.0f ? (scale / sum) : 0.0f;
+            for (int j = 0; j < k; ++j) { wts[j] *= norm; }
+        }
+        __syncthreads();
     if (((k & 1) == 0) && ((n_lat & 3) == 0)) {
         // 16-byte coalesced PCIe stores for the latent vector (4x fewer posted writes).
         if (tid < k) {
@@ -36847,6 +37048,10 @@ class cuda_backend final : public backend {
                             else       { gemv_bf16_coop_2r_sw4_kernel<false, false, false><<<g, 256, 0, st>>>(wb, x, y, n_out, n_in); }
                         }
                     }
+                } else if (n_in == 768 && n_out >= 1024 && use_nt) {
+                    const int g = grid_for(n_out, 16);
+                    if (relu2) { gemv_bf16_n768_1w_kernel<2, true, true><<<g, 256, 0, st>>>(wb, x, y, n_out); }
+                    else       { gemv_bf16_n768_1w_kernel<2, false, true><<<g, 256, 0, st>>>(wb, x, y, n_out); }
                 } else if (n_in >= 512 && n_out >= 1024) {
                     const int g = grid_for(n_out, 16);
                     if (use_nt) {
@@ -36924,7 +37129,7 @@ class cuda_backend final : public backend {
                 static const bool q8_lds_on = (env_flag("MAYA_NC_Q8_LDS") != 0);
                 if (q8_lds_on && bf16_gemv_mode_ > 0 && !ws->integrated && n_in <= 4096) {
                     ws->q8_x_src = nullptr;
-                    const int grid = std::min(blocks, std::max(1, ws->n_sm * 4));
+                    const int grid = std::min(blocks, std::max(1, ws->n_sm * 3));
                     if (bf16_gemv_mode_ == 2) {
                         if (relu2) { gemm_q8_0_packed_lds_nt_kernel<1, true, true><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, x, n_in, y, n_out, n_out, n_in); }
                         else       { gemm_q8_0_packed_lds_nt_kernel<1, false, true><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, x, n_in, y, n_out, n_out, n_in); }
@@ -36939,7 +37144,7 @@ class cuda_backend final : public backend {
                         ws->q8_x_src = x; ws->q8_x_T = 1; ws->q8_x_nin = n_in;
                     }
                     const int4 * xq4 = reinterpret_cast<const int4 *>(ws->xq);
-                    const int grid = std::min(blocks, std::max(1, ws->n_sm * 4));
+                    const int grid = std::min(blocks, std::max(1, ws->n_sm * 3));
                     if (bf16_gemv_mode_ == 2) {
                         if (relu2) { gemm_q8_0_packed_glob_nt_kernel<1, true, true><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq4, ws->xd, y, n_out, n_out, n_in); }
                         else       { gemm_q8_0_packed_glob_nt_kernel<1, false, true><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq4, ws->xd, y, n_out, n_out, n_in); }
@@ -37902,7 +38107,7 @@ class cuda_backend final : public backend {
         static const bool q8_lds_on = (env_flag("MAYA_NC_Q8_LDS") != 0);
         if (q8_lds_on && bf16_gemv_mode_ > 0 && !ws.integrated && T <= 4 && n_in <= 4096) {
             ws.q8_x_src = nullptr;
-            const int grid = std::min(cur_blk, std::max(1, ws.n_sm * (T == 4 ? 3 : 4)));
+            const int grid = std::min(cur_blk, std::max(1, ws.n_sm * ((T == 1 || T == 4) ? 3 : 4)));
             if (bf16_gemv_mode_ == 2) {
                 if (T == 1)      { gemm_q8_0_packed_multi_lds_nt_kernel<1, true><<<grid, 256, 0, st>>>(mb, x, x_stride, n_in, cur_blk); }
                 else if (T == 2) { gemm_q8_0_packed_multi_lds_nt_kernel<2, true><<<grid, 256, 0, st>>>(mb, x, x_stride, n_in, cur_blk); }
