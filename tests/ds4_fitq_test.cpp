@@ -423,6 +423,45 @@ static void test_code_refusal() {
               err.find("centre256") != std::string::npos, "t2 with t6's centre refused: '%s'", err.c_str());
 }
 
+static void test_shared_expert_split() {
+    struct Pack {
+        struct Tensor { std::vector<int64_t> shape; };
+        fq::FitqPackIndex fitq_idx;
+        std::unordered_map<std::string, Tensor> exact;
+        const Tensor* get(const std::string& name) const {
+            auto it = exact.find(name);
+            return it == exact.end() ? nullptr : &it->second;
+        }
+    } pack;
+    const std::string p = "layers.0.ffn.shared_experts.";
+    auto fits = [&] { return fq::shared_expert_fits(pack, p, 256, 512); };
+    CHECK(!fits(), "missing shared expert");
+    auto& entries = pack.fitq_idx.entries;
+    entries[p + "w1"].n = 256;
+    entries[p + "w1"].k = 512;
+    entries[p + "w3"] = entries.at(p + "w1");
+    CHECK(!fits(), "missing down projection");
+    entries[p + "w2"].n = 512;
+    entries[p + "w2"].k = 256;
+    CHECK(fits(), "plain8 shared expert without exact weights");
+    pack.exact[p + "w1.weight"].shape = {256, 512};
+    for (auto& kv : entries) {
+        for (auto* d : {&kv.second.n, &kv.second.k}) {
+            --*d;
+            CHECK(!fits(), "bad FITQ shape for %s", kv.first.c_str());
+            ++*d;
+        }
+    }
+    entries.erase(p + "w1");
+    CHECK(fits(), "exact gate with FITQ up and down");
+    entries.clear();
+    CHECK(fits(), "legacy dense width check");
+    pack.exact[p + "w1.weight"].shape = {512, 256};
+    CHECK(!fits(), "wrong dense width");
+    pack.exact[p + "w1.weight"].shape = {256};
+    CHECK(!fits(), "dense gate must be a matrix");
+}
+
 static void bench_cpu_expert(std::mt19937& rng) {
     std::printf("[Bench] DeepSeek-V4.1-Flash routed expert CPU benchmark (%s, D=5120, FF=2304, t3)...\n",
                 fq::cpu_tier_name());
@@ -610,6 +649,7 @@ int main() {
     test_mat_accuracy_and_tp4(rng);
     test_mxfp4_compaction(rng);
     test_code_refusal();
+    test_shared_expert_split();
     if (g_fails == 0 && std::getenv("DS4_FITQ_TEST_NO_BENCH") == nullptr) bench_cpu_expert(rng);
 
     if (g_fails == 0) {

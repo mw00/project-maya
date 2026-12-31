@@ -104,6 +104,27 @@ struct FitqPackIndex {
     }
 };
 
+// Explicit TP ranges use the routed FFN split. Match mat()'s lookup order for each projection:
+// plain8 and packed matrices live in fitq.txt, exact weights in tensors.txt.
+template <class Pack>
+inline bool shared_expert_fits(const Pack& pack, const std::string& prefix, int ff, int dim) {
+    const auto* gate = pack.fitq_idx.get(prefix + "w1");
+    const auto* down = pack.fitq_idx.get(prefix + "w2");
+    const auto* up   = pack.fitq_idx.get(prefix + "w3");
+    if (!gate && !down && !up) {
+        // Preserve the original width check for dense-only packs.
+        const auto* w = pack.get(prefix + "w1.weight");
+        return w && w->shape.size() == 2 && w->shape[0] == ff;
+    }
+    auto matches = [&](const PackEntry* entry, const char* name, int n, int k) {
+        if (entry) return entry->n == n && entry->k == k;
+        const auto* w = pack.get(prefix + name);
+        return w && w->shape.size() == 2 && w->shape[0] == n && w->shape[1] == k;
+    };
+    return matches(gate, "w1.weight", ff, dim) && matches(down, "w2.weight", dim, ff) &&
+           matches(up, "w3.weight", ff, dim);
+}
+
 // Build a zero-copy host FitqMatDesc directly from an mmap'd file base pointer and PackEntry.
 inline FitqMatDesc entry_host_desc(const PackEntry& e, const uint8_t* file_base) {
     FitqMatDesc d{};

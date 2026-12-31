@@ -10885,10 +10885,10 @@ struct Model::Impl {
             //  which needs it as wide as theirs)
             const int sr0 = nm > 1 && ((tp_uneven && l0.lay.fmt == gg::kFmtMXFP4) || l0.lay.fmt == fq::kFmtFITQ) ? l.ff0 : -1;
             if (sr0 >= 0) {
-                const Tensor* sw = pk.get(P + "ffn.shared_experts.w1.weight");
-                if (sw == nullptr || sw->shape.size() != 2 || (int) sw->shape[0] != g.ff) {
-                    err = "layer " + std::to_string(l.il) + ": DS4_TP_GGUF_UNEVEN needs the shared expert as wide as "
-                          "the routed ones (" + std::to_string(g.ff) + ")";
+                const std::string shared = P + "ffn.shared_experts.";
+                if (!fq::shared_expert_fits(pk, shared, g.ff, g.dim)) {
+                    err = "layer " + std::to_string(l.il) + ": shared expert missing or incompatible with the routed "
+                          "expert split (ff=" + std::to_string(g.ff) + ", dim=" + std::to_string(g.dim) + ")";
                     return false;
                 }
             }
