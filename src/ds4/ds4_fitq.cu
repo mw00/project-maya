@@ -1857,9 +1857,10 @@ __global__ __launch_bounds__(128) void fitq_moe_gu_kernel(const unsigned long lo
     const float ug   = (Code == kPlain8) ? 1.0f : lay.unit[0];
     const float uu   = (Code == kPlain8) ? 1.0f : lay.unit[1];
     const float isq  = (lay.rot_out[0] > 1) ? d_inv_sqrt_pow2(lay.rot_out[0]) : 1.0f;
+    const float up_isq = lay.rot_out[1] == lay.rot_out[0] ? isq : d_inv_sqrt_pow2(lay.rot_out[1]);
     const bool g_neg = (lay.rot_out[0] > 1 && tid < n_rem && go_sgn != nullptr)
                            ? (((__ldg(go_sgn + ((r0 + tid) >> 5)) >> ((r0 + tid) & 31)) & 1u) != 0u) : false;
-    const bool u_neg = (lay.rot_out[0] > 1 && tid < n_rem && uo_sgn != nullptr)
+    const bool u_neg = (lay.rot_out[1] > 1 && tid < n_rem && uo_sgn != nullptr)
                            ? (((__ldg(uo_sgn + ((r0 + tid) >> 5)) >> ((r0 + tid) & 31)) & 1u) != 0u) : false;
 
     __shared__ int     s_ent[8];
@@ -2032,7 +2033,11 @@ __global__ __launch_bounds__(128) void fitq_moe_gu_kernel(const unsigned long lo
                 g_val = ((float) (ag - 128 * xm) - cg8 * (float) xm) * (ug * xs * g_sr);
                 u_val = ((float) (au - 128 * xm) - cu8 * (float) xm) * (uu * xs * u_sr);
             }
-            if (lay.rot_out[0] > 1) {
+            // Keep the paired butterflies and shared barriers for equal widths.
+            if (lay.rot_out[0] != lay.rot_out[1]) {
+                g_val = d_fwht128_reg(tid, g_val, s_fg, lay.rot_out[0]) * isq;
+                u_val = d_fwht128_reg(tid, u_val, s_fu, lay.rot_out[1]) * up_isq;
+            } else if (lay.rot_out[0] > 1) {
                 const int blk = lay.rot_out[0];
                 #pragma unroll
                 for (int h = 1; h <= 16; h <<= 1) {
@@ -2059,9 +2064,9 @@ __global__ __launch_bounds__(128) void fitq_moe_gu_kernel(const unsigned long lo
                     }
                 }
                 g_val *= isq; u_val *= isq;
-                if (g_neg) g_val = -g_val;
-                if (u_neg) u_val = -u_val;
             }
+            if (g_neg) g_val = -g_val;
+            if (u_neg) u_val = -u_val;
             if (tid < n_rem) {
                 if (limit > 0.0f) {
                     if (g_val > limit) g_val = limit;
@@ -2071,7 +2076,7 @@ __global__ __launch_bounds__(128) void fitq_moe_gu_kernel(const unsigned long lo
                 const float act = (g_val / (1.0f + expf(-g_val))) * u_val;
                 h[(size_t) s_ent[i] * (size_t) FF + (size_t) (r0 + tid)] = act;
             }
-            if (lay.rot_out[0] >= 64 && i + 1 < cnt) __syncthreads();
+            if ((lay.rot_out[0] >= 64 || lay.rot_out[1] >= 64) && i + 1 < cnt) __syncthreads();
         }
         if (c0 + 8 < total_cnt) __syncthreads();
     }
@@ -2547,9 +2552,10 @@ __global__ __launch_bounds__(128) void fitq_set_gu_kernel(const uint8_t* __restr
     const float ug   = (Code == kPlain8) ? 1.0f : lay.unit[0];
     const float uu   = (Code == kPlain8) ? 1.0f : lay.unit[1];
     const float isq  = (lay.rot_out[0] > 1) ? d_inv_sqrt_pow2(lay.rot_out[0]) : 1.0f;
+    const float up_isq = lay.rot_out[1] == lay.rot_out[0] ? isq : d_inv_sqrt_pow2(lay.rot_out[1]);
     const bool g_neg = (lay.rot_out[0] > 1 && tid < n_rem && go_sgn != nullptr)
                            ? (((__ldg(go_sgn + ((r0 + tid) >> 5)) >> ((r0 + tid) & 31)) & 1u) != 0u) : false;
-    const bool u_neg = (lay.rot_out[0] > 1 && tid < n_rem && uo_sgn != nullptr)
+    const bool u_neg = (lay.rot_out[1] > 1 && tid < n_rem && uo_sgn != nullptr)
                            ? (((__ldg(uo_sgn + ((r0 + tid) >> 5)) >> ((r0 + tid) & 31)) & 1u) != 0u) : false;
 
     fitq_pdl_trigger();
@@ -2563,7 +2569,11 @@ __global__ __launch_bounds__(128) void fitq_set_gu_kernel(const uint8_t* __restr
             g_val = ((float) (sg_acc[lt][tid] - 128 * xm) - cg8 * (float) xm) * (ug * xs * g_sr);
             u_val = ((float) (su_acc[lt][tid] - 128 * xm) - cu8 * (float) xm) * (uu * xs * u_sr);
         }
-        if (lay.rot_out[0] > 1) {
+        // Keep the paired butterflies and shared barriers for equal widths.
+        if (lay.rot_out[0] != lay.rot_out[1]) {
+            g_val = d_fwht128_reg(tid, g_val, s_fg, lay.rot_out[0]) * isq;
+            u_val = d_fwht128_reg(tid, u_val, s_fu, lay.rot_out[1]) * up_isq;
+        } else if (lay.rot_out[0] > 1) {
             const int blk = lay.rot_out[0];
             #pragma unroll
             for (int h = 1; h <= 16; h <<= 1) {
@@ -2590,9 +2600,9 @@ __global__ __launch_bounds__(128) void fitq_set_gu_kernel(const uint8_t* __restr
                 }
             }
             g_val *= isq; u_val *= isq;
-            if (g_neg) g_val = -g_val;
-            if (u_neg) u_val = -u_val;
         }
+        if (g_neg) g_val = -g_val;
+        if (u_neg) u_val = -u_val;
 
         if (tid < n_rem) {
             if (limit > 0.0f) {
@@ -2603,7 +2613,7 @@ __global__ __launch_bounds__(128) void fitq_set_gu_kernel(const uint8_t* __restr
             const float act = (g_val / (1.0f + expf(-g_val))) * u_val;
             h16[(size_t) lr * (size_t) ldh + (size_t) (r0 + tid)] = __half_as_ushort(__float2half(act));
         }
-        if (lay.rot_out[0] >= 64 && lt + 1 < tn) __syncthreads();
+        if ((lay.rot_out[0] >= 64 || lay.rot_out[1] >= 64) && lt + 1 < tn) __syncthreads();
     }
 }
 
@@ -2741,6 +2751,8 @@ __global__ __launch_bounds__(256) void fitq_set_gu_bn32_kernel(const uint8_t* __
     const float uu  = (Code == kPlain8) ? 1.0f : lay.unit[1];
     const int blk   = lay.rot_out[0];
     const float isq = (blk > 1) ? d_inv_sqrt_pow2(blk) : 1.0f;
+    const int up_blk = lay.rot_out[1];
+    const float up_isq = up_blk == blk ? isq : d_inv_sqrt_pow2(up_blk);
 
     float g_sr[4], u_sr[4];
     bool g_neg[4], u_neg[4];
@@ -2751,7 +2763,7 @@ __global__ __launch_bounds__(256) void fitq_set_gu_bn32_kernel(const uint8_t* __
         u_sr[j]  = (col < n_rem) ? d_fp16_to_f32(__ldg(us_row + r0 + col)) : 0.0f;
         g_neg[j] = (blk > 1 && col < n_rem && go_sgn != nullptr)
                        ? (((__ldg(go_sgn + ((r0 + col) >> 5)) >> ((r0 + col) & 31)) & 1u) != 0u) : false;
-        u_neg[j] = (blk > 1 && col < n_rem && uo_sgn != nullptr)
+        u_neg[j] = (up_blk > 1 && col < n_rem && uo_sgn != nullptr)
                        ? (((__ldg(uo_sgn + ((r0 + col) >> 5)) >> ((r0 + col) & 31)) & 1u) != 0u) : false;
     }
 
@@ -2839,10 +2851,10 @@ __global__ __launch_bounds__(256) void fitq_set_gu_bn32_kernel(const uint8_t* __
                 const int col = lane + j * 32;
                 uv[j] = (col < n_rem) ? (((float) (sm.sacc[lt][col] - 128 * xm) - cu8 * xmf) * (su_base * u_sr[j])) : 0.0f;
             }
-            if (blk > 1) {
+            if (up_blk > 1) {
                 #pragma unroll
                 for (int h = 1; h <= 16; h <<= 1) {
-                    if (h < blk) {
+                    if (h < up_blk) {
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             const float ou = __shfl_xor_sync(0xFFFFFFFFu, uv[j], h);
@@ -2850,14 +2862,14 @@ __global__ __launch_bounds__(256) void fitq_set_gu_bn32_kernel(const uint8_t* __
                         }
                     }
                 }
-                if (blk >= 64) {
+                if (up_blk >= 64) {
                     float b0f = uv[0] + uv[1], b1f = uv[0] - uv[1], b2f = uv[2] + uv[3], b3f = uv[2] - uv[3];
-                    if (blk >= 128) { uv[0] = b0f + b2f; uv[1] = b1f + b3f; uv[2] = b0f - b2f; uv[3] = b1f - b3f; }
+                    if (up_blk >= 128) { uv[0] = b0f + b2f; uv[1] = b1f + b3f; uv[2] = b0f - b2f; uv[3] = b1f - b3f; }
                     else { uv[0] = b0f; uv[1] = b1f; uv[2] = b2f; uv[3] = b3f; }
                 }
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    uv[j] *= isq;
+                    uv[j] *= up_isq;
                     if (u_neg[j]) uv[j] = -uv[j];
                 }
             }
@@ -3047,6 +3059,8 @@ __global__ __launch_bounds__(256, 2) void fitq_set_gu_bn64_kernel(const uint8_t*
     const float uu  = (Code == kPlain8) ? 1.0f : lay.unit[1];
     const int blk   = lay.rot_out[0];
     const float isq = (blk > 1) ? d_inv_sqrt_pow2(blk) : 1.0f;
+    const int up_blk = lay.rot_out[1];
+    const float up_isq = up_blk == blk ? isq : d_inv_sqrt_pow2(up_blk);
 
     float g_sr[4], u_sr[4];
     bool g_neg[4], u_neg[4];
@@ -3057,7 +3071,7 @@ __global__ __launch_bounds__(256, 2) void fitq_set_gu_bn64_kernel(const uint8_t*
         u_sr[j]  = (col < n_rem) ? d_fp16_to_f32(__ldg(us_row + r0 + col)) : 0.0f;
         g_neg[j] = (blk > 1 && col < n_rem && go_sgn != nullptr)
                        ? (((__ldg(go_sgn + ((r0 + col) >> 5)) >> ((r0 + col) & 31)) & 1u) != 0u) : false;
-        u_neg[j] = (blk > 1 && col < n_rem && uo_sgn != nullptr)
+        u_neg[j] = (up_blk > 1 && col < n_rem && uo_sgn != nullptr)
                        ? (((__ldg(uo_sgn + ((r0 + col) >> 5)) >> ((r0 + col) & 31)) & 1u) != 0u) : false;
     }
 
@@ -3154,10 +3168,10 @@ __global__ __launch_bounds__(256, 2) void fitq_set_gu_bn64_kernel(const uint8_t*
                     const int col = lane + j * 32;
                     uv[j] = (col < n_rem) ? (((float) (sm.sacc[lt][col] - 128 * xm) - cu8 * xmf) * (su_base * u_sr[j])) : 0.0f;
                 }
-                if (blk > 1) {
+                if (up_blk > 1) {
                     #pragma unroll
                     for (int h = 1; h <= 16; h <<= 1) {
-                        if (h < blk) {
+                        if (h < up_blk) {
                             #pragma unroll
                             for (int j = 0; j < 4; ++j) {
                                 const float ou = __shfl_xor_sync(0xFFFFFFFFu, uv[j], h);
@@ -3165,14 +3179,14 @@ __global__ __launch_bounds__(256, 2) void fitq_set_gu_bn64_kernel(const uint8_t*
                             }
                         }
                     }
-                    if (blk >= 64) {
+                    if (up_blk >= 64) {
                         float b0f = uv[0] + uv[1], b1f = uv[0] - uv[1], b2f = uv[2] + uv[3], b3f = uv[2] - uv[3];
-                        if (blk >= 128) { uv[0] = b0f + b2f; uv[1] = b1f + b3f; uv[2] = b0f - b2f; uv[3] = b1f - b3f; }
+                        if (up_blk >= 128) { uv[0] = b0f + b2f; uv[1] = b1f + b3f; uv[2] = b0f - b2f; uv[3] = b1f - b3f; }
                         else { uv[0] = b0f; uv[1] = b1f; uv[2] = b2f; uv[3] = b3f; }
                     }
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        uv[j] *= isq;
+                        uv[j] *= up_isq;
                         if (u_neg[j]) uv[j] = -uv[j];
                     }
                 }
