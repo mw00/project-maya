@@ -90,6 +90,16 @@ int main() {
         CHECK(!d::copy_all_auto(100 * GB, 200 * GB, spare, false, 0));
         CHECK(!d::copy_all_auto(100 * GB, 200 * GB, spare, true, 0));
     }
+    {   // the copies as the runtime's host memory: the SYCL build alone, one NUMA part, not on the 2 MB pool, where the pin is on
+        CHECK(!d::copy_host_on(false, 1, false, -1, true));   // (CUDA and HIP register ordinary memory)
+        CHECK(d::copy_host_on(true, 1, false, -1, true));
+        CHECK(!d::copy_host_on(true, 2, false, -1, true));    // (two parts: each on its node's memory)
+        CHECK(!d::copy_host_on(true, 1, true, -1, true));     // (the 2 MB pool)
+        CHECK(!d::copy_host_on(true, 1, false, -1, false));   // (DS4_COPY_PIN=0: the staging)
+        CHECK(!d::copy_host_on(true, 1, false, 1, false));    // (said on by hand, the pin off: the staging)
+        CHECK(!d::copy_host_on(true, 1, false, 0, true));     // (DS4_COPY_HOST=0)
+        CHECK(d::copy_host_on(true, 1, false, 1, true));
+    }
     {   // --mmap-experts auto, a part: when not all fit with the spare and the RAM holds at least part_min of them
         const double GB = 1e9, spare = 8.0 * (1ull << 30), m = d::kAutoPartMin;
         CHECK(d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, false, -1));    // (#1075: 128 GB, one R9700)

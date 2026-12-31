@@ -137,6 +137,8 @@ public:
         int64_t pool_slots = 0, pool_used = 0, ram_slots = 0, ram_used = 0;
         double pool_gb = 0, ram_gb = 0;
         double all_gb = 0;   // every routed expert of this model, in GB (the Monitor's SSD-only share is what VRAM and RAM do not hold)
+        double helper_gb = 0;   // the expert helper's own copies of experts (0 without a helper)
+        double unheld_gb = 0;   // of all_gb: what neither the pool, the RAM tier nor the expert helper holds
     };
     FastStats fast_stats() const;
     /// What a part holds on its GPU, in bytes (generate's VRAM lines, the Monitor's map of a GPU): the device's total

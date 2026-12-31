@@ -80,6 +80,13 @@ public:
         if (link_) return ctl_ != nullptr && (ctl_->caps & hlink::kCapWin) ? hlink::kWinTokens : 0;
         return win_z_ != nullptr ? hlink::kWinTokens : 0;
     }
+    /// (kCapOwn: this helper program takes an expert by key - a prompt's and a fetch's)
+    bool holds_by_key() const { return link_ && ctl_ != nullptr && (ctl_->caps & hlink::kCapOwn) != 0; }
+    /// (kCapStaged and MAYA_GLM_HELPER_STAGED=1: a prompt's RAM-tier experts, the ones the lead would stage onto its
+    /// GPU, go to the helper instead - each named in the call by its tier address)
+    bool pf_staged() const {
+        return hlink::staged_on() && link_ && ctl_ != nullptr && (ctl_->caps & hlink::kCapStaged) != 0;
+    }
     bool win_post(int gu_type, int d_type, size_t down_off, float limit, int T, const int* ne, const int* keys,
                   const float* w, const float* const* x, std::string& err);
     bool win_wait(int T, const int* ne, float* const* out, std::string& err);
@@ -101,12 +108,17 @@ public:
     /// The prompt exchange of a linked helper (glm_helper_link.hpp PfLayout): a prompt chunk's MoE layer computes the
     /// experts the helper owns there - only the chunk's rows cross, never an expert.  Lead side: pf_cap() tokens a
     /// chunk at most (0: none), the exchange's arrays in this process (pf_out_dev: out as this GPU reads it),
-    /// pf_post sends the layer (keys/cnts/rtok/pos/rw/x filled), pf_wait waits for out.
+    /// pf_post sends the layer (keys/cnts/rtok/pos/rw/x filled), pf_wait waits for out.  pf_post's form (PfForm): the
+    /// experts by address, by key, or by either - an address with kStagedAddr set is read by the helper from the tier
+    /// for this call.
     int pf_cap() const { return pf_cap_; }
     bool pf_ready() const { return (link_ || pf_local_) && pf_cap_ > 0; }
     bool pf_local() const { return pf_local_; }
+    /// MAYA_GLM_LINK_PF_ROWS16: the exchange's x and out are 16-bit rows - the lead asked at kOpen (Ctl::c bit 2), the
+    /// helper answered kCapRows16, and a lead that asked and got no answer stopped with a line.  Both sides.
+    bool pf_rows16() const { return pf_rows_ == hlink::PfRows::F16; }
     bool pf_out_fp16() const {
-        if (!pf_local_) return false;
+        if (!pf_local_) return pf_rows16();
         static const bool on = [] {
             const char* v = std::getenv("MAYA_GLM_PF_OUT_FP16");
             return v == nullptr || std::atoi(v) != 0;
@@ -147,6 +159,11 @@ public:
     const float* pf_out_dev(int slot = 0) const {
         return (const float*) pf_at(slot, &hlink::PfLayout::out, pf_local_ ? pf_lead_dev_ : pf_dev_);
     }
+    /// Lead side after a call: the helper's weighted sum - the exchange's out rows of slot, bytes of them - as this
+    /// GPU reads it, on stream s: the exchange's own rows where its runtime mapped it for the GPU (pf_out_dev), else
+    /// a copy into this GPU's memory made on s first (a runtime that registers no existing memory: the SYCL port's
+    /// lead).  nullptr when that copy did not go.
+    const float* pf_out_rows(int slot, size_t bytes, cudaStream_t s);
     int32_t* pf_pos(int slot = 0) const { return (int32_t*) pf_at(slot, &hlink::PfLayout::pos, pf_); }
     float* pf_rw(int slot = 0) const { return (float*) pf_at(slot, &hlink::PfLayout::rw, pf_); }
     int32_t* pf_rtok(int slot = 0) const { return (int32_t*) pf_at(slot, &hlink::PfLayout::rtok, pf_); }
@@ -154,17 +171,43 @@ public:
     int32_t* pf_cnts(int slot = 0) const { return (int32_t*) pf_at(slot, &hlink::PfLayout::cnts, pf_); }
     bool pf_post(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n, int rows, int r0,
                  std::string& err, int slot = 0,
-                 const maya::kernels::exl3::ExpertLayout* xl = nullptr);
+                 const maya::kernels::exl3::ExpertLayout* xl = nullptr, hlink::PfForm form = hlink::PfForm::Addresses);
     bool pf_wait(std::string& err, double* helper_ms = nullptr);
     bool pf_run_local(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n, int rows,
                       int r0, const uint8_t* const* blobs, std::string& err, int slot = 0,
                       double* helper_ms = nullptr);
+    /// Lead side (kFetch, kCapOwn): the bytes of the n experts the helper owns (keys), each copied into dst[i] - out of
+    /// the helper's VRAM into the call's stage, then a host copy - for a prompt that takes a helper-owned expert no host
+    /// tier holds.  One call at a time, as replace().
+    bool fetch(const int* keys, int n, uint8_t* const* dst, std::string& err);
+    /// Helper program: the bytes of expert `key` as this helper holds them, at the address its GPU reads them at (a
+    /// discrete card's VRAM copy, an APU's mapped tier), their size in bytes - nullptr, and why in err, when it holds
+    /// no such expert (a prompt by key, a fetch).
+    const uint8_t* held(int key, size_t& bytes, std::string& err) const;
     /// Helper side (the helper program): the exchange mapped here (registered with this GPU), then one layer's call.
-    bool pf_attach(uint8_t* host, size_t bytes, int cap_tokens, std::string& err);
+    /// rows: the form its x and out were laid out in (PfRows::F16 with MAYA_GLM_LINK_PF_ROWS16 on the lead).
+    bool pf_attach(uint8_t* host, size_t bytes, int cap_tokens, hlink::PfRows rows, std::string& err);
     /// blobs: the n experts' blobs in this process (the helper program translated the lead's addresses); any expert
-    /// of the shared tier, owned for decode or not (an APU reads it in place)
+    /// of the shared tier, owned for decode or not (an APU reads it in place).  The lead's pf_post(PfForm::Keys)
+    /// names each expert by its key instead, and the helper program passes the bytes it holds itself (kCapOwn).
+    /// staged: the same n experts' bytes in the LEAD's tier for the ones the call names by address (PfForm::
+    /// KeysAndAddresses: MAYA_GLM_HELPER_STAGED) - nullptr for an expert named by key; a discrete card reads each into
+    /// its scratch (pf_staged_alloc), a matrix on the stream that runs its product.
     bool pf_run(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n, int rows, int r0,
-                const uint8_t* const* blobs, std::string& err, int slot = 0);
+                const uint8_t* const* blobs, std::string& err, int slot = 0, const uint8_t* const* staged = nullptr);
+    /// helper program (a HIP build, a discrete card): the scratch a prompt's tier experts are read into - a slot a
+    /// stream, each large enough for any expert's larger matrix - made at kOpen, before its expert cache is sized;
+    /// false, and why in err, when the card could not hold one slot
+    bool pf_staged_alloc(std::string& err);
+    int pf_staged_slots() const { return pf_staged_slots_; }
+    /// the rows of a prompt's window (MAYA_GLM_LINK_PF_WIN, default 8192; 24576 in-process) and the VRAM its scratch
+    /// takes (q8 x, gate/up, q8 h, the rows' out, the bounds' indices, and with 16-bit rows the widened x)
+    int pf_window_rows() const;
+    size_t pf_scratch_need(int rows) const;
+    /// with 16-bit rows, what the prompt path takes in VRAM beyond the 32-bit form's (the widened x, the sum's float
+    /// buffer); 0 with 32-bit rows.  The helper program hands it to set_prompt_hold before the expert cache is sized
+    size_t pf_rows16_need() const;
+    void set_prompt_hold(size_t bytes) { prompt_hold_ = bytes; }
     /// helper program: the same for an EXL3 pack's experts (lay: the layer's blob layout) - each expert's rows
     /// through the prompt path's EXL3 lane (the weights decoded once, FP16 GEMMs)
     bool pf_run_x3(const maya::kernels::exl3::ExpertLayout& lay, float limit, int T, int K, int n, int rows,
@@ -206,6 +249,7 @@ private:
     Pending pend_;
     // the linked helper (a second program): its control block, its process, the last request's sequence
     bool link_ = false;
+    bool link_tier_ = false;   // the helper program maps this process's tier (the regions open_link handed it): it reads an expert there by address
     hlink::Ctl* ctl_ = nullptr;
     int ctl_fd_ = -1, child_ = -1;
     uint32_t seq_ = 0;
@@ -219,14 +263,17 @@ private:
     uint8_t* pf_ = nullptr;
     uint8_t* pf_at(int slot, size_t hlink::PfLayout::*field, uint8_t* base) const {
         size_t b = 0;
-        const hlink::PfLayout L = hlink::pf_slot_layout((size_t) pf_cap_, (size_t) n_embd_, slot, &b);
+        const hlink::PfLayout L = hlink::pf_slot_layout((size_t) pf_cap_, (size_t) n_embd_, slot, &b, pf_rows_);
         return base + b + L.*field;
     }
     uint8_t* pf_dev_ = nullptr;
     uint8_t* pf_lead_dev_ = nullptr;
     bool pf_local_ = false;
     int lead_device_ = -1;
-    hlink::PfLayout pf_lay_{0, 0};
+    uint8_t* pf_out_stage_ = nullptr;   // pf_out_rows' copy of the out rows, for a GPU its runtime did not map the exchange for
+    size_t pf_out_bytes_ = 0;
+    hlink::PfLayout pf_lay_{0, 0, hlink::PfRows::F32};
+    hlink::PfRows pf_rows_ = hlink::PfRows::F32;
     size_t pf_bytes_ = 0;
     int pf_cap_ = 0, pf_fd_ = -1;
     bool pf_registered_ = false;
@@ -259,10 +306,16 @@ private:
     // helper side: the prompt scratch (rows a window at most), the window bounds (mapped), the MMQ context
     void* pf_scratch_ = nullptr;
     size_t pf_scratch_bytes_ = 0;
+    size_t prompt_hold_ = 0;   // (added to the cache's headroom: pf_rows16_need)
     int pf_win_ = 0;
     int32_t* pf_bnd_h_ = nullptr;
     int32_t* pf_bnd_d_ = nullptr;
     void* pf_mq_ = nullptr;
+    // ... and a prompt expert's read from the mapped tier (MAYA_GLM_HELPER_STAGED): a slot a stream, a matrix copied
+    // into it on that stream right before its product
+    void* pf_staged_ = nullptr;
+    size_t pf_staged_bytes_ = 0;
+    int pf_staged_slots_ = 0;
     // ... and the fused expert kernel's (pf_run): the chunk's rounded input, a window's rounded H and its tiles; the
     // experts' places in the shared tier (mapped, beside the bounds)
     void* pf_fx_ = nullptr;
@@ -345,6 +398,9 @@ private:
     unsigned long long calls_ = 0, experts_ = 0, bytes_ = 0, split_calls_ = 0;
     double enqueue_ms_ = 0, wait_ms_ = 0, out_ms_ = 0, stage_ms_[5] = {};   // (out: the zero-copy result's host copy)
     double beside_ms_ = 0;   // split calls: the time between enqueue's end and wait's start (the caller's own work)
+    // MAYA_GLM_PROF, a linked helper: the calls of each second of the steady clock, one line a second when it ends
+    unsigned long long prof_sec_ = 0, sec_calls_ = 0;
+    double sec_block_ms_ = 0, sec_wait_ms_ = 0;
 };
 
 /// A static, profile-filled expert tier on another CUDA device. CUDA0 keeps all

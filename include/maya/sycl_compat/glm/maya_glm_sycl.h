@@ -259,11 +259,92 @@ inline void held_line(const Model& m) {
     const auto st = m.fast_stats();
     double dense = 0.0;
     for (const auto& r : m.vram_report()) dense += (double) r.weights / 1073741824.0;
-    const double drive = st.all_gb > st.pool_gb + st.ram_gb ? st.all_gb - st.pool_gb - st.ram_gb : 0.0;
     std::fprintf(stderr, "maya (Intel): the model is held: %.1f GiB in VRAM (dense weights %.1f, experts %.1f), %.1f GiB "
-                         "of experts in RAM, %.1f GiB of experts read from the drive when a token needs them\n",
-                 dense + st.pool_gb, dense, st.pool_gb, st.ram_gb, drive);
+                         "of experts in RAM, %.1f GiB of experts at the helper's, %.1f GiB of experts read from the drive "
+                         "when a token needs them\n",
+                 dense + st.pool_gb, dense, st.pool_gb, st.ram_gb, st.helper_gb, st.unheld_gb);
 }
+}  // namespace maya::sycl_compat::glm
+
+// ---- a kernel's reads of what the host writes while the kernel runs, and its stores that the host reads while it
+// runs.  A volatile read is answered from the card's cache on an Intel GPU: a spin on it keeps its first value (this
+// route's authors measured it on an Arc B580, the port on an Arc Pro B60, a system-scope atomic load as well).  The
+// compiler's uncached hint, L1 and L3, goes to memory every time (tests/sycl_host_doorbell.cpp).  host_written is a
+// spin's read: fenced, so that the load stays in the loop.  host_read is one read after such a spin: the answer's
+// payload.  host_publish is a kernel's store that a host thread waits for: on two Arc Pro B60s a plain store is seen
+// while the kernel runs, and the port measured an A770 on which it was seen when the kernel ended.  Without the
+// compiler's header, and on the host: the plain forms.
+#if defined(__has_include)
+#if __has_include(<sycl/ext/intel/experimental/cache_control_properties.hpp>)
+#include <sycl/ext/intel/experimental/cache_control_properties.hpp>
+#define MAYA_SYCL_UNCACHED 1
+#endif
+#endif
+#include <type_traits>
+namespace maya::sycl_compat::glm {
+#if defined(MAYA_SYCL_UNCACHED) && defined(__SYCL_DEVICE_ONLY__)
+using UncachedRead = decltype(sycl::ext::oneapi::experimental::properties(
+    sycl::ext::intel::experimental::read_hint<sycl::ext::intel::experimental::cache_control<
+        sycl::ext::intel::experimental::cache_mode::uncached, sycl::ext::oneapi::experimental::cache_level::L1,
+        sycl::ext::oneapi::experimental::cache_level::L3>>));
+using UncachedWrite = decltype(sycl::ext::oneapi::experimental::properties(
+    sycl::ext::intel::experimental::write_hint<sycl::ext::intel::experimental::cache_control<
+        sycl::ext::intel::experimental::cache_mode::uncached, sycl::ext::oneapi::experimental::cache_level::L1,
+        sycl::ext::oneapi::experimental::cache_level::L3>>));
+#endif
+// a value the host writes while the kernel polls it: read from memory at every poll (the kernels' polls sit beside a
+// clock read on CUDA; without one the read may be taken out of the loop) - tools/intel_src_pass.py, LINE_PATCH
+template <class T>
+__forceinline__ T host_written(const T& x) {
+#if defined(MAYA_SYCL_UNCACHED) && defined(__SYCL_DEVICE_ONLY__)
+    using V = std::remove_cv_t<T>;
+    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+    sycl::ext::oneapi::experimental::annotated_ptr<V, UncachedRead> u(const_cast<V*>(&x));
+    return u[0];
+#else
+    return *(const volatile T*) &x;
+#endif
+}
+template <class T>
+__forceinline__ T host_read(const T& x) {
+#if defined(MAYA_SYCL_UNCACHED) && defined(__SYCL_DEVICE_ONLY__)
+    using V = std::remove_cv_t<T>;
+    sycl::ext::oneapi::experimental::annotated_ptr<V, UncachedRead> u(const_cast<V*>(&x));
+    return u[0];
+#else
+    return *(const volatile T*) &x;
+#endif
+}
+template <class T>
+__forceinline__ void host_publish(T& x, const T& v) {
+#if defined(MAYA_SYCL_UNCACHED) && defined(__SYCL_DEVICE_ONLY__)
+    using V = std::remove_cv_t<T>;
+    sycl::ext::oneapi::experimental::annotated_ptr<V, UncachedWrite> u(&x);
+    u[0] = v;
+    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+#else
+    *(volatile T*) &x = v;
+#endif
+}
+// a kernel's poll of what other work-items write while it runs (the combined wait-and-fetch kernel's other blocks
+// wait for its first): an atomic load, which is served where the store landed - a volatile load of it can be answered
+// from a cache (the port's barrier: a volatile poll hung in 6 of 6 staggered runs on an Arc Pro B60)
+template <class T>
+__forceinline__ T device_written(const T& x) {
+#if defined(__SYCL_DEVICE_ONLY__)
+    using V = std::remove_cv_t<T>;
+    return sycl::atomic_ref<V, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                            sycl::access::address_space::generic_space>(*const_cast<V*>(&x)).load();
+#else
+    return *(const volatile T*) &x;
+#endif
+}
+// a kernel's own wait for the host's answer is bounded in reads: 1.5 to 1.7 us a read on an Arc Pro B60
+// (tests/sycl_host_doorbell.cpp), so these are about 3 s there, and under the xe driver's job timeout of 5 s while a
+// read stays under 2.5 us. A kernel's clock reads 0 on this route, and a spin that never ends is a job the driver
+// resets (it ends a job that runs or waits past 5 s, and everything queued behind it is lost); past the bound the wait
+// gives up as the engine's own does, with the stall written to its record.
+inline constexpr unsigned long long wait_reads() { return 2000000ull; }
 }  // namespace maya::sycl_compat::glm
 
 // ---- the decode's hand-offs between the card and the host
@@ -273,10 +354,6 @@ namespace maya::sycl_compat::glm {
 inline cudaError_t stream_query(cudaStream_t s) {
     return event_done(queue_of(s).ext_oneapi_submit_barrier()) ? cudaSuccess : cudaErrorNotReady;
 }
-// a value the host writes while the kernel polls it: read from memory at every poll (the kernels' polls sit beside a
-// clock read on CUDA; without one the read may be taken out of the loop) - tools/intel_src_pass.py, LINE_PATCH
-template <class T>
-__forceinline__ T host_written(const T& x) { return *(const volatile T*) &x; }
 }  // namespace maya::sycl_compat::glm
 #define cudaStreamQuery(s) (::maya::sycl_compat::glm::stream_query((s)))
 
@@ -289,8 +366,21 @@ __forceinline__ T host_written(const T& x) { return *(const volatile T*) &x; }
 #include <chrono>
 #include <thread>
 namespace maya::sycl_compat::glm {
+// ---- MAYA_GLM_INTEL_KERNEL_WAITS=1: the waits are the kernels' own again.  Their polls and their reads of the answer
+// go to memory (host_written, host_read), so a kernel sees the host's answer while it runs, and the launching thread
+// runs ahead as it does on CUDA: no gate stands in front of a wait kernel.  No thread then waits for the stream to read
+// a plan back, so the tier is the engine's pinned one and the fetch is the fetch kernel's (host_fetch_on is false).
+// Off, or 0: the gates of today.  The streamed fetch (MAYA_GLM_STREAM_FETCH=1) and the batched rows' wait are not for
+// it: their waits keep no bound in reads.
+inline bool kernel_waits_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("MAYA_GLM_INTEL_KERNEL_WAITS");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
 inline void host_gate(cudaStream_t s, const unsigned int* need_dev, const volatile unsigned int* answer_host) {
-    if (need_dev == nullptr || answer_host == nullptr) return;
+    if (need_dev == nullptr || answer_host == nullptr || kernel_waits_on()) return;
     unsigned int need = 0;
     Prof& P = prof();
     const double p0 = P.mode ? Prof::now() : 0.0;
@@ -330,7 +420,7 @@ inline bool host_gate_pf(cudaStream_t s, const unsigned int* need_dev, const uns
         const char* e = std::getenv("MAYA_GLM_INTEL_PF_GATE");
         return e == nullptr || std::atoi(e) != 0;
     }();
-    if (!on || need_dev == nullptr || flag_dev == nullptr) return false;
+    if (!on || need_dev == nullptr || flag_dev == nullptr || kernel_waits_on()) return false;
     static sycl::queue side(queue_of(s).get_context(), queue_of(s).get_device());
     Prof& P = prof();
     const double p0 = P.mode ? Prof::now() : 0.0;
@@ -379,7 +469,7 @@ inline bool host_fetch_on() {
     static const bool on = [] {
         const char* e = std::getenv("MAYA_GLM_INTEL_HFETCH");
         const char* sf = std::getenv("MAYA_GLM_STREAM_FETCH");   // (chunks sent on as they land: the kernel's own way)
-        return (e == nullptr || std::atoi(e) != 0) && (sf == nullptr || std::atoi(sf) == 0);
+        return (e == nullptr || std::atoi(e) != 0) && (sf == nullptr || std::atoi(sf) == 0) && !kernel_waits_on();
     }();
     return on;
 }
@@ -402,7 +492,12 @@ inline bool host_fetch_done(const void* key) {
 // the free RAM less its headroom), and what is short still comes from the drive.  Where a kernel would read the tier
 // the host copies instead (host_fetch_all, host_prefetch); a setting whose kernel polls the tier (MAYA_GLM_STREAM_FETCH)
 // or MAYA_GLM_INTEL_HFETCH=0 keeps the tier as it was, and so does MAYA_GLM_INTEL_PLAIN_RAM=0.
-// (tools/intel_src_pass.py, LINE_PATCH: pin_alloc / pin_free, the tier's release, glm_pin_budget.)
+// This is Windows' tier, and Linux's where the pages cannot be held.  On Linux the tier is the engine's pinned one, its
+// pages held (maya_glm_held.h), wherever they can be: a copy out of ordinary memory goes through a holding buffer, and
+// the card's fetch is the slower for it - an Arc Pro B60, GLM Maya-XS, one card on PCIe x8 reads a 2K prompt 177 -> 182
+// tok/s, an 8K prompt 443 -> 469 and decodes at 9.9 -> 11.0 tokens/s; one on PCIe x4 80 -> 83, 280 -> 283 and 7.2 -> 7.7
+// (2026-12-18).  MAYA_GLM_INTEL_PLAIN_RAM=1 asks for the ordinary tier on Linux as well.
+// (tools/intel_src_pass.py, LINE_PATCH: pin_alloc / pin_free, the tier's piece and its release, glm_pin_budget.)
 }  // namespace maya::sycl_compat::glm
 #include <cstdlib>
 #include <mutex>
@@ -410,11 +505,17 @@ inline bool host_fetch_done(const void* key) {
 #if defined(_WIN32)
 #include <malloc.h>
 #endif
+#include "maya_glm_held.h"
 namespace maya::sycl_compat::glm {
 inline bool plain_tier_on() {
     static const bool on = [] {
         const char* e = std::getenv("MAYA_GLM_INTEL_PLAIN_RAM");
-        return host_fetch_on() && (e == nullptr || std::atoi(e) != 0);
+        if (!host_fetch_on()) return false;
+#if defined(_WIN32)
+        return e == nullptr || std::atoi(e) != 0;
+#else
+        return e != nullptr ? std::atoi(e) != 0 : !held_on();
+#endif
     }();
     return on;
 }
@@ -427,7 +528,7 @@ inline PlainBlocks& plain_blocks() {
     return b;
 }
 inline cudaError_t tier_alloc(void** p, size_t bytes, unsigned flags) {
-    if (!plain_tier_on()) return cudaHostAlloc(p, bytes, flags);
+    if (!plain_tier_on()) return held_alloc(p, bytes);
     const size_t n = bytes ? bytes : 1;
 #if defined(_WIN32)
     void* q = _aligned_malloc((n + 4095) / 4096 * 4096, 4096);
@@ -448,7 +549,7 @@ inline void tier_free(void* p) {
         std::lock_guard<std::mutex> lk(b.mu);
         const auto it = b.held.find(p);
         if (it == b.held.end()) {
-            cudaFreeHost(p);
+            held_free(p);
             return;
         }
         b.held.erase(it);
@@ -577,4 +678,75 @@ inline bool prefill_cpu_on(const char* v) {
 namespace maya::sycl_compat::glm {
 bool prompt_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
                  float scale, int T, float* ctx, cudaStream_t s, bool lat_q8);
+// the same attention on the matrix units (src/platform/sycl_glm_prompt_attn_xmx.cpp), asked by prompt_attn first
+bool prompt_attn_xmx(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
+                     int n_head, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8);
+}  // namespace maya::sycl_compat::glm
+
+// ---- mv()'s one-column Q4_K product in the vector API, the same sums bit for bit (src/platform/sycl_glm_mv_q4k.cpp;
+// tools/intel_src_pass.py, LINE_PATCH: asked in mv() in front of the launcher's kernel for the type)
+namespace maya::kernels::glmf {
+struct MvJob;
+}
+namespace maya::sycl_compat::glm {
+bool mv_q4k(const maya::kernels::glmf::MvJob* jobs, int n, const int* skip, cudaStream_t s);
+// the door without its setting (MAYA_GLM_INTEL_MV_Q4K), for the test
+bool mv_q4k_forced(const maya::kernels::glmf::MvJob* jobs, int n, const int* skip, cudaStream_t s);
+}  // namespace maya::sycl_compat::glm
+
+// ---- mv()'s one-column Q6_K product in the vector API, the same sums bit for bit (src/platform/sycl_glm_mv_q6k.cpp;
+// tools/intel_src_pass.py, LINE_PATCH: asked in mv() in front of the launcher's kernel for the type)
+namespace maya::kernels::glmf {
+struct MvJob;
+}
+namespace maya::sycl_compat::glm {
+// the least weights a job of the Q6_K door has, in bytes: under it mv()'s own kernel is the faster way on the whole
+constexpr int64_t kMvQ6kMinBytes = 10'000'000;
+bool mv_q6k(const maya::kernels::glmf::MvJob* jobs, int n, const int* skip, cudaStream_t s);
+// the door without its setting (MAYA_GLM_INTEL_MV_Q6K), for the test
+bool mv_q6k_forced(const maya::kernels::glmf::MvJob* jobs, int n, const int* skip, cudaStream_t s);
+}  // namespace maya::sycl_compat::glm
+
+// ---- hc()'s hyper-connections in three wide launches, the same sums bit for bit (src/platform/sycl_glm_hc_wide.cpp;
+// tools/intel_src_pass.py, LINE_PATCH: asked in hc() in front of the launcher's kernel)
+namespace maya::kernels::glmf {
+struct HcArgs;
+}
+namespace maya::sycl_compat::glm {
+bool hc_wide(const maya::kernels::glmf::HcArgs* a, cudaStream_t s);
+// the door without its setting (MAYA_GLM_INTEL_HC_WIDE), for the test
+bool hc_wide_forced(const maya::kernels::glmf::HcArgs* a, cudaStream_t s);
+}  // namespace maya::sycl_compat::glm
+
+// ---- the expert helper link (MAYA_GLM_EXPERT_HELPER=link: the HIP build's helper program, started by the lead).
+// maya takes the link's RAM tier as one block of shared memory and registers it for its card, and its loader lets
+// the link stand beside one trunk GPU only.  (tools/intel_src_pass.py, LINE_PATCH: glm_helper_link.cpp's block,
+// glm_fast_path.cu's tier, glm_model.cu's loader, remote_experts.cpp's start of a program.)
+#include "maya/core/glm_helper_link.hpp"
+namespace maya::sycl_compat::glm {
+// The link's RAM tier as the loop above it takes a pinned one: a piece at a time, a held block each with the
+// descriptor the helper program inherits (maya_glm_held.h, held_shared_malloc - Level Zero cannot register a memory
+// file's pages for the card, and one held block is one import, no larger than the card's largest allocation).  The
+// helper's regions are the pieces: the function that gathers them finds them in the parts.  A piece that is refused
+// ends the start, as maya's refused block does.  The flag `registered` stays unset: it means one mapping of
+// numa_pinned's, and the teardown would release the first piece as the whole tier.
+template <class RamClass>
+inline void* link_tier(RamClass& R, int64_t n) {
+    R.parts.clear();
+    const int64_t per = R.per_part > 0 ? R.per_part : n;
+    for (int64_t s = 0; s < n; s += per) {
+        void* const q = maya::core::hlink::shared_alloc((size_t) std::min<int64_t>(per, n - s) * R.stride);
+        if (q == nullptr) return nullptr;
+        R.parts.push_back((uint8_t*) q);
+    }
+    return R.parts.empty() ? nullptr : R.parts[0];
+}
+// MAYA_GLM_LINK_SPLIT=1 (off): the expert helper link beside a layer split.  maya's loader stops there - "one trunk
+// GPU only" - while the link is written to be a helper object a part (fast_helper_setup opens one for each part over
+// that part's own RAM tier, and each starts a helper program of its own).  On then: no helper device is named, and
+// what follows the loader's branch is maya's own - the trunk devices, the bounds, load_pack_split.
+inline bool link_beside_split() {
+    const char* v = std::getenv("MAYA_GLM_LINK_SPLIT");
+    return v != nullptr && std::atoi(v) != 0;
+}
 }  // namespace maya::sycl_compat::glm

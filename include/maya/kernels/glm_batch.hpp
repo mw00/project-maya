@@ -16,6 +16,8 @@ int launch_errors();
 void bf16_to_f32(const uint16_t* src, float* dst, int64_t n, cudaStream_t s);
 /// dst[i] = half(src[i]) (FP16 bits).
 void f32_to_f16(const float* src, void* dst, int64_t n, cudaStream_t s);
+/// dst[i] = float(src[i]) for FP16 bits.
+void f16_to_f32(const void* src, float* dst, int64_t n, cudaStream_t s);
 /// dst[i] = half(src[i]) for BF16 bits (FP16 bits out).
 void bf16_to_f16(const uint16_t* src, void* dst, int64_t n, cudaStream_t s);
 /// R[t][s][e] = emb[t][e] for the 4 streams.

@@ -1183,6 +1183,7 @@ struct Chunk {
     std::vector<int64_t> stage_item;         // staging slot -> the item last read into it (-1: none)
     std::vector<cudaEvent_t> stage_ev, ring_fill, ring_free;   // a staging slot's DMA out; a ring slot's DMA in, its use
     int spec_k = -1, spec_il = -1, n_spec = 0;   // the likely items queued last: (chunk, layer), how many, from where
+    bool rh_hold = false;   // (a cold lead with DS4_RHELPER_PROMPT where the link is staged: this (chunk, layer) leaves the helper's experts out of its stream)
     size_t spec_begin = 0;
     std::vector<int> fl_layers, fl_T;        // the device's trunk layers in order; the run's chunk sizes
     int fl_yoco = -1;                        // Run::yoco / ck / cr: what a layer's chunk streams for
@@ -2880,6 +2881,7 @@ struct Model::Impl {
     };
     std::vector<uint8_t*> ram_slots, ram_chunks;
     std::vector<size_t> ram_chunk_bytes;
+    std::vector<char> ram_chunk_host;   // (a chunk that is the runtime's host memory, pinned as it is)
     bool ram_pinned = false;   // the slots are pinned memory (the prompt path DMAs them from where they lie)
     bool ln_zc = false;        // the stream lane pulls the CPU lane's copied experts in place (zc_pin)
     // the one-GPU decode path (one_gpu_path, at load): the copies pulled in place (DS4_STREAM_ZC), a verify window's
@@ -3738,6 +3740,10 @@ struct Model::Impl {
         for (auto& c : chunks)
             if (c) c->io.reset();
         for (size_t i = 0; i < ram_chunks.size(); ++i) {
+            if (i < ram_chunk_host.size() && ram_chunk_host[i]) {   // (the runtime's host memory)
+                cudaFreeHost(ram_chunks[i]);
+                continue;
+            }
             if (i < zc_chunk.size() && zc_chunk[i]) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
         }
@@ -6356,11 +6362,12 @@ struct Model::Impl {
                 room += std::max(0.0, (double) d.free0 - (double) keep_b(d) - 1.5 * (1 << 30)) *
                         o.vram_experts;
             const double cpu_share = exp_b > 0 ? 1.0 - std::min(1.0, std::max(0.0, room - other_b) / exp_b) : 0.0;
-            chunk = cpu_share >= 0.4 ? 8192 : 4096;
+            const bool rh_prompt = rh_lead && rh_cold && rh_pon;   // (a helper engine takes a prompt chunk's own experts: no chunk may be more than kRhPRows rows, the lead's alone)
+            chunk = cpu_share >= 0.4 && !rh_prompt ? 8192 : 4096;
             // (the CPU lane holds most of the experts, each layer on one GPU: the prompt path borrows the experts' room
             // instead of keeping its own, so a long prompt reads in pieces of 16384 while the resident buffers stay
             // small - the 16384 buffers' cost in decode is gone, and the experts the borrowed room held return after)
-            if (cpu_share >= 0.4 && std::getenv("DS4_BORROW") == nullptr) {
+            if (cpu_share >= 0.4 && !rh_prompt && std::getenv("DS4_BORROW") == nullptr) {
                 bool single = true;
                 for (const Group& G : groups) single = single && G.mem.size() == 1;
                 if (single) {
@@ -6369,6 +6376,9 @@ struct Model::Impl {
                 }
             }
             if (chunk > 4096) std::fprintf(stderr, "ds4: prompt chunk %d (about %.0f%% of the experts on the CPU lane)\n", chunk, cpu_share * 100.0);
+            if (rh_prompt)
+                std::fprintf(stderr, "ds4: prompt chunk %d: a helper engine takes a prompt chunk's own experts in chunks of up to %d rows (DS4_RHELPER_PROMPT), so no chunk is the lead's alone\n",
+                             chunk, kRhPRows);
         }
         if (const char* v = std::getenv("DS4_CHUNK_MIN")) chunk_min = std::max(1, std::atoi(v));
         one_gpu_path();   // (the devices, their groups and the helper GPU known: before the recent slots' count)
@@ -7473,13 +7483,29 @@ struct Model::Impl {
                                            " MB pinned").c_str()
                                         : "",
                              warm_bytes / 1e9, ram_margin() / 1e9, ram_avail() / 1e9);
-            std::fprintf(stderr,
-                         "ds4: the experts VRAM leaves over (~%.1f GB) are read in place from the model's files%s "
-                         "(%.1f GB of RAM free to keep them: the most-routed %.1f GB read ahead; prompts in chunks of %d)\n",
-                         need / 1e9, o.mmap_experts > 0 ? " (--mmap-experts on)"
+            const char* kept = o.mmap_experts > 0 ? " (--mmap-experts on)"
                                      : pk.gguf ? " (copied into RAM after the GPUs' share when the RAM holds them all; "
-                                                 "--mmap-experts on keeps them in place)" : ", not copied into RAM",
-                         avail == ~uint64_t{0} ? 0.0 : avail / 1e9, warm_bytes / 1e9, chunk);
+                                                 "--mmap-experts on keeps them in place)" : ", not copied into RAM";
+            const double free_gb = avail == ~uint64_t{0} ? 0.0 : avail / 1e9;
+            if (file_experts && rh_lead && rh_cold)
+                std::fprintf(stderr,
+                             "ds4: the experts VRAM leaves over (~%.1f GB) are read in place from the model's files%s "
+                             "(%.1f GB of RAM free to keep them; prompts in chunks of %d)\n"
+                             "ds4: a helper engine beside (DS4_RHELPER): nothing is read ahead before its list is known - "
+                             "it computes its own experts from its VRAM; of the others the most-routed are copied into RAM "
+                             "or read ahead once its list is known\n",
+                             need / 1e9, kept, free_gb, chunk);
+            else if (file_experts && rh_serve && !rh_lead && rh_hot)
+                std::fprintf(stderr,
+                             "ds4: the experts VRAM leaves over (~%.1f GB) are read in place from the model's files%s "
+                             "(%.1f GB of RAM free to keep them; prompts in chunks of %d)\n"
+                             "ds4: helper engine (DS4_RHELPER_HOT): nothing is read ahead - a lead asks it only for the experts in its VRAM\n",
+                             need / 1e9, kept, free_gb, chunk);
+            else
+                std::fprintf(stderr,
+                             "ds4: the experts VRAM leaves over (~%.1f GB) are read in place from the model's files%s "
+                             "(%.1f GB of RAM free to keep them: the most-routed %.1f GB read ahead; prompts in chunks of %d)\n",
+                             need / 1e9, kept, free_gb, warm_bytes / 1e9, chunk);
         }
         // the CPU lane: one pool of workers per NUMA node, each expert split in NH column parts (part X on node X); in
         // place, one part (the files' layout) and one pool over every node's cores (the pages lie where the cache put them)
@@ -7520,6 +7546,11 @@ struct Model::Impl {
         if (!lent_ram_init(err)) return false;
         // (MAYA_MIXED_HELPER: the other engine's experts - after the loads, which would copy a helper's into its pool)
         if (rh_lead && !rh_lead_select(err)) return false;
+        if (file_experts && rh_lead && rh_cold) {   // (the host share, now that the helper engine's list is known)
+            size_t maxb = 0;
+            for (const Layer& l : L) maxb = std::max(maxb, l.blob);
+            if (!load_experts_host_mx(maxb, now_ms(), err)) return false;
+        }
         if (copy_swap && copy_mode) {   // (DS4_COPY_SWAP: after the copies)
             if (const char* v = cs_env("COPY_SWAP_MARGIN")) cs_margin = (float) std::atof(v);
             if (const char* v = cs_env("COPY_SWAP_EVERY")) cs_every = std::max(1, std::atoi(v));
@@ -10283,6 +10314,7 @@ struct Model::Impl {
         int* vs = member(l, mi).vs_pin;
         c.spec_k = k;
         c.spec_il = il;
+        c.rh_hold = rh_p_chunk(l, c, T) && !l.helper.empty();
         c.spec_begin = c.base + c.items.size();
         // (the likely ones lead the layer's virtual slots, and the experts' outputs are summed in that order: with
         //  --no-expert-cache from the profile as loaded, not the hits this process added since)
@@ -10302,7 +10334,7 @@ struct Model::Impl {
             if (!early) break;
             const double p = sum > 0 ? pr[e] / sum : 0.0;
             const double q = p >= 1.0 ? 1.0 : 1.0 - std::exp(picks * std::log1p(-p));
-            if (q >= spec_q && spec_q <= 1.0) cand.push_back({q, e});
+            if (q >= spec_q && spec_q <= 1.0 && !rh_p_hold(l, c, e)) cand.push_back({q, e});
         }
         std::stable_sort(cand.begin(), cand.end(), [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
             return a.first > b.first;
@@ -10314,6 +10346,12 @@ struct Model::Impl {
             vs[x.second] = l.pv_n + j++;
             is[(size_t) x.second] = 1;
         }
+        if (c.rh_hold)   // (the helper's experts last: flow_layer's batch bounds step over slots with no rows)
+            for (int e : l.host_list)
+                if (!is[(size_t) e] && l.helper[(size_t) e] == nullptr) {
+                    vs[e] = l.pv_n + j++;
+                    is[(size_t) e] = 1;   // (numbered already: the loop after takes the helper's alone)
+                }
         for (int e : l.host_list)
             if (!is[(size_t) e]) vs[e] = l.pv_n + j++;
         for (const auto& x : cand) flow_push(c, l, mi, k, x.second, vs[x.second]);
@@ -10331,7 +10369,9 @@ struct Model::Impl {
         }
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
             const int v = vs[e];
-            if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v]) flow_push(c, l, mi, k, e, v);
+            if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v] &&
+                !rh_p_hold(l, c, e))
+                flow_push(c, l, mi, k, e, v);
         }
     }
     // the next (chunk, layer) of the device after (k, il) in the run's order that streams experts (false: none) - a
@@ -10421,6 +10461,7 @@ struct Model::Impl {
     // the reads (in order, each into its staging slot once that slot's last DMA is done) and the DMAs (in order, each
     // into its ring slot once that slot's last use is queued: the copy stream waits for it) as far as they can go now
     bool flow_pump(Chunk& c, std::string& err) {
+        rh_p_poll();   // (a helper engine's prompt job, once its rows have landed: DS4_RHELPER_OVERLAP)
         const size_t end = c.base + c.items.size();
         IoQueue::Job jobs[3 * kMaxNH];   // (3 matrices, each from up to kMaxNH copy parts)
         while (c.n_read < end) {
@@ -12653,8 +12694,14 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: helper CUDA%d: %d experts in (%.1f GB); RAM available %.1f GB\n", helper_id,
                          helper_n, helper_prof / 1e9, av == ~uint64_t{0} ? 0.0 : av / 1e9);
         }
-        // as load_experts in place: the VRAM experts' pages leave the cache, the most-routed of the others (the
-        // profile's share of their layer, then by index) are read once, up to warm_bytes, so the cache starts with them
+        if (file_experts && rh_lead && rh_cold) return true;   // (a cold lead beside a helper engine: its host share waits for the helper's list)
+        return load_experts_host_mx(maxb, t0, err);
+    }
+
+    // the host share of a GGUF read in place (load_experts_mx's tail, or after rh_lead_select where a helper engine is
+    // beside): the VRAM experts' pages leave the cache, the most-routed of the others (the
+    // profile's share of their layer, then by index) are read once, up to warm_bytes, so the cache starts with them
+    bool load_experts_host_mx(size_t maxb, double t0, std::string& err) {
         struct Warm {
             int layer, e;
             double share;
@@ -12694,6 +12741,14 @@ struct Model::Impl {
             }
             warm = std::move(fair);
         }
+        if (rh_serve && !rh_lead && rh_hot) {   // (a helper engine: a lead asks it only for the experts of its VRAM; the others of its lane are never asked for)
+            double left = 0;
+            for (const Warm& w : warm) left += (double) L[(size_t) w.layer].blob;
+            warm_bytes = 0;
+            std::fprintf(stderr, "ds4: helper engine: the %zu experts its VRAM leaves over (%.1f GB) stay in the model's files unread - a lead asks only for its VRAM's\n",
+                         warm.size(), left / 1e9);
+            return true;
+        }
         if (!ram_tier && !warm.empty()) {   // copied into RAM (copy_experts decides), the rest read ahead into what is left
             std::vector<std::pair<int, int>> hot;
             for (const Warm& w : warm) hot.push_back({w.layer, w.e});
@@ -12713,6 +12768,19 @@ struct Model::Impl {
         } else {
             warm_bytes = 0;
         }
+        if (rh_lead && rh_cold) {   // (the helper engine's list known: its experts dropped out of the lane's own as the pool's do)
+            size_t left = 0, theirs = 0;
+            for (const Layer& l : L) {
+                if (l.mtp || l.slot.empty()) continue;
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.slot[(size_t) e] < 0) {
+                        ++left;
+                        if (helper_owned(l, e)) ++theirs;
+                    }
+            }
+            std::fprintf(stderr, "ds4: helper engine beside: of the %zu experts the VRAM leaves over it computes %zu from its VRAM; of the other %zu %d are copied into RAM and the most-routed %.1f GB read ahead\n",
+                         left, theirs, left - theirs, ram_held, warm_bytes / 1e9);
+        }
         if (store_request() != 0.0) {   // (--ssd-cache: the RAM store in place of the page cache's read-ahead below)
             std::vector<std::pair<int, int>> hot, unseen;
             for (const Warm& w : warm) (w.share > 0 ? hot : unseen).push_back({w.layer, w.e});
@@ -12730,6 +12798,7 @@ struct Model::Impl {
                 if (c == nullptr) break;
                 ram_chunks.push_back(c);
                 ram_chunk_bytes.push_back(n * maxb);
+                ram_chunk_host.push_back(0);
                 for (size_t i = 0; i < n; ++i) ram_slots.push_back(c + i * maxb);
             }
             ram_held = ram_slots.empty() ? 0 : (int) ram_slots.size() - 1;
@@ -13202,9 +13271,20 @@ struct Model::Impl {
         double budget = strict_ram ? all
                                    : (o.mmap_experts == 0 || auto_part ? std::min(all, can) : auto_all ? all : 0.0);
         // the prompt path DMAs the copies from where they lie: DS4_FLOW_COPY_DMA=0/1; unset: on for auto's part copy
-        // (the configuration #1075 measured), off otherwise as before
+        // (the configuration #1075 measured) and where the copies are the runtime's host memory, off otherwise as
+        // before (the SYCL build: its compatibility layer refuses cudaHostRegister, so a pin of the ordinary arena
+        // fails in every start - the copies are the runtime's host memory there, pinned as they are; DS4_COPY_PIN=0
+        // and DS4_COPY_HOST=0 keep the arena and the staging)
+        const bool cp_host_on = copy_host_on(
+#if defined(MAYA_USE_SYCL)
+            true,
+#else
+            false,
+#endif
+            nh, huge, tri_of(ds4_env("DS4_COPY_HOST")),
+            copy_pin_decide_host((int) devs.size(), ds4_env("DS4_COPY_PIN")).pin);
         const int dma_env = tri_of(ds4_env("DS4_FLOW_COPY_DMA"));
-        flow_copy_dma = dma_env >= 0 ? dma_env != 0 : auto_part;
+        flow_copy_dma = dma_env >= 0 ? dma_env != 0 : auto_part || cp_host_on;
         if (auto_all)
             std::fprintf(stderr, "ds4: --mmap-experts auto: the CPU lane's experts (%.1f GB) fit the RAM this process can "
                                  "get (%.1f GB): copied into RAM (--mmap-experts on keeps them in the files)\n",
@@ -13259,8 +13339,12 @@ struct Model::Impl {
         // transparent huge pages for the arena only with MAYA_DS4_ARENA_THP=1: with the page cache full, each fault
         // in a huge-page arena compacts memory while the copy fills the cache, which slows the copy several times
         const bool arena_thp = tri_of(ds4_env("DS4_ARENA_THP")) == 1;
-        std::fprintf(stderr, "ds4: copy arena: transparent huge pages %s\n",
-                     arena_thp ? "requested (MAYA_DS4_ARENA_THP=1)" : "not requested (MAYA_DS4_ARENA_THP=1 requests them)");
+        if (cp_host_on)
+            std::fprintf(stderr, "ds4: copy arena: the runtime's host memory, pinned for the cards (DS4_COPY_PIN=0 and "
+                                 "DS4_COPY_HOST=0: the ordinary arena, staged)\n");
+        else
+            std::fprintf(stderr, "ds4: copy arena: transparent huge pages %s\n",
+                         arena_thp ? "requested (MAYA_DS4_ARENA_THP=1)" : "not requested (MAYA_DS4_ARENA_THP=1 requests them)");
         // each layer's slots: one block per node of (copies + spare) parts
         bool huge_short = false;   // (the pool ran out: said once)
         double huge_got = 0;       // (the bytes on huge pages)
@@ -13282,12 +13366,23 @@ struct Model::Impl {
                                          "vm.nr_hugepages=N) - the rest in the ordinary arena\n");
                     huge_short = true;
                 }
+                bool host_mem = false;   // (this part: the runtime's host memory)
+                if (base[(size_t) X] == nullptr && cp_host_on) {
+                    void* host_p = nullptr;
+                    if (cudaHostAlloc(&host_p, bytes, cudaHostAllocDefault) == cudaSuccess && host_p != nullptr) {
+                        base[(size_t) X] = (uint8_t*) host_p;
+                        host_mem = true;
+                    } else {
+                        cudaGetLastError();   // (this part in the ordinary arena)
+                    }
+                }
                 if (base[(size_t) X] == nullptr) base[(size_t) X] = (uint8_t*) node_map(bytes, X, NH, arena_thp);
-                else huge_got += (double) got;
+                else if (!host_mem) huge_got += (double) got;
                 ok = base[(size_t) X] != nullptr;
                 if (ok) {
                     ram_chunks.push_back(base[(size_t) X]);
                     ram_chunk_bytes.push_back(got);
+                    ram_chunk_host.push_back(host_mem ? 1 : 0);
                 }
             }
             if (!ok) {
@@ -13457,7 +13552,9 @@ struct Model::Impl {
     // (late_check: the least free VRAM once loaded and between requests, against the reserve), kept per GPU, pack, build and settings in <pack>/vram-late.txt (MAYA_DS4_LATE_FILE=<file>, =none:
     // not kept), and kept free beside the reserve from the next start on (keep_b); a start that finds the reserve
     // short says so, with what the next start keeps free.  MAYA_DS4_LATE_MB=<n>: n MiB a GPU instead of the
-    // measured figure (0: the reserve alone, v1.1.72's plan).
+    // measured figure (0: the reserve alone, v1.1.72's plan).  On the Intel build a discrete card also keeps 1536 MiB
+    // from the first plan (sycl_cold_late_floor_bytes): it makes room for a request by moving buffers out where little
+    // is free, and the pages it moved read as free.
     size_t keep_b(const Dev& d) const { return ((size_t) std::max<int64_t>(0, o.reserve_mib) << 20) + d.late + d.draft_reserve; }
     int reserve_short_mib = 0;   // (> 0: this start came out short of the reserve; the next keeps this many MiB beside it)
     bool mtp_warmed = false;     // built-in MTP draft materialized its runtime scratch
@@ -13486,6 +13583,7 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
             bool used_hip_floor = false;
+            bool used_sycl_floor = false;
             if (fixed != nullptr) {
                 d.late = (size_t) std::max(0LL, std::atoll(fixed)) << 20;
             } else {
@@ -13507,11 +13605,26 @@ struct Model::Impl {
                     used_hip_floor = true;
                 }
 #endif
+#if defined(MAYA_USE_SYCL)
+                // (a discrete Intel card makes room for a request by moving buffers out where little is free, and the
+                //  pages it moved read as free: the measure cannot see it - sycl_cold_late_floor_bytes)
+                const size_t sycl_floor = sycl_cold_late_floor_bytes(d.total, /*is_sycl=*/true, d.integrated, /*fixed_override=*/false);
+                if (sycl_floor > d.late) {
+                    d.late = sycl_floor;
+                    used_sycl_floor = true;
+                }
+#endif
             }
             if (used_hip_floor) {
                 std::fprintf(stderr,
                              "ds4: CUDA%d keeps %zu MiB free beside the %lld MiB reserve (HIP discrete runtime floor "
                              "for lazy code-object and workspace allocations; MAYA_DS4_LATE_MB=0 overrides)\n",
+                             d.id, d.late >> 20, (long long) o.reserve_mib);
+            } else if (used_sycl_floor) {
+                std::fprintf(stderr,
+                             "ds4: CUDA%d keeps %zu MiB free beside the %lld MiB reserve (a discrete Intel card moves "
+                             "buffers out to serve a request where little is free, and a touch of a moved buffer is a "
+                             "fault with a move; MAYA_DS4_LATE_MB=0 overrides)\n",
                              d.id, d.late >> 20, (long long) o.reserve_mib);
             } else if (d.late > 0) {
                 std::fprintf(stderr, "ds4: CUDA%d keeps %zu MiB free beside the %lld MiB reserve%s\n", d.id, d.late >> 20,
@@ -13873,6 +13986,7 @@ struct Model::Impl {
 #endif
         const size_t nc = ram_chunks.size();
         zc_chunk.resize(nc, 0);
+        const auto is_host = [&](size_t c) { return c < ram_chunk_host.size() && ram_chunk_host[c] != 0; };
         std::vector<char> mine(nc, 0);   // (1: this call pinned it, 2: it failed)
         const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable);
         std::atomic<size_t> next{0};
@@ -13880,14 +13994,14 @@ struct Model::Impl {
         for (int t = 0; t < 8; ++t)   // (pinning is the kernel's walk of the pages, ~0.6 GB/s a thread)
             th.emplace_back([&] {
                 for (size_t c; (c = next.fetch_add(1)) < nc;)
-                    if (!zc_chunk[c])
+                    if (!zc_chunk[c] && !is_host(c))
                         mine[c] = cudaHostRegister(ram_chunks[c], ram_chunk_bytes[c], pin_fl) == cudaSuccess ? 1 : 2;
             });
         for (auto& t : th) t.join();
         double gb = 0;
         bool all = true;
         for (size_t c = 0; c < nc; ++c) {
-            all = all && (zc_chunk[c] || mine[c] == 1);
+            all = all && (zc_chunk[c] || mine[c] == 1 || is_host(c));
             gb += (double) ram_chunk_bytes[c] / 1e9;
         }
         if (!all) {
@@ -13940,11 +14054,18 @@ struct Model::Impl {
             }
         }
 #endif
-        for (size_t c = 0; c < nc; ++c)
-            if (mine[c] == 1) zc_chunk[c] = 1;
+        double host_gb = 0;
+        for (size_t c = 0; c < nc; ++c) {
+            if (mine[c] == 1 || is_host(c)) zc_chunk[c] = 1;
+            if (is_host(c)) host_gb += (double) ram_chunk_bytes[c] / 1e9;
+        }
         cp_dma = true;
-        std::fprintf(stderr, "ds4: the copied experts pinned (%.1f GB in %.1f s%s): the prompt path DMAs them in place\n", gb,
-                     (now_ms() - t0) / 1000.0, pin_dec.reason == CopyPinReason::EnvOn ? ", DS4_COPY_PIN=1" : "");
+        if (host_gb >= gb)
+            std::fprintf(stderr, "ds4: the copied experts are the runtime's host memory (%.1f GB): the prompt path DMAs "
+                                 "them in place\n", gb);
+        else
+            std::fprintf(stderr, "ds4: the copied experts pinned (%.1f GB in %.1f s%s): the prompt path DMAs them in place\n", gb,
+                         (now_ms() - t0) / 1000.0, pin_dec.reason == CopyPinReason::EnvOn ? ", DS4_COPY_PIN=1" : "");
     }
     // #589: Windows (WDDM) caps the memory one process may lock, and with 160 GB of RAM pinning 131.8 GB of copied
     // experts succeeded and left too little for the prompt path's own pinned staging (cudaHostAlloc 385 MiB failed:
@@ -27123,6 +27244,7 @@ struct Model::Impl {
     bool layer_chunk(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err,
                      bool kv_only = false) {
         Layer& l = member(L0, mi);
+        [[maybe_unused]] RhPHeld rh_let;   // (DS4_RHELPER_PROMPT on a layer split: the helper's block is let go wherever this layer ends)
         Dev& d = devs[(size_t) l.dev];
         Chunk& c = *chunks[(size_t) l.dev];
         cudaSetDevice(d.id);
@@ -28059,6 +28181,11 @@ struct Model::Impl {
         const CpuPrefillGroupPlan cpu_plan = plan_group_cpu_prefill(cpcfg, cp_members.data(), nm);
         const bool cpu_ok = cpu_plan.use_cpu && grp.cpre != nullptr && T <= grp.cpre->C;
         const bool rhp = mi == 0 && rh_p_ok(L0, c, T);
+        const bool rh_p_ov = rhp && rh_p_overlap() && c.flow;   // (DS4_RHELPER_OVERLAP: the rows out on the rows' stream, the job posted once they have landed)
+        if (rh_cold && rhp != c.rh_hold) {
+            err = "a helper in another engine: it stopped between a prompt chunk's stream and its layer";
+            return false;
+        }
         const bool hpp = mi == 0 && hp_layer_ok(L0, c);
         HelperPrompt* stage = hpp ? &hp_by_dev[(size_t) l.dev] : nullptr;
         const bool side = hpp && hp_overlap && adaptive_helper() && o.seqs == 1 && d.st2 != nullptr;
@@ -28467,7 +28594,9 @@ struct Model::Impl {
         }
         if (c.ev_bounds != nullptr) CK(cudaEventRecord(c.ev_bounds, s));
         // (MAYA_MIXED_HELPER, DS4_RHELPER_PROMPT: the helper's share of the chunk's experts out before the shared expert)
-        if (rhp && !rh_p_early(c, L0, T, n_vs, s, rh_vt, rh_sq, err)) return false;
+        // (rh_p_ov: the shared expert is queued meanwhile, so the card does not stand idle while the rows cross)
+        if (rhp && !rh_p_ov && !rh_p_early(c, L0, T, n_vs, s, rh_vt, rh_sq, err)) return false;
+        if (rh_p_ov && !rh_p_hold_early(c, T, s, d.st2 != nullptr ? d.st2 : s, err)) return false;
         // the shared expert into acc while the host waits for the bounds
         bool sh_f16_done = false;
 #if defined(MAYA_USE_HIP)
@@ -28566,6 +28695,7 @@ struct Model::Impl {
             }
         }
         if (c.flow) {
+            if (rh_p_ov) rh_sq = rh_p_push(L0, T, b, rh_vt, false);   // (posted once the rows have landed: rh_p_poll, rh_p_post)
             if (!flow_layer(d, c, L0, mi, wp.k, T, b, err, rhp ? &rh_vt : nullptr) ||
                 (rhp && !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err)) ||
                 (hp_ran && !hp_join(*stage, d, c, T, err)))
@@ -36055,7 +36185,7 @@ struct Model::Impl {
             const int m1 = nx1 != nullptr ? std::max(1, std::min(kAhead1, nx1->k_exp + ahead_extra)) : 0;
             // (MAYA_MIXED_HELPER's lead: request into this GPU's mirror, then copied out by DMA - a discrete GPU's own
             //  stores into host memory crawl over a narrow link)
-            Req* const preq = rh_mir() && lead ? rh_dreq : reqs + slot;
+            Req* const preq = rh_mir() && lead ? rh_dreq[rh_di(s)] : reqs + slot;
             RoutePair rp;
             if (nx1 != nullptr) {
                 rp.logits = d.glog;
@@ -36208,8 +36338,8 @@ struct Model::Impl {
                     if ((lead || lane_m) && !zc_nowait && !rhd && !late) wait_seq(&resps[slot].seq, sq, s);
                     if (rh_mir() && lead) {   // (MAYA_MIXED_HELPER's lead: the answer in by DMA, read from this GPU)
                         if (!(rhd ? rh_help_in(slot, sq, T, s, err) : rh_resp_in(slot, T, s, err))) return false;
-                        ma.cpu_part = rh_dresp->part[0];
-                        ma.cpu_flag = rhd ? rh_ones : &rh_dresp->cpu[0];
+                        ma.cpu_part = rh_dresp[rh_di(s)]->part[0];
+                        ma.cpu_flag = rhd ? rh_ones[rh_di(s)] : &rh_dresp[rh_di(s)]->cpu[0];
                     }
                     prof_mark(d, 4);
                     if (fq_m) {
@@ -36274,13 +36404,13 @@ struct Model::Impl {
                         wa.wait_val = sq;
                         wa.cpu_part = helper_res + (size_t) slot * kWin * (size_t) D;
                         wa.cpu_stride = (size_t) D;
-                        wa.cpu_flag = rh_ones;
+                        wa.cpu_flag = rh_ones[rh_di(s)];
                     } else {
                         if (!rhd) wait_seq(&resps[slot].seq, sq, s);
                         if (!(rhd ? rh_help_in(slot, sq, T, s, err) : rh_resp_in(slot, T, s, err))) return false;
                         wa.wait_ptr = nullptr;
-                        wa.cpu_part = &rh_dresp->part[0][0];
-                        wa.cpu_flag = rhd ? rh_ones : rh_dresp->cpu;
+                        wa.cpu_part = &rh_dresp[rh_di(s)]->part[0][0];
+                        wa.cpu_flag = rhd ? rh_ones[rh_di(s)] : rh_dresp[rh_di(s)]->cpu;
                     }
                 }
                 wa.x = d.x;

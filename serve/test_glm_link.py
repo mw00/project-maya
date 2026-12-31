@@ -1,4 +1,5 @@
-"""serve/glm_link.py: a GLM config without "mixed_gpus" starts unchanged; with it, the CUDA lead + the HIP helper."""
+"""serve/glm_link.py: a GLM config without "mixed_gpus" starts unchanged; with it, the CUDA lead + the HIP helper, or
+an Intel lead (one card, or several by the layer split) + a HIP helper program a card."""
 import json
 import tempfile
 import unittest
@@ -93,6 +94,84 @@ class GlmLinkTest(unittest.TestCase):
         self.assertTrue(GL.link_config(c, [0])["env"]["MAYA_GLM_CPU_CAL"].endswith("glm-link-cpu-cal.txt"))
         c["env"]["MAYA_GLM_MTP_FIXED"] = "3"   # (the user's own setting wins)
         self.assertEqual(GL.link_config(c, [0])["env"]["MAYA_GLM_MTP_FIXED"], "3")
+
+
+def intel_config(exe: Path, helper: Path, **kw) -> dict:
+    return {"exe": str(exe), "backend": "intel", "gpu": [1], "helper_exe": str(helper),
+            "args": ["--glm-pack", "/m/pack", "--max-context", "65536"],
+            "env": {"MAYA_GLM_RESERVE_MB": "2048", "ONEAPI_DEVICE_SELECTOR": "level_zero:1"}, **kw}
+
+
+class IntelLeadTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        (root / "build-sycl").mkdir()
+        self.exe = root / "build-sycl" / "maya"
+        self.exe.write_text("")
+        (root / "build-hip").mkdir()
+        self.helper = root / "build-hip" / "maya-glm-helper"
+        self.helper.write_text("")
+        p = mock.patch.object(GL, "amd_cards", return_value=[0, 1])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @unittest.skipIf(not Path("/proc").exists(), "Linux only")
+    def test_one_card_is_link(self):
+        out, line = GL.at_start(intel_config(self.exe, self.helper, mixed_gpus=True))
+        self.assertIn("both GPUs ON", line)
+        self.assertIn("Intel card 1 leads", line)
+        self.assertEqual(out["backend"], "intel")                       # (its own build, its own card)
+        self.assertEqual(Path(out["exe"]), self.exe)
+        self.assertEqual(out["gpu"], [1])
+        e = out["env"]
+        self.assertEqual(e["MAYA_GLM_EXPERT_HELPER"], "link")
+        self.assertEqual(e["MAYA_GLM_LINK_SPLIT"], "1")
+        self.assertEqual(e["MAYA_GLM_HELPER_EXE"], str(self.helper))
+        self.assertEqual(e["HIP_VISIBLE_DEVICES"], "0")                 # (the first AMD GPU the driver lists)
+        self.assertEqual(e["MAYA_GLM_HELPER_REG_GB"], "0")
+        self.assertEqual(e["MAYA_GLM_CPU_CAL"], str(Path(self.tmp.name).resolve() / "data" / "glm-link-cpu-cal.txt"))
+        self.assertEqual(e["ONEAPI_DEVICE_SELECTOR"], "level_zero:1")   # (the lead's own settings stay)
+        self.assertEqual(e["MAYA_GLM_RESERVE_MB"], "2048")
+        self.assertTrue(out["mixed_gpus_active"])
+        out, line = GL.at_start(intel_config(self.exe, self.helper))    # (not asked for: the cards alone)
+        self.assertEqual(line, "")
+        self.assertNotIn("mixed_gpus_active", out)
+        self.assertNotIn("MAYA_GLM_EXPERT_HELPER", out["env"])
+
+    @unittest.skipIf(not Path("/proc").exists(), "Linux only")
+    def test_split_a_helper_a_card(self):
+        cfg = intel_config(self.exe, self.helper, mixed_gpus=True, gpu=[0, 1])
+        out, line = GL.at_start(dict(cfg))
+        self.assertIn("Intel cards 0, 1 lead", line)
+        self.assertIn("one card's layers", line)
+        self.assertEqual(out["gpu"], [0, 1])
+        self.assertEqual(out["env"]["HIP_VISIBLE_DEVICES"], "0,1")      # (the first helper's card first)
+        self.assertEqual(GL.at_start(dict(cfg, helper_gpu=1))[0]["env"]["HIP_VISIBLE_DEVICES"], "1,0")
+        self.assertEqual(GL.helper_cards(intel_config(self.exe, self.helper, gpu=[0, 1, 2]), [0, 1]), [0, 1])
+        alone = dict(cfg, helper_gpu=1)
+        with mock.patch.object(GL, "amd_cards", return_value=[1]):
+            out, line = GL.at_start(dict(alone))
+        self.assertIn("2 Intel cards need 2 AMD GPUs for their helpers", line)
+        self.assertIn("the amdgpu driver lists 1 (1)", line)
+        self.assertIn("the model runs on the Intel cards alone", line)
+        self.assertEqual(out, alone)                                    # (as it was: nothing of the link in it)
+
+    @unittest.skipIf(not Path("/proc").exists(), "Linux only")
+    def test_falls_back(self):
+        cfg = intel_config(self.exe, self.helper, mixed_gpus=True)
+        self.helper.unlink()
+        out, line = GL.at_start(dict(cfg))
+        self.assertIn("no helper program", line)
+        self.assertEqual(GL.helper_exe(intel_config(self.exe, self.helper) | {"helper_exe": None}),
+                         self.exe.with_name("maya-glm-helper"))        # (not named: beside the maya)
+        with mock.patch.object(GL, "amd_cards", return_value=[]):
+            self.assertIn("lists none", GL.why_not(intel_config(self.exe, self.exe)))   # (a helper program that exists)
+        self.assertIn("a GLM config only", GL.why_not(dict(cfg, args=["--pack", "x"])))
+        self.assertEqual(GL.why_not(dict(cfg, parallel=2)), "not with --parallel")
 
 
 class SameAnswersEnv(unittest.TestCase):

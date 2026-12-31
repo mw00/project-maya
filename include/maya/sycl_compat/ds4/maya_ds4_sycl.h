@@ -296,6 +296,18 @@ inline cudaError_t legacy_device_sync() {
 #define cudaDeviceSynchronize maya::sycl_compat::ds4::legacy_device_sync
 #endif
 
+// ---- iq::mv()'s one-column Q6_K product in the vector API, the same sums bit for bit (src/platform/sycl_ds4_mv_q6k.cpp;
+// asked in iq::mv() under the Intel build's guard, in front of the launcher's own kernels)
+namespace maya::ds4::gguf::iq {
+struct MvJob;
+}
+namespace maya::sycl_compat::ds4 {
+// takes the jobs it serves among the n, eight a launch, and marks each in taken; the others stay with the caller
+void mv_q6k(const maya::ds4::gguf::iq::MvJob* jobs, int n, bool* taken, cudaStream_t s);
+// (tests) the launches the door made so far
+long mv_q6k_launches();
+}  // namespace maya::sycl_compat::ds4
+
 // ---- cuBLAS GEMMs with an FP16 / BF16 result (the vision tower's: ds4_vision.cu).  The compat layer's products write
 // F32 only; here such a product (beta 0, as every caller has it) is computed into an F32 scratch of the queue and then
 // rounded to the asked type, to nearest even - cuBLAS's own rounding of its F32 sums at the end.

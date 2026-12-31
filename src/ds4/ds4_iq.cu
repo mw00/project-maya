@@ -3209,6 +3209,23 @@ bool persist_plain() {
     return true;
 }
 #if DS4_IQ_PERSIST_BUILD
+#if defined(MAYA_USE_SYCL)
+// (SYCL: the compatibility layer answers one block a multiprocessor for every kernel and counts 8 execution units a
+//  multiprocessor, so the grid below would put a block of 8 warps on 8 engines - a twentieth of a B60's lanes at
+//  once, each lane's next load waiting on its sum.  The blocks are kPersistPer times that many, still at most one an
+//  item.  A B60, ds4_gguf_test --bench-q IQ1_S: with MAYA_DS4_IQ_PERSIST_PER=1 the old grid's figures come back - 6
+//  IQ1_S experts' gate/up alone 973 us, their downs with the combine 346, one of the 6 on the device 220 - and with
+//  8: 192, 128 and 78.  The same bits whatever the grid.  MAYA_DS4_IQ_PERSIST_PER overrides it)
+constexpr int kPersistPer = 8;
+int persist_per() {
+    static const int v = [] {
+        const char* e = std::getenv("MAYA_DS4_IQ_PERSIST_PER");
+        const int n = e != nullptr ? std::atoi(e) : 0;
+        return n > 0 ? n : kPersistPer;
+    }();
+    return v;
+}
+#endif
 // a persistent grid of kernel K for `items` work items: the blocks the current device holds at once (its SMs times
 // K's occupancy, asked once a device), at most one an item
 template <auto K>
@@ -3224,7 +3241,12 @@ unsigned persist_blocks(long long items) {
                 (void) cudaGetLastError();
                 sms = per = 0;
             }
-            v = sms > 0 && per > 0 ? sms * per : -1;
+#if defined(MAYA_USE_SYCL)
+            const int times = persist_per();
+#else
+            constexpr int times = 1;
+#endif
+            v = sms > 0 && per > 0 ? sms * per * times : -1;
             known[dev].store(v, std::memory_order_relaxed);
         }
     }
@@ -3245,11 +3267,12 @@ static bool gu_pair() {
     static const bool on = !(std::getenv("MAYA_IQ_GU_PAIR") && std::getenv("MAYA_IQ_GU_PAIR")[0] == '0');
     return on;
 }
-// (down_kernel's PAIR form for the token windows' experts - default on on HIP with MAYA_IQ_DN_PAIR=0 off-switch; opt-in elsewhere)
+// (down_kernel's PAIR form for the token windows' experts - default on on HIP and SYCL with MAYA_IQ_DN_PAIR=0 off-switch;
+//  opt-in elsewhere.  A B60 with 8 blocks a multiprocessor: down 19 against 21 us an expert, IQ1_S, the same bits)
 static bool dn_pair() {
     static const bool on = [] {
         const char* v = std::getenv("MAYA_IQ_DN_PAIR");
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
         if (v == nullptr || v[0] == '\0') return true;
 #endif
         return parse_dn_pair_env(v);
@@ -4881,18 +4904,19 @@ MmqRowsScope::~MmqRowsScope() {
 #endif
 
 #if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)
-// Prompt expert sets through the existing GLM MMQ path (HIP, opt-in).
-// The same q8_1/MMA path the GLM prompt uses (maya::prefill::mmq): the packed expert is read once, activations are
-// rounded to q8_1, and the products run on int8 tensor cores.  Opt-in (MAYA_DS4_EXPERT_MMQ=1), sets of at least 32 rows;
-// smaller sets, unsupported shapes/types and allocation failure keep the FP32 tiled kernel above.  MMQ launches a kernel a
-// matrix an expert, so an IQ1_S set's experts of few rows stay on the light kernels and the tiles (mmq_min_rows).
+// Prompt expert sets through the existing GLM MMQ path (HIP: opt-in, on for a helper engine).
+// GLM's own q8_1 path (maya::prefill::mmq): the packed expert is read once, the activations rounded to q8_1, the
+// products on int8 tensor cores.  On by MAYA_DS4_EXPERT_MMQ=1 (sets of at least 32 rows) and for a helper engine
+// (DS4_RHELPER_SERVE: a lead hands it its prompt chunks; every expert of the set).  Smaller sets, unsupported shapes
+// and types, and allocation failure, keep the FP32 tiled kernel above (a kernel a matrix an expert: mmq_min_rows).
 namespace {
 
 constexpr int kMmqCap = 32768;  // maximum compact rows in one prompt set
 bool mmq_on() {
     static const bool enabled = [] {
         const char* e = std::getenv("MAYA_DS4_EXPERT_MMQ");
-        return e != nullptr && std::strcmp(e, "1") == 0;
+        if (e != nullptr) return std::strcmp(e, "1") == 0;
+        return std::getenv("DS4_RHELPER_SERVE") != nullptr;   // (a helper engine's prompt sets: on, as a lead hands its prompt chunks over)
     }();
     return enabled;
 }
@@ -4902,7 +4926,7 @@ bool mmq_on() {
 int mmq_min_rows(int type) {
     static const int set = [] {
         const char* e = std::getenv("MAYA_DS4_EXPERT_MMQ_MIN");
-        if (e == nullptr) return 0;
+        if (e == nullptr) return std::getenv("DS4_RHELPER_SERVE") != nullptr ? 1 : 0;   // (a helper engine: every expert of the set)
         const int n = std::atoi(e);
         return n <= 1 ? 1 : std::max(n, kLightRows + 1);   // (the light kernels take every expert of up to kLightRows)
     }();
@@ -5372,10 +5396,34 @@ bool set_down(const SetArgs& a, cudaStream_t s) {
     return true;
 }
 
+#if defined(MAYA_USE_SYCL)
+// the one-column Q6_K product through the vector API's kernel (src/platform/sycl_ds4_mv_q6k.cpp):
+// MAYA_DS4_INTEL_MV_Q6K, on unless it is 0
+std::atomic<int> g_mv_q6k{-1};
+
+bool mv_q6k_on() {
+    int m = g_mv_q6k.load(std::memory_order_relaxed);
+    if (m < 0) {
+        const char* e = std::getenv("MAYA_DS4_INTEL_MV_Q6K");
+        m = e != nullptr && e[0] == '0' ? 0 : 1;
+        g_mv_q6k.store(m, std::memory_order_relaxed);
+    }
+    return m != 0;
+}
+void set_mv_q6k(int on) { g_mv_q6k.store(on < 0 ? -1 : on ? 1 : 0, std::memory_order_relaxed); }
+#endif
+
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     // the jobs by type, up to kMaxJobs a launch
     bool done[64] = {};
     if (n > 64) return false;
+#if defined(MAYA_USE_SYCL) && !defined(MAYA_DS4_IQ_ONLY)   // (maya-hy4 builds ds4_iq.cu with maya_hy4_sycl.h in front, where ds4::mv_q6k is not declared)
+    if (mv_q6k_on()) {   // the one-column Q6_K jobs in the vector API, the rest as before
+        bool taken[64] = {};
+        maya::sycl_compat::ds4::mv_q6k(jobs, n, taken, s);
+        for (int i = 0; i < n; ++i) done[i] = taken[i];
+    }
+#endif
     for (int i = 0; i < n; ++i)
         while (!done[i]) {
             const int t = jobs[i].type;

@@ -1,7 +1,7 @@
 """tools/test_intel_glm_setup.py - maya.py's setup of GLM-5.3-Flash Maya-XS on the Intel backend (experimental):
 
-  a) the Intel model question lists Inkling 2 Mini first (the default, --yes's answer) and GLM-5.3-Flash Maya-XS
-     second; --model with that quant's name is accepted with --backend intel;
+  a) the Intel model question lists Inkling 2 Mini first (the default, --yes's answer), then GLM-5.3-Flash Maya-XS,
+     Maya-M and Maya-L; --model with those quants' names is accepted with --backend intel;
   b) every other model, every other GLM quant and GGUF files of the user's own are refused there in one line;
   c) no memory check on Intel (glm_fit_gate is not asked): the disk alone, and one line when the RAM is under the
      model's size - an NVIDIA setup still asks glm_fit_gate;
@@ -59,15 +59,19 @@ class Picker(unittest.TestCase):
             self.assertEqual(rows[1][0], maya.IK2_SHOWN)
             self.assertEqual(rows[2][0], maya.INTEL_GLM_SHOWN)
             self.assertIn("experimental", rows[2][1])
-            self.assertEqual(rows[3][0], maya.NEMOCHONK_SHOWN)
-            self.assertIn(maya.Q.SHOWN["deepseek"], rows[4][0])        # (DeepSeek Maya-XS last, experimental)
-            self.assertIn("experimental", rows[4][1])
-            self.assertEqual(len(rows), 5)
+            self.assertEqual([r[0] for r in rows[3:5]], [maya.Q.shown("glm", q) for q in maya.INTEL_GLM_QUANTS[1:]])
+            self.assertIn("GB of files", rows[3][2])                   # (Maya-M's and Maya-L's rows, as Maya-XS's)
+            self.assertEqual(rows[5][0], maya.NEMOCHONK_SHOWN)
+            self.assertIn(maya.Q.SHOWN["deepseek"], rows[6][0])        # (DeepSeek Maya-XS last, experimental)
+            self.assertIn("experimental", rows[6][1])
+            self.assertEqual(len(rows), 7)
             self.assertEqual(default, 0)
             with patch.object(maya, "choose", return_value=1):
                 self.assertEqual(maya.choose_intel_model(args(), {}), maya.IK2)
             with patch.object(maya, "choose", return_value=2):
                 self.assertEqual(maya.choose_intel_model(args(), {}), QUANT)
+            with patch.object(maya, "choose", return_value=4):
+                self.assertEqual(maya.choose_intel_model(args(), {}), "Maya-L")
         with patch.object(maya, "qwen4_fitq_runs_here", return_value=False), \
                 patch.object(maya, "choose", return_value=1) as choose:
             self.assertEqual(maya.choose_intel_model(args(), {}), maya.IK2)
@@ -85,12 +89,23 @@ class Picker(unittest.TestCase):
                 patch.object(maya, "choose", return_value=2) as choose:
             maya.choose_intel_model(args(), prev)
         self.assertEqual(choose.call_args.args[3], 2)
+        for q, at in (("Maya-M", 3), ("Maya-L", 4)):               # (the quant set up before is the default)
+            with patch.object(maya, "qwen4_fitq_runs_here", return_value=True), \
+                    patch.object(maya, "choose", return_value=at) as choose:
+                self.assertEqual(maya.choose_intel_model(args(), {**prev, "installer": {"quant": q}}), q)
+            self.assertEqual(choose.call_args.args[3], at)
 
     def test_model_name_accepted(self):
         for name in (maya.INTEL_GLM_ID, QUANT, "GLM-5.3-Flash-Maya-XS"):
             a = args(model=name)
             self.assertIsNone(maya.model_option(a))
             self.assertEqual(a.model, QUANT)
+            self.assertTrue(maya.intel_glm_asked(a, maya.choose_family(a, {})))
+        for name, q in ((maya.Q.setup_id("glm", "Maya-M"), "Maya-M"), ("Maya-M", "Maya-M"),
+                        (maya.Q.setup_id("glm", "Maya-L"), "Maya-L"), ("Maya-L", "Maya-L")):
+            a = args(model=name)
+            self.assertIsNone(maya.model_option(a))
+            self.assertEqual(a.model, q)
             self.assertTrue(maya.intel_glm_asked(a, maya.choose_family(a, {})))
         a = args(model=QUANT)
         with patch.object(maya, "step"), patch.object(maya, "check_intel_pc", return_value=INTEL_PC) as check:
@@ -134,7 +149,7 @@ class Refusals(unittest.TestCase):
         self.assertIn(maya.Q.setup_id("hy4", "maya-xs"), maya.INTEL_MODELS_ONLY)
 
     def test_other_glm_quants(self):
-        others = [q for q in maya.glm_downloads() if q != QUANT]
+        others = [q for q in maya.glm_downloads() if q not in maya.INTEL_GLM_QUANTS]
         self.assertTrue(others)
         for q in others:
             self.refused(args(model=q), "glm")
@@ -144,7 +159,7 @@ class Refusals(unittest.TestCase):
         self.refused(args(gguf_dir="somewhere"), "glm")
 
     def test_setup_refuses_before_the_pc_check(self):
-        a = args(model=next(q for q in maya.MODELS if q != QUANT))
+        a = args(model=next(q for q in maya.MODELS if q not in maya.INTEL_GLM_QUANTS))
         with patch.object(maya, "fail", side_effect=Stop) as fail, patch.object(maya, "check_pc") as check:
             with self.assertRaises(Stop):
                 maya._set_up(a, {})

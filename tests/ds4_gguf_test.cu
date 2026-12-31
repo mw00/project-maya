@@ -3146,6 +3146,137 @@ void test_q8_share(cudaStream_t s) {
     cudaFree(d0), cudaFree(d1);
 }
 
+// iq::mv()'s one-column Q6_K product through the vector API's kernel against the launcher's own (set_mv_q6k), bit for
+// bit and against the host's sums: a job a call over the shapes of a token's dense products on DeepSeek, then a call
+// of eight - six the door's, beside a job of three columns and one of another type that it leaves.  The door counts its
+// launches, so a call that never reached it fails here.  Each shape's time a call is printed, both ways.
+#if defined(MAYA_USE_SYCL)
+void test_mv_q6k_door(cudaStream_t s) {
+    struct Both {
+        bool same;
+        long launches;
+        std::vector<std::vector<float>> door;   // the outputs with the door on
+    };
+    auto both_ways = [&](const x3::MvJob* j, int n) {
+        Both r{true, 0, std::vector<std::vector<float>>((size_t) n)};
+        std::vector<std::vector<float>> own((size_t) n);
+        for (int on = 0; on < 2; ++on) {
+            gg::iq::set_mv_q6k(on);
+            const long before = maya::sycl_compat::ds4::mv_q6k_launches();
+            if (!gg::mv(j, n, s)) ++g_fail;
+            CU(cudaStreamSynchronize(s));
+            for (int i = 0; i < n; ++i) {
+                std::vector<float> got = host(j[i].y, (size_t) j[i].ncol * j[i].y_cs);
+                (on == 0 ? own : r.door)[(size_t) i] = got;
+            }
+            if (on == 1) {
+                r.launches = maya::sycl_compat::ds4::mv_q6k_launches() - before;
+                for (int i = 0; i < n; ++i) r.same = r.same && same_bits(r.door[(size_t) i], own[(size_t) i]);
+            }
+        }
+        return r;
+    };
+    cudaEvent_t a, b;
+    cudaEventCreate(&a), cudaEventCreate(&b);
+    auto a_call = [&](auto&& fn) {   // us a call, fifty back to back
+        fn();
+        CU(cudaStreamSynchronize(s));
+        cudaEventRecord(a, s);
+        for (int i = 0; i < 50; ++i) fn();
+        cudaEventRecord(b, s);
+        CU(cudaEventSynchronize(b));
+        float ms = 0;
+        cudaEventElapsedTime(&ms, a, b);
+        return (double) ms * 20.0;
+    };
+    struct Made {
+        x3::Mat m;
+        x3::MvJob j;
+        std::vector<uint8_t> wq;
+        std::vector<float> x, bias;
+        uint8_t* dw = nullptr;
+        float *dx = nullptr, *dy = nullptr, *db = nullptr;
+    };
+    // a job of n rows x k inputs over ncol columns: random weights of the type, random activations and biases
+    auto make = [&](int fmt, int type, int n, int k, int ncol) {
+        Made d;
+        d.wq = fmt == gg::kFmtQ8_0 ? q8_rand(n, k) : q_rand(type, n, k);
+        d.x.resize((size_t) (k + 8) * ncol);
+        d.bias.resize((size_t) n);
+        for (auto& v : d.x) v = frand();
+        for (auto& v : d.bias) v = frand(0.1f);
+        d.dw = dev(d.wq);
+        d.dx = dev(d.x);
+        d.dy = dev(std::vector<float>((size_t) n * ncol));
+        d.db = dev(d.bias);
+        d.m = x3::Mat{};
+        d.m.fmt = fmt;
+        d.m.gg_type = type;
+        d.m.raw = d.dw;
+        d.m.k = k;
+        d.m.n = n;
+        d.j = x3::MvJob{};
+        d.j.xf = d.dx;
+        d.j.xf_cs = (size_t) k + 8;
+        d.j.y = d.dy;
+        d.j.y_cs = (size_t) n;
+        d.j.bias = d.db;
+        d.j.alpha = 0.5f;
+        d.j.ncol = ncol;
+        return d;
+    };
+    auto release = [](Made& d) { cudaFree(d.dw), cudaFree(d.dx), cudaFree(d.dy), cudaFree(d.db); };
+    const std::pair<int, int> shapes[] = {{40, 1280},   {512, 5120},  {1280, 5120}, {4096, 1280},
+                                          {1024, 4096}, {5120, 8192}, {32768, 1280}};   // rows, inputs
+    for (const auto& sh : shapes) {
+        const int n = sh.first, k = sh.second;
+        Made d = make(gg::kFmtGG, gg::iq::kQ6_K, n, k, 1);
+        d.j.m = &d.m;
+        const Both r = both_ways(&d.j, 1);
+        const std::vector<float> xr = q8_round(d.x.data(), k);
+        std::vector<double> want((size_t) n);
+        for (int row = 0; row < n; ++row)
+            want[(size_t) row] = 0.5 * q_dot(gg::iq::kQ6_K, d.wq.data() + (size_t) row * gg::type_row_bytes(gg::iq::kQ6_K, k),
+                                             k, xr.data()) +
+                                 d.bias[row];
+        char what[80];
+        std::snprintf(what, sizeof what, "mv Q6_K in the vector API = iq::mv()'s: %d x %d", n, k);
+        expect(what, r.door[0].data(), want.data(), want.size(), 2e-5);
+        double us[2];
+        for (int on = 0; on < 2; ++on) {
+            gg::iq::set_mv_q6k(on);
+            us[on] = a_call([&] { gg::mv(&d.j, 1, s); });
+        }
+        const bool ok = r.same && r.launches == 1;
+        if (!ok) ++g_fail;
+        std::printf("%-52s %s  (%ld launch%s; iq::mv()'s own %.1f us a call, the vector API's %.1f)\n", what,
+                    ok ? "ok" : "FAIL", r.launches, r.launches == 1 ? "" : "es", us[0], us[1]);
+        release(d);
+    }
+    {   // eight jobs in one call: six the door takes in one launch, beside a job of three columns and one of another type
+        const std::pair<int, int> six[] = {{512, 5120}, {1280, 5120}, {1024, 4096},
+                                           {4096, 1280}, {5120, 8192}, {32768, 1280}};
+        Made d[8];
+        x3::MvJob jobs[8];
+        for (int i = 0; i < 8; ++i) {
+            d[i] = i < 6   ? make(gg::kFmtGG, gg::iq::kQ6_K, six[i].first, six[i].second, 1)
+                   : i == 6 ? make(gg::kFmtGG, gg::iq::kQ6_K, six[0].first, six[0].second, 3)
+                            : make(gg::kFmtQ8_0, 0, 136, 1280, 1);
+            d[i].j.m = &d[i].m;
+            jobs[i] = d[i].j;
+        }
+        const Both r = both_ways(jobs, 8);
+        const bool ok = r.same && r.launches == 1;
+        if (!ok) ++g_fail;
+        std::printf("%-52s %s  (%ld launches)\n", "mv Q6_K in the vector API: six of eight jobs in one call",
+                    ok ? "ok" : "FAIL", r.launches);
+        for (int i = 0; i < 8; ++i) release(d[i]);
+    }
+    gg::iq::set_mv_q6k(-1);
+    cudaEventDestroy(a), cudaEventDestroy(b);
+}
+#endif
+
 // hc_mix + hc_split (two launches) against hc_mix_split (one: DS4_HC_MIX_SPLIT): 4 streams (the model's, the split's
 // warp form) and 2 (its lane-0 form), 1 / 3 / 16 tokens, 1 and 20 Sinkhorn rounds, random rows and edge rows (zeros,
 // huge and tiny values, mixes far past expf's range) - every mix, pre, post and comb slot (the unwritten ones too: both
@@ -3956,6 +4087,9 @@ int main(int argc, char** argv) {
     test_f16_rows(s);
     for (int t : kQTypes) test_mv_q(t, s);
     test_mv_rows(s);
+#if defined(MAYA_USE_SYCL)
+    test_mv_q6k_door(s);
+#endif
     test_decode_trims(s);
     for (const auto& pr : kQPairs) test_experts_q(512, 256, pr.first, pr.second, s);
     for (const auto& pr : kUDPairs) test_experts_q(512, 256, pr.first, pr.second, s);
