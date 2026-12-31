@@ -265,7 +265,7 @@ struct args {
     int                  parallel      = 1;
     int                  prompt_cache  = -1;  // restore points kept (-1: MAYA_Q4_SNAPSHOTS)
     std::string          backend       = "cpu";
-    bool                 vision_cpu    = false;  // --vision-cpu: the vision tower on the CPU even with a GPU backend
+    bool                 vision_gpu    = false;  // --vision-gpu: the vision tower on a GPU (opt-in; the CPU tower is the default)
     std::string          cal_file;
     std::string          profile;              // --profile: the expert profile beside the store (a GPU backend's)
     bool                 ignore_cal  = false;  // --ignore-cal: the store is neither read nor written
@@ -440,8 +440,8 @@ const char * const USAGE =
     "  --size WxH               with --encode-image: a raw RGB file's width and height\n"
     "  --mmproj FILE            the model's vision projector (clip.*, qwen3vl_merger): pictures in a chat with --serve,\n"
     "                           or one picture through the tower alone with --encode-image\n"
-    "  --vision-cpu             run the vision tower on the CPU even with a GPU backend (MAYA_Q4_VISION_CPU=1 does\n"
-    "                           the same); a GPU backend otherwise runs it on the GPU, when the build carries one\n"
+    "  --vision-gpu             run the vision tower on a GPU (opt-in; MAYA_Q4_VISION_GPU=1 does the same); the CPU\n"
+    "                           tower is the default. Needs a GPU backend the build carries\n"
     "  --backends               the compute backends this build carries: cpu, then the GPU one it was built with\n"
     "                           (cuda or hip; nothing there when it was built without one), and exit\n"
     "  --version, --help        the version and the engine's Attribution Notice, or this text, then exit\n"
@@ -762,8 +762,8 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return "--backend needs cpu, cuda, hip, sycl or metal";
             }
             a.backend = v;
-        } else if (f == "--vision-cpu") {
-            a.vision_cpu = true;
+        } else if (f == "--vision-gpu") {
+            a.vision_gpu = true;
         } else if (f == "--cal-file") {
             if (!value(a.cal_file)) {
                 return "--cal-file needs a file";
@@ -1099,16 +1099,18 @@ int64_t env_i64(const char * name, int64_t lo, int64_t hi, int64_t def, bool * g
     return n;
 }
 
-// The GPU the vision tower runs on (-1: the CPU path): a GPU backend, no --vision-cpu or MAYA_Q4_VISION_CPU=1, and
-// a build that carries a GPU vision encoder (the hook run() sets only then). The first card of --gpus, as the
+// The GPU the vision tower runs on (-1: the CPU path): a GPU backend, --vision-gpu or MAYA_Q4_VISION_GPU=1 (the
+// tower is opt-in, so a card whose VRAM the experts hold entirely is never asked for a room it cannot allocate),
+// and a build that carries a GPU vision encoder (the hook run() sets only then). The first card of --gpus, as the
 // other engines' towers take.
 int vision_gpu_device(const args & a) {
 #if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP)
-    if (a.backend == "cpu" || a.vision_cpu) {
+    if (a.backend == "cpu") {
         return -1;
     }
-    const char * env = std::getenv("MAYA_Q4_VISION_CPU");
-    if (env != nullptr && std::string(env) == "1") {
+    const char * env = std::getenv("MAYA_Q4_VISION_GPU");
+    const bool   on  = a.vision_gpu || (env != nullptr && std::string(env) == "1");
+    if (!on) {
         return -1;
     }
     return a.gpus_wanted.empty() ? 0 : a.gpus_wanted.front();

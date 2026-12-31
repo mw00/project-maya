@@ -589,11 +589,13 @@ bool vision_encode_gpu(const vision_gpu_request & rq, vision_output & out, std::
 
     VQ(cudaSetDevice(rq.gpu_device));
     uint8_t *owned = nullptr;
-    VQ(cudaMalloc((void **) &owned, need));
-    if (!owned) {
-        cudaFree(owned);
-        err = "vision gpu: no memory for a room of " + std::to_string(need) + " bytes";
-        return false;
+    {
+        const cudaError_t e_ = cudaMalloc((void **) &owned, need);
+        if (e_ != cudaSuccess) {
+            err = "vision gpu: no memory for a room of " + std::to_string(need) + " bytes: " +
+                  cudaGetErrorString(e_);
+            return false;
+        }
     }
 
     struct Cleanup {

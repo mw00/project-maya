@@ -3525,7 +3525,7 @@ See [Choosing the GPU cache](QWEN4.md#choosing-the-gpu-cache) for KVarN, FP16 ta
 | `MAYA_Q4_GPU_PEER` | unset (probe each GPU pair) | Multi-GPU CUDA / HIP: after enabling peer access between GPUs, `maya-qwen4moe` probes each pair with a 1 MiB round-trip copy and disables peer access in both directions when a PCIe fabric silently reads back zeros (ACS/IOMMU), staging copies through the host instead. `0` or `off` forces host-staged copies for every pair (same answers; useful for troubleshooting or A/B checks). Single-GPU runs ignore it |
 | `MAYA_Q4_RES16` | unset (`2` / `fp16`) | CUDA `maya-qwen4moe` prompt fast path: stores the prefill residual stream in 16-bit (`2` or `fp16` for FP16, `1` or `bf16` for BF16) to cut memory bandwidth during prompt reading; `0` keeps the full FP32 residual stream. Ignored under `--repeatable` (which always uses FP32) |
 | `MAYA_Q4_POOL_SPIN_US` | `0` | Opt-in microseconds (`0..1000000`) that `maya-qwen4moe`'s CPU thread pool spins before sleeping on a condition variable between jobs (`0`: sleep immediately, default) |
-| `MAYA_Q4_VISION_CPU` | unset (GPU) | Force the Qwen4 vision tower to run on the CPU instead of the GPU. Set to `1` to opt out of the GPU path (useful for debugging or when the GPU encoder declines). |
+| `MAYA_Q4_VISION_GPU` | unset (CPU) | Run the Qwen4 vision tower on a GPU. Set to `1` to opt in (the CPU tower is the default, so a card whose VRAM the experts hold entirely is never asked for a room the tower cannot allocate). Needs a GPU backend the build carries. |
 
 ## NemoChonk Nano: the CPU lane's flow pipeline
 

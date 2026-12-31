@@ -99,7 +99,7 @@ Run `./maya.sh <flags>` on Linux/macOS or `START-MAYA.bat <flags>` on Windows.
 | `--qwen4moe-engram TABLE` | `Q8_0`, `Q4_K_M`, ..., `own` | Qwen4 n-gram (PLE) table source; `own` uses the quant's own table shard. |
 | `--qwen4moe-mtp CHOICE` | `q8`, `builtin` | Qwen4 MTP drafter: `q8` (2.0 GB Q8_0 file, default for GGUFs and all-VRAM FITQ) or `builtin` (embedded MTP block). |
 | `--qwen4moe-vision CHOICE` | `BF16`, `F32`, `off`, etc. | Qwen4 vision projector (`mmproj`) precision or `off` for text-only. |
-| `--vision-cpu` | flag | Force the Qwen4 vision tower to run on the CPU instead of the GPU (debugging or fallback). |
+| `--vision-gpu` | flag | Run the Qwen4 vision tower on a GPU (opt-in; `MAYA_Q4_VISION_GPU=1` does the same). The CPU tower is the default. |
 | `--nemochonk-quant QUANT` | `maya-xs`, `maya-s`, `maya-m`, `maya-l` | Mistral 5 Nano quant selection (`maya-l` lossless ~60 GB, `maya-m` IQ3_S ~46 GB, `maya-s` IQ2_M ~39 GB, `maya-xs` IQ2_XXS ~28 GB 8 GB GPU tier). |
 
 ### Context & KV Cache
