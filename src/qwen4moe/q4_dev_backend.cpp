@@ -1055,31 +1055,50 @@ class dev_backend final : public q4::backend {
         return c;
     }
 
-    // The GPU vision tower's room. The expert tiers stage copies of RAM-held experts in spare VRAM (the forward
-    // buffers' unused tail and the attention cache's unreached pages); that VRAM is what the tower borrows. Taking
-    // the staged experts back (spare_out) frees their room for the picture; they stage again on their own the next
-    // steps, so nothing is lost for good. The room itself is device memory from this backend's allocator.
+    // The GPU vision tower's room is the attention cache's own free pages: memory no sequence holds, so lending it
+    // costs nothing but the pause of the experts staged in it going back to RAM (spare_out_ids) - they stage again
+    // on their own after the picture. A fresh allocation is not an option on a card whose VRAM the experts hold
+    // entirely, which is exactly the card that needs the GPU tower. nullptr when there is no run to lend; the tower
+    // then allocates its own room or falls back to the CPU.
     uint8_t * borrow_vision_room(int dev, size_t need) override {
-        if (tiers_ != nullptr && dev >= 0 && dev < (int) parts_.size()) {
-            q4_launch & l = parts_[(size_t) dev].L;
-            tiers_->spare_out_group(l, dev, 0);  // the forward buffers' scratch blocks
-            tiers_->spare_out_group(l, dev, 1);  // the attention cache's pages
+        if (tiers_ == nullptr || pages_ == nullptr || dev < 0 || dev >= (int) parts_.size()) {
+            return nullptr;
         }
-        try {
-            return static_cast<uint8_t *>(ops_->alloc(dev, need, q4_mem::device));
-        } catch (const std::exception &) {
-            return nullptr;  // no room after all - the tower allocates its own or falls back to the CPU
+        dev_part & pt = parts_[(size_t) dev];
+        if (pt.f.pages == nullptr || pt.f.vram_pages <= 0 || pt.kl.page_bytes == 0) {
+            return nullptr;
         }
+        const int32_t npages = (int32_t) ((need + pt.kl.page_bytes - 1) / pt.kl.page_bytes);
+        int32_t       first  = -1;
+        if (!pages_->lend(pt.f.vram_pages, npages, first)) {
+            return nullptr;
+        }
+        // the experts staged in the blocks the run overlaps must vacate before the encoder writes there
+        std::vector<int> ids;
+        for (int32_t pg = first; pg < first + npages && pg < (int32_t) pt.kv_block.size(); ++pg) {
+            const int id = pt.kv_block[(size_t) pg];
+            if (id >= 0 && tiers_->spare_live(id) && std::find(ids.begin(), ids.end(), id) == ids.end()) {
+                ids.push_back(id);
+            }
+        }
+        if (!ids.empty()) {
+            tiers_->spare_out_ids(pt.L, ids);
+            ops_->sync(pt.L);  // the room is clean before the encoder writes to it
+        }
+        return pt.f.pages + (uint64_t) first * pt.kl.page_bytes;
     }
     void release_vision_room(int dev, uint8_t * room, size_t need) override {
-        (void) need;
-        if (room != nullptr) {
-            ops_->release(dev, room, q4_mem::device);
+        if (room == nullptr || tiers_ == nullptr || pages_ == nullptr || dev < 0 || dev >= (int) parts_.size()) {
+            return;
         }
-        if (tiers_ != nullptr && dev >= 0 && dev < (int) parts_.size()) {
-            tiers_->spare_in_group(dev, 0);  // the blocks may hold experts again; they stage on the next steps
-            tiers_->spare_in_group(dev, 1);
-        }
+        dev_part & pt = parts_[(size_t) dev];
+        // the borrowed room is the cache's pages themselves: hand them back, let the sync see them free again, and
+        // restage the hottest RAM experts into the room that is now free
+        const int32_t first  = (int32_t) ((room - pt.f.pages) / (int64_t) pt.kl.page_bytes);
+        const int32_t npages = (int32_t) ((need + pt.kl.page_bytes - 1) / pt.kl.page_bytes);
+        pages_->release_lent(first, npages);
+        spare_kv_sync();
+        tiers_->spare_fill(pt.L, pt.dev, 0.25);
     }
 
     int32_t seq_new() override {
@@ -4009,11 +4028,20 @@ class dev_backend final : public q4::backend {
                                                ? 0
                                                : (kv_vram_pages[(size_t) d] > 0 ? (int64_t) kv_vram_pages[(size_t) d]
                                                                                 : (int64_t) n_s_ * max_pg_);
-                if (pt.has_attn && vram_kv_pg > 0 && foot > 0 && pt.kl.page_bytes >= foot) {
-                    // every VRAM page of the attention cache as a block: lent while no sequence holds it
-                    for (int64_t pg = 0; pg < vram_kv_pg; ++pg) {
-                        pt.kv_block.push_back(
-                            tiers_->spare_add(d, pt.f.pages + (uint64_t) pg * pt.kl.page_bytes, pt.kl.page_bytes, 1));
+                if (pt.has_attn && vram_kv_pg > 0 && foot > 0 && pt.kl.page_bytes > 0) {
+                    // The attention cache's VRAM pages as spare blocks in expert-sized groups: one page can be smaller
+                    // than an expert's room, so consecutive pages are grouped until they are not. A group is lent while
+                    // no sequence holds any of its pages, and the vision tower borrows whole runs of free pages through
+                    // it. Pages too few for one full group at the end stay unregistered - no expert ever stages there.
+                    const int64_t per_block =
+                        ((int64_t) foot + (int64_t) pt.kl.page_bytes - 1) / (int64_t) pt.kl.page_bytes;
+                    for (int64_t pg = 0; pg + per_block <= vram_kv_pg; pg += per_block) {
+                        const int id = tiers_->spare_add(
+                            d, pt.f.pages + (uint64_t) pg * (uint64_t) pt.kl.page_bytes,
+                            (uint64_t) per_block * (uint64_t) pt.kl.page_bytes, 1);
+                        for (int64_t k = 0; k < per_block; ++k) {
+                            pt.kv_block.push_back(id);
+                        }
                     }
                 }
             }
@@ -4698,14 +4726,33 @@ class dev_backend final : public q4::backend {
             }
         }
         for (dev_part & pt : parts_) {
-            for (size_t pg = 0; pg < pt.kv_block.size() && pg < is_free.size(); ++pg) {
-                const int  id   = pt.kv_block[pg];
+            // kv_block maps every page to its spare block; a grouped block repeats its id across its pages. The
+            // group is vacated when a sequence takes any of its pages and may be staged again only when none is held.
+            for (size_t pg = 0; pg < pt.kv_block.size() && pg < is_free.size();) {
+                const int id = pt.kv_block[pg];
+                if (id < 0) {
+                    ++pg;
+                    continue;
+                }
+                size_t end = pg + 1;
+                while (end < pt.kv_block.size() && end < is_free.size() && pt.kv_block[end] == id) {
+                    ++end;
+                }
+                bool held     = false;
+                bool all_free = true;
+                for (size_t q = pg; q < end; ++q) {
+                    held     |= !is_free[q];
+                    all_free &= is_free[q];
+                }
                 const bool live = tiers_->spare_live(id);
-                if (live && !is_free[pg]) {
-                    tiers_->spare_out(pt.L, id);
-                } else if (!live && is_free[pg]) {
+                if (live) {
+                    if (held) {
+                        tiers_->spare_out(pt.L, id);
+                    }
+                } else if (all_free) {
                     tiers_->spare_in(id);
                 }
+                pg = end;
             }
         }
     }

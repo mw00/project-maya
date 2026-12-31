@@ -232,11 +232,11 @@ class backend {
 
     // --- the GPU vision tower's room ------------------------------------------------------------------------------
     // borrow_vision_room(dev, need) hands the tower `need` contiguous bytes on `dev` to encode one picture into. The
-    // GPU backend lends it VRAM the expert tiers had staged experts in: it takes those experts back (spare_out), gives
-    // the tower the room, and release_vision_room returns it - the experts stage again on their own afterwards. This
-    // lets a card whose VRAM the experts hold entirely still run the GPU tower instead of falling back to the CPU.
-    // nullptr when there is no room to lend; the tower then allocates its own. Backends with no spare VRAM answer
-    // nullptr (the default).
+    // GPU backend lends it the attention cache's own free KV pages - memory no sequence holds - and takes back the
+    // experts staged in the pages they overlap; release_vision_room hands the pages back and the experts stage again
+    // on their own afterwards. This lets a card whose VRAM the experts hold entirely still run the GPU tower instead
+    // of falling back to the CPU. nullptr when there is no room to lend; the tower then allocates its own. Backends
+    // with no KV pages to lend answer nullptr (the default).
     virtual uint8_t * borrow_vision_room(int dev, size_t need) {
         (void) dev;
         (void) need;

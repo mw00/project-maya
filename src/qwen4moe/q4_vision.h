@@ -215,8 +215,8 @@ bool vision_encode_gpu(const vision_gpu_request & rq, vision_output & out, std::
 void vision_set_gpu_encoder(vision_gpu_encode_fn fn);
 
 // The GPU tower's room. By default the encoder cudaMallocs the room it encodes into; the engine's main can instead
-// set a provider so the tower borrows the room from the backend, which lends it the VRAM the expert tiers had
-// staged experts in (a card whose VRAM the experts hold entirely can then still run the GPU tower). acquire returns
+// set a provider so the tower borrows the room from the backend, which lends it the attention cache's free KV pages
+// (a card whose VRAM the experts hold entirely can then still run the GPU tower). acquire returns
 // `need` bytes on `dev`, or nullptr when the backend has no room to lend; release returns them after the encode.
 // Both null (the default): the encoder allocates and frees its own room.
 struct vision_room_provider {

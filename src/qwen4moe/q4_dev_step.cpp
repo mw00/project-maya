@@ -1189,6 +1189,62 @@ std::vector<std::pair<int32_t, int32_t>> q4_kv_pages::copy(int32_t src, int32_t 
     return pairs;
 }
 
+bool q4_kv_pages::lend(int32_t limit, int32_t n_pages, int32_t & first) {
+    if (limit <= 0 || n_pages <= 0) {
+        return false;
+    }
+    std::vector<char> is_free((size_t) limit, 0);
+    for (int32_t pg : free_) {
+        if (pg >= 0 && pg < limit) {
+            is_free[(size_t) pg] = 1;
+        }
+    }
+    int32_t run_start = -1;
+    int32_t run_len   = 0;
+    for (int32_t pg = 0; pg < limit; ++pg) {
+        if (is_free[(size_t) pg]) {
+            if (run_len == 0) {
+                run_start = pg;
+            }
+            ++run_len;
+            if (run_len == n_pages) {
+                break;
+            }
+        } else {
+            run_len = 0;
+        }
+    }
+    if (run_len < n_pages) {
+        return false;
+    }
+    // Take the run out of the free list so reserve cannot hand it out while the borrower holds it. Compacting in
+    // place keeps whatever order the heap invariant needs; a rebuild restores it when ordered_.
+    size_t w = 0;
+    for (size_t k = 0; k < free_.size(); ++k) {
+        const int32_t pg = free_[k];
+        if (!(pg >= run_start && pg < run_start + n_pages)) {
+            free_[w++] = pg;
+        }
+    }
+    free_.resize(w);
+    if (ordered_) {
+        std::make_heap(free_.begin(), free_.end(), std::greater<int32_t>());
+    }
+    first = run_start;
+    ++version_;
+    return true;
+}
+
+void q4_kv_pages::release_lent(int32_t first, int32_t n_pages) {
+    for (int32_t k = 0; k < n_pages; ++k) {
+        free_.push_back(first + k);
+        if (ordered_) {
+            std::push_heap(free_.begin(), free_.end(), std::greater<int32_t>());
+        }
+    }
+    ++version_;
+}
+
 int32_t q4_kv_pages::page(int32_t slot, int64_t cell) const {
     if (slot < 0 || slot >= n_slots_ || cell < 0) {
         return -1;

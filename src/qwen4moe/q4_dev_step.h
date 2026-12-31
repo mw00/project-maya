@@ -384,6 +384,11 @@ class q4_kv_pages {
     const std::vector<int32_t> & free_list() const { return free_; }  // the pages no slot holds
     int32_t                      page_cells() const { return page_cells_; }
     uint64_t                     version() const { return version_; }  // changes whenever the table does
+    // Lend `n_pages` consecutive free pages below `limit` to a borrower: they leave the free list so no slot takes
+    // them while it holds them, and `first` receives the run's first page id. False, changing nothing, when no such
+    // run exists. The vision tower borrows KV pages this way for its encode room; release_lent hands them back.
+    bool lend(int32_t limit, int32_t n_pages, int32_t & first);
+    void release_lent(int32_t first, int32_t n_pages);
 
   private:
     int32_t              page_cells_, n_slots_, max_pages_;
