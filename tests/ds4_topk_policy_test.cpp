@@ -131,6 +131,26 @@ std::vector<int> ref_topk_segmented(const std::vector<float>& vals, int k, int c
     return out;
 }
 
+void test_index_all() {
+    expect(index_all_requested("1"), "explicit opt-in");
+    expect(!index_all_requested(nullptr), "unset by default");
+    for (const char* value : {"", "0", "01", "1 ", "1x", "true", "2"})
+        expect(!index_all_requested(value), "only the exact value 1 enables the shortcut");
+
+    for (int n = 1; n <= 512; ++n) {
+        const int blocks = (n + 7) / 8;
+        expect(index_all_blocks(n, n, n, 8, 2048) == blocks, "all keys and blocks fit");
+        expect(index_all_blocks(n, n, n, 8, blocks) == blocks, "exact block capacity");
+        expect(!index_all_blocks(n, n, n, 8, blocks - 1), "candidate filtering required");
+        expect(!index_all_blocks(n, n - 1, n, 8, 2048), "key ranking required");
+        expect(!index_all_blocks(n, n, n - 1, 8, 2048), "window plan disagrees");
+    }
+    expect(!index_all_blocks(0, 0, 0, 8, 2048), "no completed group");
+    expect(!index_all_blocks(513, 512, 512, 8, 2048), "first ranked key row");
+    expect(!index_all_blocks(513, 513, 513, 8, 2048), "outside the short-row limit");
+    expect(!index_all_blocks(512, 512, 512, 0, 2048), "missing block size");
+}
+
 void test_cap_policy() {
     // Battlemage (128 KiB SLM) with 40960 B SYCL build cap
     {
@@ -303,6 +323,7 @@ void test_segmented_merge_parity() {
 }  // namespace
 
 int main() {
+    test_index_all();
     test_cap_policy();
     test_segmented_merge_parity();
     test_long_context_hip_cap_avoids_fallback();
@@ -310,6 +331,6 @@ int main() {
         std::printf("FAIL (%d failures)\n", g_fails);
         return 1;
     }
-    std::printf("PASS (ds4_topk_policy_test: cap policy + 32K/52K/128K segmented merge parity)\n");
+    std::printf("PASS (ds4_topk_policy_test: all-selected rows + cap policy + 32K/52K/128K segmented merge parity)\n");
     return 0;
 }

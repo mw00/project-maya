@@ -473,7 +473,8 @@ struct DraftCost {
 // tok.  dc (DS4_DRAFT_COST, above): how many of the drafts by their cost
 bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
-           int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr, bool* made_none = nullptr) {
+           int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr,
+           bool* made_none = nullptr, bool plain_decode = false) {
     out.clear();
     offered = accepted = 0;
     if (made_none != nullptr) *made_none = false;
@@ -676,7 +677,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             return true;
         }
     }
-    if (!m.step(tok, true, err)) return false;
+    if (!m.step(tok, true, err, plain_decode && !spec && !lk)) return false;
     out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++));
     if (lk != nullptr) lk->shared->policy.observe(false, 1, 0, match, now_ms() - t0);
     if (dc != nullptr && drafter) dc->alone.observe_cost(1, now_ms() - t0, 1.0);   // (drafted, none verified)
@@ -2396,7 +2397,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 bool mn = false;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
-                           off, acc, err, r.cum, r.lookup == 0 ? nullptr : lk, dc, &mn)) {
+                           off, acc, err, r.cum, r.lookup == 0 ? nullptr : lk, dc, &mn,
+                           !spec && r.spec <= 0 && !lk)) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err + " - after " + std::to_string(produced) + " tokens, at position " +
                                 std::to_string(m.pos()) + " of a " + std::to_string(m.max_context()) +
@@ -5251,7 +5253,8 @@ int main(int argc, char** argv) {
                 const bool try_spec = spec && !cool;
                 bool mn = false;
                 if (!round(m, tok, n - (int) out.size(), try_spec, eff_dspark_conf, temp, 1.0f, temp > 0 ? 64 : 1, 0.0f,
-                           cli_seed, counter, got, off, acc, err, -1.0f, lk.get(), dc.get(), &mn)) {
+                           cli_seed, counter, got, off, acc, err, -1.0f, lk.get(), dc.get(), &mn,
+                           !spec && !lk && !graphs_check)) {
                     std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
                     return 1;
                 }
