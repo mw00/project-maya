@@ -73,6 +73,11 @@ struct ColdKvStats {
     uint64_t warm_evictions        = 0;
     uint64_t warm_bytes_used       = 0;
     uint64_t warm_bytes_cap        = 0;
+    uint64_t write_back_absorbs    = 0;
+    uint64_t write_back_flushes    = 0;
+    uint64_t async_writes_queued   = 0;
+    uint64_t async_writes_completed = 0;
+    uint64_t inflight_read_hits    = 0;
 };
 
 struct ColdKvConfig {
@@ -85,6 +90,9 @@ struct ColdKvConfig {
     uint32_t       max_coalesce_gap_blocks = 2u;
     size_t         max_coalesce_span_bytes = 4u << 20;  // 4 MiB
     bool           remove_on_close         = false;
+    bool           write_back              = false;     // opt-in DRAM-first write-back via Warm LRU
+    bool           async_writer            = false;     // opt-in background writer thread (read/write separation)
+    size_t         async_queue_max_bytes   = 64u << 20; // backpressure cap for pending async writes (64 MiB)
     StorageProbeFn storage_probe;  // optional test override; empty = real OS probe
 
     // Optional pinned-RAM allocator hooks for the Warm LRU block cache slab.
@@ -123,8 +131,12 @@ public:
     // Discard all blocks at index >= new_block_count (evicts Warm entries and truncates file).
     void truncate_blocks(uint32_t new_block_count);
 
-    // Drop all Warm LRU cache entries (disk archive remains intact).
+    // Drop all Warm LRU cache entries (flushes dirty blocks first when write_back is enabled).
     void clear_warm_cache();
+
+    // Flush all dirty Warm LRU blocks and wait for any pending async background writes to reach disk.
+    // Safe no-op when neither write_back nor async_writer is enabled.
+    void flush();
 
     const std::string &path() const;
     size_t             row_bytes() const;

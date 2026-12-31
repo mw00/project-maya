@@ -91,9 +91,12 @@ struct PrefixBlockPoolConfig {
     std::string    cold_spill_dir;                                       // Optional NVMe L4 spill dir (refuses HDDs)
     size_t         cold_warm_cache_bytes   = 0u;                         // ColdKvStore internal Warm Pinned-RAM LRU cap
     bool           cold_direct_io          = true;
-    bool           cold_require_direct_io  = false;
-    bool           cold_remove_on_close    = true;
-    size_t         checkpoint_bytes_cap    = 128u << 20;                 // Q4RF checkpoint budget (0 = unlimited)
+    bool           cold_require_direct_io     = false;
+    bool           cold_remove_on_close       = true;
+    bool           cold_write_back            = false;
+    bool           cold_async_writer          = false;
+    size_t         cold_async_queue_max_bytes = 64u << 20;
+    size_t         checkpoint_bytes_cap       = 128u << 20;                 // Q4RF checkpoint budget (0 = unlimited)
     StorageProbeFn storage_probe;                                        // Optional test override for HDD refusal
 
     // Optional pinned-RAM allocator hooks forwarded to ColdKvStore's Warm LRU slab.

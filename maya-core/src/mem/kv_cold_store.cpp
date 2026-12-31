@@ -8,15 +8,22 @@
 #include "kv_cold_store.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -360,44 +367,80 @@ public:
         return true;
     }
 
+    struct EvictedEntry {
+        bool     evicted  = false;
+        bool     dirty    = false;
+        uint32_t block_id = 0;
+    };
+
     // Update an already-cached block in place (keeps warm cache coherent on overwrites).
-    void update_if_present(uint32_t block_id, const uint8_t *src) {
+    void update_if_present(uint32_t block_id, const uint8_t *src, bool mark_dirty = false) {
         if (!enabled()) return;
         auto it = map_.find(block_id);
         if (it == map_.end()) return;
         const uint32_t idx = it->second;
         std::memcpy(slab_ + static_cast<size_t>(idx) * block_bytes_, src, block_bytes_);
+        slots_[idx].dirty = mark_dirty;
         move_to_front(idx);
     }
 
-    // Insert or update a block in the LRU cache. Returns true if an older block was evicted.
-    bool insert(uint32_t block_id, const uint8_t *src) {
-        if (!enabled()) return false;
+    // Insert or update a block in the LRU cache. If an older block is evicted and is dirty,
+    // copies its payload into `evicted_payload_out` before overwriting the slab slot.
+    EvictedEntry insert_ex(uint32_t block_id, const uint8_t *src, bool mark_dirty,
+                           std::vector<uint8_t> *evicted_payload_out) {
+        EvictedEntry ev{};
+        if (!enabled()) return ev;
         auto it = map_.find(block_id);
         if (it != map_.end()) {
             const uint32_t idx = it->second;
             std::memcpy(slab_ + static_cast<size_t>(idx) * block_bytes_, src, block_bytes_);
+            if (mark_dirty) slots_[idx].dirty = true;
             move_to_front(idx);
-            return false;
+            return ev;
         }
-        bool evicted = false;
         uint32_t idx = kInvalid;
         if (!free_slots_.empty()) {
             idx = free_slots_.back();
             free_slots_.pop_back();
             ++used_;
         } else {
-            idx = tail_;
+            idx         = tail_;
+            ev.evicted  = true;
+            ev.dirty    = slots_[idx].dirty;
+            ev.block_id = slots_[idx].block_id;
+            if (ev.dirty && evicted_payload_out != nullptr) {
+                const uint8_t *old_ptr = slab_ + static_cast<size_t>(idx) * block_bytes_;
+                evicted_payload_out->assign(old_ptr, old_ptr + block_bytes_);
+            }
             unlink(idx);
             map_.erase(slots_[idx].block_id);
-            evicted = true;
         }
         slots_[idx].block_id = block_id;
         slots_[idx].occupied = true;
+        slots_[idx].dirty    = mark_dirty;
         std::memcpy(slab_ + static_cast<size_t>(idx) * block_bytes_, src, block_bytes_);
         push_front(idx);
         map_[block_id] = idx;
-        return evicted;
+        return ev;
+    }
+
+    // Insert or update a clean block in the LRU cache. Returns true if an older block was evicted.
+    bool insert(uint32_t block_id, const uint8_t *src) {
+        return insert_ex(block_id, src, /*mark_dirty=*/false, nullptr).evicted;
+    }
+
+    // Collect all dirty cached blocks (sorted by block_id) and mark them clean.
+    void drain_dirty(std::vector<std::pair<uint32_t, std::vector<uint8_t>>> &out) {
+        if (!enabled() || map_.empty()) return;
+        for (const auto &kv : map_) {
+            const uint32_t idx = kv.second;
+            if (!slots_[idx].dirty) continue;
+            const uint8_t *ptr = slab_ + static_cast<size_t>(idx) * block_bytes_;
+            out.emplace_back(kv.first, std::vector<uint8_t>(ptr, ptr + block_bytes_));
+            slots_[idx].dirty = false;
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const auto &a, const auto &b) { return a.first < b.first; });
     }
 
     void invalidate_from(uint32_t min_block_id) {
@@ -407,6 +450,7 @@ public:
                 const uint32_t idx = it->second;
                 unlink(idx);
                 slots_[idx].occupied = false;
+                slots_[idx].dirty    = false;
                 free_slots_.push_back(idx);
                 --used_;
                 it = map_.erase(it);
@@ -423,6 +467,7 @@ public:
         for (size_t i = n_slots_; i > 0; --i) {
             const uint32_t idx = static_cast<uint32_t>(i - 1u);
             slots_[idx].occupied = false;
+            slots_[idx].dirty    = false;
             slots_[idx].prev     = kInvalid;
             slots_[idx].next     = kInvalid;
             free_slots_.push_back(idx);
@@ -439,6 +484,7 @@ private:
         uint32_t prev     = kInvalid;
         uint32_t next     = kInvalid;
         bool     occupied = false;
+        bool     dirty    = false;
     };
 
     void unlink(uint32_t idx) {
@@ -656,14 +702,46 @@ std::vector<CoalescedRun> plan_coalesced_runs(const std::vector<uint32_t> &sorte
 }
 
 struct ColdKvStore::Impl {
-    ColdKvConfig cfg{};
-    size_t       block_payload_bytes = 0;
-    size_t       block_disk_bytes    = 0;
-    uint32_t     block_count         = 0;
-    bool         direct_active       = false;
-    ColdKvStats  stats{};
-    AlignedBuffer  bounce;
-    WarmBlockCache warm;
+    ColdKvConfig      cfg{};
+    size_t            block_payload_bytes = 0;
+    size_t            block_disk_bytes    = 0;
+    uint32_t          block_count         = 0;
+    std::atomic<bool> direct_active{false};
+    ColdKvStats       stats{};
+    AlignedBuffer     bounce;
+    WarmBlockCache    warm;
+
+    // Shared lock allows concurrent foreground pread and background pwrite; unique lock serializes
+    // rare O_DIRECT fallback reopen, truncate, and teardown.
+    mutable std::shared_mutex io_mtx;
+
+    // Optional async background writer state (active only when cfg.async_writer == true).
+    struct PendingBatch {
+        uint32_t                                    block_begin = 0;
+        uint32_t                                    block_count = 0;
+        std::shared_ptr<const std::vector<uint8_t>> payload;
+        uint64_t                                    seq = 0;
+    };
+    struct InflightBlock {
+        uint64_t                                    seq = 0;
+        std::shared_ptr<const std::vector<uint8_t>> payload;
+        size_t                                      byte_offset = 0;
+    };
+    mutable std::mutex                          async_mtx;
+    std::condition_variable                     async_cv_work;
+    std::condition_variable                     async_cv_space;
+    std::deque<PendingBatch>                    async_queue;
+    std::unordered_map<uint32_t, InflightBlock> inflight_blocks;
+    size_t                                      async_queued_bytes     = 0;
+    uint64_t                                    async_seq              = 0;
+    uint64_t                                    async_inflight_batches = 0;
+    uint64_t                                    async_disk_write_ops   = 0;
+    uint64_t                                    async_disk_write_bytes = 0;
+    uint64_t                                    async_completed_blocks = 0;
+    bool                                        async_stop             = false;
+    std::exception_ptr                          async_err;
+    AlignedBuffer                               async_bounce;
+    std::thread                                 async_thread;
 
 #if defined(_WIN32)
     HANDLE handle = INVALID_HANDLE_VALUE;
@@ -681,12 +759,12 @@ struct ColdKvStore::Impl {
         handle = CreateFileW(wp.c_str(), GENERIC_READ | GENERIC_WRITE,
                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, flags, nullptr);
         if (handle != INVALID_HANDLE_VALUE && cfg.direct_io) {
-            direct_active = true;
+            direct_active.store(true, std::memory_order_release);
         } else if (handle == INVALID_HANDLE_VALUE && cfg.direct_io && !cfg.require_direct_io) {
             handle = CreateFileW(wp.c_str(), GENERIC_READ | GENERIC_WRITE,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
                                  FILE_ATTRIBUTE_NORMAL, nullptr);
-            direct_active = false;
+            direct_active.store(false, std::memory_order_release);
         }
         if (handle == INVALID_HANDLE_VALUE) {
             throw std::runtime_error("ColdKvStore: CreateFileW failed for " + cfg.path);
@@ -703,18 +781,18 @@ struct ColdKvStore::Impl {
         fd = ::open(cfg.path.c_str(), direct_flags, 0600);
 #    ifdef O_DIRECT
         if (fd >= 0 && cfg.direct_io) {
-            direct_active = true;
+            direct_active.store(true, std::memory_order_release);
         } else if (fd < 0 && cfg.direct_io && (errno == EINVAL || errno == EOPNOTSUPP)) {
             if (cfg.require_direct_io) {
                 throw std::runtime_error("ColdKvStore: O_DIRECT required but unsupported on " + cfg.path);
             }
             fd = ::open(cfg.path.c_str(), flags, 0600);
-            direct_active = false;
+            direct_active.store(false, std::memory_order_release);
         }
 #    elif defined(__APPLE__) && defined(F_NOCACHE)
         if (fd >= 0 && cfg.direct_io) {
             if (::fcntl(fd, F_NOCACHE, 1) == 0) {
-                direct_active = true;
+                direct_active.store(true, std::memory_order_release);
             } else if (cfg.require_direct_io) {
                 ::close(fd);
                 fd = -1;
@@ -726,10 +804,11 @@ struct ColdKvStore::Impl {
             throw std::runtime_error("ColdKvStore: cannot open " + cfg.path + " (" + std::strerror(errno) + ")");
         }
 #endif
-        stats.direct_io_active = direct_active;
+        stats.direct_io_active = direct_active.load(std::memory_order_acquire);
     }
 
     void close_file() noexcept {
+        std::unique_lock<std::shared_mutex> lk(io_mtx);
 #if defined(_WIN32)
         if (handle != INVALID_HANDLE_VALUE) {
             CloseHandle(handle);
@@ -747,11 +826,12 @@ struct ColdKvStore::Impl {
     }
 
     void drop_direct_io() {
+        std::unique_lock<std::shared_mutex> lk(io_mtx);
+        if (!direct_active.load(std::memory_order_acquire)) return;
         if (cfg.require_direct_io) {
             throw std::runtime_error("ColdKvStore: direct I/O required but refused on " + cfg.path);
         }
-        direct_active          = false;
-        stats.direct_io_active = false;
+        direct_active.store(false, std::memory_order_release);
 #if defined(_WIN32)
         if (handle != INVALID_HANDLE_VALUE) {
             CloseHandle(handle);
@@ -785,85 +865,102 @@ struct ColdKvStore::Impl {
 
     void pwrite_aligned(uint64_t offset, const uint8_t *buf, size_t nbytes) {
         if (nbytes == 0) return;
+        size_t done = 0;
+        while (done < nbytes) {
+            bool need_fallback = false;
+            {
+                std::shared_lock<std::shared_mutex> lk(io_mtx);
 #if defined(_WIN32)
-        size_t done = 0;
-        while (done < nbytes) {
-            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(nbytes - done, 0x40000000u));
-            OVERLAPPED ov{};
-            const uint64_t cur = offset + done;
-            ov.Offset     = static_cast<DWORD>(cur & 0xffffffffull);
-            ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
-            DWORD wrote = 0;
-            if (!WriteFile(handle, buf + done, chunk, &wrote, &ov)) {
-                const DWORD err = GetLastError();
-                if (direct_active && done == 0 && (err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_SUPPORTED)) {
-                    drop_direct_io();
-                    continue;
+                const DWORD chunk = static_cast<DWORD>(std::min<size_t>(nbytes - done, 0x40000000u));
+                OVERLAPPED ov{};
+                const uint64_t cur = offset + done;
+                ov.Offset     = static_cast<DWORD>(cur & 0xffffffffull);
+                ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
+                DWORD wrote = 0;
+                if (!WriteFile(handle, buf + done, chunk, &wrote, &ov)) {
+                    const DWORD err = GetLastError();
+                    if (direct_active.load(std::memory_order_acquire) && done == 0 &&
+                        (err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_SUPPORTED)) {
+                        need_fallback = true;
+                    } else {
+                        throw std::runtime_error("ColdKvStore: WriteFile failed on " + cfg.path);
+                    }
+                } else {
+                    if (wrote == 0) throw std::runtime_error("ColdKvStore: short WriteFile on " + cfg.path);
+                    done += wrote;
                 }
-                throw std::runtime_error("ColdKvStore: WriteFile failed on " + cfg.path);
-            }
-            if (wrote == 0) throw std::runtime_error("ColdKvStore: short WriteFile on " + cfg.path);
-            done += wrote;
-        }
 #else
-        size_t done = 0;
-        while (done < nbytes) {
-            const ssize_t w = ::pwrite(fd, buf + done, nbytes - done, static_cast<off_t>(offset + done));
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                if (direct_active && done == 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
-                    drop_direct_io();
-                    continue;
+                const ssize_t w = ::pwrite(fd, buf + done, nbytes - done, static_cast<off_t>(offset + done));
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    if (direct_active.load(std::memory_order_acquire) && done == 0 &&
+                        (errno == EINVAL || errno == EOPNOTSUPP)) {
+                        need_fallback = true;
+                    } else {
+                        throw std::runtime_error("ColdKvStore: pwrite failed on " + cfg.path + " (" + std::strerror(errno) + ")");
+                    }
+                } else {
+                    if (w == 0) throw std::runtime_error("ColdKvStore: zero-byte pwrite on " + cfg.path);
+                    done += static_cast<size_t>(w);
                 }
-                throw std::runtime_error("ColdKvStore: pwrite failed on " + cfg.path + " (" + std::strerror(errno) + ")");
-            }
-            if (w == 0) throw std::runtime_error("ColdKvStore: zero-byte pwrite on " + cfg.path);
-            done += static_cast<size_t>(w);
-        }
 #endif
+            }
+            if (need_fallback) {
+                drop_direct_io();
+            }
+        }
     }
 
     void pread_aligned(uint64_t offset, uint8_t *buf, size_t nbytes) {
         if (nbytes == 0) return;
+        size_t done = 0;
+        while (done < nbytes) {
+            bool need_fallback = false;
+            {
+                std::shared_lock<std::shared_mutex> lk(io_mtx);
 #if defined(_WIN32)
-        size_t done = 0;
-        while (done < nbytes) {
-            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(nbytes - done, 0x40000000u));
-            OVERLAPPED ov{};
-            const uint64_t cur = offset + done;
-            ov.Offset     = static_cast<DWORD>(cur & 0xffffffffull);
-            ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
-            DWORD got = 0;
-            if (!ReadFile(handle, buf + done, chunk, &got, &ov)) {
-                const DWORD err = GetLastError();
-                if (direct_active && done == 0 && (err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_SUPPORTED)) {
-                    drop_direct_io();
-                    continue;
+                const DWORD chunk = static_cast<DWORD>(std::min<size_t>(nbytes - done, 0x40000000u));
+                OVERLAPPED ov{};
+                const uint64_t cur = offset + done;
+                ov.Offset     = static_cast<DWORD>(cur & 0xffffffffull);
+                ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
+                DWORD got = 0;
+                if (!ReadFile(handle, buf + done, chunk, &got, &ov)) {
+                    const DWORD err = GetLastError();
+                    if (direct_active.load(std::memory_order_acquire) && done == 0 &&
+                        (err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_SUPPORTED)) {
+                        need_fallback = true;
+                    } else {
+                        throw std::runtime_error("ColdKvStore: ReadFile failed on " + cfg.path);
+                    }
+                } else {
+                    if (got == 0) throw std::runtime_error("ColdKvStore: unexpected EOF reading " + cfg.path);
+                    done += got;
                 }
-                throw std::runtime_error("ColdKvStore: ReadFile failed on " + cfg.path);
-            }
-            if (got == 0) throw std::runtime_error("ColdKvStore: unexpected EOF reading " + cfg.path);
-            done += got;
-        }
 #else
-        size_t done = 0;
-        while (done < nbytes) {
-            const ssize_t r = ::pread(fd, buf + done, nbytes - done, static_cast<off_t>(offset + done));
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                if (direct_active && done == 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
-                    drop_direct_io();
-                    continue;
+                const ssize_t r = ::pread(fd, buf + done, nbytes - done, static_cast<off_t>(offset + done));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    if (direct_active.load(std::memory_order_acquire) && done == 0 &&
+                        (errno == EINVAL || errno == EOPNOTSUPP)) {
+                        need_fallback = true;
+                    } else {
+                        throw std::runtime_error("ColdKvStore: pread failed on " + cfg.path + " (" + std::strerror(errno) + ")");
+                    }
+                } else {
+                    if (r == 0) throw std::runtime_error("ColdKvStore: unexpected EOF reading " + cfg.path);
+                    done += static_cast<size_t>(r);
                 }
-                throw std::runtime_error("ColdKvStore: pread failed on " + cfg.path + " (" + std::strerror(errno) + ")");
-            }
-            if (r == 0) throw std::runtime_error("ColdKvStore: unexpected EOF reading " + cfg.path);
-            done += static_cast<size_t>(r);
-        }
 #endif
+            }
+            if (need_fallback) {
+                drop_direct_io();
+            }
+        }
     }
 
     void truncate_file(uint64_t new_bytes) {
+        std::unique_lock<std::shared_mutex> lk(io_mtx);
 #if defined(_WIN32)
         LARGE_INTEGER li{};
         li.QuadPart = static_cast<LONGLONG>(new_bytes);
@@ -878,7 +975,224 @@ struct ColdKvStore::Impl {
 #endif
     }
 
+    void write_run_sync(AlignedBuffer &scratch, uint32_t block_begin, uint32_t n, const uint8_t *src,
+                        uint64_t &ops_out, uint64_t &bytes_out) {
+        const size_t disk_bytes = static_cast<size_t>(n) * block_disk_bytes;
+        uint8_t *buf            = scratch.ensure(disk_bytes);
+        const size_t tail_pad   = block_disk_bytes - block_payload_bytes;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint8_t *in_blk = src + static_cast<size_t>(i) * block_payload_bytes;
+            uint8_t *out_blk      = buf + static_cast<size_t>(i) * block_disk_bytes;
+            std::memcpy(out_blk, in_blk, block_payload_bytes);
+            if (tail_pad > 0) {
+                std::memset(out_blk + block_payload_bytes, 0, tail_pad);
+            }
+        }
+        const uint64_t off = static_cast<uint64_t>(block_begin) * block_disk_bytes;
+        pwrite_aligned(off, buf, disk_bytes);
+        ++ops_out;
+        bytes_out += disk_bytes;
+    }
+
+    void start_async_writer() {
+        if (!cfg.async_writer) return;
+        async_thread = std::thread([this]() { async_worker_loop(); });
+    }
+
+    void async_worker_loop() {
+        for (;;) {
+            PendingBatch job{};
+            {
+                std::unique_lock<std::mutex> lk(async_mtx);
+                async_cv_work.wait(lk, [&]() { return !async_queue.empty() || async_stop; });
+                if (async_queue.empty() && async_stop) break;
+                job = std::move(async_queue.front());
+                async_queue.pop_front();
+            }
+
+            std::exception_ptr err;
+            uint64_t ops_delta   = 0;
+            uint64_t bytes_delta = 0;
+            try {
+                write_run_sync(async_bounce, job.block_begin, job.block_count, job.payload->data(),
+                               ops_delta, bytes_delta);
+            } catch (...) {
+                err = std::current_exception();
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(async_mtx);
+                if (err && !async_err) async_err = err;
+                for (uint32_t i = 0; i < job.block_count; ++i) {
+                    auto it = inflight_blocks.find(job.block_begin + i);
+                    if (it != inflight_blocks.end() && it->second.seq == job.seq) {
+                        inflight_blocks.erase(it);
+                    }
+                }
+                const size_t pbytes = job.payload ? job.payload->size() : 0u;
+                async_queued_bytes = (async_queued_bytes >= pbytes) ? (async_queued_bytes - pbytes) : 0u;
+                if (async_inflight_batches > 0u) --async_inflight_batches;
+                async_disk_write_ops   += ops_delta;
+                async_disk_write_bytes += bytes_delta;
+                if (!err) async_completed_blocks += job.block_count;
+            }
+            async_cv_space.notify_all();
+        }
+    }
+
+    void rethrow_async_error_if_any() {
+        if (!cfg.async_writer) return;
+        std::exception_ptr err;
+        {
+            std::lock_guard<std::mutex> lk(async_mtx);
+            err = async_err;
+        }
+        if (err) std::rethrow_exception(err);
+    }
+
+    bool lookup_inflight(uint32_t block_id, uint8_t *dst) {
+        if (!cfg.async_writer) return false;
+        std::shared_ptr<const std::vector<uint8_t>> payload;
+        size_t byte_off = 0;
+        {
+            std::lock_guard<std::mutex> lk(async_mtx);
+            auto it = inflight_blocks.find(block_id);
+            if (it == inflight_blocks.end()) return false;
+            payload  = it->second.payload;
+            byte_off = it->second.byte_offset;
+        }
+        std::memcpy(dst, payload->data() + byte_off, block_payload_bytes);
+        return true;
+    }
+
+    void submit_disk_write_run(uint32_t block_begin, uint32_t n_blocks, const uint8_t *src) {
+        if (n_blocks == 0u) return;
+        const size_t   max_chunk_bytes = std::max(cfg.max_coalesce_span_bytes, block_disk_bytes);
+        const uint32_t max_chunk_blks  = static_cast<uint32_t>(std::max<size_t>(1u, max_chunk_bytes / block_disk_bytes));
+        const size_t   queue_cap       = std::max(cfg.async_queue_max_bytes, block_payload_bytes);
+
+        uint32_t done = 0;
+        while (done < n_blocks) {
+            const uint32_t n     = std::min<uint32_t>(n_blocks - done, max_chunk_blks);
+            const uint8_t *chunk = src + static_cast<size_t>(done) * block_payload_bytes;
+            if (!cfg.async_writer) {
+                write_run_sync(bounce, block_begin + done, n, chunk,
+                               stats.disk_write_ops, stats.disk_write_bytes);
+            } else {
+                const size_t pbytes = static_cast<size_t>(n) * block_payload_bytes;
+                auto buf = std::make_shared<std::vector<uint8_t>>(chunk, chunk + pbytes);
+                {
+                    std::unique_lock<std::mutex> lk(async_mtx);
+                    async_cv_space.wait(lk, [&]() {
+                        return async_err != nullptr || async_queued_bytes == 0u ||
+                               (async_queued_bytes + pbytes <= queue_cap);
+                    });
+                    if (async_err) std::rethrow_exception(async_err);
+                    const uint64_t seq = ++async_seq;
+                    for (uint32_t i = 0; i < n; ++i) {
+                        inflight_blocks[block_begin + done + i] =
+                            InflightBlock{seq, buf, static_cast<size_t>(i) * block_payload_bytes};
+                    }
+                    async_queue.push_back(PendingBatch{block_begin + done, n, std::move(buf), seq});
+                    async_queued_bytes += pbytes;
+                    ++async_inflight_batches;
+                }
+                stats.async_writes_queued += n;
+                async_cv_work.notify_one();
+            }
+            done += n;
+        }
+    }
+
+    void flush_dirty_blocks_vec(std::vector<std::pair<uint32_t, std::vector<uint8_t>>> &dirty) {
+        if (dirty.empty()) return;
+        if (dirty.size() > 1u) {
+            std::sort(dirty.begin(), dirty.end(),
+                      [](const auto &a, const auto &b) { return a.first < b.first; });
+        }
+        stats.write_back_flushes += dirty.size();
+
+        size_t i = 0;
+        std::vector<uint8_t> packed;
+        while (i < dirty.size()) {
+            const uint32_t run_begin = dirty[i].first;
+            size_t j = i + 1u;
+            while (j < dirty.size() && dirty[j].first == run_begin + static_cast<uint32_t>(j - i)) {
+                ++j;
+            }
+            const uint32_t run_len = static_cast<uint32_t>(j - i);
+            if (run_len == 1u) {
+                submit_disk_write_run(run_begin, 1u, dirty[i].second.data());
+            } else {
+                packed.resize(static_cast<size_t>(run_len) * block_payload_bytes);
+                for (uint32_t k = 0; k < run_len; ++k) {
+                    std::memcpy(packed.data() + static_cast<size_t>(k) * block_payload_bytes,
+                                dirty[i + k].second.data(), block_payload_bytes);
+                }
+                submit_disk_write_run(run_begin, run_len, packed.data());
+            }
+            i = j;
+        }
+    }
+
+    void flush_warm_dirty() {
+        if (!cfg.write_back || !warm.enabled()) return;
+        std::vector<std::pair<uint32_t, std::vector<uint8_t>>> dirty;
+        warm.drain_dirty(dirty);
+        if (!dirty.empty()) {
+            flush_dirty_blocks_vec(dirty);
+        }
+    }
+
+    void drain_async_writer(uint32_t discard_from_block = std::numeric_limits<uint32_t>::max()) {
+        if (!cfg.async_writer) return;
+        std::exception_ptr err;
+        {
+            std::unique_lock<std::mutex> lk(async_mtx);
+            if (discard_from_block != std::numeric_limits<uint32_t>::max()) {
+                for (auto it = async_queue.begin(); it != async_queue.end();) {
+                    if (it->block_begin >= discard_from_block) {
+                        for (uint32_t i = 0; i < it->block_count; ++i) {
+                            auto mi = inflight_blocks.find(it->block_begin + i);
+                            if (mi != inflight_blocks.end() && mi->second.seq == it->seq) {
+                                inflight_blocks.erase(mi);
+                            }
+                        }
+                        const size_t pbytes = it->payload ? it->payload->size() : 0u;
+                        async_queued_bytes  = (async_queued_bytes >= pbytes) ? (async_queued_bytes - pbytes) : 0u;
+                        if (async_inflight_batches > 0u) --async_inflight_batches;
+                        it = async_queue.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            async_cv_space.wait(lk, [&]() { return async_queue.empty() && async_inflight_batches == 0u; });
+            err = async_err;
+        }
+        if (err) std::rethrow_exception(err);
+    }
+
     ~Impl() {
+        if (cfg.write_back && !cfg.remove_on_close) {
+            try {
+                flush_warm_dirty();
+            } catch (...) {
+            }
+        }
+        if (async_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(async_mtx);
+                if (cfg.remove_on_close) {
+                    async_queue.clear();
+                    inflight_blocks.clear();
+                    async_queued_bytes = 0u;
+                }
+                async_stop = true;
+            }
+            async_cv_work.notify_all();
+            async_thread.join();
+        }
         warm.release();
         close_file();
     }
@@ -900,6 +1214,7 @@ ColdKvStore::ColdKvStore(const ColdKvConfig &cfg) : p_(std::make_unique<Impl>())
                   cfg.alloc_warm, cfg.free_warm, cfg.alloc_ctx);
     p_->stats.warm_bytes_cap  = p_->warm.capacity_bytes();
     p_->stats.warm_bytes_used = p_->warm.used_bytes();
+    p_->start_async_writer();
 }
 
 ColdKvStore::~ColdKvStore() = default;
@@ -909,33 +1224,29 @@ ColdKvStore &ColdKvStore::operator=(ColdKvStore &&) noexcept = default;
 void ColdKvStore::write_blocks(uint32_t block_begin, uint32_t block_count, const uint8_t *src) {
     if (block_count == 0) return;
     if (!src) throw std::runtime_error("ColdKvStore: null write source");
+    p_->rethrow_async_error_if_any();
 
-    const size_t max_chunk_bytes  = std::max(p_->cfg.max_coalesce_span_bytes, p_->block_disk_bytes);
-    const uint32_t max_chunk_blks = static_cast<uint32_t>(std::max<size_t>(1u, max_chunk_bytes / p_->block_disk_bytes));
-
-    uint32_t done_blks = 0;
-    while (done_blks < block_count) {
-        const uint32_t n = std::min<uint32_t>(block_count - done_blks, max_chunk_blks);
-        const size_t disk_bytes = static_cast<size_t>(n) * p_->block_disk_bytes;
-        uint8_t *buf = p_->bounce.ensure(disk_bytes);
-
-        const size_t tail_pad = p_->block_disk_bytes - p_->block_payload_bytes;
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint8_t *in_blk = src + static_cast<size_t>(done_blks + i) * p_->block_payload_bytes;
-            uint8_t *out_blk      = buf + static_cast<size_t>(i) * p_->block_disk_bytes;
-            std::memcpy(out_blk, in_blk, p_->block_payload_bytes);
-            if (tail_pad > 0) {
-                std::memset(out_blk + p_->block_payload_bytes, 0, tail_pad);
-            }
-            p_->warm.update_if_present(block_begin + done_blks + i, in_blk);
+    if (p_->cfg.write_back && p_->warm.enabled()) {
+        std::vector<std::pair<uint32_t, std::vector<uint8_t>>> evicted_dirty;
+        for (uint32_t i = 0; i < block_count; ++i) {
+            const uint8_t *in_blk = src + static_cast<size_t>(i) * p_->block_payload_bytes;
+            std::vector<uint8_t> ev_buf;
+            const auto ev = p_->warm.insert_ex(block_begin + i, in_blk, /*mark_dirty=*/true, &ev_buf);
+            ++p_->stats.write_back_absorbs;
+            ++p_->stats.blocks_written;
+            if (ev.evicted) ++p_->stats.warm_evictions;
+            if (ev.dirty) evicted_dirty.emplace_back(ev.block_id, std::move(ev_buf));
         }
-
-        const uint64_t off = static_cast<uint64_t>(block_begin + done_blks) * p_->block_disk_bytes;
-        p_->pwrite_aligned(off, buf, disk_bytes);
-        ++p_->stats.disk_write_ops;
-        p_->stats.disk_write_bytes += disk_bytes;
-        p_->stats.blocks_written   += n;
-        done_blks += n;
+        if (!evicted_dirty.empty()) {
+            p_->flush_dirty_blocks_vec(evicted_dirty);
+        }
+    } else {
+        for (uint32_t i = 0; i < block_count; ++i) {
+            const uint8_t *in_blk = src + static_cast<size_t>(i) * p_->block_payload_bytes;
+            p_->warm.update_if_present(block_begin + i, in_blk, /*mark_dirty=*/false);
+        }
+        p_->submit_disk_write_run(block_begin, block_count, src);
+        p_->stats.blocks_written += block_count;
     }
 
     const uint32_t end_blk = block_begin + block_count;
@@ -946,8 +1257,9 @@ void ColdKvStore::write_blocks(uint32_t block_begin, uint32_t block_count, const
 void ColdKvStore::read_blocks(const uint32_t *block_ids, uint32_t count, uint8_t *dst) {
     if (count == 0) return;
     if (!block_ids || !dst) throw std::runtime_error("ColdKvStore: null read arguments");
+    p_->rethrow_async_error_if_any();
 
-    // 1. Check Warm LRU cache first and deduplicate missing block IDs.
+    // 1. Check Warm LRU cache first, then pending async write queue, and deduplicate disk misses.
     std::unordered_map<uint32_t, std::vector<uint32_t>> miss_slots;
     std::vector<uint32_t> miss_ids;
     miss_ids.reserve(count);
@@ -961,6 +1273,9 @@ void ColdKvStore::read_blocks(const uint32_t *block_ids, uint32_t count, uint8_t
         uint8_t *slot_dst = dst + static_cast<size_t>(i) * p_->block_payload_bytes;
         if (p_->warm.lookup(bid, slot_dst)) {
             ++p_->stats.warm_hits;
+            ++p_->stats.blocks_read;
+        } else if (p_->lookup_inflight(bid, slot_dst)) {
+            ++p_->stats.inflight_read_hits;
             ++p_->stats.blocks_read;
         } else {
             ++p_->stats.warm_misses;
@@ -981,6 +1296,7 @@ void ColdKvStore::read_blocks(const uint32_t *block_ids, uint32_t count, uint8_t
         miss_ids, p_->block_disk_bytes, p_->cfg.max_coalesce_gap_blocks, p_->cfg.max_coalesce_span_bytes);
 
     // 3. Execute one sector-aligned direct-I/O read per coalesced run and scatter payloads.
+    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> evicted_dirty;
     size_t miss_cursor = 0;
     for (const CoalescedRun &run : runs) {
         const uint32_t run_blks   = run.last_block - run.first_block + 1u;
@@ -1003,10 +1319,15 @@ void ColdKvStore::read_blocks(const uint32_t *block_ids, uint32_t count, uint8_t
                             blk_src, p_->block_payload_bytes);
                 ++p_->stats.blocks_read;
             }
-            if (p_->warm.insert(bid, blk_src)) {
-                ++p_->stats.warm_evictions;
-            }
+            std::vector<uint8_t> ev_buf;
+            const auto ev = p_->warm.insert_ex(bid, blk_src, /*mark_dirty=*/false,
+                                               p_->cfg.write_back ? &ev_buf : nullptr);
+            if (ev.evicted) ++p_->stats.warm_evictions;
+            if (ev.dirty) evicted_dirty.emplace_back(ev.block_id, std::move(ev_buf));
         }
+    }
+    if (!evicted_dirty.empty()) {
+        p_->flush_dirty_blocks_vec(evicted_dirty);
     }
 
     p_->stats.warm_bytes_used = p_->warm.used_bytes();
@@ -1017,14 +1338,22 @@ void ColdKvStore::truncate_blocks(uint32_t new_block_count) {
         throw std::runtime_error("ColdKvStore: truncate target exceeds block_count");
     }
     p_->warm.invalidate_from(new_block_count);
+    p_->drain_async_writer(new_block_count);
     p_->block_count = new_block_count;
     p_->truncate_file(static_cast<uint64_t>(new_block_count) * p_->block_disk_bytes);
     p_->stats.warm_bytes_used = p_->warm.used_bytes();
 }
 
 void ColdKvStore::clear_warm_cache() {
+    p_->flush_warm_dirty();
     p_->warm.clear();
     p_->stats.warm_bytes_used = 0;
+}
+
+void ColdKvStore::flush() {
+    p_->flush_warm_dirty();
+    p_->drain_async_writer();
+    p_->stats.warm_bytes_used = p_->warm.used_bytes();
 }
 
 const std::string &ColdKvStore::path() const { return p_->cfg.path; }
@@ -1033,8 +1362,18 @@ uint32_t           ColdKvStore::block_rows() const { return p_->cfg.block_rows; 
 size_t             ColdKvStore::block_payload_bytes() const { return p_->block_payload_bytes; }
 size_t             ColdKvStore::block_disk_bytes() const { return p_->block_disk_bytes; }
 uint32_t           ColdKvStore::block_count() const { return p_->block_count; }
-bool               ColdKvStore::is_direct_io() const { return p_->direct_active; }
-ColdKvStats        ColdKvStore::stats() const { return p_->stats; }
+bool               ColdKvStore::is_direct_io() const { return p_->direct_active.load(std::memory_order_acquire); }
+ColdKvStats        ColdKvStore::stats() const {
+    ColdKvStats out = p_->stats;
+    out.direct_io_active = p_->direct_active.load(std::memory_order_acquire);
+    if (p_->cfg.async_writer) {
+        std::lock_guard<std::mutex> lk(p_->async_mtx);
+        out.disk_write_ops         += p_->async_disk_write_ops;
+        out.disk_write_bytes       += p_->async_disk_write_bytes;
+        out.async_writes_completed  = p_->async_completed_blocks;
+    }
+    return out;
+}
 
 void direct_write_file_bytes(const std::string &path, const uint8_t *src, size_t nbytes,
                              bool direct_io, bool *used_direct_out,

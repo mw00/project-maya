@@ -159,6 +159,9 @@ public:
         uint32_t       max_coalesce_gap_blocks = 2u;
         size_t         max_coalesce_span_bytes = 4u << 20;
         bool           remove_on_close         = false;
+        bool           write_back              = false;
+        bool           async_writer            = false;
+        size_t         async_queue_max_bytes   = 64u << 20;
         StorageProbeFn storage_probe;
     };
 
@@ -221,6 +224,7 @@ public:
 
     void truncate_cold_blocks(uint32_t new_block_count);
     void clear_cold_warm_cache();
+    void flush_cold_blocks();
 
     // One-shot sector-aligned Direct-I/O spill/restore for a contiguous row range
     // [row_begin, row_begin + row_count), strictly refusing rotational HDDs.

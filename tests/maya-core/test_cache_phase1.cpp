@@ -13,6 +13,7 @@
 #include "src/mem/kv_cold_store.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -645,6 +646,200 @@ void test_quant_index_store_and_topk_parity() {
               << " top32_recall=" << recall << " Q4RS_roundtrip=bit-exact\n";
 }
 
+void test_write_back_and_async_writer() {
+    using namespace maya::kv;
+    const std::string dir = pick_scratch_dir(/*prefer_nvme=*/true);
+    const size_t row_bytes = 1024u;
+    const uint32_t blk_rows = 4u;
+    const size_t pb = row_bytes * blk_rows;  // 4096 B
+
+    auto fill_block = [&](std::vector<uint8_t> &buf, uint32_t block_idx, uint32_t generation) {
+        buf.resize(pb);
+        for (size_t j = 0; j < pb; ++j) {
+            buf[j] = static_cast<uint8_t>((block_idx * 53u + generation * 19u + j * 7u + 11u) & 0xffu);
+        }
+    };
+
+    // 1. Synchronous write-back: DRAM-first absorb, overwrite coalescing, dirty eviction on write & read miss.
+    {
+        const std::string path = dir + "/maya_p1_writeback_sync.kv";
+        std::remove(path.c_str());
+
+        ColdKvConfig cfg{};
+        cfg.path             = path;
+        cfg.row_bytes        = row_bytes;
+        cfg.block_rows       = blk_rows;
+        cfg.warm_cache_bytes = 8u * pb;
+        cfg.direct_io        = true;
+        cfg.write_back       = true;
+        cfg.async_writer     = false;
+        cfg.remove_on_close  = true;
+
+        ColdKvStore cold(cfg);
+        std::vector<std::vector<uint8_t>> truth(16u);
+        std::vector<uint8_t> batch(8u * pb);
+
+        // Write blocks 0..7 three times (generations 1..3): 0 disk writes while working set fits in Warm RAM!
+        for (uint32_t gen = 1u; gen <= 3u; ++gen) {
+            for (uint32_t b = 0; b < 8u; ++b) {
+                fill_block(truth[b], b, gen);
+                std::memcpy(batch.data() + b * pb, truth[b].data(), pb);
+            }
+            cold.write_blocks(0u, 8u, batch.data());
+        }
+        ColdKvStats st = cold.stats();
+        require(st.disk_write_ops == 0u && st.disk_write_bytes == 0u,
+                "write-back must absorb in-capacity writes and overwrites with 0 disk writes");
+        require(st.write_back_absorbs == 24u, "expected 24 write-back absorbs");
+
+        // Overflow Warm cache with blocks 8..15 -> dirty blocks 0..7 evict and coalesce to disk.
+        for (uint32_t b = 8u; b < 16u; ++b) {
+            fill_block(truth[b], b, 1u);
+            std::memcpy(batch.data() + (b - 8u) * pb, truth[b].data(), pb);
+        }
+        cold.write_blocks(8u, 8u, batch.data());
+        st = cold.stats();
+        require(st.write_back_flushes == 8u && st.disk_write_ops == 1u,
+                "evicting 8 contiguous dirty blocks must coalesce into 1 disk write");
+
+        // Reading 0..3 misses Warm, fetches from disk, and evicts dirty blocks 8..11 to disk.
+        const uint32_t req03[4] = {0u, 1u, 2u, 3u};
+        std::vector<uint8_t> out(16u * pb, 0);
+        cold.read_blocks(req03, 4u, out.data());
+        for (uint32_t b = 0; b < 4u; ++b) {
+            require(std::memcmp(out.data() + b * pb, truth[b].data(), pb) == 0,
+                    "read-back of evicted dirty block must match latest generation");
+        }
+        st = cold.stats();
+        require(st.write_back_flushes == 12u, "read miss inserting into Warm must flush evicted dirty blocks");
+
+        // clear_warm_cache() must flush remaining dirty blocks 12..15 before dropping Warm entries.
+        cold.clear_warm_cache();
+        st = cold.stats();
+        require(st.write_back_flushes == 16u && st.warm_bytes_used == 0u,
+                "clear_warm_cache must flush all remaining dirty blocks");
+
+        // Verify all 16 blocks from cold disk bit-exact.
+        std::vector<uint32_t> all_ids(16u);
+        std::iota(all_ids.begin(), all_ids.end(), 0u);
+        cold.read_blocks(all_ids.data(), 16u, out.data());
+        for (uint32_t b = 0; b < 16u; ++b) {
+            require(std::memcmp(out.data() + b * pb, truth[b].data(), pb) == 0,
+                    "post-clear cold disk read mismatch at block " + std::to_string(b));
+        }
+    }
+
+    // 2. Async background writer + write-back: read-after-write coherency, overwrite, truncate barrier, flush persistence.
+    const std::string persist_path = dir + "/maya_p1_writeback_async.kv";
+    std::remove(persist_path.c_str());
+    const uint32_t total_blks = 32u;
+    std::vector<std::vector<uint8_t>> truth(total_blks);
+    uint64_t async_queued = 0u, async_done = 0u, inflight_hits = 0u;
+    {
+        ColdKvConfig cfg{};
+        cfg.path                  = persist_path;
+        cfg.row_bytes             = row_bytes;
+        cfg.block_rows            = blk_rows;
+        cfg.warm_cache_bytes      = 4u * pb;
+        cfg.direct_io             = true;
+        cfg.write_back            = true;
+        cfg.async_writer          = true;
+        cfg.async_queue_max_bytes = 64u * pb;
+        cfg.remove_on_close       = false;
+
+        ColdKvStore cold(cfg);
+        std::vector<uint8_t> chunk(4u * pb);
+        for (uint32_t b0 = 0; b0 < total_blks; b0 += 4u) {
+            for (uint32_t k = 0; k < 4u; ++k) {
+                fill_block(truth[b0 + k], b0 + k, 1u);
+                std::memcpy(chunk.data() + k * pb, truth[b0 + k].data(), pb);
+            }
+            cold.write_blocks(b0, 4u, chunk.data());
+        }
+
+        // Immediately read all 32 blocks in shuffled order while background writer is draining.
+        std::vector<uint32_t> order(total_blks);
+        for (uint32_t i = 0; i < total_blks; ++i) order[i] = (i * 13u + 5u) % total_blks;
+        std::vector<uint8_t> got(total_blks * pb, 0);
+        cold.read_blocks(order.data(), total_blks, got.data());
+        for (uint32_t i = 0; i < total_blks; ++i) {
+            require(std::memcmp(got.data() + i * pb, truth[order[i]].data(), pb) == 0,
+                    "async read-after-write coherency mismatch at block " + std::to_string(order[i]));
+        }
+
+        // Flush before truncation and verify every queued async write completed.
+        cold.flush();
+        ColdKvStats st = cold.stats();
+        require(st.async_writes_queued > 0u && st.async_writes_completed == st.async_writes_queued,
+                "flush() must drain every queued async write");
+
+        // Overwrite blocks 10..13 with gen=2, write blocks 24..27 dirty, then truncate to 24 blocks.
+        for (uint32_t k = 0; k < 4u; ++k) {
+            fill_block(truth[10u + k], 10u + k, 2u);
+            std::memcpy(chunk.data() + k * pb, truth[10u + k].data(), pb);
+        }
+        cold.write_blocks(10u, 4u, chunk.data());
+        cold.truncate_blocks(24u);
+        require(cold.block_count() == 24u, "truncate_blocks with async writer must update block_count");
+
+        cold.flush();
+        st = cold.stats();
+        async_queued  = st.async_writes_queued;
+        async_done    = st.async_writes_completed;
+        inflight_hits = st.inflight_read_hits;
+        require(async_done > 0u && async_done <= async_queued,
+                "post-truncate flush() must finish cleanly");
+    }
+
+    // Verify flushed file persists bit-exact bytes for blocks 0..23 on disk.
+    {
+        const uintmax_t fsz = std::filesystem::file_size(persist_path);
+        require(fsz == 24u * pb, "flushed truncated file size must equal 24 blocks");
+        std::vector<uint8_t> raw(24u * pb, 0);
+        direct_read_file_bytes(persist_path, raw.data(), raw.size(), /*direct_io=*/true);
+        for (uint32_t b = 0; b < 24u; ++b) {
+            require(std::memcmp(raw.data() + b * pb, truth[b].data(), pb) == 0,
+                    "persisted post-flush disk content mismatch at block " + std::to_string(b));
+        }
+        std::remove(persist_path.c_str());
+    }
+
+    // 3. GpuStore write-back + async forwarding & flush_cold_blocks().
+    {
+        MockDevOps ops;
+        q4_launch launch{};
+        const std::string gpath = dir + "/maya_p1_gpustore_wb.kv";
+        std::remove(gpath.c_str());
+
+        GpuStore gs;
+        gs.configure(MAYA_KV_F16, /*row_elems=*/512u, /*min_cap=*/64u);
+        gs.ensure_capacity(ops, 0, launch, 32u, 0u);
+        GpuStore::ColdSpillConfig gcfg{};
+        gcfg.path             = gpath;
+        gcfg.block_rows       = 4u;
+        gcfg.warm_cache_bytes = 8u * 4u * gs.row_bytes();
+        gcfg.direct_io        = true;
+        gcfg.write_back       = true;
+        gcfg.async_writer     = true;
+        gcfg.remove_on_close  = true;
+        gs.configure_cold_spill(gcfg, &ops, 0);
+
+        std::vector<uint8_t> expected(32u * gs.row_bytes());
+        for (size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xffu);
+        ops.copy(launch, gs.raw_ptr(), expected.data(), expected.size());
+        gs.spill_blocks_to_cold(ops, launch, 0u, 0u, 8u);
+        require(gs.cold_stats().disk_write_ops == 0u, "GpuStore write-back must keep 8 blocks in Warm RAM");
+        gs.flush_cold_blocks();
+        require(gs.cold_stats().disk_write_ops > 0u, "GpuStore::flush_cold_blocks must commit dirty blocks to disk");
+        gs.release(ops, 0);
+        require(ops.live_allocs == 0, "GpuStore write-back leaked allocations");
+    }
+
+    std::cout << "  PASS  write_back_and_async  absorbs=0-disk-in-cap async_queued=" << async_queued
+              << " async_done=" << async_done << " inflight_hits=" << inflight_hits
+              << " truncate+flush+reopen=bit-exact\n";
+}
+
 }  // namespace
 
 int main() {
@@ -655,7 +850,8 @@ int main() {
         test_warm_pinned_lru_cache();
         test_rotational_hdd_refusal();
         test_quant_index_store_and_topk_parity();
-        std::cout << "q4_cache_phase1: ALL 5 SUITES PASSED\n";
+        test_write_back_and_async_writer();
+        std::cout << "q4_cache_phase1: ALL 6 SUITES PASSED\n";
         return 0;
     } catch (const std::exception &e) {
         std::cerr << e.what() << "\n";

@@ -384,6 +384,9 @@ void GpuStore::configure_cold_spill(const ColdSpillConfig &cfg, q4_dev_ops *ops,
     ccfg.max_coalesce_gap_blocks = cfg.max_coalesce_gap_blocks;
     ccfg.max_coalesce_span_bytes = cfg.max_coalesce_span_bytes;
     ccfg.remove_on_close         = cfg.remove_on_close;
+    ccfg.write_back              = cfg.write_back;
+    ccfg.async_writer            = cfg.async_writer;
+    ccfg.async_queue_max_bytes   = cfg.async_queue_max_bytes;
     ccfg.storage_probe           = cfg.storage_probe;
 
     if (ops != nullptr && cfg.warm_cache_bytes > 0u) {
@@ -651,6 +654,10 @@ void GpuStore::clear_cold_warm_cache() {
     if (cold_) cold_->clear_warm_cache();
 }
 
+void GpuStore::flush_cold_blocks() {
+    if (cold_) cold_->flush();
+}
+
 void GpuStore::spill_rows_to_file(q4_dev_ops &ops, const q4_launch &launch, const std::string &path,
                                   uint32_t row_begin, uint32_t row_count,
                                   const StorageProbeFn &probe) const {
@@ -907,6 +914,9 @@ void QuantIndexStore::configure_cold_spill(const GpuStore::ColdSpillConfig &cfg,
     ccfg.max_coalesce_gap_blocks = cfg.max_coalesce_gap_blocks;
     ccfg.max_coalesce_span_bytes = cfg.max_coalesce_span_bytes;
     ccfg.remove_on_close         = cfg.remove_on_close;
+    ccfg.write_back              = cfg.write_back;
+    ccfg.async_writer            = cfg.async_writer;
+    ccfg.async_queue_max_bytes   = cfg.async_queue_max_bytes;
     ccfg.storage_probe           = cfg.storage_probe;
 
     if (ops != nullptr && cfg.warm_cache_bytes > 0u) {
