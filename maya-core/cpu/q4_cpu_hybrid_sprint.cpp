@@ -9,6 +9,7 @@
 
 #include "cpu_schedule_policy.h"
 #include "q4_gguf.h"
+#include "q4_os.h"
 #include "q4_quant.h"
 #include "q4_threads.h"
 
@@ -3800,6 +3801,11 @@ void hybrid_gemm_fitq(const fitq_matrix_desc & m, const float * x, int64_t xs, i
                                                   static_cast<uint64_t>(blk_rows));
     const int64_t c256     = static_cast<int64_t>(m.centre256);
     const float   unit     = is_plain ? 1.0f : m.unit;
+    const size_t  active_weight_bytes =
+        m.streams_bytes > 0u
+            ? static_cast<size_t>(m.streams_bytes)
+            : static_cast<size_t>(n_blocks) * static_cast<size_t>(blk_rows / 16) * static_cast<size_t>(strip_bytes);
+    const bool use_nta = should_stream_nta(active_weight_bytes, q4::os::l3_cache_bytes());
 
     auto body = [&](int64_t b0, int64_t b1) {
         thread_local std::vector<int32_t> acc;
@@ -3815,7 +3821,7 @@ void hybrid_gemm_fitq(const fitq_matrix_desc & m, const float * x, int64_t xs, i
                 const int64_t   raw_row   = raw_r0 + r_off;
                 const uint8_t * strip_ptr = m.streams + static_cast<uint64_t>(raw_row / 16) * strip_bytes;
                 if (r_off + 16 < blk_rows) {
-                    prefetch_t2(strip_ptr + strip_bytes);
+                    prefetch_weight(strip_ptr + strip_bytes, use_nta);
                 }
                 strip_fn(m.code, strip_ptr, K, a_q_ptr, xsum_ptr, T, acc.data());
                 for (int64_t t = 0; t < T; ++t) {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/modules.md
 // Project Maya - Maya-Core
 //
 // The operating-system layer (see q4_os.h). Written from the platform documentation:
@@ -1893,8 +1895,12 @@ host_buffer::host_buffer(size_t bytes, const host_alloc_options & opt) {
             }
         }
 #    if defined(MADV_HUGEPAGE)
-        if (opt.huge_pages && ::madvise(p, len, MADV_HUGEPAGE) != 0) {
-            add_note(notes, std::string("no transparent huge pages: ") + std::strerror(errno));
+        if (opt.huge_pages) {
+            if (!thp_defrag_safe()) {
+                add_note(notes, "no transparent huge pages: THP defrag mode may stall MADV_HUGEPAGE");
+            } else if (::madvise(p, len, MADV_HUGEPAGE) != 0) {
+                add_note(notes, std::string("no transparent huge pages: ") + std::strerror(errno));
+            }
         }
 #    endif
 #endif
@@ -2285,6 +2291,116 @@ uint64_t l1d_cache_bytes() {
     }
 #    endif
     return 0;
+#endif
+}
+
+uint64_t parse_sysfs_cache_size(const std::string & text) {
+    size_t i = 0;
+    while (i < text.size() && std::isspace((unsigned char) text[i])) {
+        ++i;
+    }
+    if (i >= text.size() || !std::isdigit((unsigned char) text[i])) {
+        return 0;
+    }
+    char *                   end = nullptr;
+    const unsigned long long v   = std::strtoull(text.c_str() + i, &end, 10);
+    if (end == text.c_str() + i || v == 0) {
+        return 0;
+    }
+    uint64_t bytes = (uint64_t) v;
+    if (end != nullptr) {
+        if (*end == 'K' || *end == 'k') {
+            if (bytes > UINT64_MAX >> 10) return 0;
+            bytes <<= 10;
+        } else if (*end == 'M' || *end == 'm') {
+            if (bytes > UINT64_MAX >> 20) return 0;
+            bytes <<= 20;
+        } else if (*end == 'G' || *end == 'g') {
+            if (bytes > UINT64_MAX >> 30) return 0;
+            bytes <<= 30;
+        }
+    }
+    return bytes;
+}
+
+bool parse_thp_defrag_safe(const std::string & text) {
+    // Only [defer] and [never] avoid synchronous compaction stalls on MADV_HUGEPAGE faults.
+    // Note: [defer+madvise] does not match "[defer]" because of the closing bracket.
+    return text.find("[defer]") != std::string::npos || text.find("[never]") != std::string::npos;
+}
+
+uint64_t l3_cache_bytes() {
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformation(nullptr, &len);
+    std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> info(len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION));
+    if (!info.empty() && GetLogicalProcessorInformation(info.data(), &len)) {
+        for (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION & e : info) {
+            if (e.Relationship == RelationCache && e.Cache.Level == 3 &&
+                (e.Cache.Type == CacheUnified || e.Cache.Type == CacheData) && e.Cache.Size > 0) {
+                return (uint64_t) e.Cache.Size;
+            }
+        }
+    }
+    return 0;
+#else
+#    if defined(_SC_LEVEL3_CACHE_SIZE)
+    const long n = ::sysconf(_SC_LEVEL3_CACHE_SIZE);
+    if (n > 0) {
+        return (uint64_t) n;
+    }
+#    endif
+#    if defined(__linux__)
+    for (int i = 0; i < 16; ++i) {
+        const std::string dir = "/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(i) + "/";
+        std::string       level, type, size;
+        char              b[64];
+        const auto        read = [&](const char * name, std::string & out) {
+            std::FILE * f = std::fopen((dir + name).c_str(), "r");
+            if (f == nullptr) {
+                return false;
+            }
+            out = std::fgets(b, sizeof b, f) != nullptr ? std::string(b) : std::string();
+            std::fclose(f);
+            while (!out.empty() && std::isspace((unsigned char) out.back())) {
+                out.pop_back();
+            }
+            return !out.empty();
+        };
+        if (!read("level", level) || !read("type", type) || !read("size", size)) {
+            if (i >= 4) break;
+            continue;
+        }
+        if (level == "3" && (type == "Unified" || type == "Data")) {
+            const uint64_t v = parse_sysfs_cache_size(size);
+            if (v > 0) {
+                return v;
+            }
+        }
+    }
+#    endif
+    return 0;
+#endif
+}
+
+bool thp_defrag_safe() {
+#if defined(__linux__)
+    static const bool safe = []() {
+        std::FILE * f = std::fopen("/sys/kernel/mm/transparent_hugepage/defrag", "r");
+        if (f == nullptr) {
+            return false;
+        }
+        char        b[256] = {};
+        std::string text;
+        if (std::fgets(b, sizeof b, f) != nullptr) {
+            text = b;
+        }
+        std::fclose(f);
+        return parse_thp_defrag_safe(text);
+    }();
+    return safe;
+#else
+    return true;
 #endif
 }
 

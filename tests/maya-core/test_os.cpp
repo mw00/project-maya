@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/test-runner.md
 // Project Maya - qwen4moe
 //
 // Tests for the operating-system layer (maya-core/q4_os.cpp). They run on Linux in CI and, built with MinGW-w64, on
@@ -2039,6 +2041,27 @@ int main(int argc, char ** argv) {
     section("commit", test_commit);
     section("memory", test_memory);
     section("affinity", test_affinity);
+    section("l3 and thp", [] {
+        CHECK(os::parse_sysfs_cache_size("98304K") == 98304ull * 1024ull);
+        CHECK(os::parse_sysfs_cache_size("32M\n") == 32ull * 1024ull * 1024ull);
+        CHECK(os::parse_sysfs_cache_size("1G") == 1024ull * 1024ull * 1024ull);
+        CHECK(os::parse_sysfs_cache_size("65536") == 65536ull);
+        CHECK(os::parse_sysfs_cache_size("") == 0ull);
+        CHECK(os::parse_sysfs_cache_size("0K") == 0ull);
+        CHECK(os::parse_sysfs_cache_size("invalid") == 0ull);
+
+        CHECK(os::parse_thp_defrag_safe("always defer defer+madvise madvise [never]\n"));
+        CHECK(os::parse_thp_defrag_safe("always [defer] defer+madvise madvise never\n"));
+        CHECK(!os::parse_thp_defrag_safe("always defer [defer+madvise] madvise never\n"));
+        CHECK(!os::parse_thp_defrag_safe("always defer defer+madvise [madvise] never\n"));
+        CHECK(!os::parse_thp_defrag_safe("[always] defer defer+madvise madvise never\n"));
+        CHECK(!os::parse_thp_defrag_safe(""));
+
+        const uint64_t l3 = os::l3_cache_bytes();
+        const bool     thp_ok = os::thp_defrag_safe();
+        std::printf("  l3_cache: %s, thp_defrag_safe: %s\n", os::format_bytes(l3).c_str(), thp_ok ? "yes" : "no");
+        CHECK(l3 == 0ull || l3 >= 256ull * 1024ull);
+    });
     section("numa", test_numa);
     section("stdio", [&] { test_stdio(dir, tag); });
     section("gpu_wait", test_gpu_wait);

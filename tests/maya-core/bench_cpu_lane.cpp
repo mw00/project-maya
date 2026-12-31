@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/test-runner.md
 // Project Maya - qwen4moe
 //
 // Bench of the CPU kernel lane (maya-core/cpu/q4_cpu.h, docs/maya-core/CPU_LANE.md). Not a test: run it by hand,
@@ -68,8 +70,8 @@ struct rng {
 };
 
 const uint32_t k_types[] = {wt::F32,    wt::F16,    wt::BF16,   wt::Q8_0,    wt::Q5_1,   wt::IQ4_NL,
-                            wt::Q4_K,   wt::Q5_K,   wt::Q6_K,   wt::IQ4_XS,  wt::IQ3_XXS, wt::IQ3_S,
-                            wt::IQ2_XXS, wt::IQ2_XS, wt::IQ2_S, wt::IQ1_S,   wt::IQ1_M};
+                            wt::Q3_K,   wt::Q4_K,   wt::Q5_K,   wt::Q6_K,    wt::IQ4_XS, wt::IQ3_XXS,
+                            wt::IQ3_S,  wt::IQ2_XXS, wt::IQ2_XS, wt::IQ2_S,  wt::IQ1_S,  wt::IQ1_M};
 
 std::string upper(std::string s) {
     for (char & c : s) {
@@ -107,6 +109,8 @@ std::vector<uint8_t> random_matrix(uint32_t t, int64_t n_in, int64_t n_out, rng 
         uint8_t * p = m.data() + b * (size_t) ti->bytes;
         if (t == wt::Q6_K) {
             put16(p + 208, d);
+        } else if (t == wt::Q3_K) {
+            put16(p + 108, d);
         } else if (t == wt::IQ1_M) {
             for (int i = 0; i < 4; ++i) {
                 p[48 + 2 * i + 1] = (uint8_t) ((p[48 + 2 * i + 1] & 0x0F) | (((d >> (4 * i)) & 0xF) << 4));
