@@ -187,7 +187,7 @@ All of these are optional; the details and every setting are in [SETTINGS.md](SE
 - **Expert-copy startup on Linux (GGUF):** optional [direct reads](SETTINGS.md#deepseek-expert-copy-io) for the
   experts copied into RAM (off by default).
 - **Prompt experts on AMD:** `MAYA_DS4_EXPERT_MMQ=1` uses the existing int8 MMQ path for routed IQ experts. It is off
-  by default and adds q8 activation rounding ([routed prompt experts on AMD](SETTINGS.md#deepseek-routed-prompt-experts-on-amd)).
+  by default (on for a helper engine, `DS4_RHELPER_SERVE`) and adds q8 activation rounding ([routed prompt experts on AMD](SETTINGS.md#deepseek-routed-prompt-experts-on-amd)).
 
 ## MiniMax-M3.1-Flash
 

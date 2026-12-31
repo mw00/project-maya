@@ -6357,11 +6357,12 @@ struct Model::Impl {
                 room += std::max(0.0, (double) d.free0 - (double) keep_b(d) - 1.5 * (1 << 30)) *
                         o.vram_experts;
             const double cpu_share = exp_b > 0 ? 1.0 - std::min(1.0, std::max(0.0, room - other_b) / exp_b) : 0.0;
-            chunk = cpu_share >= 0.4 ? 8192 : 4096;
+            const bool rh_prompt = rh_lead && rh_cold && rh_pon;   // (a helper engine takes a prompt chunk's own experts: no chunk may be more than kRhPRows rows, the lead's alone)
+            chunk = cpu_share >= 0.4 && !rh_prompt ? 8192 : 4096;
             // (the CPU lane holds most of the experts, each layer on one GPU: the prompt path borrows the experts' room
             // instead of keeping its own, so a long prompt reads in pieces of 16384 while the resident buffers stay
             // small - the 16384 buffers' cost in decode is gone, and the experts the borrowed room held return after)
-            if (cpu_share >= 0.4 && std::getenv("DS4_BORROW") == nullptr) {
+            if (cpu_share >= 0.4 && !rh_prompt && std::getenv("DS4_BORROW") == nullptr) {
                 bool single = true;
                 for (const Group& G : groups) single = single && G.mem.size() == 1;
                 if (single) {
@@ -6370,6 +6371,9 @@ struct Model::Impl {
                 }
             }
             if (chunk > 4096) std::fprintf(stderr, "ds4: prompt chunk %d (about %.0f%% of the experts on the CPU lane)\n", chunk, cpu_share * 100.0);
+            if (rh_prompt)
+                std::fprintf(stderr, "ds4: prompt chunk %d: a helper engine takes a prompt chunk's own experts in chunks of up to %d rows (DS4_RHELPER_PROMPT), so no chunk is the lead's alone\n",
+                             chunk, kRhPRows);
         }
         if (const char* v = std::getenv("DS4_CHUNK_MIN")) chunk_min = std::max(1, std::atoi(v));
         one_gpu_path();   // (the devices, their groups and the helper GPU known: before the recent slots' count)
@@ -7474,13 +7478,29 @@ struct Model::Impl {
                                            " MB pinned").c_str()
                                         : "",
                              warm_bytes / 1e9, ram_margin() / 1e9, ram_avail() / 1e9);
-            std::fprintf(stderr,
-                         "ds4: the experts VRAM leaves over (~%.1f GB) are read in place from the model's files%s "
-                         "(%.1f GB of RAM free to keep them: the most-routed %.1f GB read ahead; prompts in chunks of %d)\n",
-                         need / 1e9, o.mmap_experts > 0 ? " (--mmap-experts on)"
+            const char* kept = o.mmap_experts > 0 ? " (--mmap-experts on)"
                                      : pk.gguf ? " (copied into RAM after the GPUs' share when the RAM holds them all; "
-                                                 "--mmap-experts on keeps them in place)" : ", not copied into RAM",
-                         avail == ~uint64_t{0} ? 0.0 : avail / 1e9, warm_bytes / 1e9, chunk);
+                                                 "--mmap-experts on keeps them in place)" : ", not copied into RAM";
+            const double free_gb = avail == ~uint64_t{0} ? 0.0 : avail / 1e9;
+            if (file_experts && rh_lead && rh_cold)
+                std::fprintf(stderr,
+                             "ds4: the experts VRAM leaves over (~%.1f GB) are read in place from the model's files%s "
+                             "(%.1f GB of RAM free to keep them; prompts in chunks of %d)\n"
+                             "ds4: a helper engine beside (DS4_RHELPER): nothing is read ahead before its list is known - "
+                             "it computes its own experts from its VRAM; of the others the most-routed are copied into RAM "
+                             "or read ahead once its list is known\n",
+                             need / 1e9, kept, free_gb, chunk);
+            else if (file_experts && rh_serve && !rh_lead && rh_hot)
+                std::fprintf(stderr,
+                             "ds4: the experts VRAM leaves over (~%.1f GB) are read in place from the model's files%s "
+                             "(%.1f GB of RAM free to keep them; prompts in chunks of %d)\n"
+                             "ds4: helper engine (DS4_RHELPER_HOT): nothing is read ahead - a lead asks it only for the experts in its VRAM\n",
+                             need / 1e9, kept, free_gb, chunk);
+            else
+                std::fprintf(stderr,
+                             "ds4: the experts VRAM leaves over (~%.1f GB) are read in place from the model's files%s "
+                             "(%.1f GB of RAM free to keep them: the most-routed %.1f GB read ahead; prompts in chunks of %d)\n",
+                             need / 1e9, kept, free_gb, warm_bytes / 1e9, chunk);
         }
         // the CPU lane: one pool of workers per NUMA node, each expert split in NH column parts (part X on node X); in
         // place, one part (the files' layout) and one pool over every node's cores (the pages lie where the cache put them)
@@ -7521,6 +7541,11 @@ struct Model::Impl {
         if (!lent_ram_init(err)) return false;
         // (MAYA_MIXED_HELPER: the other engine's experts - after the loads, which would copy a helper's into its pool)
         if (rh_lead && !rh_lead_select(err)) return false;
+        if (file_experts && rh_lead && rh_cold) {   // (the host share, now that the helper engine's list is known)
+            size_t maxb = 0;
+            for (const Layer& l : L) maxb = std::max(maxb, l.blob);
+            if (!load_experts_host_mx(maxb, now_ms(), err)) return false;
+        }
         if (copy_swap && copy_mode) {   // (DS4_COPY_SWAP: after the copies)
             if (const char* v = cs_env("COPY_SWAP_MARGIN")) cs_margin = (float) std::atof(v);
             if (const char* v = cs_env("COPY_SWAP_EVERY")) cs_every = std::max(1, std::atoi(v));
@@ -12663,8 +12688,14 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: helper CUDA%d: %d experts in (%.1f GB); RAM available %.1f GB\n", helper_id,
                          helper_n, helper_prof / 1e9, av == ~uint64_t{0} ? 0.0 : av / 1e9);
         }
-        // as load_experts in place: the VRAM experts' pages leave the cache, the most-routed of the others (the
-        // profile's share of their layer, then by index) are read once, up to warm_bytes, so the cache starts with them
+        if (file_experts && rh_lead && rh_cold) return true;   // (a cold lead beside a helper engine: its host share waits for the helper's list)
+        return load_experts_host_mx(maxb, t0, err);
+    }
+
+    // the host share of a GGUF read in place (load_experts_mx's tail, or after rh_lead_select where a helper engine is
+    // beside): the VRAM experts' pages leave the cache, the most-routed of the others (the
+    // profile's share of their layer, then by index) are read once, up to warm_bytes, so the cache starts with them
+    bool load_experts_host_mx(size_t maxb, double t0, std::string& err) {
         struct Warm {
             int layer, e;
             double share;
@@ -12704,6 +12735,14 @@ struct Model::Impl {
             }
             warm = std::move(fair);
         }
+        if (rh_serve && !rh_lead && rh_hot) {   // (a helper engine: a lead asks it only for the experts of its VRAM; the others of its lane are never asked for)
+            double left = 0;
+            for (const Warm& w : warm) left += (double) L[(size_t) w.layer].blob;
+            warm_bytes = 0;
+            std::fprintf(stderr, "ds4: helper engine: the %zu experts its VRAM leaves over (%.1f GB) stay in the model's files unread - a lead asks only for its VRAM's\n",
+                         warm.size(), left / 1e9);
+            return true;
+        }
         if (!ram_tier && !warm.empty()) {   // copied into RAM (copy_experts decides), the rest read ahead into what is left
             std::vector<std::pair<int, int>> hot;
             for (const Warm& w : warm) hot.push_back({w.layer, w.e});
@@ -12722,6 +12761,19 @@ struct Model::Impl {
             warm_bytes = clamp_warm_bytes(warm_bytes, ram_room(), ram_margin(), warm_need);
         } else {
             warm_bytes = 0;
+        }
+        if (rh_lead && rh_cold) {   // (the helper engine's list known: its experts dropped out of the lane's own as the pool's do)
+            size_t left = 0, theirs = 0;
+            for (const Layer& l : L) {
+                if (l.mtp || l.slot.empty()) continue;
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.slot[(size_t) e] < 0) {
+                        ++left;
+                        if (helper_owned(l, e)) ++theirs;
+                    }
+            }
+            std::fprintf(stderr, "ds4: helper engine beside: of the %zu experts the VRAM leaves over it computes %zu from its VRAM; of the other %zu %d are copied into RAM and the most-routed %.1f GB read ahead\n",
+                         left, theirs, left - theirs, ram_held, warm_bytes / 1e9);
         }
         if (store_request() != 0.0) {   // (--ssd-cache: the RAM store in place of the page cache's read-ahead below)
             std::vector<std::pair<int, int>> hot, unseen;

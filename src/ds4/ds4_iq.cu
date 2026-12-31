@@ -4904,18 +4904,19 @@ MmqRowsScope::~MmqRowsScope() {
 #endif
 
 #if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)
-// Prompt expert sets through the existing GLM MMQ path (HIP, opt-in).
-// The same q8_1/MMA path the GLM prompt uses (maya::prefill::mmq): the packed expert is read once, activations are
-// rounded to q8_1, and the products run on int8 tensor cores.  Opt-in (MAYA_DS4_EXPERT_MMQ=1), sets of at least 32 rows;
-// smaller sets, unsupported shapes/types and allocation failure keep the FP32 tiled kernel above.  MMQ launches a kernel a
-// matrix an expert, so an IQ1_S set's experts of few rows stay on the light kernels and the tiles (mmq_min_rows).
+// Prompt expert sets through the existing GLM MMQ path (HIP: opt-in, on for a helper engine).
+// GLM's own q8_1 path (maya::prefill::mmq): the packed expert is read once, the activations rounded to q8_1, the
+// products on int8 tensor cores.  On by MAYA_DS4_EXPERT_MMQ=1 (sets of at least 32 rows) and for a helper engine
+// (DS4_RHELPER_SERVE: a lead hands it its prompt chunks; every expert of the set).  Smaller sets, unsupported shapes
+// and types, and allocation failure, keep the FP32 tiled kernel above (a kernel a matrix an expert: mmq_min_rows).
 namespace {
 
 constexpr int kMmqCap = 32768;  // maximum compact rows in one prompt set
 bool mmq_on() {
     static const bool enabled = [] {
         const char* e = std::getenv("MAYA_DS4_EXPERT_MMQ");
-        return e != nullptr && std::strcmp(e, "1") == 0;
+        if (e != nullptr) return std::strcmp(e, "1") == 0;
+        return std::getenv("DS4_RHELPER_SERVE") != nullptr;   // (a helper engine's prompt sets: on, as a lead hands its prompt chunks over)
     }();
     return enabled;
 }
@@ -4925,7 +4926,7 @@ bool mmq_on() {
 int mmq_min_rows(int type) {
     static const int set = [] {
         const char* e = std::getenv("MAYA_DS4_EXPERT_MMQ_MIN");
-        if (e == nullptr) return 0;
+        if (e == nullptr) return std::getenv("DS4_RHELPER_SERVE") != nullptr ? 1 : 0;   // (a helper engine: every expert of the set)
         const int n = std::atoi(e);
         return n <= 1 ? 1 : std::max(n, kLightRows + 1);   // (the light kernels take every expert of up to kLightRows)
     }();
