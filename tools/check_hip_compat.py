@@ -1,13 +1,6 @@
-"""tools/check_hip_compat.py - every CUDA runtime / cuBLAS name the AMD (HIP) build compiles must have a mapping in
-include/maya/hip_compat/*.h.  The HIP build compiles the same CUDA-shaped sources with those headers forced in
-(cmake/hip_backend.cmake), so a CUDA call added without its mapping breaks every AMD build - v1.0.21 did, with three
-device queries from #44 (fixed in v1.0.22 by #52).  No ROCm or GPU is needed: it reads the sources.
+# SPDX-License-Identifier: MIT
+"""Check HIP-visible engine code for CUDA-only calls and invalid attribute order."""
 
-    python tools/check_hip_compat.py [repo]      # exit 1 and the file:line of each unmapped name
-
-Names inside CUDA-only code (#ifndef MAYA_USE_HIP, #if !defined(MAYA_USE_HIP), the #else of a MAYA_USE_HIP
-block), comments and string literals are not counted.
-"""
 from __future__ import annotations
 
 import re
@@ -17,28 +10,15 @@ from pathlib import Path
 NAME = re.compile(r"\b(cuda[A-Z]\w*|cublas[A-Z]\w*|CUBLAS_[A-Z0-9_]+|CUDA_R_\w+)\b")
 # ROCm 7.2 / clang 21 expands __shared__ etc. to GNU __attribute__((shared)), and rejects a C++11
 # attribute-specifier (alignas(...) or [[...]]) placed after it ("an attribute list cannot appear here").
-# Put alignas(N) before __shared__ (accepted by clang 21, newer clang, nvcc, and intel_src_pass.py).
+# Put alignas(N) before __shared__ (accepted by clang 21, newer clang and nvcc).
 BAD_ATTR_ORDER = re.compile(r"\b__(?:shared|constant|device|managed)__\s+(?:alignas\s*\(|\[\[)")
 SOURCES = ("*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h", "*.inc")
 CUDA_ONLY_FILES = frozenset({
-    "src/qwen4moe/gpu/q4g_p4.cu",                      # Pascal sm_6x CUDA-only unit (cmake/qwen4moe.cmake)
-    "tests/qwen4moe/gpu_real/q4_real_dec_multi.cu",    # CUDA-only multi-projection test (cmake/qwen4moe.cmake)
-    "src/ds4/ds4_fitq.cu",                             # FITQ CUDA IMMA sm_80+ kernels (CMakeLists.txt: CUDA-only)
-    "tests/ds4_fitq_gpu_test.cu",                      # FITQ CUDA GPU kernel test (CMakeLists.txt: CUDA-only)
-    "src/ds4/ds4_sm120a.cu",                           # Blackwell sm_120a/sm_121a CUDA-only kernels (CMakeLists.txt)
-    "src/hy4/hy4_sm120a.cu",                           # Blackwell sm_120a/sm_121a CUDA-only kernels (CMakeLists.txt)
-    "src/nemochonk/gpu/nc_sm120a.cu",                  # Blackwell sm_120a/sm_121a CUDA-only kernels (cmake/nemochonk.cmake)
+    "maya-core/gpu/q4g_p4.cu",                         # Pascal sm_6x CUDA-only unit (cmake/maya-core.cmake)
+    "maya-core/gpu/q4g_sm120a.cu",                     # Blackwell sm_120a/sm_121a CUDA-only unit (cmake/maya-core.cmake)
+    "tests/maya-core/gpu_real/q4_real_dec_multi.cu",   # CUDA-only multi-projection test (cmake/maya-core.cmake)
+    "maya-core/gpu/q4g_sm120a.cuh",
 })
-
-
-def mapped_names(compat: Path) -> set:
-    """What the compat headers define: #define NAME, and the inline functions/templates named like CUDA's."""
-    out = set()
-    for h in compat.glob("*.h"):
-        text = h.read_text(encoding="utf-8", errors="replace")
-        out |= set(re.findall(r"^\s*#\s*define\s+(\w+)", text, re.M))
-        out |= {m for m in re.findall(r"\b(cuda\w+|cublas\w+)\s*\(", text) if f"{m}(" in text}
-    return out
 
 
 def strip_comments_and_strings(text: str) -> str:
@@ -68,93 +48,74 @@ def strip_comments_and_strings(text: str) -> str:
 
 def kind(cond: str) -> str:
     """'hip' when the condition holds only in the HIP build, 'cuda' when only in CUDA's, else 'other'."""
-    c = cond.replace(" ", "")
-    if "MAYA_USE_HIP" not in c or "||" in c:
+    c = "".join(cond.split())
+    # A conjunction with a CUDA-only requirement cannot run on HIP. A disjunction
+    # may still run, and the inverse of a compound condition is not CUDA-only.
+    if "||" in c:
         return "other"
-    if "!defined(MAYA_USE_HIP)" in c or "!MAYA_USE_HIP" in c:
+    parts = c.split("&&")
+    if any(x in {"defined(Q4_GPU_CUDA)", "defined(Q4_TEST_PACKED_PF)",
+                 "!defined(Q4_GPU_HIP)"} for x in parts):
         return "cuda"
-    return "hip"
+    if c in ("defined(Q4_GPU_HIP)", "!defined(Q4_GPU_CUDA)"):
+        return "hip"
+    return "other"
 
 
 def hip_lines(text: str):
-    """(line number, code) for each line the HIP build compiles, as far as MAYA_USE_HIP decides."""
-    stack = []          # per open #if: [kind of the condition, in its #else branch]
-    for no, line in enumerate(text.split("\n"), 1):
-        s = line.strip()
-        m = re.match(r"#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)", s)
+    """Yield possible HIP lines, retaining both arms of unknown conditions."""
+    stack = []
+    for no, line in enumerate(text.splitlines(), 1):
+        m = re.match(r"\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)", line)
         if m:
-            d, rest = m.group(1), m.group(2)
-            if d == "ifdef":
-                stack.append(["hip" if rest.strip() == "MAYA_USE_HIP" else "other", False])
-            elif d == "ifndef":
-                stack.append(["cuda" if rest.strip() == "MAYA_USE_HIP" else "other", False])
-            elif d == "if":
-                stack.append([kind(rest), False])
-            elif d == "elif" and stack:
-                stack[-1] = ["other", False]        # (an #elif chain: counted as compiled)
+            d, rest = m.groups()
+            if d in ("ifdef", "ifndef"):
+                rest = ("!" if d == "ifndef" else "") + "defined(" + rest.strip() + ")"
+            if d in ("if", "ifdef", "ifndef", "elif"):
+                taken = stack.pop()[1] if d == "elif" and stack else False
+                branch = kind(rest)
+                stack.append((taken or branch == "cuda", taken or branch == "hip"))
             elif d == "else" and stack:
-                stack[-1][1] = True
+                stack[-1] = (stack[-1][1], True)
             elif d == "endif" and stack:
                 stack.pop()
-            continue
-        skipped = any((k == "cuda" and not in_else) or (k == "hip" and in_else) for k, in_else in stack)
-        if not skipped:
+        elif not any(skip for skip, _ in stack):
             yield no, line
 
 
+def source_lines(repo: Path):
+    for top in ("maya-core", "models", "tests/maya-core"):
+        for f in sorted((repo / top).rglob("*")):
+            if not f.is_file() or "*" + f.suffix not in SOURCES:
+                continue
+            rel = f.relative_to(repo).as_posix()
+            if rel in CUDA_ONLY_FILES:
+                continue
+            text = strip_comments_and_strings(f.read_text(encoding="utf-8", errors="replace"))
+            for no, line in hip_lines(text):
+                yield rel, no, line
+
+
 def unmapped(repo: Path) -> list:
-    """[(file, line, name)] for every name the HIP build compiles without a mapping."""
-    compat = repo / "include" / "maya" / "hip_compat"
-    have = mapped_names(compat)
-    found = []
-    for top in ("src", "include", "tests"):
-        for pat in SOURCES:
-            for f in sorted((repo / top).rglob(pat)):
-                # (include/maya/sycl_compat is the Intel build's own layer, and CUDA_ONLY_FILES are CUDA-only
-                #  targets: the HIP build never compiles any of them)
-                if (compat in f.parents or compat.parent / "sycl_compat" in f.parents or
-                        f.relative_to(repo).as_posix() in CUDA_ONLY_FILES):
-                    continue
-                text = strip_comments_and_strings(f.read_text(encoding="utf-8", errors="replace"))
-                for no, line in hip_lines(text):
-                    for name in NAME.findall(line):
-                        if name not in have:
-                            found.append((str(f.relative_to(repo)), no, name))
-    return found
+    return [(rel, no, name) for rel, no, line in source_lines(repo) for name in NAME.findall(line)]
 
 
 def bad_attr_order(repo: Path) -> list:
-    """[(file, line, snippet)] for every HIP-compiled line putting alignas/[[...]] after __shared__ etc."""
-    compat = repo / "include" / "maya" / "hip_compat"
-    found = []
-    for top in ("src", "include", "tests"):
-        base = repo / top
-        if not base.is_dir():
-            continue
-        for pat in SOURCES:
-            for f in sorted(base.rglob(pat)):
-                if (compat in f.parents or compat.parent / "sycl_compat" in f.parents or
-                        f.relative_to(repo).as_posix() in CUDA_ONLY_FILES):
-                    continue
-                text = strip_comments_and_strings(f.read_text(encoding="utf-8", errors="replace"))
-                for no, line in hip_lines(text):
-                    m = BAD_ATTR_ORDER.search(line)
-                    if m:
-                        found.append((str(f.relative_to(repo)), no, m.group(0)))
-    return found
+    return [(rel, no, match.group()) for rel, no, line in source_lines(repo)
+            if (match := BAD_ATTR_ORDER.search(line))]
 
 
 def main() -> int:
     repo = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
     bad = unmapped(repo)
     for f, no, name in bad:
-        print(f"{f}:{no}: {name} has no mapping in include/maya/hip_compat/ (the AMD build will not compile)")
+        print(f"{f}:{no}: {name} is visible to HIP (use the portable API from q4_gpu.h)")
     bad_attr = bad_attr_order(repo)
     for f, no, snippet in bad_attr:
         print(f"{f}:{no}: '{snippet}' puts a C++11 attribute after a HIP qualifier "
               f"(clang 21 / ROCm 7.2 rejects this; put alignas(...) before __shared__)")
     if not bad and not bad_attr:
-        print("hip_compat: every CUDA name is mapped and no __shared__ alignas(...) order issues found")
+        print("hip_compat: no CUDA-only names visible to HIP and no __shared__ alignas(...) order issues found")
     return 1 if (bad or bad_attr) else 0
 
 

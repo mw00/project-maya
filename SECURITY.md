@@ -13,7 +13,7 @@ then `./setup.sh`.
 
 ## What is in scope
 
-The engine, the server, the web page, the setup and launcher (`setup.py`, `maya.py`, `maya.sh`, `START-MAYA.bat`) and
+The engine, the server, the web page, the setup and launcher (`maya.py`, `maya.sh`, `START-MAYA.bat`) and
 the quantization tools. The model weights are out of scope: they come from their authors and from
 [Hugging Face](https://huggingface.co/peasantsmith); report a problem in a model to its authors.
 

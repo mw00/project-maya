@@ -1,7 +1,7 @@
 # Project Maya - qwen4moe
 #
-# The Windows twin of tools/qwen4/ci/build_backend.sh: the CI build of the qwen4moe engine (src/qwen4moe) for one
-# backend. It configures and builds maya-qwen4moe.exe and its test programs with the backend switched on, then compiles
+# The Windows twin of tools/qwen4/ci/build_backend.sh: the CI build of the qwen4moe engine (maya-core) for one
+# backend. It configures and builds maya-core.exe and its test programs with the backend switched on, then compiles
 # every GPU kernel for the backend's targets. Used by .github/workflows/qwen4moe-windows-build.yml (windows-2022: the
 # CPU build with the unit tests, and compile-only builds for CUDA, HIP and SYCL). The arguments, the steps, the summary
 # line and the exit status are those of build_backend.sh; what differs on Windows is said below.
@@ -24,19 +24,19 @@
 #              be on PATH.
 #   configure  cmake -G Ninja -DCMAKE_BUILD_TYPE=Release with MAYA_ENABLE_CUDA / _HIP / _SYCL=ON and the targets
 #              (CMAKE_CUDA_ARCHITECTURES, CMAKE_HIP_ARCHITECTURES, Q4_SYCL_TARGETS). The source is the top-level
-#              CMakeLists.txt with MAYA_QWEN4MOE_ONLY=ON and MAYA_BUILD_TESTS=ON once it defines that option, else
-#              tests/qwen4moe (the standalone build). The C++ compiler is cl (cpu, cuda), ROCm's clang++ (hip, with
-#              clang.exe as the C and HIP compiler) or icx (sycl, with cl for C). cmake/qwen4moe.cmake builds the GPU
+#              CMakeLists.txt with MAYA_BUILD_TESTS=ON by default, or
+#              tests/maya-core (the standalone build). The C++ compiler is cl (cpu, cuda), ROCm's clang++ (hip, with
+#              clang.exe as the C and HIP compiler) or icx (sycl, with cl for C). cmake/maya-core.cmake builds the GPU
 #              library (q4_gpu, q4_sycl) as soon as kernel sources exist, and its configure-time checks run here.
-#   build      every target: maya-qwen4moe.exe, the test programs and the GPU library. Nothing is run.
-#   runtime    Windows only. hip: once maya-qwen4moe.exe loads amdhip64*.dll (dumpbin /dependents), that DLL,
+#   build      every target: maya-core.exe, the test programs and the GPU library. Nothing is run.
+#   runtime    Windows only. hip: once maya-core.exe loads amdhip64*.dll (dumpbin /dependents), that DLL,
 #              rocm_kpack.dll and amd_comgr*.dll must be beside the exe (plan 4.8: otherwise Windows loads the display
 #              driver's amdhip64 from System32 first). cuda and sycl: the toolkit DLLs the exe loads are only listed.
 #   tests      only with Q4_CI_TEST=1: ctest, which needs the tiny GGUFs in bench/qwen4moe (tools/qwen4/make_tiny_gguf.py)
-#   kernels    cuda, hip, sycl: what tools/qwen4/gpu_compile_check.sh compiles on Linux - every src/qwen4moe/gpu/*.cu
-#              and *.h (but q4_gpu_emu.h), and for sycl the gpu headers and src/qwen4moe/sycl/*.cpp and *.h - each file
+#   kernels    cuda, hip, sycl: what tools/qwen4/gpu_compile_check.sh compiles on Linux - every maya-core/gpu/*.cu
+#              and *.h (but q4_gpu_emu.h), and for sycl the gpu headers and maya-core/sycl/*.cpp and *.h - each file
 #              on its own, all targets in one compile, warnings as errors, with the Windows flags of
-#              docs/qwen4moe/GPU_DESIGN.md 1.4:
+#              docs/maya-core/GPU_DESIGN.md 1.4:
 #                cuda  nvcc -std=c++17 -O3 --fmad=false -Werror all-warnings -Xptxas --warning-as-error, and for cl
 #                      /W4 /WX /permissive- /utf-8 /Zc:__cplusplus /EHsc, with the toolkit's <headers> external
 #                      (/external:anglebrackets /external:W0) and C4505 off (nvcc's own host stub defines unused statics)
@@ -61,7 +61,7 @@
 #
 # Output: the log of each step (also kept in BUILD_DIR\q4-ci-<step>.log), then one summary line, which is written to
 # BUILD_DIR\q4-ci-summary.txt as well and, under GitHub Actions, to the step outputs `summary` and `engine` (the path
-# of the built maya-qwen4moe.exe, empty when it was not built). The workflow appends the summary line to the job summary.
+# of the built maya-core.exe, empty when it was not built). The workflow appends the summary line to the job summary.
 #
 # Needs PowerShell 7.2 or newer (pwsh). It runs on Linux too, with the GNU-style flags of gpu_compile_check.sh and
 # without the runtime step, which is how the script itself is checked against tools/qwen4/gpu_toolchains.sh's
@@ -479,21 +479,14 @@ Stop-LogGroup
 # ------------------------------------------------------------------------------------------------------------------
 # configure
 
-if ($Entry -eq 'auto') {
-    $Entry = 'standalone'
-    $top = Join-Path $Root 'CMakeLists.txt'
-    if ((Test-Path -LiteralPath $top) -and
-        (Select-String -LiteralPath $top -Pattern '^\s*(option|set)\s*\(\s*MAYA_QWEN4MOE_ONLY(\s|\))' -Quiet)) {
-        $Entry = 'top'
-    }
-}
+if ($Entry -eq 'auto') { $Entry = 'top' }
 if ($Entry -eq 'top') {
     $srcDir = $Root
-    $srcDesc = 'CMakeLists.txt, MAYA_QWEN4MOE_ONLY=ON'
-    $entryArgs = @('-DMAYA_QWEN4MOE_ONLY=ON', '-DMAYA_BUILD_TESTS=ON')
+    $srcDesc = 'CMakeLists.txt'
+    $entryArgs = @('-DMAYA_BUILD_TESTS=ON')
 } else {
-    $srcDir = Join-Path $Root 'tests/qwen4moe'
-    $srcDesc = 'tests/qwen4moe'
+    $srcDir = Join-Path $Root 'tests/maya-core'
+    $srcDesc = 'tests/maya-core'
     $entryArgs = @()
 }
 $cfg = @('-S', $srcDir, '-B', $Build) + $Gen + @('-DCMAKE_BUILD_TYPE=Release') + $entryArgs
@@ -572,7 +565,7 @@ if ($St.configure -eq 'ok') {
         Write-Annotation "build failed (exit $rc)"
     }
 
-    $found = Find-BuildFile "maya-qwen4moe$Exe" | Select-Object -First 1
+    $found = Find-BuildFile "maya-core$Exe" | Select-Object -First 1
     if ($found) { $Engine = $found.FullName }
     if ($IsWindows) {
         $progs = Find-BuildFile 'q4_*.exe'
@@ -584,12 +577,12 @@ if ($St.configure -eq 'ok') {
                 Where-Object { $_ -in @('q4_gpu', 'q4_sycl') })
     }
     $libs = @($libs | Sort-Object -Unique)
-    $Desc.build = "$(if ($Engine) { 'maya-qwen4moe, ' })$($progs.Count) test programs"
+    $Desc.build = "$(if ($Engine) { 'maya-core, ' })$($progs.Count) test programs"
     if ($Backend -ne 'cpu') {
         $kdir = if ($Backend -eq 'sycl') { 'sycl' } else { 'gpu' }
         $kext = if ($Backend -eq 'sycl') { '*.cpp' } else { '*.cu' }
-        $kpat = "src/qwen4moe/$kdir/$kext"
-        $ksrc = @(Get-ChildItem -LiteralPath (Join-Path $Root "src/qwen4moe/$kdir") -Filter $kext -File -ErrorAction SilentlyContinue)
+        $kpat = "maya-core/$kdir/$kext"
+        $ksrc = @(Get-ChildItem -LiteralPath (Join-Path $Root "maya-core/$kdir") -Filter $kext -File -ErrorAction SilentlyContinue)
         if ($libs.Count -gt 0) {
             $Desc.build = "$($Desc.build), GPU library $($libs -join ' ')"
         } elseif ($ksrc.Count -gt 0) {
@@ -601,14 +594,14 @@ if ($St.configure -eq 'ok') {
     }
     if ($St.build -eq 'ok' -and -not $Engine) {
         $St.build = 'FAILED'
-        Write-Annotation 'the build passed but made no maya-qwen4moe.exe'
+        Write-Annotation 'the build passed but made no maya-core.exe'
     }
 } else {
     $St.build = 'skipped'
 }
 
 # ------------------------------------------------------------------------------------------------------------------
-# runtime: the toolkit DLLs maya-qwen4moe.exe loads (Windows)
+# runtime: the toolkit DLLs maya-core.exe loads (Windows)
 
 function Get-ImportedDlls([string] $File) {
     # the DLLs a program imports (dumpbin /dependents; delay-loaded ones included), $null when dumpbin fails
@@ -620,7 +613,7 @@ function Get-ImportedDlls([string] $File) {
 }
 
 if ($IsWindows -and $Backend -ne 'cpu' -and $Engine) {
-    Start-LogGroup 'runtime (the toolkit DLLs maya-qwen4moe.exe loads)'
+    Start-LogGroup 'runtime (the toolkit DLLs maya-core.exe loads)'
     $w = [Diagnostics.Stopwatch]::StartNew()
     $dirs = @()
     switch ($Backend) {
@@ -679,14 +672,14 @@ if ($IsWindows -and $Backend -ne 'cpu' -and $Engine) {
             } else {
                 $St.runtime = 'FAILED'
                 $Desc.runtime = "not beside the exe: $($missing -join ', ')"
-                Write-Annotation ("maya-qwen4moe.exe loads {0} but the build did not put them beside it " -f ($missing -join ', ') +
-                    '(cmake/qwen4moe.cmake must copy them, plan 4.8)')
+                Write-Annotation ("maya-core.exe loads {0} but the build did not put them beside it " -f ($missing -join ', ') +
+                    '(cmake/maya-core.cmake must copy them, plan 4.8)')
             }
         } else {
             $St.runtime = 'ok'
             $Desc.runtime = if ($needed.Count -eq 0) { 'loads no toolkit DLL' } else { "loads $($rows -join ', ')" }
         }
-        Write-Host "maya-qwen4moe.exe imports: $($imports -join ' ')"
+        Write-Host "maya-core.exe imports: $($imports -join ' ')"
         Write-Host "toolkit directories: $($dirs -join '; ')"
         foreach ($r in $rows) { Write-Host "  $r" }
     }
@@ -735,8 +728,8 @@ if ($RunTests) {
 if ($Backend -ne 'cpu') {
     Start-LogGroup 'kernels (each GPU source and header compiled on its own)'
     $w = [Diagnostics.Stopwatch]::StartNew()
-    $gpuDir = Join-Path $Root 'src/qwen4moe/gpu'
-    $syclDir = Join-Path $Root 'src/qwen4moe/sycl'
+    $gpuDir = Join-Path $Root 'maya-core/gpu'
+    $syclDir = Join-Path $Root 'maya-core/sycl'
     $work = Join-Path $Build 'q4-ci-kernels'
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     $null = New-Item -ItemType Directory -Force -Path (Join-Path $work 'tu'), (Join-Path $work 'obj'), (Join-Path $work 'log')
@@ -747,9 +740,9 @@ if ($Backend -ne 'cpu') {
             Where-Object { $_.Extension -eq '.cpp' -or $_.Extension -eq '.h' } | Sort-Object Name)
     $files = if ($Backend -eq 'sycl') { @($gpuFiles | Where-Object { $_.Extension -eq '.h' }) + $syclFiles } else { $gpuFiles }
 
-    $inc = @('-I', $gpuDir, '-I', (Join-Path $Root 'src/qwen4moe'))
+    $inc = @('-I', $gpuDir, '-I', (Join-Path $Root 'maya-core'))
     if (Test-Path -LiteralPath $syclDir) { $inc += @('-I', $syclDir) }
-    # the engine's Windows defines (cmake/qwen4moe.cmake gives them to every MSVC-style build of q4_core)
+    # the engine's Windows defines (cmake/maya-core.cmake gives them to every MSVC-style build of q4_core)
     $defs = if ($IsWindows) { @('-D_CRT_SECURE_NO_WARNINGS', '-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN') } else { @() }
 
     # toolchains: name, the targets of one compile, and a function of (translation unit, output, targets) -> arguments
@@ -832,8 +825,8 @@ if ($Backend -ne 'cpu') {
             }
         }
     }
-    $inSycl = if ($Backend -eq 'sycl') { ", $($syclFiles.Count) in src/qwen4moe/sycl" } else { '' }
-    Write-Host "kernels: $($gpuFiles.Count) files in src/qwen4moe/gpu$inSycl, $($jobList.Count) compiles, -j$Jobs"
+    $inSycl = if ($Backend -eq 'sycl') { ", $($syclFiles.Count) in maya-core/sycl" } else { '' }
+    Write-Host "kernels: $($gpuFiles.Count) files in maya-core/gpu$inSycl, $($jobList.Count) compiles, -j$Jobs"
     foreach ($tc in $toolchains) {
         Write-Host "  $($tc.Name): $($tc.Program)$(if ($tc.Sg) { ", sub-group $($tc.Sg)" }): $($Targets -join ' ')"
     }

@@ -1,0 +1,118 @@
+{
+  "spec": "docs/maya-core/spec/modules.md",
+  "schema": 1,
+  "id": "ling",
+  "display_name": "Ling-3.2-air",
+  "module_abi": {
+    "major": 1,
+    "minor": 0
+  },
+  "formats": [
+    "gguf",
+    "fitq"
+  ],
+  "gguf_architecture": [
+    "ling3_2"
+  ],
+  "hf_model_types": [
+    "ling3_2"
+  ],
+  "capabilities": {
+    "vision": true,
+    "mtp": false,
+    "parallel": true
+  },
+  "hardware": {
+    "backends": [
+      "cpu",
+      "cuda",
+      "hip",
+      "sycl"
+    ],
+    "min_cuda_cc": 60
+  },
+  "config_schema": {
+    "n_layer": "u32",
+    "n_embd": "u32",
+    "n_head": "u32",
+    "n_kv_head": "u32",
+    "head_dim": "u32",
+    "n_expert": "u32",
+    "n_expert_used": "u32",
+    "n_ff": "u32",
+    "n_shared": "u32",
+    "hc_mult": "u32",
+    "n_rot": "u32",
+    "n_vocab": "u32",
+    "window": "u32"
+  },
+  "metadata_keys": [
+    "general.architecture",
+    "tokenizer.ggml.pre",
+    "ling.block_count",
+    "ling.context_length",
+    "ling.embedding_length",
+    "ling.expert_count",
+    "ling.kv_format",
+    "ling.attention.head_count",
+    "ling.attention.head_count_kv",
+    "ling.attention.key_length",
+    "ling.expert_used_count",
+    "ling.feed_forward_length",
+    "ling.expert_shared_feed_forward_length",
+    "ling.hyper_connection.count",
+    "ling.rope.dimension_count",
+    "ling.attention.sliding_window",
+    "ling.vocab_size"
+  ],
+  "defaults": {
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "ctx_max": 131072
+  },
+  "chat": {
+    "template": "from_model"
+  },
+  "info_keys": [
+    {
+      "key": "kv_format",
+      "label": "KV format",
+      "unit": "enum"
+    },
+    {
+      "key": "experts_vram",
+      "label": "Experts in VRAM",
+      "unit": "count"
+    },
+    {
+      "key": "draft_accepted",
+      "label": "Drafts accepted",
+      "unit": "count"
+    },
+    {
+      "key": "mixed_gate_up",
+      "label": "Mixed gate/up quant types",
+      "unit": "bool"
+    },
+    {
+      "key": "post_silu_clamp",
+      "label": "Post-SiLU clamp limit",
+      "unit": "float"
+    },
+    {
+      "key": "vision_lending",
+      "label": "Vision GPU lending",
+      "unit": "enum"
+    }
+  ],
+  "policy": {
+    "mixed_gate_up_types": true,
+    "post_silu_clamp": 7.0,
+    "vision_gpu_lending": true,
+    "module_abi_v1_frozen": true
+  },
+  "tests": {
+    "prompts": 4,
+    "templates": 2
+  }
+}

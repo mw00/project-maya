@@ -2,18 +2,18 @@
 # Project Maya - qwen4moe
 # Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
 #
-# check_goldens.py: checks the vision goldens of tests/qwen4moe/vision from Python (standard library and numpy only),
+# check_goldens.py: checks the vision goldens of tests/maya-core/vision from Python (standard library and numpy only),
 # for the server side of pictures, which resizes them before the engine sees them (PROTOCOL.md 3.3):
-#   1. the source pictures made here (the formula of tests/qwen4moe/vision/q4v_pictures.h) have the FNV-1a-64 the
+#   1. the source pictures made here (the formula of tests/maya-core/vision/q4v_pictures.h) have the FNV-1a-64 the
 #      goldens hold, so the C++ and Python generators agree;
 #   2. the preprocessed sizes the goldens hold are those of mtmd's Qwen3-VL sizing (calc_size_preserved_ratio in
 #      float32, round half to even, 8 to 4096 tokens; video frames only snapped to the grid) and of a Python
 #      smart_resize in double precision with round() (serve/mm3_vision.py's form);
 #   3. the resized RGB files (<case>.rgb, <case>.f<frame>.rgb) have the size and the FNV-1a-64 of the goldens.
 # With --ppm DIR it also writes every source picture as a binary PPM: llama-mtmd-cli reads them (stb_image), and
-# tests/qwen4moe/vision/README.md shows how to compare Pillow's BICUBIC resize of them with the .rgb files.
+# tests/maya-core/vision/README.md shows how to compare Pillow's BICUBIC resize of them with the .rgb files.
 #
-# usage: check_goldens.py [--golden tests/qwen4moe/vision] [--ppm DIR]
+# usage: check_goldens.py [--golden tests/maya-core/vision] [--ppm DIR]
 # Exit status 0 when every check holds, 1 otherwise.
 
 import argparse
@@ -24,14 +24,14 @@ import sys
 
 import numpy as np
 
-CASES = [  # name, key, width, height, frames (tests/qwen4moe/vision/q4v_pictures.h)
+CASES = [  # name, key, width, height, frames (tests/maya-core/vision/q4v_pictures.h)
     ("square", 1, 62, 62, 1),
     ("nonsquare", 2, 100, 52, 1),
     ("small", 3, 10, 7, 1),
     ("large", 4, 600, 520, 1),
     ("clip", 10, 50, 30, 3),
 ]
-PATCH, MERGE = 4, 2                 # the tiny tower (tests/qwen4moe/vision/manifest.json)
+PATCH, MERGE = 4, 2                 # the tiny tower (tests/maya-core/vision/manifest.json)
 MIN_TOKENS, MAX_TOKENS = 8, 4096    # mtmd's Qwen3-VL defaults; the Qwen4 mmproj has no image_min/max_pixels keys
 
 M32 = 0xFFFFFFFF
@@ -141,7 +141,7 @@ def frame_size(w, h):
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--golden", default=os.path.join(here, "..", "..", "..", "tests", "qwen4moe", "vision"))
+    ap.add_argument("--golden", default=os.path.join(here, "..", "..", "..", "tests", "maya-core", "vision"))
     ap.add_argument("--ppm", help="write the source pictures as PPM files into this directory")
     a = ap.parse_args()
     ok = True

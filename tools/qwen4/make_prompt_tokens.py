@@ -1,7 +1,7 @@
 # Project Maya - qwen4moe
-"""tools/qwen4/make_prompt_tokens.py - the long prompts of the prompt bench (tests/qwen4moe/gpu_real/q4_real_prompt.cpp).
+"""tools/qwen4/make_prompt_tokens.py - the long prompts of the prompt bench (tests/maya-core/gpu_real/q4_real_prompt.cpp).
 
-Tokenises repository text with the engine's tokenizer (serve/qwen4_tokenizer.py) and the real Qwen4 vocabulary, and
+Tokenises repository text with the engine's tokenizer (maya_app/tok) and the real Qwen4 vocabulary, and
 writes the ids as little-endian int32: the file q4_real_prompt.cpp reads. The text is the repository's own (docs,
 sources, tests), in a fixed order, so two runs of the bench read the same ids.
 
@@ -18,14 +18,14 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from serve import qwen4_tokenizer as Q  # noqa: E402
+from maya_app import tok as Q  # noqa: E402
 
 VOCAB = ROOT / "bench" / "qwen4moe" / "real-vocab.gguf"
-VOCAB_XZ = ROOT / "tests" / "qwen4moe" / "tokenizer" / "real-vocab.gguf.xz"
+VOCAB_XZ = ROOT / "tests" / "maya-core" / "tokenizer" / "real-vocab.gguf.xz"
 
-# the texts, in this order: prose, then the engine's own sources, then the reference's C++
-GLOBS = ("docs/qwen4moe/*.md", "docs/*.md", "src/qwen4moe/*.cpp", "src/qwen4moe/*.h", "src/qwen4moe/gpu/*.h",
-         "tests/qwen4moe/*.py", "serve/*.py", "ref/llama.cpp-qwen4/src/*.cpp")
+# the texts, in this order: prose, then the engine's own sources
+GLOBS = ("docs/maya-core/*.md", "docs/*.md", "maya-core/*.cpp", "maya-core/*.h", "maya-core/gpu/*.h",
+         "tests/maya-core/*.py", "maya_app/serve/*.py")
 
 
 def vocab_path(given: str | None) -> pathlib.Path:
@@ -57,7 +57,7 @@ def main() -> int:
     ap.add_argument("--n", type=int, default=16384)
     ap.add_argument("--vocab", default=None)
     a = ap.parse_args()
-    tok = Q.Qwen4Tokenizer.from_gguf(vocab_path(a.vocab))
+    tok = Q.from_gguf(vocab_path(a.vocab))
     ids = tok.encode(corpus())
     if len(ids) < a.n:
         raise SystemExit(f"only {len(ids)} tokens of repository text, {a.n} asked for")

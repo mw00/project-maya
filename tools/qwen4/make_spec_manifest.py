@@ -2,7 +2,7 @@
 # Project Maya - qwen4moe
 #
 # Writes tools/qwen4/spec_manifest.json, the GGUF format of the Qwen4 MoE models as llama.cpp commit c1ba741d (PR
-# #33626, "add qwen4") reads and writes it. `maya-qwen4moe --check-file` (src/qwen4moe/q4_check.cpp) checks files
+# #33626, "add qwen4") reads and writes it. `maya-core --check-file` (maya-core/q4_check.cpp) checks files
 # against it (plan step 8.0).
 #
 # The manifest is made from the sources, not by hand:
@@ -17,7 +17,7 @@
 # What the scan cannot see is stated once below (VARS, RULES, CONDITIONS, LAYOUT_RULES), each entry pinned to the
 # source line it restates: the generator fails if a pinned line is missing or ambiguous, so the manifest cannot
 # drift from the sources silently. Every entry of the manifest carries its source as "file:line" (upstream paths at
-# c1ba741d; the files vendored under ref/llama.cpp-qwen4 are byte-identical copies, checked here).
+# c1ba741d).
 #
 # usage: python3 -I tools/qwen4/make_spec_manifest.py [--llama-cpp DIR] [--out FILE] [--check]
 #   DIR    a llama.cpp checkout at c1ba741d (default: $Q4_LLAMA_CPP, else ../ggml-org/llama.cpp next to the repo's
@@ -40,15 +40,8 @@ PROJECTOR_ENUM = "PROJECTOR_TYPE_QWEN3VL"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
-VENDORED = "ref/llama.cpp-qwen4"
-VENDORED_FILES = {
-    "src/models/qwen4exp.cpp": "src/models/qwen4exp.cpp",
-    "conversion/qwen4exp.py": "conversion/qwen4exp.py",
-    "models/templates/Qwen4-35B-A3B.jinja": "models/templates/Qwen4-35B-A3B.jinja",
-}
 TEMPLATE = "models/templates/Qwen4-35B-A3B.jinja"
-TEMPLATE_COPY = "tools/qwen4/chat_template.jinja"   # the engine's copy, built into maya-qwen4moe (must stay identical)
-STUBS = "tests/qwen4moe/real_stubs/real_headers.json"
+STUBS = "tests/maya-core/real_stubs/real_headers.json"
 
 
 class GenError(Exception):
@@ -1534,10 +1527,6 @@ def build(llama_dir, root):
         head = subprocess.run(["git", "-C", llama_dir, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         if head != SPEC_COMMIT:
             raise GenError(f"{llama_dir} is at {head}, not {SPEC_COMMIT}")
-    for up, ven in VENDORED_FILES.items():
-        with open(os.path.join(root, VENDORED, ven), "rb") as f:
-            if f.read() != tree(up).raw:
-                raise GenError(f"{VENDORED}/{ven} differs from {up} at {SPEC_REF}")
     g = Gen(tree)
     g.mm_rules_u32 = []
     envm = dict(ENV_MODEL)
@@ -1650,9 +1639,6 @@ def build(llama_dir, root):
     mm_vars = {name: {"expr": e, "src": tree.pins(p)} for name, e, p in MMPROJ_VARS}
 
     tmpl = tree(TEMPLATE)
-    with open(os.path.join(root, TEMPLATE_COPY), "rb") as f:
-        if f.read() != tmpl.raw:
-            raise GenError(f"{TEMPLATE_COPY} differs from {TEMPLATE} at {SPEC_REF}")
     stubs = json.load(open(os.path.join(root, STUBS)))
     known = []
     for f in stubs["files"]:
@@ -1708,7 +1694,7 @@ def build(llama_dir, root):
         "spec_ref": SPEC_REF, "spec_commit": SPEC_COMMIT, "arch": ARCH, "projector": PROJECTOR,
         "made_by": "tools/qwen4/make_spec_manifest.py (from the sources; do not edit by hand)",
         "notes": [
-            "src is file:line in llama.cpp at spec_commit; ref/llama.cpp-qwen4 holds byte-identical copies of the qwen4exp files",
+            "src is file:line in llama.cpp at spec_commit",
             "expressions: integers, 'strings', vars, il; has key key_or arr_len arr_len_or arr_at arr_has arr_max arr_max_sum "
             "arr_nz_common arr_ranges_ok is_arr has_tensor tensor_ne tensor_type count_layers max min is_recr is_ple; "
             "?: || && == != < <= > >= + - * / % ! (C semantics, 64-bit)",
@@ -1733,7 +1719,7 @@ def build(llama_dir, root):
         "layout_rules": [{"id": i, "text": t, "src": tree.pins(p)} for i, t, p in LAYOUT_RULES],
         "type_rules": type_rules,
         "type_classes": {k: {"types": v[0], "src": tree.pins(v[1])} for k, v in TYPE_CLASSES.items()},
-        "template": {"path": TEMPLATE, "vendored": f"{VENDORED}/{VENDORED_FILES[TEMPLATE]}", "engine_copy": TEMPLATE_COPY,
+        "template": {"path": TEMPLATE,
                      "sha256": tmpl.sha256, "bytes": len(tmpl.raw)},
         "known_files": {"repo": stubs["repo"], "revision": stubs["revision"], "files": known},
     }

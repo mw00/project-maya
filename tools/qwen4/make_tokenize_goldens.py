@@ -1,6 +1,6 @@
 # Project Maya - qwen4moe
 # Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
-"""Tokenizer goldens for serve/qwen4_tokenizer.py, from llama.cpp (c1ba741d): its `llama-tokenize` for the ids, and a
+"""Tokenizer goldens for maya_app/tok, from llama.cpp (c1ba741d): its `llama-tokenize` for the ids, and a
 small probe of its vocabulary API (libllama, compiled here) for everything else.
 
 Vocabularies (each stored whole in the goldens, so the test needs neither llama.cpp nor a GGUF):
@@ -53,7 +53,7 @@ import q4gguf as G  # noqa: E402
 
 DEFAULT_LLAMA = Path(os.environ.get("LLAMA_CPP_DIR") or Path.home() / "ggml-org" / "llama.cpp")
 DEFAULT_GGUF = ROOT / "bench" / "qwen4moe" / "q4tiny-full.gguf"
-DEFAULT_OUT = ROOT / "tests" / "qwen4moe" / "tokenizer" / "goldens.json"
+DEFAULT_OUT = ROOT / "tests" / "maya-core" / "tokenizer" / "goldens.json"
 SEED = 20261204
 # 24 code points a later Unicode (16, 17) gives a letter, mark or number class that llama.cpp's Unicode 15.1 tables do
 # not: a sample taken once with a Unicode 17 classifier, kept fixed so that the texts stay the same
@@ -475,7 +475,7 @@ def main() -> int:
                     help="llama.cpp checkout at c1ba741d with build-cpu/ (llama-tokenize, libllama)")
     ap.add_argument("--gguf", type=Path, default=DEFAULT_GGUF)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
-    ap.add_argument("--compare", action="store_true", help="also report how serve/qwen4_tokenizer.py agrees")
+    ap.add_argument("--compare", action="store_true", help="also report how maya_app/tok agrees")
     a = ap.parse_args()
     exe = a.llama_cpp / "build-cpu" / "bin" / "llama-tokenize"
     if not exe.is_file():
@@ -496,7 +496,7 @@ def main() -> int:
     sha = hashlib.sha256(a.gguf.read_bytes()).hexdigest()
     seqs = {"qwen4": detok_sequences(base, 240, SEED + 1), "edge": detok_sequences(edge, 240, SEED + 2)}
     golden = {
-        "about": "Project Maya - qwen4moe: tokenizer goldens for serve/qwen4_tokenizer.py, made by "
+        "about": "Project Maya - qwen4moe: tokenizer goldens for maya_app/tok, made by "
                  "tools/qwen4/make_tokenize_goldens.py from llama.cpp: per vocabulary and text the ids with special "
                  "tokens parsed and not (llama-tokenize); per vocabulary and variant what libllama's vocabulary API "
                  "says (attributes, end-of-generation ids, special ids, pieces, detokenize digests).",
@@ -583,15 +583,15 @@ def main() -> int:
 
 
 def build(golden: dict, name: str):
-    """The serve/qwen4_tokenizer.py tokenizer of a vocabulary or variant of the goldens."""
-    sys.path.insert(0, str(ROOT / "serve"))
-    import qwen4_tokenizer as QT
-    if name in golden["vocabularies"]:
-        v = golden["vocabularies"][name]
-        return QT.Qwen4Tokenizer(v["tokens"], v["token_type"], v["merges"], v["pre"], v["meta"])
-    var = golden["variants"][name]
-    v = golden["vocabularies"][var["vocabulary"]]
-    return QT.Qwen4Tokenizer(v["tokens"], v["token_type"], v["merges"], var["pre"], {**v["meta"], **var["meta"]})
+    """Construct the same vocabulary and overrides for the application tokenizer."""
+    sys.path.insert(0, str(ROOT))
+    from maya_app.tok import GGUFMetadata, from_gguf
+    variant = golden["variants"].get(name, {})
+    v = golden["vocabularies"][variant.get("vocabulary", name)]
+    kv = {**v["meta"], **variant.get("meta", {}), "tokenizer.ggml.model": "gpt2",
+          "tokenizer.ggml.tokens": v["tokens"], "tokenizer.ggml.token_type": v["token_type"],
+          "tokenizer.ggml.merges": v["merges"], "tokenizer.ggml.pre": variant.get("pre", v.get("pre"))}
+    return from_gguf(GGUFMetadata(3, 0, len(kv), kv))
 
 
 def compare(golden: dict) -> None:
@@ -602,18 +602,16 @@ def compare(golden: dict) -> None:
         for mode, ps in (("special", True), ("plain", False)):
             cases = golden["cases"][golden["variants"].get(name, {}).get("cases", name)]
             for text, want in zip(golden["texts"], cases[mode]):
-                got = tok.encode(text, parse_special=ps, add_special=add)
+                got = tok.encode(text, parse_special=ps, add_special_tokens=add)
                 if got != want:
                     bad += 1
                     if bad <= 5:
                         print(f"  {name}/{mode}: {text!r}\n    llama {want}\n    here  {got}")
-        pbad = sum(tok.token_bytes(i) != bytes.fromhex(h) for i, h in enumerate(lv["piece"]))
-        abad = sum(x != y for x, y in zip(tok._attrs, lv["attr"]))
-        seqs = golden["cases"][lv["vocabulary"]]["special"] + golden["detok_sequences"][lv["vocabulary"]]
-        dbad = sum(detok_digest([tok.detokenize(q, bool(k & 2), bool(k & 1)) for k in range(4)]) !=
-                   lv["detok"][16 * j:16 * j + 16] for j, q in enumerate(seqs))
-        print(f"{name}: {bad} id mismatches, {pbad} piece mismatches, {abad} attribute mismatches, "
-              f"{dbad} detokenize mismatches, eog {'same' if tok.eog_ids == lv['eog'] else 'DIFFERENT'}")
+        # The public API exposes UTF-8 text. Compare decoded reference bytes
+        # for each token, with the same replacement policy for incomplete UTF-8.
+        pbad = sum(tok.decode([i]) != bytes.fromhex(h).decode("utf-8", "replace")
+                   for i, h in enumerate(lv["piece"]))
+        print(f"{name}: {bad} id mismatches, {pbad} decoded piece mismatches")
 
 
 if __name__ == "__main__":

@@ -1,28 +1,9 @@
-# Frozen prompts are hashed byte for byte (manifest sha256): never convert their line endings.
-bench/prompts/** -text
-
-# the setup screen's Python packages (maya.py installs them from here, offline): zip files, byte for byte
-third_party/wheels/** -text
-
-# launchers keep their platform line endings wherever the repository is cloned
+# Keep launcher line endings consistent across checkouts.
 *.sh text eol=lf
 *.bat text eol=crlf
 
-# the glm5_next parity fixtures are BINARY float data - never convert line endings
-data/glm5-synth-dumps/** -text
-data/glm5-synth.gguf -text
-data/glm5-synth-dumps12/** -text
-data/glm5-big-dumps/** -text
-
-# a patch applied at configure time (CMakeLists.txt, the MMQ sources): byte for byte
+# Preserve binary profiles, fixtures and vendored files byte for byte.
+*.bin -text
+*.gguf -text
+third_party/wheels/** -text
 third_party/ggml/*.patch -text
-
-# the official DeepSeek-V4.1 encoding fixtures are compared byte for byte (serve/test_ds41_conformance.py)
-serve/fixtures/deepseek_v41/** -text
-# ... and MiniMax-M3.1-Flash's own chat template (serve/test_minimax_frontend.py checks its sha256)
-serve/fixtures/minimax_m31/chat_template.jinja -text
-# GLM-5.3's data (the official chat template's sha256, the hashed corpora, the float fixtures): byte for byte
-data/glm-dsa/** -text
-
-# the built-in chat template is hashed byte for byte (q4_check, tests/qwen4moe/test_check_file.cpp)
-tools/qwen4/chat_template.jinja -text

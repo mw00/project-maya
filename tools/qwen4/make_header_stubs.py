@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # Project Maya - qwen4moe
 #
-# Header stubs of the real Qwen4 GGUF files (plan step 8.0), for `maya-qwen4moe --check-file` and its test.
+# Header stubs of the real Qwen4 GGUF files (plan step 8.0), for `maya-core --check-file` and its test.
 #
 # The files of unsloth/Qwen4-35B-A3B-GGUF at the pinned revision weigh about 1.1 TB; their GGUF headers are what
 # step 8.0 checks. This tool keeps those headers, never any tensor data, in one compact JSON file
-# (tests/qwen4moe/real_stubs/real_headers.json, well under 2 MB) and writes header-only .gguf stubs back from it:
+# (tests/maya-core/real_stubs/real_headers.json, well under 2 MB) and writes header-only .gguf stubs back from it:
 #
 #   build   read the header bytes of every file (fetched with HTTP range requests of [0, header length), or given as
 #           <dir>__<name>.head files by --raw-dir) and write the compact JSON
@@ -20,11 +20,11 @@
 # arrays' sha256 are kept with them. A stub ends after its header, padded to the alignment: it holds no tensor data,
 # so `--check-file` reads it with --headers-only.
 #
-# tests/qwen4moe/test_check_file.cpp writes the same stubs (the same rules, in C++) at test time.
+# tests/maya-core/test_check_file.cpp writes the same stubs (the same rules, in C++) at test time.
 #
 # usage:
 #   python3 -I tools/qwen4/make_header_stubs.py build --model-json MODEL.json [--raw-dir DIR] [--fetch]
-#           [--out tests/qwen4moe/real_stubs/real_headers.json]
+#           [--out tests/maya-core/real_stubs/real_headers.json]
 #   python3 -I tools/qwen4/make_header_stubs.py write --out-dir DIR [--json ...]
 #   python3 -I tools/qwen4/make_header_stubs.py verify [--json ...]
 #
@@ -44,7 +44,7 @@ REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
-DEFAULT_JSON = os.path.join(ROOT, "tests", "qwen4moe", "real_stubs", "real_headers.json")
+DEFAULT_JSON = os.path.join(ROOT, "tests", "maya-core", "real_stubs", "real_headers.json")
 
 # GGUF value types (ggml/src/gguf.cpp, gguf_type)
 GT = {0: "u8", 1: "i8", 2: "u16", 3: "i16", 4: "u32", 5: "i32", 6: "f32", 7: "bool", 8: "str", 9: "arr",

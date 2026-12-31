@@ -1,0 +1,193 @@
+{
+  "spec": "docs/maya-core/spec/modules.md",
+  "schema": 1,
+  "id": "mm3",
+  "display_name": "MiniMax-M3.1-Flash",
+  "module_abi": {
+    "major": 1,
+    "minor": 0
+  },
+  "formats": [
+    "gguf",
+    "fitq",
+    "exl3"
+  ],
+  "gguf_architecture": [
+    "minimax_m3"
+  ],
+  "hf_model_types": [
+    "minimax_m3"
+  ],
+  "cli_aliases": [
+    "minimax-m3.1-flash",
+    "minimax-maya-xs",
+    "minimax-maya-s"
+  ],
+  "variants": [
+    {
+      "id": "minimax-m3.1-flash",
+      "display_name": "MiniMax-M3.1-Flash",
+      "real_gguf_architectures": [
+        "minimax-m3",
+        "minimax_m3"
+      ],
+      "attention": "msa_block_sparse",
+      "indexer_heads": 4,
+      "indexer_dim": 128,
+      "block_size": 128,
+      "norm": "gemma_rms",
+      "rope": "partial",
+      "epilogue": "swiglu_oai",
+      "kv_format": "fp4_hadamard"
+    }
+  ],
+  "capabilities": {
+    "vision": true,
+    "mtp": false,
+    "parallel": true,
+    "drafter": "dspark"
+  },
+  "hardware": {
+    "backends": [
+      "cpu",
+      "cuda",
+      "hip",
+      "sycl"
+    ],
+    "min_cuda_cc": 60
+  },
+  "policy": {
+    "kv_default": "fp4_hadamard",
+    "kv_allowed": [
+      "f16",
+      "q8",
+      "fp8",
+      "fp4",
+      "fp4_hadamard"
+    ],
+    "quant_decoders": [
+      "exl3",
+      "mxfp8",
+      "iq"
+    ],
+    "drafter_weight_format": "mxfp8",
+    "decode_pipeline_min_gpus": 3,
+    "vision_on_demand": true
+  },
+  "side_files": [
+    {
+      "role": "indexers",
+      "suffix": "-maya-indexers.bin",
+      "optional": true
+    },
+    {
+      "role": "drafter",
+      "family": "dspark",
+      "weight_format": "mxfp8",
+      "optional": true
+    },
+    {
+      "role": "mmproj",
+      "optional": true
+    }
+  ],
+  "config_schema": {
+    "n_layer": "u32",
+    "n_embd": "u32",
+    "n_head": "u32",
+    "n_kv_head": "u32",
+    "head_dim": "u32",
+    "n_expert": "u32",
+    "n_expert_used": "u32",
+    "n_ff": "u32",
+    "n_shared": "u32",
+    "hc_mult": "u32",
+    "n_rot": "u32",
+    "n_vocab": "u32",
+    "window": "u32",
+    "indexer_heads": "u32",
+    "indexer_dim": "u32",
+    "msa_block_size": "u32",
+    "msa_top_k": "u32",
+    "leading_dense_layers": "u32"
+  },
+  "metadata_keys": [
+    "general.architecture",
+    "tokenizer.ggml.pre",
+    "mm3.block_count",
+    "mm3.context_length",
+    "mm3.embedding_length",
+    "mm3.expert_count",
+    "mm3.kv_format",
+    "mm3.attention.head_count",
+    "mm3.attention.head_count_kv",
+    "mm3.attention.key_length",
+    "mm3.expert_used_count",
+    "mm3.feed_forward_length",
+    "mm3.expert_shared_feed_forward_length",
+    "mm3.hyper_connection.count",
+    "mm3.rope.dimension_count",
+    "mm3.attention.sliding_window",
+    "mm3.vocab_size",
+    "minimax-m3.block_count",
+    "minimax-m3.context_length",
+    "minimax-m3.embedding_length",
+    "minimax-m3.attention.head_count",
+    "minimax-m3.attention.head_count_kv",
+    "minimax-m3.attention.key_length",
+    "minimax-m3.attention.layer_norm_rms_epsilon",
+    "minimax-m3.attention.indexer.head_count",
+    "minimax-m3.attention.indexer.key_length",
+    "minimax-m3.attention.indexer.block_size",
+    "minimax-m3.attention.indexer.top_k",
+    "minimax-m3.rope.dimension_count",
+    "minimax-m3.rope.freq_base",
+    "minimax-m3.expert_count",
+    "minimax-m3.expert_used_count",
+    "minimax-m3.feed_forward_length",
+    "minimax-m3.expert_feed_forward_length",
+    "minimax-m3.expert_shared_feed_forward_length",
+    "minimax-m3.expert_weights_scale",
+    "minimax-m3.leading_dense_block_count",
+    "minimax-m3.vocab_size"
+  ],
+  "defaults": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "ctx_max": 262144
+  },
+  "chat": {
+    "template": "from_model"
+  },
+  "info_keys": [
+    {
+      "key": "kv_format",
+      "label": "KV format",
+      "unit": "enum"
+    },
+    {
+      "key": "experts_vram",
+      "label": "Experts in VRAM",
+      "unit": "count"
+    },
+    {
+      "key": "draft_accepted",
+      "label": "Drafts accepted",
+      "unit": "count"
+    },
+    {
+      "key": "pipeline_stages",
+      "label": "Decode pipeline stages",
+      "unit": "count"
+    },
+    {
+      "key": "quant_family",
+      "label": "Quant decoder",
+      "unit": "enum"
+    }
+  ],
+  "tests": {
+    "prompts": 4,
+    "templates": 2
+  }
+}

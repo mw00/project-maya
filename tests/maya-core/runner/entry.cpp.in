@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/test-runner.md
+#include <type_traits>
+
+// A case keeps its own translation unit, including local helpers and compiler flags.
+#ifdef Q4_CASE_SCOPE
+#define Q4_ENTRY_SCOPE @entry@
+#include "kernel_scope.h"
+namespace Q4_CASE_SCOPE {
+#endif
+#define main entry_@entry@
+#include "@source@"
+#undef main
+#ifdef Q4_INLINE_HOST
+#include "src/backend/static_host.cpp"
+#endif
+#ifdef Q4_CASE_SCOPE
+}
+using Q4_CASE_SCOPE::entry_@entry@;
+#endif
+
+namespace {
+template<class F> int invoke_case(F f, int argc, char **argv) {
+    if constexpr (std::is_invocable_v<F, int, char **>) {
+        return f(argc, argv);
+    } else {
+        return argc == 1 ? f() : 2;
+    }
+}
+}
+
+int run_@entry@(int argc, char **argv) {
+    return invoke_case(entry_@entry@, argc, argv);
+}

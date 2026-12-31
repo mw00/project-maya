@@ -33,7 +33,7 @@ afterwards: every run of the gate feeds the same ids, and a run of other ids is 
   your own llama.cpp build (or tokenize with anything that prints ids);
 * python with numpy (`~/q4venv` on the build machines);
 * disk, for a 152k vocabulary: 7 GB for the oracle's rows (all 322 positions), 1.8 GB for the reference's `_logits_`
-  file, 1.8 GB for each scored run — all scratch, deleted once the reports exist;
+  file, 1.8 GB for each scored run - all scratch, deleted once the reports exist;
 * RAM: the Q8_0 file's size, its context, and about 7 GB for the corpus' 5,760 scored rows while `make-ref`
   computes them (each row is kept as 152k log probabilities in double).
 
@@ -61,7 +61,7 @@ and tool prompts become single ids. Whatever you use, run it once and keep `corp
 every later step reads. The command prints each prompt's token count and stops with the list of prompts
 that are shorter than 322 tokens; if one is, lengthen its text in `golden_prompts.json` rather than padding it.
 
-`corpus.json` is now the frozen corpus: 36 prompts of exactly 322 ids. Keep it with the reference — it is what
+`corpus.json` is now the frozen corpus: 36 prompts of exactly 322 ids. Keep it with the reference - it is what
 `make-ref` and `make-kld` read.
 
 ## Step 2: the reference's rows (once)
@@ -102,7 +102,7 @@ it is above 0.01, the reference is not describing the model (wrong file, or a ti
 understate. `make-ref` also prints the file's size (about 6 MB) and `info` prints its sha256; both go into the release
 notes, because a KL without the reference it was measured against means nothing.
 
-`ref.kld` is the same rows in the layout `maya-qwen4moe --kld` reads (the `_logits_` layout that llama.cpp's
+`ref.kld` is the same rows in the layout `maya-core --kld` reads (the `_logits_` layout that llama.cpp's
 `--kl-divergence-base` writes): `char[8] "_logits_"`, `i32 n_ctx, n_vocab, n_chunk`, the chunks' tokens, then per row a
 float32 scale, a float32 min and one uint16 a vocabulary entry with `log p = min + scale * q`. It is about 1.8 GB for
 this corpus (a 152k vocabulary). The rows it holds are quantised to 16 bits, a step of about 4e-4 nats a logit, which
@@ -112,14 +112,14 @@ is the exact copy: the report's reference side is never quantised.
 ## Step 4: score a quant
 
 ```bash
-python tools/qwen4/golden.py run --engine ./maya-qwen4moe --model /models/qwen4-35b-a3b-UD-Q4_K_XL.gguf \
+python tools/qwen4/golden.py run --engine ./maya-core --model /models/qwen4-35b-a3b-UD-Q4_K_XL.gguf \
   --ref $OUT/ref.kld --out $OUT/cand.kld --engine-arg --cpu-threads --engine-arg 32
 
 python tools/qwen4/golden.py score --golden $OUT/qwen4-golden-36.golden --cand-kld $OUT/cand.kld \
   --label UD-Q4_K_XL --report $OUT/UD-Q4_K_XL.json
 ```
 
-`run` is `maya-qwen4moe --model ... --kld ref.kld --kld-save cand.kld` with the arguments you pass through
+`run` is `maya-core --model ... --kld ref.kld --kld-save cand.kld` with the arguments you pass through
 `--engine-arg` (one argument each: `--engine-arg --backend --engine-arg cuda` for a GPU run), prints the engine's own
 summary line, and fails if the engine fails. `score` reads the run's `_logits_` file, and prints a table a prompt, then
 the total. The report's fields that matter:
@@ -134,7 +134,7 @@ the total. The report's fields that matter:
 | `prompts`, `kinds` | the same numbers per prompt and per kind: a quant that breaks only on code or only on long prompts shows up here and nowhere else |
 
 Publish `top1` as a percentage with two decimals and `kl` with five. Also publish the noise floor: score the
-**reference GGUF itself** (`run` and `score` on the Q8_0 file, labelled `Q8_0 reference`) — that run measures our
+**reference GGUF itself** (`run` and `score` on the Q8_0 file, labelled `Q8_0 reference`) - that run measures our
 engine against llama.cpp, and no quant can be closer to the reference than that.
 
 ## Step 5: clean up
@@ -158,6 +158,6 @@ vocabulary) once the reference exists, unless you plan to make a second referenc
   under 4e-4.
 * **Compare only identical corpora.** A number from another prompt set, another `n_ctx` or another `--top` is a
   different measurement.
-* **The engine's own summary is a cross-check, not the number.** `maya-qwen4moe --kld` prints its own mean, median,
+* **The engine's own summary is a cross-check, not the number.** `maya-core --kld` prints its own mean, median,
   p99, max KL and top-1 from the quantised reference against its double-precision rows. The two agree to about 1e-3
   on the mean; the report from `golden.py` is the one to publish, because it is computed against the exact reference.

@@ -14,7 +14,7 @@
 # environment: JOBS (default 2, at most 3 on the 4-CPU machines) parallel build jobs; Q4O_ALLOW_OTHER_COMMIT=1
 # accepts a checkout at another commit.
 #
-# Then make the fixtures and the goldens (tools/qwen4/vision/README.md, tests/qwen4moe/vision/README.md).
+# Then make the fixtures and the goldens (tools/qwen4/vision/README.md, tests/maya-core/vision/README.md).
 
 set -euo pipefail
 

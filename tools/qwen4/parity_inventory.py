@@ -1,39 +1,11 @@
 #!/usr/bin/env python3
-# Project Maya - qwen4moe
-"""The parity inventory of maya-qwen4moe (docs/QWEN4MOE_PLAN.md, section 3C).
+# SPDX-License-Identifier: Apache-2.0
+"""Check the maya-core command-line and serving interface against its parity map.
 
-It reads from the sources what Maya's six other engines offer and where Maya's launcher and server tell engines
-apart, checks that tools/qwen4/parity_map.json gives every item a row, and writes docs/qwen4moe/PARITY.md.
-
-The items, each found with this tool's own patterns (the engines' code is not run, imported or copied):
-
-  flag     an engine's command-line flags: the `<name> == "--flag"` tests of its main file (its argument parser)
-  key      the INFO and STAT keys it prints: the key=value words of the string literals that start an INFO or a
-           STAT line on stdout, and of the key=value fragments that the same function adds to such a line
-  gen      the GEN keys it parses: the `k == "name"` / `key == "name"` tests of its main file
-  setting  a row of docs/SETTINGS.md's setting tables (headed Setting, Variable, Option, Argument, Key ...)
-  branch   a test on a model family, an engine_kind or an engine's program name in maya.py, serve/server.py and
-           serve/models.py (Python's ast: file:line, the function and the condition)
-
-The map's rows claim items with patterns ("flag:--kv", "flag:ik2/--draft", "key:vram_*", "gen:think_*",
-"setting:MAYA_DS4_*", "branch:maya.py:server_command"); the most specific pattern wins.  A row's status is one of
-
-  done              maya-qwen4moe has it: every name in "qwen4moe" is found (a flag, key or GEN key in
-                    src/qwen4moe, a "code:<file>:<text>" in that file, a "file:<path>"), and every "test" file exists
-  partial: <what>   part of it is built (checked as done is); the text says what is missing and its plan item
-  planned: <item>   in the plan, not built yet: the text names the plan's section 3 A/B/C row or step number
-  open: <why>       another engine has it and the plan does not say yet: the owner decides
-  n/a: <reason>     not for maya-qwen4moe (another model's own weights or tokens, one engine's debug switch ...)
-
-Usage:
-  python3 tools/qwen4/parity_inventory.py            the counts, the plan's figures and what is missing (exit 0)
-  python3 tools/qwen4/parity_inventory.py --check    exit 1 when an item has no row, a "done" or "partial" row
-                                                     fails its check, the map is malformed, or
-                                                     docs/qwen4moe/PARITY.md differs from what --write writes
-  python3 tools/qwen4/parity_inventory.py --write    (re)write docs/qwen4moe/PARITY.md
-  options: --root PATH (another tree), --map PATH, --out PATH, --json (the inventory on stdout)
-
-Exit status: 0 when clean, 1 on a finding, 2 on a usage or input error.
+Every exported flag, INFO/STAT key and GEN parameter must have one owner.
+The map links each group to its implementation and regression tests. Use
+--write to refresh the documentation after reviewing an interface change.
+Archived pre-v2 maps can also be audited against their original source trees.
 """
 
 from __future__ import annotations
@@ -64,12 +36,12 @@ ENGINES = (
     ("ling", "src/ling/ling_main.cu", "src/ling"),
 )
 ENGINE_NAMES = tuple(e[0] for e in ENGINES)
-QWEN4MOE_SRC = "src/qwen4moe"
+QWEN4MOE_SRC = "maya-core"
 BRANCH_FILES = ("maya.py", "serve/server.py", "serve/models.py")
 SETTINGS_DOC = "docs/SETTINGS.md"
 PLAN_DOC = "docs/QWEN4MOE_PLAN.md"
 MAP_FILE = "tools/qwen4/parity_map.json"
-OUT_FILE = "docs/qwen4moe/PARITY.md"
+OUT_FILE = "docs/maya-core/PARITY.md"
 TOOL = "tools/qwen4/parity_inventory.py"
 
 C_EXTS = (".c", ".cc", ".cpp", ".cxx", ".cu", ".cuh", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".hip")
@@ -78,15 +50,15 @@ STATUSES = ("done", "partial", "planned", "open", "n/a")
 
 # the model families and engine kinds the launcher and server name, as engines
 FAMILY_ENGINE = {
-    "deepseek": "ds4", "ds4": "ds4", "maya-ds4": "ds4",
-    "minimax": "mm3", "mm3": "mm3", "maya-mm3": "mm3",
-    "hy4": "hy4", "hy4-q4": "hy4", "maya-hy4": "hy4",
-    "ik2": "ik2", "maya-ik2": "ik2",
-    "ling": "ling", "maya-ling": "ling",
+    "deepseek": "ds4", "ds4": "ds4", "minimax": "mm3", "mm3": "mm3",
+    "hy4": "hy4", "hy4-q4": "hy4", "ik2": "ik2", "ling": "ling",
     "glm": "maya", "glm-fast": "maya", "qwen": "maya", "maya": "maya",
-    "qwen4moe": "qwen4moe", "maya-qwen4moe": "qwen4moe",
+    "qwen4moe": "qwen4moe", "maya-core": "qwen4moe",
 }
-ENGINE_EXES = ("maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling", "maya-qwen4moe")
+# Recognize executable aliases when inspecting an archived pre-v2 map.
+for _family in (*ENGINE_NAMES[1:], "qwen4moe"):
+    FAMILY_ENGINE["maya-" + _family] = _family
+ENGINE_EXES = tuple(name for name in FAMILY_ENGINE if name.startswith("maya-"))
 
 # docs/SETTINGS.md: whose setting a row is - by the variable's prefix first, else by the section it is in
 SETTING_PREFIX_ENGINE = (
@@ -132,7 +104,7 @@ class Item:
 class Inventory:
     items: list = field(default_factory=list)
     dynamic: list = field(default_factory=list)     # (engine, where, text): keys this tool cannot name
-    qwen4moe: dict = field(default_factory=dict)    # flags / keys / gen of maya-qwen4moe itself
+    qwen4moe: dict = field(default_factory=dict)    # flags / keys / gen of maya-core itself
     settings_unnamed: list = field(default_factory=list)   # the first cells of setting rows that name none
     problems: list = field(default_factory=list)    # sources missing or unreadable
 
@@ -734,14 +706,14 @@ def build_inventory(root):
             inv.items += branches_of(read_text(root, rel), rel)
         except SyntaxError as e:
             inv.problems.append("%s does not parse: %s" % (rel, e))
-    # maya-qwen4moe itself
+    # maya-core itself
     inv.qwen4moe = q4_names_of(root)
     inv.items.sort(key=lambda it: (KINDS.index(it.kind), it.name, it.engine, it.where))
     return inv
 
 
 def q4_names_of(root):
-    """maya-qwen4moe's own flags, INFO / STAT keys and GEN keys: {kind: {name: "file:line"}}."""
+    """maya-core's own flags, INFO / STAT keys and GEN keys: {kind: {name: "file:line"}}."""
     q = {"flag": {}, "key": {}, "gen": {}}
     for rel in walk_files(root, QWEN4MOE_SRC, C_EXTS):
         text = read_text(root, rel)
@@ -953,7 +925,7 @@ class Finder:
 
 
 def check_provider(finder, p, q4=None):
-    """"" when the provider is found, else what is wrong. A flag, key or GEN key is looked up in maya-qwen4moe's
+    """"" when the provider is found, else what is wrong. A flag, key or GEN key is looked up in maya-core's
     own extracted names (`q4`, Inventory.qwen4moe: the same patterns as the other engines), not as bare text."""
     q4 = q4 if q4 is not None else finder.q4_names()
     if p.startswith("--"):
@@ -1058,7 +1030,7 @@ def plan_3a_names(root):
 
 
 # ------------------------------------------------------------------------------------------------------------------
-# docs/qwen4moe/PARITY.md
+# docs/maya-core/PARITY.md
 # ------------------------------------------------------------------------------------------------------------------
 
 def _cell(text):
@@ -1160,7 +1132,7 @@ def render(inv, rows, owner, root):
     w = out.append
     w("# Project Maya - qwen4moe")
     w("")
-    w("**PARITY.md - the parity inventory of maya-qwen4moe (docs/QWEN4MOE_PLAN.md, section 3C).** Generated: do not "
+    w("**PARITY.md - the parity inventory of maya-core (docs/QWEN4MOE_PLAN.md, section 3C).** Generated: do not "
       "edit it by hand. `%s` reads the six engines' sources (maya, ds4, mm3, hy4, ik2, ling), `%s` and the "
       "branches of `%s`, and the rows come from `%s`. After a change to any of them run" %
       (TOOL, SETTINGS_DOC, "`, `".join(BRANCH_FILES), MAP_FILE))
@@ -1170,11 +1142,11 @@ def render(inv, rows, owner, root):
     w("`--check` (CI runs it through `tools/test_qwen4_parity.py`) fails when an item has no row, a `done` or "
       "`partial` row fails its check, or this file is not what `--write` writes.")
     w("")
-    w("Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen4moe` - or the named server "
+    w("Statuses: `done` (maya-core has it: its flag, key or setting is in `maya-core` - or the named server "
       "file - and its test file exists; the tool checks both), `partial` (part of it, checked the same way), "
       "`planned` (in the plan, not built: the plan item), `open` (another engine has it, the plan does not say: "
-      "the owner decides), `n/a` (not for maya-qwen4moe, with the reason). CUDA, HIP, SYCL and OS say where it is "
-      "built; \"tested on\" names the PC (jupiter, sun, uranus: plan section 8) or CI.")
+      "the owner decides), `n/a` (not for maya-core, with the reason). CUDA, HIP, SYCL and OS say where it is "
+      "built; \"tested on\" names the test hardware (plan section 8) or CI.")
     w("")
     w("## 1. Counts")
     w("")
@@ -1188,7 +1160,7 @@ def render(inv, rows, owner, root):
     w("")
     w("## 2. The rows")
     w("")
-    w("| Row | Feature | Engines | Status | maya-qwen4moe | Test | CUDA | HIP | SYCL | OS | Tested on |")
+    w("| Row | Feature | Engines | Status | maya-core | Test | CUDA | HIP | SYCL | OS | Tested on |")
     w("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for row in sorted(rows, key=lambda r: r.get("id", "")):
         rid = row.get("id", "")
@@ -1321,7 +1293,7 @@ def render(inv, rows, owner, root):
                                                 ", ".join(it.engines) or "-",
                                                 owner[it].row if it in owner else "**none**"))
     w("")
-    w("## 5. maya-qwen4moe today")
+    w("## 5. maya-core today")
     w("")
     w("What `%s` has now, found with the same patterns (a `done` row's names are looked up the same way)." %
       QWEN4MOE_SRC)
@@ -1373,7 +1345,7 @@ def crosscheck_lines(inv, rows, owner, root):
         else:
             lacking.append(row)
     out = ["%d rows that are not n/a hold another engine's flag, INFO / STAT key or GEN key; section 3A writes one "
-           "of a row's names (or maya-qwen4moe's) in backticks for %d of them." %
+           "of a row's names (or maya-core's) in backticks for %d of them." %
            (len(named) + len(words_only) + len(lacking), len(named)), ""]
     out.append("Rows section 3A has in words only - the status names the 3A item, and 3A writes none of the "
                "row's names (the other engines' names in brackets):")
@@ -1463,10 +1435,46 @@ def uncited_3a_items(root, rows):
 # The command line
 # ------------------------------------------------------------------------------------------------------------------
 
+def core_inventory(root):
+    names = q4_names_of(root)
+    inv = Inventory(qwen4moe=names)
+    for kind, entries in names.items():
+        if not entries:
+            inv.problems.append("no maya-core %s entries found" % kind)
+        for name, location in sorted(entries.items()):
+            inv.items.append(Item(kind, name, "maya-core", location))
+    return inv
+
+
+def render_core(inv, rows, owner):
+    lines = ["<!-- SPDX-License-Identifier: Apache-2.0 -->",
+             "<!-- Spec: docs/maya-core/spec/contract-gates.md -->", "",
+             "# MayaEngine interface inventory", "",
+             "Run `python3 tools/qwen4/parity_inventory.py --check` to check this file,",
+             "the exported names in maya-core and the implementation and test paths in the map.",
+             "After reviewing changes to the map, run the same command with `--write`.", "",
+             "This is a source inventory. Hardware validation is recorded separately.", ""]
+    for row in rows:
+        lines.extend(["## " + row["feature"], ""])
+        for kind, label in (("flag", "Command line"), ("key", "INFO and STAT"), ("gen", "GEN")):
+            found = ["`%s`" % item.name for item, claim in owner.items()
+                     if item.kind == kind and claim.row == row["id"]]
+            if found:
+                lines.extend(["**%s**" % label, ", ".join(found), ""])
+        for label, paths in (("Implementation", row["qwen4moe"]), ("Tests", row["test"])):
+            lines.extend(["**%s**" % label, ""])
+            lines.extend("- [%s](../../%s)" % (p.removeprefix("file:"), p.removeprefix("file:")) for p in paths)
+            lines.append("")
+    return "\n".join(lines)
+
+
 def run(root, map_rel=MAP_FILE, out_rel=OUT_FILE):
     """(inventory, rows, owner, findings, warnings, text)"""
-    inv = build_inventory(root)
+    core = os.path.isdir(os.path.join(root, "maya_app")) or not os.path.isdir(os.path.join(root, "src"))
+    inv = core_inventory(root) if core else build_inventory(root)
     rows, claims, errors = load_map(root, map_rel)
+    if core and any(not c.exact() for c in claims):
+        errors.append("maya-core requires exact names in its interface map")
     owner, unclaimed, ties, used = resolve(inv, claims)
     findings = list(inv.problems) + errors
     for it in unclaimed:
@@ -1476,17 +1484,18 @@ def run(root, map_rel=MAP_FILE, out_rel=OUT_FILE):
         findings.append("two rows claim %s (%s) equally: %s" % (it.ident(), it.where, ", ".join(
             '"%s" (%s)' % (c.row, c.text) for c in cs)))
     findings += check_rows(root, rows, q4=inv.qwen4moe)
-    findings += check_plan_refs(root, rows)
+    if not core:
+        findings += check_plan_refs(root, rows)
     warnings = []
     for c in claims:
         if (c.row, c.text) not in used:
             msg = 'row "%s": %s matches no item' % (c.row, c.text)
             (findings if c.exact() else warnings).append(msg + ("" if c.exact() else " (a pattern)"))
-    text = render(inv, rows, owner, root)
+    text = render_core(inv, rows, owner) if core and not errors else ("" if core else render(inv, rows, owner, root))
     return inv, rows, owner, findings, warnings, text
 
 
-QWEN4_DOC_SECTIONS = ("## 2. The rows", "## 5. maya-qwen4moe today", "## 6. Plan section 3A against the rows")
+QWEN4_DOC_SECTIONS = ("## 2. The rows", "## 5. maya-core today", "## 6. Plan section 3A against the rows")
 
 
 def _doc_sections(text):
@@ -1510,7 +1519,7 @@ def _qwen4_doc_text(text):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="The parity inventory of maya-qwen4moe (plan 3C).")
+    ap = argparse.ArgumentParser(description="The parity inventory of maya-core (plan 3C).")
     ap.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     ap.add_argument("--map", default=MAP_FILE, help="the map, relative to the root")
     ap.add_argument("--out", default=OUT_FILE, help="PARITY.md, relative to the root")
@@ -1527,6 +1536,8 @@ def main(argv=None):
         print("parity: no such tree: %s" % root, file=sys.stderr)
         return 2
     inv, rows, owner, findings, warnings, text = run(root, a.map, a.out)
+    if any(i.engine == "maya-core" for i in inv.items):
+        a.qwen4_doc_only = False
     if a.json:
         json.dump({"items": [dict(kind=i.kind, name=i.name, engine=i.engine, where=i.where, detail=mask(i.detail),
                                   names=list(i.names), engines=list(i.engines),
@@ -1535,6 +1546,9 @@ def main(argv=None):
         print()
         return 0
     out_path = os.path.join(root, a.out)
+    if a.write and findings and any(i.engine == "maya-core" for i in inv.items):
+        print("\n".join(findings), file=sys.stderr)
+        return 1
     if a.write:
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         with open(out_path, "w", encoding="utf-8", newline="\n") as f:
@@ -1560,7 +1574,7 @@ def main(argv=None):
     flags, distinct = counts(inv)
     print("parity: %d items (%s), %d rows; flags: %s, %d distinct" % (
         len(inv.items), ", ".join("%s %d" % (k, sum(1 for i in inv.items if i.kind == k)) for k in KINDS),
-        len(rows), ", ".join("%s %d" % (e, len(flags.get(e, ()))) for e in ENGINE_NAMES), len(distinct)))
+        len(rows), ", ".join("%s %d" % (e, len(flags.get(e, ()))) for e in (("maya-core",) if "maya-core" in flags else ENGINE_NAMES)), len(distinct)))
     for wmsg in warnings:
         print("parity: warning: " + mask(wmsg))
     for fmsg in findings:

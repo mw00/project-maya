@@ -46,8 +46,8 @@ say() { echo "[check $(date +%H:%M:%S)] $*"; }
 
 # ---- 1. the build (incremental; a lock a tree, so two lanes of one tree never compile at once)
 if [ $BUILD = 1 ]; then
-  if [ ${#TARGETS[@]} = 0 ] && [ -f "$CFG" ]; then
-    TARGETS=("$($PY -c 'import json,sys,os; print(os.path.basename(json.load(open(sys.argv[1]))["exe"]))' "$CFG")")
+  if [ ${#TARGETS[@]} = 0 ]; then
+    TARGETS=(maya-core)
   fi
   exec {BFD}>>"$CI/locks/build-$(echo "$TREE" | md5sum | cut -c1-10)"
   flock "$BFD"

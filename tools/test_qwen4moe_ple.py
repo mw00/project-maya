@@ -1,5 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
 # Project Maya - qwen4moe
-"""tools/test_qwen4moe_ple.py - the engine's --ple flag (src/qwen4moe/q4_main.cpp): an n-gram table given as a file of
+"""tools/test_qwen4moe_ple.py - the engine's --ple flag (maya-core/q4_main.cpp): an n-gram table given as a file of
 its own, as llama.cpp's --ple takes it, in place of a split quant's last part.
 
 The setup hands the table over with --ple (tools/qwen4moe_setup.py: plan() gives em>engram/<type>.gguf_file</em>, the
@@ -18,7 +19,7 @@ same table as a file of one tensor.  Offline, on the CPU, a few seconds when the
      the calibration store, --ple <table>) start the engine and INFO and READY come (serve, the dashboard);
   h. a table file that is not a table (another model's part): refused.
 
-The engine tested is build-q4/maya-qwen4moe (maya-qwen4moe.exe on Windows), or MAYA_TEST_Q4_ENGINE as
+The engine tested is build-q4/maya-core (maya-core.exe on Windows), or MAYA_TEST_Q4_ENGINE as
 serve/test_qwen4moe_contract.py takes it.
 
     python -m pytest tools/test_qwen4moe_ple.py -q
@@ -45,7 +46,7 @@ def engine_path() -> Path:
     CMake names it on this platform."""
     if os.environ.get("MAYA_TEST_Q4_ENGINE"):
         return Path(os.environ["MAYA_TEST_Q4_ENGINE"])
-    return ROOT / "build-q4" / ("maya-qwen4moe" + (".exe" if os.name == "nt" else ""))
+    return ROOT / "build-q4" / ("maya-core" + (".exe" if os.name == "nt" else ""))
 
 
 ENGINE = engine_path()
@@ -69,11 +70,11 @@ class Ple(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not ENGINE.is_file():
-            raise unittest.SkipTest(f"{ENGINE.relative_to(ROOT)} is not built (cmake -S tests/qwen4moe -B build-q4)")
+            raise unittest.SkipTest(f"{ENGINE.relative_to(ROOT)} is not built (cmake -S tests/maya-core -B build-q4)")
         missing = [p for p in (PART1, PART2, TABLE, BAD_TABLE, NOT_A_TABLE) if not p.is_file()]
         if missing:
             raise unittest.SkipTest("the tiny GGUFs are not there: python tools/qwen4/make_tiny_gguf.py --out "
-                                    "bench/qwen4moe --variant all --check tests/qwen4moe/tiny_manifest.json")
+                                    "bench/qwen4moe --variant all --check tests/maya-core/tiny_manifest.json")
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
 

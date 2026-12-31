@@ -19,7 +19,7 @@
 #   about 5.9 MB: one file that travels with the release notes.
 #
 # WHAT A SCORE IS
-#   A run (maya-qwen4moe on a quantised GGUF, on any backend) feeds the same token ids in, teacher-forced: its
+#   A run (maya-core on a quantised GGUF, on any backend) feeds the same token ids in, teacher-forced: its
 #   --kld / --kld-save modes read the corpus in the reference file's chunk layout (the "_logits_" layout that
 #   --kl-divergence-base writes) and save one row of log probabilities per scored position. score compares the run's
 #   chunk tokens with the reference's frozen ids (and make-ref the oracle's prompt_tokens with the corpus) and
@@ -36,8 +36,8 @@
 # COMMANDS (tools/qwen4/golden.md runs them on the machine that holds the file)
 #   prepare    tokenize the corpus' texts into the fixed ids, once, with the reference model's tokenizer
 #   make-ref   the raw rows of the reference GGUF -> the reference golden file (.golden)
-#   make-kld   the same rows -> the "_logits_" file that maya-qwen4moe's --kld reads
-#   run        maya-qwen4moe --kld <ref.kld> --kld-save <cand.kld>: one quant, teacher-forced
+#   make-kld   the same rows -> the "_logits_" file that maya-core's --kld reads
+#   run        maya-core --kld <ref.kld> --kld-save <cand.kld>: one quant, teacher-forced
 #   score      the reference golden against the run's rows -> the JSON report
 #   info       what a golden file holds
 #
@@ -688,7 +688,7 @@ def main(argv=None):
     p.add_argument("--top", type=int, default=TOP)
     p.set_defaults(fn=cmd_make_ref)
 
-    p = sub.add_parser("make-kld", help="the reference's rows -> the _logits_ file maya-qwen4moe --kld reads")
+    p = sub.add_parser("make-kld", help="the reference's rows -> the _logits_ file maya-core --kld reads")
     p.add_argument("--corpus", default=str(Path(__file__).resolve().parent / "golden_prompts.json"))
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--rows", help="an oracle output directory")
@@ -696,7 +696,7 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     p.set_defaults(fn=cmd_make_kld)
 
-    p = sub.add_parser("run", help="one quant through maya-qwen4moe, teacher-forced")
+    p = sub.add_parser("run", help="one quant through maya-core, teacher-forced")
     p.add_argument("--engine", required=True)
     p.add_argument("--model", required=True)
     p.add_argument("--ref", required=True, help="the reference _logits_ file (make-kld)")

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Project Maya - qwen4moe
 # Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
 """tools/test_qwen4moe_detect.py - Qwen4 detection (docs/QWEN4MOE_PLAN.md, item 2.3): which engine runs a qwen4exp GGUF.
@@ -37,12 +38,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tools" / "qwen4")]
 import qwen4moe_detect as D  # noqa: E402
 
-QWEN4_TEMPLATE_FILE = ROOT / "ref/llama.cpp-qwen4/models/templates/Qwen4-35B-A3B.jinja"   # the specification's
-QWEN38_TEMPLATE_FILE = ROOT / "serve/chat_template.jinja"     # what serve/test_qwen_template.py renders Qwen3.8 with
-QWEN4_TEMPLATE = QWEN4_TEMPLATE_FILE.read_text(encoding="utf-8")
-QWEN38_TEMPLATE = QWEN38_TEMPLATE_FILE.read_text(encoding="utf-8")
+from fixture_template import model_template  # noqa: E402
+QWEN4_TEMPLATE = model_template()
 BENCH = ROOT / "bench" / "qwen4moe"
-MANIFEST = json.loads((ROOT / "tests/qwen4moe/tiny_manifest.json").read_text(encoding="utf-8"))
+MANIFEST = json.loads((ROOT / "tests/maya-core/tiny_manifest.json").read_text(encoding="utf-8"))
 REAL = os.environ.get("MAYA_QWEN4_GGUF_DIR", "")
 
 HAVE_JINJA = D._jinja_env() is not None
@@ -108,6 +107,9 @@ PROBE_CASES = {
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Keep a synthetic counterexample for the retired layout.
+QWEN38_TEMPLATE = PROBE_CASES["Qwen3.8 layout, literals elsewhere"][0]
+
 # a minimal GGUF writer: key/values and tensor infos, F32 tensors of zeros
 # ---------------------------------------------------------------------------------------------------------------------
 U8, I8, U16, I16, U32, I32, F32, BOOL, STR, ARR, U64, I64, F64 = range(13)
@@ -604,7 +606,7 @@ class TemplateProbe(unittest.TestCase):
                          MANIFEST["tokenizer"]["chat_template_sha256"])
 
     def test_qwen38_template(self):
-        """Qwen3.8's (the template serve/test_qwen_template.py checks): thinking off is <think>\\n\\n</think>\\n\\n,
+        """Qwen3.8 layout: thinking off is <think>\\n\\n</think>\\n\\n,
         tool results go in a user turn - no Qwen4 signal."""
         self.need_jinja()
         self.assertEqual(D.thinking_off_generation_prompt(QWEN38_TEMPLATE), QWEN38_THINKING_OFF)
@@ -943,7 +945,7 @@ class Decision(TempDir):
         self.assertIn("tokenizer.ggml.tokens", out.getvalue())
         self.assertIn("['<|endoftext|>', '<|im_start|>', '<|im_end|>', '<think>', '</think>', 'a', ...] (11)",
                       out.getvalue())
-        self.assertIn("Qwen4.gguf: Qwen4 MoE (40 trunk layers + 1 MTP, 8 experts, pre qwen4) - the qwen4moe engine",
+        self.assertIn("Qwen4.gguf: Qwen4 MoE (40 trunk layers + 1 MTP, 8 experts, pre qwen4) - Maya-Core",
                       out.getvalue())
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(D.main([str(self.dir / "missing.gguf")]), 1)
@@ -965,7 +967,7 @@ class TinyModels(unittest.TestCase):
     def test_every_tiny_model_is_detected_as_its_manifest_says(self):
         for f in self.files:
             with self.subTest(f.name):
-                self.assertIn(f.name, self.expect, "not in tests/qwen4moe/tiny_manifest.json")
+                self.assertIn(f.name, self.expect, "not in tests/maya-core/tiny_manifest.json")
                 v = self.expect[f.name]
                 d = D.detect(f, all_signals=True)
                 if v["maya_expect"] == "load":

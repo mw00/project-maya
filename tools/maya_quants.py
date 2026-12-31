@@ -7,7 +7,7 @@ bits, the same meaning for every model - XS ~1.6-1.7, S ~2-2.5, M ~3-3.5, L ~4+ 
     configs         maya-minimax-maya-xs.json                       config_stem(family, key)
 
 Qwen4-35B-A3B has no Maya quant: unsloth's 23 GGUFs keep unsloth's names, with no tier ("Qwen4-35B-A3B · UD-Q4_K_XL",
---model qwen4-ud-q4_k_xl, maya-qwen4-ud-q4_k_xl.json - QWEN4_QUANTS).
+--model qwen4-ud-q4_k_xl - QWEN4_QUANTS).
 
 Every name a quant had before stays an alias, so nothing installed or typed before breaks: a GLM download's name
 (--model Maya-S24, Maya-S-v2-IQ2_XXS, EXL3-3.05bpw ...), --ds4-quant maya-xs, --mm3-quant gguf-xs, and the installer
@@ -26,9 +26,9 @@ FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4mo
 # ("qwen": CYBER-FROST-3.8-PS, the Qwen3.8-Flash-Next fine-tune - qwen4exp, on the `maya` engine's own Qwen path)
 # ("ik2": thinkingmachines' Inkling 2 on maya-ik2 - Inkling-2-Mini, and the 594B Inkling-2-Small on the same engine:
 #  its files are one more file set of the family, IK2_SMALL_QUANT; its name IK2_SMALL / IK2_SMALL_SHOWN)
-# ("qwen4moe": Qwen4-35B-A3B on maya-qwen4moe, the Qwen4 MoE engine.  Its own key, never "qwen": Qwen3.8 and
+# ("qwen4moe": Qwen4-35B-A3B on maya-core, the Qwen4 MoE engine.  Its own key, never "qwen": Qwen3.8 and
 #  CYBER-FROST keep "qwen" and the `maya` engine, though both GGUFs say qwen4exp.  The same word everywhere the family
-#  is named: the engine (maya-qwen4moe), its INFO engine_kind, the setup's installer record and --qwen4moe-quant,
+#  is named: the engine (maya-core), its INFO engine_kind, the setup's installer record and --qwen4moe-quant,
 #  tools/qwen4moe_detect.py's FAMILY; the configs say qwen4 - maya-qwen4-<key>.json)
 QWEN4 = "qwen4moe"
 MODEL = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minimax": "MiniMax-M3.1-Flash",
@@ -57,7 +57,7 @@ MODEL_DEFAULTS = {
     # CYBER-FROST-3.8-PS: Blackfrost-AI/CYBER-FROST-3.8-BF16 generation_config.json and card - temperature 1.0, top_p
     # 0.95, top_k 20; thinking on, its template's default effort xhigh
     "qwen": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "xhigh"),
-    # Hy4.1-Flash: tencent/Hy4.1-flash generation_config.json and card ("Recommended sampling parameters") - temperature
+    # Hy4-flash: tencent/Hy4-flash generation_config.json and card ("Recommended sampling parameters") - temperature
     # 0.9, top_p 1.0, no top-k (its -1); reasoning_effort high its template's default (no_think: direct answers)
     "hy4": ({"temperature": 0.9, "top_p": 1.0}, "high"),
     # Inkling-2-Small (maya-ik2, docs/INKLING2.md): thinkingmachines' card and files name no sampling (its
@@ -81,7 +81,7 @@ MODEL_DEFAULTS = {
     # request turns it off ("detailed thinking on" / "off" in the system turn) - "high" by name, the page offers
     # Off and High (serve/frontend.py thinking_levels)
     "ling": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high"),
-    # Qwen4-35B-A3B (maya-qwen4moe): Qwen/Qwen4-35B-A3B's card ("Thinking Mode": temperature 1.0, top_p 0.95, top_k
+    # Qwen4-35B-A3B (maya-core): Qwen/Qwen4-35B-A3B's card ("Thinking Mode": temperature 1.0, top_p 0.95, top_k
     # 20; its min_p 0, presence_penalty 0 and repetition_penalty 1.0 change nothing), and unsloth's GGUFs say the same
     # (general.sampling.temp / .top_p / .top_k at QWEN4_REVISION); the level the card's default, reasoning_effort
     # high ("By default, Qwen4 operates in thinking mode reasoning_effort=high"; the page offers none / low / high /
@@ -116,27 +116,10 @@ def model_defaults(cfg: dict) -> tuple:
     return dict(own), effort
 
 
-_g53 = None
-
-
 def is_glm53(cfg: dict) -> bool:
-    """Whether `cfg` runs GLM-5.3 (744B, glm-dsa) rather than GLM-5.3-Flash: its pack's header says so
-    (serve/glm_dsa_product.py's config_is_glm_dsa).  Read where it is asked: a config without a glm-dsa pack - every
-    config but GLM-5.3's - is answered as before."""
-    global _g53
-    if not isinstance(cfg, dict) or "--glm-pack" not in [str(a) for a in (cfg.get("args") or [])[:-1]]:
-        return False
-    if _g53 is None:
-        try:
-            from serve import glm_dsa_product as g53
-        except ImportError:                            # (tools/ alone on the path: the module by its file)
-            import importlib.util
-            spec = importlib.util.spec_from_file_location(
-                "maya_glm_dsa_product", Path(__file__).resolve().parents[1] / "serve" / "glm_dsa_product.py")
-            g53 = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(g53)
-        _g53 = g53
-    return _g53.config_is_glm_dsa(cfg)
+    """Identify a retired 744B preset from its saved metadata without loading a pack."""
+    inst = cfg.get("installer") or {}
+    return inst.get("family") == "glm53-744b" or inst.get("model") == "glm53-744b" or cfg.get("architecture") == "glm-dsa"
 
 
 def model_key(cfg: dict) -> str:
@@ -170,7 +153,7 @@ def is_ik2_mini(cfg: dict) -> bool:
 # carries the tier, so adding the GLM Maya-XS entry there is all it needs to pick this up.
 # Qwen4-35B-A3B keeps 32768 as well: its card asks for up to 262,144 reasoning tokens on agentic tasks
 # (THINK_BUDGET_MAX, the most the dashboard's field takes, so a user can set it), but no context past 32K has been run
-# end to end on maya-qwen4moe yet (serve/models.py CONTEXT_TESTED) - a larger default waits for the long-context runs.
+# end to end on maya-core yet (serve/models.py CONTEXT_TESTED) - a larger default waits for the long-context runs.
 OLD_THINK_BUDGET = 32768
 GLM_THINK_BUDGET = 8192
 QUANT_THINK_BUDGET = {("glm", "Maya-XS"): GLM_THINK_BUDGET}
@@ -270,7 +253,7 @@ _qwen4moe_setup = _setup_module()
 _qwen4moe_setup.use_names(sys.modules[__name__])
 
 
-# Qwen4-35B-A3B (maya-qwen4moe): unsloth's 23 GGUFs (QWEN4_REPO at QWEN4_REVISION, Apache-2.0), read in place - none is
+# Qwen4-35B-A3B (maya-core): unsloth's 23 GGUFs (QWEN4_REPO at QWEN4_REVISION, Apache-2.0), read in place - none is
 # Maya's own, so none takes a Maya tier: each is one of the other files (OTHERS) by unsloth's name.  Its key is
 # unsloth's name in lower case, its setup id qwen4-<key>, its config maya-qwen4-<key>.json, its full name the model's
 # and unsloth's (Qwen4-35B-A3B-UD-Q4_K_XL, the files' own stem), shown "Qwen4-35B-A3B · UD-Q4_K_XL"; the bits of its
@@ -315,7 +298,7 @@ QWEN4_EXPERT_TYPES = {                                                        # 
     "BF16": {"BF16": 120},                                                    # 16.00
 }
 # FITQ quants of Qwen4-35B-A3B (FITQ 1.0, a trellis quant format: one model.fitq with its MTP layer and n-gram table
-# inside; docs/qwen4moe/FITQ.md), in Maya's own repo: their routed experts' bits a weight, from the file's header (the
+# inside; docs/maya-core/FITQ.md), in Maya's own repo: their routed experts' bits a weight, from the file's header (the
 # experts' bytes - sign vectors and row scales included - over their weights; tools/qwen4/download.json "fitq")
 QWEN4_FITQ_REPO = "peasantsmith/Qwen4-35B-A3B-FITQ"
 def _fitq_bits() -> dict:
@@ -413,10 +396,6 @@ QUANTS = (
     ("deepseek", "maya-m", "Maya-M", "deepseek-maya-m"),
     ("minimax", "gguf-xs", "Maya-XS", "minimax-maya-xs"),
     ("minimax", "gguf-s", "Maya-S", "minimax-maya-s"),
-    ("hy4", "41-maya-xs", "Maya-XS", "hy4.1-flash-maya-xs"),
-    ("hy4", "41-maya-s", "Maya-S", "hy4.1-flash-maya-s"),
-    ("hy4", "41-maya-m", "Maya-M", "hy4.1-flash-maya-m"),
-    ("hy4", "41-maya-l", "Maya-L", "hy4.1-flash-maya-l"),
     ("hy4", "maya-xs", "Maya-XS", "hy4-flash-maya-xs"),
     ("hy4", "maya-s", "Maya-S", "hy4-flash-maya-s"),
     ("hy4", "maya-m", "Maya-M", "hy4-flash-maya-m"),
@@ -426,9 +405,8 @@ QUANTS = (
     ("ling", "maya-s", "Maya-S", "ling-3.2-air-maya-s"),
     ("ling", "maya-m", "Maya-M", "ling-3.2-air-maya-m"),
     ("ling", "maya-l", "Maya-L", "ling-3.2-air-maya-l"),
-    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): Maya-XS (IQ2_XXS, 8 GB tier), Maya-S (IQ2 mix), Maya-M (IQ3_S),
-    # Maya-L (MXFP4 + BF16); a size is offered once tools/nemochonk/download.json lists its files.
-    ("nemochonk", "maya-xs", "Maya-XS", "nemochonk-maya-xs"),
+    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): Maya-S (IQ2 mix), Maya-M (IQ3_S), Maya-L (MXFP4 + BF16);
+    # a size is offered once tools/nemochonk/download.json lists its files.
     ("nemochonk", "maya-s", "Maya-S", "nemochonk-maya-s"),
     ("nemochonk", "maya-m", "Maya-M", "nemochonk-maya-m"),
     ("nemochonk", "maya-l", "Maya-L", "nemochonk-maya-l"),
@@ -501,30 +479,15 @@ DS4_1017_RETIRED = ("gguf-q8", "gguf-q4", "gguf-iq1_s", "gguf-iq1_m", "gguf-iq2_
 DS4_1214_RETIRED = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl",
                     "1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl")
 DS4_RETIRED = DS4_1017_RETIRED + DS4_1214_RETIRED
-# Hy4.1-Flash (replaces legacy Hy4-Flash in the default model picker and catalog; legacy hy4-flash-* IDs still work
-# when explicitly passed on CLI or already installed)
-HY41 = "Hy4.1-Flash"
-HY41_SHOWN = "Hy4.1-Flash"
-HY41_QUANTS = ("41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l")
-HY4_LEGACY_QUANTS = ("maya-xs", "maya-s", "maya-m", "maya-l", "q4_k_m")
-HY41_MODEL_ALIASES = ("hy4.1-flash", "hy4.1", "hy41-flash", "hy41")
-HY41_ALIASES = {
-    "hy41-flash-maya-xs": "41-maya-xs", "hy4.1-maya-xs": "41-maya-xs",
-    "hy41-flash-maya-s": "41-maya-s", "hy4.1-maya-s": "41-maya-s",
-    "hy41-flash-maya-m": "41-maya-m", "hy4.1-maya-m": "41-maya-m",
-    "hy41-flash-maya-l": "41-maya-l", "hy4.1-maya-l": "41-maya-l",
-}
 MODEL_KEY = {("deepseek", "1214-maya-xs"): DS4_1214, ("deepseek", "1214-maya-s"): DS4_1214,
              ("deepseek", "1214-maya-m"): DS4_1214,
-             **{(f, k): DS4_1214 for f, k, _, _ in DS4_1214_EXL3_QUANTS},
-             **{("hy4", k): HY41 for k in HY41_QUANTS}}
+             **{(f, k): DS4_1214 for f, k, _, _ in DS4_1214_EXL3_QUANTS}}
 SHOWN_KEY = {("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-s"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-m"): DS4_1214_SHOWN,
              ("deepseek", "1214-gguf"): DS4_1214_SHOWN,
              **{(f, k): DS4_1214_SHOWN for f, k, _, _ in DS4_1214_UD_QUANTS},
              **{(f, k): DS4_1214_SHOWN for f, k, _, _ in DS4_1214_EXL3_QUANTS},
-             **{("hy4", k): HY41_SHOWN for k in HY41_QUANTS},
              ("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
              ("ik2", "iq2_xxs-mix"): "Inkling 2 Small",   # (Inkling 2's other size: its own name on screen)
              ("ik2", "iq1_s-mix"): "Inkling 2 Small"}
@@ -607,9 +570,7 @@ def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
 
 
 def config_stem(family: str, key: str | None) -> str | None:
-    """A Maya quant's config name under the scheme (maya-minimax-maya-xs), or None where the config keeps the name it
-    always had (GLM's maya-<download>.json, DeepSeek's maya-ds4.json, MiniMax's EXL3 maya-mm3.json - installs and
-    their run scripts point at them; a second DeepSeek quant beside the first: maya.ds4_config_path's own name).  MiniMax's GGUFs, new with the scheme, are the first named by it."""
+    """Return a config stem for named quants, or None to preserve existing config paths."""
     if family == "deepseek" and key in DS4_1214_QUANTS:
         return f"maya-{setup_id(family, key)}"
     if family == "qwen":
@@ -662,9 +623,7 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "qwen", "ud-iq2_xs"
     if low in HY4_IDS:
         return "hy4", "q4_k_m"
-    if low in HY41_ALIASES:
-        return "hy4", HY41_ALIASES[low]
-    if low == "hy4" or low in HY41_MODEL_ALIASES:      # (the model by its short name or Hy4.1-Flash: its files then asked)
+    if low == "hy4":                                   # (the model by its short name: its files then asked)
         return "hy4", None
     if low in IK2_IDS:                                 # (Inkling-2-Mini: the model, or one of its file sets)
         return "ik2", IK2_FILE_IDS.get(low)
@@ -686,17 +645,12 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
 
 
 def family_of(cfg: dict) -> str:
-    """"minimax" for a MiniMax-M3.1-Flash config (maya-mm3), "qwen" for CYBER-FROST-3.8-PS (the `maya` engine with its
-    n-gram table, --ple-gguf), "qwen4moe" for Qwen4-35B-A3B (maya-qwen4moe, its GGUF read in place), "hy4" for
-    Hy4.1-Flash (maya-hy4, whose --pack is its own), "ik2" for Inkling 2 (maya-ik2:
-    Inkling-2-Mini and Inkling-2-Small), "deepseek" for a
-    DeepSeek-V4.1-Flash config (maya-ds4's --pack: also the configs from before the programs' names of v1.1.16), else
-    "glm"."""
+    """Read the installer family, recognizing v1 executable names in imported configs."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
     if inst.get("family") == "nemochonk" or exe.startswith("maya-nemochonk"):
         return "nemochonk"
-    if inst.get("family") == QWEN4 or exe.startswith("maya-qwen4moe"):   # (before "qwen": Qwen3.8's, the `maya` engine)
+    if inst.get("family") == QWEN4 or (not inst.get("family") and exe.startswith(_qwen4moe_setup.ENGINE_NAMES)):   # (before "qwen": Qwen3.8's, the `maya` engine)
         return QWEN4
     if inst.get("family") == "hy4" or exe.startswith("maya-hy4"):
         return "hy4"
@@ -710,7 +664,7 @@ def family_of(cfg: dict) -> str:
     if inst.get("family") == "qwen" or "--ple-gguf" in args[:-1]:
         return "qwen"
     return "deepseek" if inst.get("family") == "deepseek" or "--pack" in args[:-1] or \
-        exe.startswith(("maya-ds4", "strata-ds4")) else "glm"   # (the engine's name before v1.1.16)
+        exe.startswith("maya-ds4") else "glm"
 
 
 def _ds4_pack_info(cfg: dict) -> dict[str, str]:
@@ -804,9 +758,11 @@ def config_key(cfg: dict) -> str | None:
     if fam == "minimax":
         return inst.get("mm3_quant") or "exl3"
     if fam == "hy4":
-        return str(inst.get("hy4_quant") or "maya-xs").lower()
+        return inst.get("hy4_quant") or "maya-xs"
     if fam == "qwen":   # (its keys are lower case: a hand-edited "UD-IQ2_XS" is the same files and the same name)
         return str(inst.get("qwen_quant") or "q5_k_m").lower()
+    if fam == "hy4":
+        return str(inst.get("hy4_quant") or "q4_k_m").lower()
     if fam == "ik2":
         return str(inst.get("ik2_quant") or IK2_UNSLOTH).lower()   # (a record without one: before Maya's file)
     if fam == "ling":                                  # (a Maya size's key, "maya-s"; a GGUF of the user's own: none)

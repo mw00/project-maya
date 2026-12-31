@@ -10,13 +10,13 @@
 #   OUT_DIR          directory holding q4tiny-wide.gguf (python3 tools/qwen4/make_tiny_gguf.py writes it to
 #                    bench/qwen4moe, the default); the files below are written next to it
 #   --manifest FILE  write the sha256, size and tensor types of every output as JSON
-#                    (tests/qwen4moe/iquant_manifest.json)
+#                    (tests/maya-core/iquant_manifest.json)
 #   --check FILE     compare the outputs with such a manifest; exit 4 on any difference
 #   --compare ORACLE then compare the engine with llama.cpp on every output. ORACLE is the q4_oracle binary that
 #                    tools/qwen4/oracle/build.sh builds; its batch run (a fixed 40-token prompt, logits at every
 #                    position) goes over q4tiny-wide.gguf, each output, and each output dequantized to F32 by
-#                    llama-quantize. tests/qwen4moe/quant/iquant_compare.cpp, linked with the engine (q4_core of
-#                    cmake -S tests/qwen4moe), runs the same tokens and checks the differences against its bars
+#                    llama-quantize. tests/maya-core/quant/iquant_compare.cpp, linked with the engine (q4_core of
+#                    cmake -S tests/maya-core), runs the same tokens and checks the differences against its bars
 #                    (it documents them). Work files go to OUT_DIR/q4tiny-wide-compare/.
 # environment: THREADS (default 2); JOBS (default 2) build jobs and CXX (default g++) for --compare;
 #              Q4O_ALLOW_OTHER_COMMIT=1 accepts tools built at another commit.
@@ -34,12 +34,12 @@
 # importance entry (2048 values) does not fit the 4-wide tensor and llama-quantize stops on that for every type
 # except a copy. The outputs are deterministic (fixed text, relative file names, one llama.cpp build): running the
 # script twice gives the same bytes, which --check verifies against the manifest. The variants are also usable by
-# tests/qwen4moe/test_ref.cpp (its "quant" check reads bench/qwen4moe/q4tiny-wide-*.gguf).
+# tests/maya-core/test_ref.cpp (its "quant" check reads bench/qwen4moe/q4tiny-wide-*.gguf).
 
 set -euo pipefail
 
 COMMIT=c1ba741d4b2f9f4a05b3689f21ccfd74c59e3b06
-SOURCE_SHA256=88756342cabc99ff00941e24614b97d174d0f2c4aee7ac520e203385283d99a7  # tests/qwen4moe/tiny_manifest.json
+SOURCE_SHA256=88756342cabc99ff00941e24614b97d174d0f2c4aee7ac520e203385283d99a7  # tests/maya-core/tiny_manifest.json
 THREADS=${THREADS:-2}
 JOBS=${JOBS:-2}
 CXX=${CXX:-g++}
@@ -110,7 +110,7 @@ cd "$OUT_DIR" || die "no directory $OUT_DIR"
 OUT_DIR=$(pwd)
 [ -f q4tiny-wide.gguf ] || die "no $OUT_DIR/q4tiny-wide.gguf (python3 tools/qwen4/make_tiny_gguf.py writes it)"
 [ "$(sha256_of q4tiny-wide.gguf)" = "$SOURCE_SHA256" ] ||
-    die "q4tiny-wide.gguf is not the file of tests/qwen4moe/tiny_manifest.json (sha256 $SOURCE_SHA256)"
+    die "q4tiny-wide.gguf is not the file of tests/maya-core/tiny_manifest.json (sha256 $SOURCE_SHA256)"
 
 # 1. the calibration text (English prose, numbers, a little code and Q&A, about 1,830 tokens of the tiny vocabulary)
 cat >q4tiny-wide-imatrix.txt <<'EOF'
@@ -224,7 +224,7 @@ def sha256(path):
 
 recipes = {"UD-mix": "IQ2_M base; the per-role types of UD-IQ2_M (see tools/qwen4/make_iquant_fixtures.sh)"}
 out = {"about": "Project Maya - qwen4moe: the importance-matrix quantizations of the tiny test model q4tiny-wide "
-                "(tests/qwen4moe/tiny_manifest.json); tools/qwen4/make_iquant_fixtures.sh writes them and this file, "
+                "(tests/maya-core/tiny_manifest.json); tools/qwen4/make_iquant_fixtures.sh writes them and this file, "
                 "and its --check compares the sha256 values",
        "specification": "llama.cpp PR #33626 (commit c1ba741d)",
        "generator": "tools/qwen4/make_iquant_fixtures.sh", "llama_cpp_commit": commit,
@@ -282,12 +282,12 @@ if [ -n "$ORACLE" ]; then
         rm -f "$CMP/$t-f32.gguf"
     done
     say "q4_oracle: the batch run on every file and on its F32 dequantization"
-    { cmake -S "$REPO/tests/qwen4moe" -B "$CMP/build" -DCMAKE_BUILD_TYPE=Release &&
+    { cmake -S "$REPO/tests/maya-core" -B "$CMP/build" -DCMAKE_BUILD_TYPE=Release &&
         cmake --build "$CMP/build" --target q4_core -j "$JOBS"; } >"$CMP/build.log" 2>&1 ||
         die "building the engine failed (see $CMP/build.log)"
-    "$CXX" -std=c++17 -O2 -ffp-contract=off -Wall -Wextra -I"$REPO/src/qwen4moe" -I"$REPO/tests/qwen4moe" \
-        "$REPO/tests/qwen4moe/quant/iquant_compare.cpp" "$CMP/build/libq4_core.a" -pthread -o "$CMP/iquant_compare" ||
-        die "building tests/qwen4moe/quant/iquant_compare.cpp failed"
+    "$CXX" -std=c++17 -O2 -ffp-contract=off -Wall -Wextra -I"$REPO/maya-core" -I"$REPO/tests/maya-core" \
+        "$REPO/tests/maya-core/quant/iquant_compare.cpp" "$CMP/build/libq4_core.a" -pthread -o "$CMP/iquant_compare" ||
+        die "building tests/maya-core/quant/iquant_compare.cpp failed"
     # shellcheck disable=SC2086
     "$CMP/iquant_compare" . "$CMP" F32 $IQ_TYPES UD-mix || die "the engine's logits are outside a bar (above)"
 fi

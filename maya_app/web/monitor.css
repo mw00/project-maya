@@ -1,0 +1,92 @@
+/* SPDX-License-Identifier: MIT */
+/* Spec: docs/maya-core/spec/web-ui.md */
+
+.me-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.me-kpi {
+  background: var(--me-panel);
+  border: 1px solid var(--me-border);
+  border-radius: var(--me-radius-md);
+  padding: 14px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.me-kpi-label {
+  font-size: 14px;
+  color: var(--me-ink-soft);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.me-kpi-value {
+  font-size: clamp(20px, 2vw, 28px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--me-ink);
+}
+
+.me-kpi-sub {
+  font-size: 12px;
+  color: var(--me-ink-soft);
+}
+
+.me-temp-strip {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.me-temp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: var(--me-radius-sm);
+  background: var(--me-inset);
+  border: 1px solid var(--me-border);
+  font-size: 12.5px;
+}
+
+.me-kpi-label .me-icon { color: var(--me-accent-strong); width: 19px; height: 19px; }
+.me-kpi-value { font-variant-numeric: tabular-nums; }
+.me-kpi:first-child { background: linear-gradient(120deg, var(--me-accent-soft), var(--me-panel)); }
+.me-temp-chip { flex: 1 1 260px; flex-wrap: wrap; }
+.me-temp-chip .me-badge { margin-left: auto; }
+@media (max-width: 1100px) {
+  .me-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+}
+@media (max-width: 680px) {
+  .me-kpi { padding: 12px; }
+  .me-kpi-label { font-size: 13px; }
+  .me-requests thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .me-requests, .me-requests tbody { display: block; }
+  .me-requests tr {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--me-border);
+  }
+  .me-requests tr:first-child { padding-top: 0; }
+  .me-requests tr:last-child { padding-bottom: 0; border-bottom: 0; }
+  .me-requests td { padding: 0; white-space: normal; border-bottom: 0; }
+  .me-requests td::before {
+    content: attr(data-label);
+    color: var(--me-ink-muted);
+    display: block;
+    font: 12px/1.6 var(--me-font-sans);
+  }
+}
+
+@media (min-width: 1101px) {
+  .me-view-inner:has(.me-kpi-grid) .me-card { padding: 16px 18px; }
+  .me-view-inner:has(.me-kpi-grid) .me-card-head { margin-bottom: 10px; }
+  .me-requests td { padding-block: 7px; }
+}

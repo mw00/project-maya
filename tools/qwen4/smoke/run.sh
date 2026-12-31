@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project Maya - qwen4moe
 #
-# The morning release check of maya-qwen4moe, on this PC (Windows runs run.ps1, the same checks in the same order):
+# The morning release check of maya-core, on this PC (Windows runs run.ps1, the same checks in the same order):
 # the engine on a quant in MODEL_DIR, the three answers every release gives (chat, code, a tool call) through the
 # server's OpenAI API, and the speed standard of maya.py --bench.
 #
@@ -12,7 +12,7 @@
 #   BACKEND    cpu | cuda | hip | sycl - the backend the engine was built for
 #
 #   --build DIR          the build folder (default: build-q4-<BACKEND>, then build-q4)
-#   --engine FILE        the engine binary (default: maya-qwen4moe in the build folder)
+#   --engine FILE        the engine binary (default: maya-core in the build folder)
 #   --mmproj FILE        the vision projector (default: beside the model, mmproj-*.gguf)
 #   --ple FILE           the n-gram table (default: engram/*.gguf_file in the model folder; without one the quant's
 #                        own last part is the table)

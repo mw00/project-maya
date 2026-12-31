@@ -1,0 +1,19 @@
+MayaEngine (maya-core)
+Copyright 2026 Peasant Smith / Project Maya
+
+This product includes MayaEngine (maya-core) developed by Peasant Smith / Project Maya
+(https://github.com/mw00/MayaEngine).
+
+The engine core (maya-core/, including maya-core/include/maya/maya_gpu.h), built-in
+model modules (models/), engine tests (tests/maya-core/), engine documentation
+(docs/maya-core/), engine build rules (cmake/maya-core.cmake), and engine tooling
+(tools/qwen4/ except chat_template.jinja, tools/qwen4moe_*.py, tools/test_qwen4moe_*.py)
+are licensed under the Apache License, Version 2.0.
+
+The public C ABI SDK headers under maya-core/include/maya/ (excluding maya_gpu.h),
+the application (maya_app/), the shared server and web UI (maya_app/serve/,
+maya_app/web/), packaging scripts (packaging/), and top-level launcher tooling
+remain under the MIT License (see LICENSE and LICENSES.md).
+
+Third-party component notices are preserved in third_party/ and LICENSES.md.
+Model weight licences are preserved in LICENSE.* and apply solely to model weights.

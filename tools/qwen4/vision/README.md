@@ -4,7 +4,7 @@
 # tools/qwen4/vision: vision fixtures and the libmtmd oracle
 
 Plan items 1.2b (tiny mmproj fixtures) and 1.3b (libmtmd oracle). What they produce, record by record, and the exact
-settings are in tests/qwen4moe/vision/README.md.
+settings are in tests/maya-core/vision/README.md.
 
 | file | what |
 |---|---|
@@ -21,18 +21,18 @@ settings are in tests/qwen4moe/vision/README.md.
   (`$PY` below), for example `python3 -m venv $VENV && $VENV/bin/pip install torch numpy sentencepiece protobuf
   safetensors transformers pyyaml requests tqdm` (CPU wheels from PyPI are enough).
 - The tiny text model: `python3 tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all --check
-  tests/qwen4moe/tiny_manifest.json` (from the repository root).
+  tests/maya-core/tiny_manifest.json` (from the repository root).
 
 ## Fixtures (1.2b)
 
     $PY tools/qwen4/vision/make_tiny_hf.py --out bench/qwen4moe/hf --variant all --convert $LLAMA --python $PY \
-        --gguf-out tests/qwen4moe/vision --manifest tests/qwen4moe/vision/manifest.json
+        --gguf-out tests/maya-core/vision --manifest tests/maya-core/vision/manifest.json
 
 writes bench/qwen4moe/hf/q4vis-tiny and bench/qwen4moe/hf/q4vis-deepstack (config.json, preprocessor_config.json,
 model.safetensors; gitignored) and runs, for each,
 
     $PY $LLAMA/convert_hf_to_gguf.py bench/qwen4moe/hf/<variant> --mmproj --outtype f32 \
-        --outfile tests/qwen4moe/vision/mmproj-<variant>-f32.gguf
+        --outfile tests/maya-core/vision/mmproj-<variant>-f32.gguf
 
 - q4vis-tiny: no deepstack; the merger is 64 wide, the n_embd of the tiny text model q4tiny-full, so the pair runs
   end to end in llama.cpp.
@@ -51,9 +51,9 @@ builds the `mtmd` and `llama-mtmd-cli` targets of the CPU build when they are mi
 GGML_NATIVE, an existing configuration is reused) and then the oracle. Then:
 
     build/qwen4-mtmd-oracle/mtmd_oracle --model bench/qwen4moe/q4tiny-full.gguf \
-        --mmproj tests/qwen4moe/vision/mmproj-q4vis-tiny-f32.gguf \
-        --refuse tests/qwen4moe/vision/mmproj-q4vis-deepstack-f32.gguf \
-        --golden tests/qwen4moe/vision [--out DIR] [--threads N] [--fa] [--cases LIST] [--no-e2e] [--verbose]
+        --mmproj tests/maya-core/vision/mmproj-q4vis-tiny-f32.gguf \
+        --refuse tests/maya-core/vision/mmproj-q4vis-deepstack-f32.gguf \
+        --golden tests/maya-core/vision [--out DIR] [--threads N] [--fa] [--cases LIST] [--no-e2e] [--verbose]
 
 `--golden` writes the committed goldens (for the e2e picture also its GELU inputs whole, for the tests' forced
 mode), `--out` the full dumps (every named tensor of the tower graph, whole, for debugging; about 11 MB). `--refuse` checks that `mtmd_init_from_file` refuses the deepstack mmproj and prints
@@ -67,18 +67,18 @@ a value is not exactly a normalized byte).
 
     python3 tools/qwen4/vision/check_goldens.py [--ppm DIR]
 
-The Python generator makes the same source pictures as tests/qwen4moe/vision/q4v_pictures.h, mtmd's float32 sizing
+The Python generator makes the same source pictures as tests/maya-core/vision/q4v_pictures.h, mtmd's float32 sizing
 and a double-precision smart_resize give the golden sizes, and the `.rgb` files have the golden hashes. With
 `--ppm DIR` it writes the sources as PPM files for llama-mtmd-cli:
 
     $LLAMA/build-cpu/bin/llama-mtmd-cli -m bench/qwen4moe/q4tiny-full.gguf \
-        --mmproj tests/qwen4moe/vision/mmproj-q4vis-tiny-f32.gguf --image DIR/nonsquare.ppm \
+        --mmproj tests/maya-core/vision/mmproj-q4vis-tiny-f32.gguf --image DIR/nonsquare.ppm \
         -p "Describe this picture." -n 8 --temp 0 --seed 1 -t 3 -fa off -ctk f32 -ctv f32 -v
 
 loads the pair (projector qwen3vl_merger, image_min_pixels 512, image_max_pixels 262144), encodes the picture at
 96 x 48 into a 12 x 6 grid ("encode: output embedding shape [64, 72, 1]"), decodes the 72 embeddings and generates 8
-tokens. With `--mmproj tests/qwen4moe/vision/mmproj-q4vis-deepstack-f32.gguf` it exits with status 1:
+tokens. With `--mmproj tests/maya-core/vision/mmproj-q4vis-deepstack-f32.gguf` it exits with status 1:
 
     mtmd_init_from_file: error: mismatch between text model (n_embd = 64) and mmproj (n_embd = 192)
     hint: you may be using wrong mmproj
-    Failed to load vision model from tests/qwen4moe/vision/mmproj-q4vis-deepstack-f32.gguf
+    Failed to load vision model from tests/maya-core/vision/mmproj-q4vis-deepstack-f32.gguf

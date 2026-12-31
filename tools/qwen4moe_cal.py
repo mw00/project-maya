@@ -1,5 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
 # Project Maya - qwen4moe
-"""The calibration store, from Python's side (src/qwen4moe/q4_cal.h, docs/QWEN4MOE_PLAN.md 3A).
+"""The calibration store, from Python's side (maya-core/q4_cal.h, docs/QWEN4MOE_PLAN.md 3A).
 
 One text file a model quant, beside the model (<model folder>/maya-qwen4moe/qwen4moe-calibration[-<quant>].txt), one
 record a line. A line is a kind and then key=value fields; the key is what a record was measured for - this PC

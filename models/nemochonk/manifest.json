@@ -1,0 +1,198 @@
+{
+  "spec": "docs/maya-core/spec/modules.md",
+  "schema": 1,
+  "id": "nemochonk",
+  "display_name": "NemoChonk (Mistral 5 Nano)",
+  "module_version": "1.0",
+  "module_abi": {
+    "major": 1,
+    "minor": 0
+  },
+  "formats": [
+    "gguf"
+  ],
+  "gguf_architecture": [
+    "nemochonk"
+  ],
+  "hf_model_types": [
+    "nemochonk",
+    "mistral5"
+  ],
+  "cli_aliases": [
+    "nemochonk",
+    "nemochonk-nano-95b",
+    "mistral5-nano"
+  ],
+  "variants": [
+    {
+      "id": "nemochonk-nano-95b",
+      "display_name": "NemoChonk-Nano-95B-A7B",
+      "real_gguf_architectures": [
+        "nemochonk"
+      ],
+      "layers": 72,
+      "n_embd": 3072,
+      "n_head": 16,
+      "n_kv_head": 1,
+      "head_dim": 256,
+      "n_ff": 12288,
+      "n_expert": 512,
+      "n_expert_used": 10,
+      "expert_latent_dim": 768,
+      "expert_hidden_dim": 4096,
+      "wide_residual_streams": 3,
+      "gdp_heads": 24,
+      "gdp_qk_head_dim": 128,
+      "gdp_v_head_dim": 64,
+      "gdp_householder": 3,
+      "dsa_heads": 4,
+      "dsa_head_dim": 128,
+      "dsa_topk": 2048,
+      "mtp_depth": 3
+    }
+  ],
+  "capabilities": {
+    "vision": true,
+    "mtp": true,
+    "parallel": true
+  },
+  "hardware": {
+    "backends": [
+      "cpu",
+      "cuda",
+      "hip",
+      "sycl"
+    ],
+    "min_cuda_cc": 60
+  },
+  "policy": {
+    "kv_default": "f16",
+    "kv_allowed": [
+      "f16",
+      "f32"
+    ],
+    "rope": "nope",
+    "wide_residual_streams": 3,
+    "gdp_householder": 3,
+    "ffn_type": "squared_relu",
+    "squared_relu_tanh_clamp_scale": 16.0,
+    "routed_scale": 3.16,
+    "quant_decoders": [
+      "mxfp4",
+      "fp8_e4m3",
+      "bf16",
+      "iq"
+    ]
+  },
+  "side_files": [
+    {
+      "role": "mmproj",
+      "optional": true
+    }
+  ],
+  "config_schema": {
+    "n_layer": "u32",
+    "n_embd": "u32",
+    "n_head": "u32",
+    "n_kv_head": "u32",
+    "head_dim": "u32",
+    "n_expert": "u32",
+    "n_expert_used": "u32",
+    "n_ff": "u32",
+    "n_shared": "u32",
+    "hc_mult": "u32",
+    "n_rot": "u32",
+    "n_vocab": "u32",
+    "window": "u32",
+    "expert_latent_dim": "u32",
+    "wide_residual_streams": "u32",
+    "gdp_heads": "u32",
+    "gdp_householder": "u32",
+    "dsa_heads": "u32",
+    "dsa_head_dim": "u32",
+    "dsa_topk": "u32",
+    "mtp_depth": "u32"
+  },
+  "metadata_keys": [
+    "general.architecture",
+    "tokenizer.ggml.pre",
+    "nemochonk.block_count",
+    "nemochonk.context_length",
+    "nemochonk.embedding_length",
+    "nemochonk.expert_count",
+    "nemochonk.kv_format",
+    "nemochonk.attention.head_count",
+    "nemochonk.attention.head_count_kv",
+    "nemochonk.attention.key_length",
+    "nemochonk.attention.value_length",
+    "nemochonk.attention.layer_norm_rms_epsilon",
+    "nemochonk.expert_used_count",
+    "nemochonk.feed_forward_length",
+    "nemochonk.expert_feed_forward_length",
+    "nemochonk.expert_shared_count",
+    "nemochonk.expert_shared_feed_forward_length",
+    "nemochonk.expert_weights_scale",
+    "nemochonk.hyper_connection.count",
+    "nemochonk.rope.dimension_count",
+    "nemochonk.rope.freq_base",
+    "nemochonk.attention.sliding_window",
+    "nemochonk.vocab_size",
+    "nemochonk.hybrid_layer_pattern",
+    "nemochonk.layer_naming_convention",
+    "nemochonk.ffn_type",
+    "nemochonk.squared_relu_tanh_clamp_scale",
+    "nemochonk.unemb_logits_in_fp32",
+    "nemochonk.tied_embeddings",
+    "nemochonk.nope",
+    "nemochonk.dsa.sharing",
+    "nemochonk.params.dsa.norm_eps",
+    "nemochonk.params.moe.router_bias_space",
+    "nemochonk.params.residual.wide_residual.retention.max_forget",
+    "nemochonk.params_json"
+  ],
+  "defaults": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "min_p": 0.005,
+    "ctx_max": 1048576
+  },
+  "chat": {
+    "template": "from_model"
+  },
+  "info_keys": [
+    {
+      "key": "kv_format",
+      "label": "KV format",
+      "unit": "enum"
+    },
+    {
+      "key": "experts_vram",
+      "label": "Experts in VRAM",
+      "unit": "count"
+    },
+    {
+      "key": "gdp_layers",
+      "label": "GDP linear-attention layers",
+      "unit": "count"
+    },
+    {
+      "key": "dsa_layers",
+      "label": "DSA sparse-attention layers",
+      "unit": "count"
+    },
+    {
+      "key": "wide_residual_streams",
+      "label": "Wide residual streams",
+      "unit": "count"
+    },
+    {
+      "key": "mtp_depth",
+      "label": "MTP draft depth",
+      "unit": "count"
+    }
+  ],
+  "tests": {
+    "prompts": 4,
+    "templates": 2
+  }
+}

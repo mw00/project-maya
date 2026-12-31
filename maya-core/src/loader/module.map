@@ -1,0 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Spec: docs/maya-core/spec/modules.md */
+{
+    global: maya_module_entry;
+    local: *;
+};

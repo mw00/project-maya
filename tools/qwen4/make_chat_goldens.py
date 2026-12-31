@@ -2,10 +2,9 @@
 # Project Maya - qwen4moe
 # Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
 #
-# Chat-template goldens for Qwen4. Renders the Qwen4 chat template of the specification
-# (models/templates/Qwen4-35B-A3B.jinja, vendored as ref/llama.cpp-qwen4/models/templates/) for
-# every case in tests/qwen4moe/chat/render_cases.json, the way Hugging Face transformers'
-# apply_chat_template renders a chat template, and writes tests/qwen4moe/chat/render_goldens.json:
+# Chat-template goldens for Qwen4. Renders the template from the recorded GGUF headers for
+# every case in tests/maya-core/chat/render_cases.json, the way Hugging Face transformers'
+# apply_chat_template renders a chat template, and writes tests/maya-core/chat/render_goldens.json:
 #
 #   { "<case id>": "<the exact prompt string>", ... }
 #
@@ -30,9 +29,9 @@
 
     make_chat_goldens.py [--template FILE] [--cases FILE] [--out FILE] [--check] [--show ID]
 
-Without options the template is read from ref/llama.cpp-qwen4/, the cases from
-tests/qwen4moe/chat/render_cases.json and the goldens are written to
-tests/qwen4moe/chat/render_goldens.json.
+Without options the template is read from the recorded GGUF headers, the cases from
+tests/maya-core/chat/render_cases.json and the goldens are written to
+tests/maya-core/chat/render_goldens.json.
 
 --check   render and compare with the goldens on disk instead of writing them (exit status 1 on
           any difference), for CI
@@ -57,9 +56,8 @@ except ImportError:  # pragma: no cover - reported to the user
     sys.exit("make_chat_goldens.py needs jinja2 >= 3.1 (pip install jinja2)")
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_TEMPLATE = REPO / "ref" / "llama.cpp-qwen4" / "models" / "templates" / "Qwen4-35B-A3B.jinja"
-DEFAULT_CASES = REPO / "tests" / "qwen4moe" / "chat" / "render_cases.json"
-DEFAULT_OUT = REPO / "tests" / "qwen4moe" / "chat" / "render_goldens.json"
+DEFAULT_CASES = REPO / "tests" / "maya-core" / "chat" / "render_cases.json"
+DEFAULT_OUT = REPO / "tests" / "maya-core" / "chat" / "render_goldens.json"
 
 # transformers' marker for continue_final_message (the trailing space is part of it)
 CONTINUE_TAG = "CONTINUE_FINAL_MESSAGE_TAG "
@@ -173,7 +171,14 @@ def load_cases(path):
 
 
 def build_goldens(template_path, cases_path, allow_other_template=False):
-    source = Path(template_path).read_text(encoding="utf-8")
+    if template_path is None:
+        if __package__:
+            from .fixture_template import model_template
+        else:
+            from fixture_template import model_template
+        source = model_template()
+    else:
+        source = Path(template_path).read_text(encoding="utf-8")
     data, cases = load_cases(cases_path)
 
     digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
@@ -215,7 +220,7 @@ def dump_goldens(goldens):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--template", default=str(DEFAULT_TEMPLATE), help="the chat template (.jinja)")
+    ap.add_argument("--template", help="the chat template (.jinja)")
     ap.add_argument("--cases", default=str(DEFAULT_CASES), help="render_cases.json")
     ap.add_argument("--out", default=str(DEFAULT_OUT), help="render_goldens.json to write or check")
     ap.add_argument("--check", action="store_true", help="compare with --out instead of writing it")

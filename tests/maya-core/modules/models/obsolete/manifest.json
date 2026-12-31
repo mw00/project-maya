@@ -1,0 +1,9 @@
+{
+  "spec": "docs/maya-core/spec/modules.md",
+  "schema": 1,
+  "id": "obsolete",
+  "display_name": "Incompatible test module",
+  "module_abi": {"major": 1, "minor": 0},
+  "gguf_architecture": ["obsolete-net"],
+  "formats": ["gguf"]
+}

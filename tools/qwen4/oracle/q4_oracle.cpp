@@ -5,7 +5,7 @@
 // Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
 //
 // The program links libllama of that commit (a CPU build) and runs a tiny Qwen4 MoE GGUF (arch qwen4exp) with pinned
-// settings. It writes Q4O1 dumps (format: tests/qwen4moe/q4o.h) that the qwen4moe tests compare against:
+// settings. It writes Q4O1 dumps (format: tests/maya-core/q4o.h) that the qwen4moe tests compare against:
 //   batch    the fixed 40-token prompt in one ubatch, logits at every position; with --intermediates, the tensors the
 //            eval callback sees (MoE router choices, QSA selections, per-layer activations)
 //   decode   prefill 16 tokens in one batch, then one token per decode
@@ -18,9 +18,9 @@
 //   cut      a draft of 8 tokens after a prefill of 40, then llama_memory_seq_rm with the cut inside a QSA pool
 //            (n_rs_seq 8: llama.cpp's rollback of the last ubatch), and other tokens; also the same tokens without the
 //            cut in a fresh context; the QSA records (indexer_score, indexer_top_k) of the tail's first call
-// and, with --tokenize, the tokenizer cases as JSON. tests/qwen4moe/oracle/README.md documents every record.
+// and, with --tokenize, the tokenizer cases as JSON. tests/maya-core/oracle/README.md documents every record.
 //
-// With --prompt-ids NAME=FILE (any qwen4exp file, e.g. the real model; tests/qwen4moe/real_oracle/README.md) it
+// With --prompt-ids NAME=FILE (any qwen4exp file, e.g. the real model; tests/maya-core/real_oracle/README.md) it
 // runs given token ids instead of the fixed prompt: a greedy continuation (the prompt in one call, then one token per
 // call, argmax each time), then the prompt and the continuation teacher-forced in one ubatch with logits at every
 // position. Every logits row is written as raw f32 to DIR/NAME/, with a small NAME.q4o of the ids and settings.

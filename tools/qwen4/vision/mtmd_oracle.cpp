@@ -5,17 +5,17 @@
 // Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
 //
 // The program links libmtmd and libllama of that commit (a CPU build) and runs the tiny Qwen3-VL tower of
-// tests/qwen4moe/vision/mmproj-q4vis-tiny-f32.gguf with the tiny text model q4tiny-full (bench/qwen4moe, made by
+// tests/maya-core/vision/mmproj-q4vis-tiny-f32.gguf with the tiny text model q4tiny-full (bench/qwen4moe, made by
 // tools/qwen4/make_tiny_gguf.py) through the public mtmd API only, with pinned settings. Its inputs are the fixed
-// pictures of tests/qwen4moe/vision/q4v_pictures.h. It writes, in the Q4O1 format of tests/qwen4moe/q4o.h:
-//   --golden DIR   the compact goldens of tests/qwen4moe/vision: per case <case>.q4o (preprocessed size, token grid,
+// pictures of tests/maya-core/vision/q4v_pictures.h. It writes, in the Q4O1 format of tests/maya-core/q4o.h:
+//   --golden DIR   the compact goldens of tests/maya-core/vision: per case <case>.q4o (preprocessed size, token grid,
 //                  output embeddings, eval-callback activations at a few probe rows; for the e2e picture also the
 //                  GELU inputs whole) and the resized RGB bytes
 //                  (<case>.rgb, or <case>.f<frame>.rgb for a clip), and e2e.q4o (a text + picture + text prompt on
 //                  the text model: tokens, the positions mtmd assigned, logits after the picture)
 //   --out DIR      full dumps for debugging: <case>.full.q4o with every named tensor of the tower graph, whole
 //                  (cases up to 4096 patches), and the normalized input planes
-// tests/qwen4moe/vision/README.md documents every record. With --refuse FILE it also checks that mtmd refuses FILE
+// tests/maya-core/vision/README.md documents every record. With --refuse FILE it also checks that mtmd refuses FILE
 // (the deepstack mmproj, plan 2.2c) next to the text model, and prints llama.cpp's message.
 //
 // The resized RGB bytes are not in the public API: the eval callback reads the graph input "inp_raw" (planar,

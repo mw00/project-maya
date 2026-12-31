@@ -1,39 +1,37 @@
-# Generated, not source: deterministic build products of tools/ (see docs/).
-# tiny-qwen4exp.gguf is ~113 MB, over GitHub's 100 MB file limit -- regenerate with
-#   python tools/make_tiny_model.py
-bench/tiny-*.gguf
-bench/wide-*.gguf
-bench/micro/*.exe
-bench/micro/*.obj
-bench/micro/*.bin
-bench/micro/*.dll
-bench/micro/*.txt
-*.log
+# Generated model fixtures and build products
+bench/qwen4moe/
 build*/
-pack/
-logs/
+dist/
+*.egg-info/
+*.log
 __pycache__/
 .pytest_cache/
 *.pyc
+/.venv/
 
-# plan v0.3 P1 (repository hygiene, review E1): profiler captures and large diagnostic dumps stay out of git.
+# Profiling output
 *.nsys-rep
 *.sqlite
 *.npz
 *.occ1
-td.log
 
-# created by setup.py on the user's machine
-/.venv/
-/build/
-/third_party/llama.cpp/
-/models/
+# Local weights stay private. Allow only module sources and package metadata.
+/models/*
+!/models/production-catalogue.json
+!/models/*/
+/models/*/*
+!/models/*/manifest.json
+!/models/*/catalog.json
+!/models/*/module.cmake
+!/models/*/src/
+/models/*/src/*
+!/models/*/src/*.cpp
+!/models/*/src/*.h
+!/models/*/src/*.hpp
 /packs/
 /mtp/
-/run-*.bat
-/run-*.sh
-/strata-*.json
-/strata-*.log
+
+# User files left in place after a source checkout upgrade
 /maya-*.json
 /maya-*.json.prev
 /maya-*.json.bak-*
@@ -41,39 +39,7 @@ td.log
 /token-savings.json*
 /vision-memory.json
 /answers/
-/run-maya-*.sh
-/run-maya-*.bat
+/run-*.sh
+/run-*.bat
 /maya-report.txt
-/maya-bench.txt
-/maya-bench-results.txt
-/.bench-builds/
-/.bench-logs/
-/build-strata.bat
-/build-maya*.bat
-/build-engine.log
-/build-vision.log
-
-# image encoder (setup.py --vision): build output and the generated build script
-build-vision*/
-build-vision.bat
-
-# setup.py outputs (engine, downloads) and release builds
-/engine/
-/build-release*/
-/dist/
-*.done
-/third_party/*.zip
-
-/data/glm-link-cpu-cal.txt
-/data/hy4-cpu-lane.txt
-/data/hy4-cpu-lane.txt.new
-/data/vram-room.json
-# the nightly check and the saved answers: each machine's own (tools/maya_nightly.py, tools/maya_golden.py)
-/maya-nightly.json
-/maya-nightly-results.txt
-/maya-nightly-status.txt
-/maya-nightly.lock
-/maya-nightly-*.log
-/maya-nightly-*.tokens.json
-/data/golden/
-bench/qwen4moe/
+/maya-bench*.txt

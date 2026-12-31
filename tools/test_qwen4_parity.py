@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Project Maya - qwen4moe
-"""Tests of tools/qwen4/parity_inventory.py, the parity inventory of maya-qwen4moe (docs/QWEN4MOE_PLAN.md, 3C).
+"""Tests of tools/qwen4/parity_inventory.py, the parity inventory of maya-core (docs/QWEN4MOE_PLAN.md, 3C).
 
-- The repository's own map and docs/qwen4moe/PARITY.md pass --check.
+- The repository's own map and docs/maya-core/PARITY.md pass --check.
 - On a small synthetic tree (a temporary directory): a flag, INFO key, GEN key, setting or branch that one engine
   gains and no row claims fails --check; so does a done row whose test file or flag is missing, a stale or missing
   PARITY.md, two rows claiming an item equally, an exact claim that matches nothing and a missing engine source.
@@ -51,7 +51,7 @@ def call(*argv):
 
 
 # ------------------------------------------------------------------------------------------------------------------
-# A synthetic tree: six engines, docs/SETTINGS.md, the three branch files, maya-qwen4moe, its test, a plan, a map
+# A synthetic tree: six engines, docs/SETTINGS.md, the three branch files, maya-core, its test, a plan, a map
 # ------------------------------------------------------------------------------------------------------------------
 
 def engine_main(name, flags, gens, lines, extra=()):
@@ -125,7 +125,7 @@ def describe(cfg):
     return "ling" if cfg["family"] == "ling" else "other"
 '''
 
-Q4_MAIN = """// synthetic maya-qwen4moe for tools/test_qwen4_parity.py
+Q4_MAIN = """// synthetic maya-core for tools/test_qwen4_parity.py
 #include <cstdio>
 #include <string>
 
@@ -142,7 +142,7 @@ static void parse_gen(const std::string &key) {
 }
 
 static void hello() {
-    printf("INFO engine=maya-qwen4moe eos=%s\\n", "2");
+    printf("INFO engine=maya-core eos=%s\\n", "2");
 }
 """
 
@@ -162,7 +162,7 @@ The six engines take 3 distinct flags between them (ds4 3, ling 1, ik2 1, hy4 1,
 `docs/SETTINGS.md` has about 2 engine-setting rows.
 """
 
-T_SERVE = "tests/qwen4moe/test_serve.cpp"
+T_SERVE = "tests/maya-core/test_serve.cpp"
 BUILT = {"cuda": "CPU only", "hip": "CPU only", "sycl": "CPU only", "os": "Linux: CI", "tested_on": "CI"}
 
 
@@ -239,7 +239,7 @@ def make_tree(root):
     t.write("maya.py", MAYA_PY)
     t.write("serve/server.py", SERVER_PY)
     t.write("serve/models.py", MODELS_PY)
-    t.write("src/qwen4moe/q4_main.cpp", Q4_MAIN)
+    t.write("maya-core/q4_main.cpp", Q4_MAIN)
     t.write(T_SERVE, "// synthetic test\nint main() { return 0; }\n")
     t.write(P.PLAN_DOC, PLAN)
     t.set_rows(base_rows())
@@ -363,39 +363,39 @@ class SyntheticTreeTest(unittest.TestCase):
 
     def test_a_done_row_whose_test_is_missing_fails(self):
         self.t.remove(T_SERVE)
-        out = self.assertFinding(r'row "serve" says done but: its test tests/qwen4moe/test_serve\.cpp does not exist')
+        out = self.assertFinding(r'row "serve" says done but: its test tests/maya-core/test_serve\.cpp does not exist')
         self.assertIn('row "end-ids" says done but', out)
         self.assertIn('row "sampling" says partial but', out)
 
     def test_a_done_row_whose_flag_is_gone_fails(self):
-        self.t.edit("src/qwen4moe/q4_main.cpp", '        if (arg == "--eos") continue;',
+        self.t.edit("maya-core/q4_main.cpp", '        if (arg == "--eos") continue;',
                     '        // if (arg == "--eos") continue;')
-        self.assertFinding(r'row "end-ids" says done but: --eos is not a flag in src/qwen4moe')
+        self.assertFinding(r'row "end-ids" says done but: --eos is not a flag in maya-core')
 
     def test_a_done_row_whose_key_or_gen_key_is_gone_fails(self):
-        self.t.edit("src/qwen4moe/q4_main.cpp", "eos=%s", "eos_ids=%s")
-        self.assertFinding(r'row "end-ids" says done but: INFO / STAT key eos= is not in src/qwen4moe')
-        self.t.edit("src/qwen4moe/q4_main.cpp", "eos_ids=%s", "eos=%s")
-        self.t.edit("src/qwen4moe/q4_main.cpp", '"temperature"', '"temp"')
-        self.assertFinding(r'row "sampling" says partial but: GEN key "temperature" is not in src/qwen4moe')
+        self.t.edit("maya-core/q4_main.cpp", "eos=%s", "eos_ids=%s")
+        self.assertFinding(r'row "end-ids" says done but: INFO / STAT key eos= is not in maya-core')
+        self.t.edit("maya-core/q4_main.cpp", "eos_ids=%s", "eos=%s")
+        self.t.edit("maya-core/q4_main.cpp", '"temperature"', '"temp"')
+        self.assertFinding(r'row "sampling" says partial but: GEN key "temperature" is not in maya-core')
 
     def test_a_name_left_only_in_another_literal_fails(self):
         # the INFO key and the GEN key are gone but "eos=" and "temperature" survive in other string literals: a done
         # row is checked against the extracted names, not a text search
-        self.t.edit("src/qwen4moe/q4_main.cpp", "INFO engine=maya-qwen4moe eos=%s", "INFO engine=maya-qwen4moe")
-        self.t.edit("src/qwen4moe/q4_main.cpp", "static void hello() {",
+        self.t.edit("maya-core/q4_main.cpp", "INFO engine=maya-core eos=%s", "INFO engine=maya-core")
+        self.t.edit("maya-core/q4_main.cpp", "static void hello() {",
                     'static const char *usage = "the end ids: eos=%s";\nstatic void hello() {')
-        self.assertFinding(r'row "end-ids" says done but: INFO / STAT key eos= is not in src/qwen4moe')
-        self.t.edit("src/qwen4moe/q4_main.cpp", '    if (key == "temperature") return;',
+        self.assertFinding(r'row "end-ids" says done but: INFO / STAT key eos= is not in maya-core')
+        self.t.edit("maya-core/q4_main.cpp", '    if (key == "temperature") return;',
                     '    if (key == "temp") return;\n    printf("%s\\n", "temperature");')
-        self.assertFinding(r'row "sampling" says partial but: GEN key "temperature" is not in src/qwen4moe')
+        self.assertFinding(r'row "sampling" says partial but: GEN key "temperature" is not in maya-core')
 
     def test_planned_and_open_rows_are_not_checked_like_done(self):
         rows = self.t.rows()
         for r in rows:
             if r["id"] in ("kv-format", "speed-stat"):
                 r.update(qwen4moe=["--absent-flag", "key:absent_key", "gen:absent_gen"],
-                         test=["tests/qwen4moe/absent_test.cpp"])
+                         test=["tests/maya-core/absent_test.cpp"])
         self.t.set_rows(rows)
         self.t.write_parity()
         code, out = self.t.check()
@@ -484,10 +484,10 @@ class SyntheticTreeTest(unittest.TestCase):
 
     def test_a_stale_or_missing_parity_md_fails(self):
         self.t.write(P.OUT_FILE, self.t.read(P.OUT_FILE) + "a line by hand\n")
-        self.assertFinding(r"docs/qwen4moe/PARITY\.md is not what the tool writes: run python3 "
+        self.assertFinding(r"docs/maya-core/PARITY\.md is not what the tool writes: run python3 "
                            r"tools/qwen4/parity_inventory\.py --write \(1 lines differ")
         self.t.remove(P.OUT_FILE)
-        self.assertFinding(r"docs/qwen4moe/PARITY\.md is not what the tool writes")
+        self.assertFinding(r"docs/maya-core/PARITY\.md is not what the tool writes")
 
     def test_a_status_change_makes_parity_md_stale(self):
         rows = self.t.rows()
@@ -635,7 +635,7 @@ class PatternTest(unittest.TestCase):
             '        return [x for x in cfg.items if x.family == "ling"]',
             '',
             'def pick(name):',
-            '    if name.startswith("maya-qwen4moe"):',
+            '    if name.startswith("maya-core"):',
             '        return 1',
             '    return TABLE.get(cfg.family)',
             '',
@@ -665,22 +665,20 @@ class PatternTest(unittest.TestCase):
 # The repository itself
 # ------------------------------------------------------------------------------------------------------------------
 
-@unittest.skipUnless(os.path.isfile(os.path.join(ROOT, P.MAP_FILE)) and
-                     os.path.isfile(os.path.join(ROOT, P.ENGINES[0][1])), "not a full Project Maya tree")
 class RepositoryTest(unittest.TestCase):
     def test_check_passes_on_the_tree(self):
         code, out = call("--root", ROOT, "--check", "--qwen4-doc-only")
         self.assertEqual(code, 0, "run python3 tools/qwen4/parity_inventory.py, fix the map or run it with "
                                   "--write:\n" + out)
         self.assertIn("parity: clean", out)
-        # 3A against the rows the other way: a 3A item that no row cites is listed in section 6
-        rows = P.load_map(ROOT, P.MAP_FILE)[0]
-        uncited = P.uncited_3a_items(ROOT, rows)
-        self.assertIn("fit planner `tools/qwen4moe_fit.py`", uncited)
-        self.assertNotIn("CUDA graphs for decode", uncited)
-        self.assertLess(len(uncited), len(P.plan_3a_items(ROOT)))
-        with open(os.path.join(ROOT, P.OUT_FILE), encoding="utf-8") as f:
-            self.assertIn("- fit planner `tools/qwen4moe_fit.py`", f.read())
+        inv, rows, owner, findings, warnings, text = P.run(ROOT)
+        self.assertEqual(findings + warnings, [])
+        self.assertTrue(rows)
+        self.assertEqual(len(owner), len(inv.items))
+        self.assertIn("--serve", inv.qwen4moe["flag"])
+        self.assertIn("engine_kind", inv.qwen4moe["key"])
+        self.assertIn("temperature", inv.qwen4moe["gen"])
+        self.assertIn("maya_app/serve/http_server.py", text)
         words = re.compile("|".join(codecs.decode(w, "rot_13") for w in ("fgengn", "pynhqr")), re.I)
         for rel in (P.OUT_FILE, P.MAP_FILE):
             with open(os.path.join(ROOT, rel), encoding="utf-8") as f:

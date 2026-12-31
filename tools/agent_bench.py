@@ -61,7 +61,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCES = [("docs", "*.md"), ("src", "*.cpp"), ("src", "*.cu"), ("include", "*.hpp"), ("serve", "*.py"),
+SOURCES = [("docs", "*.md"), ("maya-core", "*.cpp"), ("maya-core", "*.cu"), ("models", "*.cpp"), ("maya_app", "*.py"),
            ("tools", "*.py")]
 CHARS_PER_TOKEN = 3.2
 END_TOKENS = {"glm": "154820,154827,154829"}   # GLM-5.3-Flash's <|endoftext|>, <|user|>, <|observation|>
@@ -196,16 +196,108 @@ def rnd_or_none(x, nd: int = 2):
     return None if x is None else round(x, nd)
 
 
-def summarize(reqs: list, warmup: float, duration: float, server: dict | None = None) -> dict:
+def _classify_outcome(r: dict) -> str:
+    """Return explicit outcome ('completed', 'incomplete', or 'failed') for one request record (P2-03)."""
+    explicit = r.get("outcome")
+    if explicit in ("completed", "incomplete", "failed"):
+        return str(explicit)
+    err = r.get("error")
+    if err and str(err) != "drain timeout":
+        return "failed"
+    if r.get("t_done") is None:
+        return "incomplete"
+    if err:
+        return "failed"
+    return "completed"
+
+
+def summarize(
+    reqs: list,
+    warmup: float,
+    duration: float,
+    server: dict | None = None,
+    *,
+    drain_duration: float = 0.0,
+) -> dict:
     """reqs: the client's request records ("kind", "t_send", "t_first", "t_done", "prompt_tokens", "cached",
-    "output_tokens", optional "read_ms" from the server's timings).  The window is [warmup, duration]: a request
-    counts when it ends inside it."""
+    "output_tokens", optional "read_ms", optional "outcome").
+
+    Reconciles BOTH full-run totals (admitted == completed + incomplete + failed) AND measured-window
+    [warmup, duration] totals, and records ``drain_duration`` (P2-03).
+    """
     win = max(1e-9, duration - warmup)
-    done = [r for r in reqs if r.get("t_done") is not None and warmup <= r["t_done"] <= duration and not r.get("error")]
+    outcomes = [_classify_outcome(r) for r in reqs]
+    admitted = len(reqs)
+    completed = sum(1 for o in outcomes if o == "completed")
+    incomplete = sum(1 for o in outcomes if o == "incomplete")
+    failed = sum(1 for o in outcomes if o == "failed")
+    full_reconciled = (admitted == completed + incomplete + failed)
+
+    # Measured window [warmup, duration] cohort strictly by SEND TIME (P2-03):
+    # Every request admitted (sent) inside [warmup, duration] is classified by its final outcome after drain,
+    # guaranteeing admitted == completed + incomplete + failed with zero boundary-crossing cohort mixing.
+    send_cohort = [
+        (r, o)
+        for r, o in zip(reqs, outcomes)
+        if warmup <= (r.get("t_send") or 0.0) <= duration
+    ]
+    win_admitted = len(send_cohort)
+    win_completed = sum(1 for _r, o in send_cohort if o == "completed")
+    win_incomplete = sum(1 for _r, o in send_cohort if o == "incomplete")
+    win_failed = sum(1 for _r, o in send_cohort if o == "failed")
+    win_reconciled = (win_admitted == win_completed + win_incomplete + win_failed)
+
+    # Completion window [warmup, duration] reported separately for completion-window throughput (P2-03).
+    comp_records = [
+        r
+        for r, o in zip(reqs, outcomes)
+        if o == "completed" and r.get("t_done") is not None and warmup <= r["t_done"] <= duration
+    ]
+    comp_output_tok_s = round(sum(r.get("output_tokens") or 0 for r in comp_records) / win, 2)
+    send_done = [r for r, o in send_cohort if o == "completed"]
+
+    # Top-level rate metrics reflect the completion window [warmup, duration] cleanly, while
+    # measured_window strictly reconciles the send-time cohort (admitted == completed + incomplete + failed).
+    done = comp_records
     turns = [r for r in done if r["kind"] != "check"]
-    out = {"requests": len(done), "turns": len(turns), "checks": len(done) - len(turns),
-           "errors": sum(1 for r in reqs if r.get("error"))}
-    out["output_tok_s"] = round(sum(r.get("output_tokens") or 0 for r in done) / win, 2)
+    out = {
+        "requests": len(done),
+        "turns": len(turns),
+        "checks": len(done) - len(turns),
+        "errors": failed + incomplete,
+        "admitted": admitted,
+        "completed": completed,
+        "incomplete": incomplete,
+        "failed": failed,
+        "drain_duration": round(max(0.0, float(drain_duration)), 3),
+        "full_run": {
+            "admitted": admitted,
+            "completed": completed,
+            "incomplete": incomplete,
+            "failed": failed,
+            "reconciled": full_reconciled,
+        },
+        "measured_window": {
+            "cohort_basis": "send_time",
+            "start": warmup,
+            "end": duration,
+            "admitted": win_admitted,
+            "completed": win_completed,
+            "incomplete": win_incomplete,
+            "failed": win_failed,
+            "reconciled": win_reconciled,
+            "output_tok_s": round(sum(r.get("output_tokens") or 0 for r in send_done) / win, 2),
+        },
+        "completion_window": {
+            "cohort_basis": "completion_time",
+            "start": warmup,
+            "end": duration,
+            "completed": len(comp_records),
+            "output_tok_s": comp_output_tok_s,
+        },
+    }
+    out["output_tok_s"] = comp_output_tok_s
+    out["send_cohort_output_tok_s"] = out["measured_window"]["output_tok_s"]
     # requests in flight, averaged over the window (every request, checks too)
     out["in_flight"] = round(sum(max(0.0, min(r["t_done"] if r.get("t_done") is not None else duration, duration) -
                                       max(r["t_send"], warmup)) for r in reqs) / win, 3)
@@ -379,6 +471,7 @@ def stream_request(base: str, body: dict, timeout: float, key: str | None, t0: f
     if not complete:
         raise ValueError("incomplete stream: expected a finish reason or output followed by [DONE]")
     rec["t_done"] = time.time() - t0
+    rec["outcome"] = "completed"
     rec["prompt_tokens"] = usage.get("prompt_tokens")
     rec["output_tokens"] = usage.get("completion_tokens")
     rec["cached"] = ((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or
@@ -417,11 +510,23 @@ def run(a) -> int:
                 return
             s = time.time() - t0
             index = len(reqs)
-            reqs.append({"kind": kind, "client": c, "t_send": s, "t_done": None, "error": "drain timeout"})
+            reqs.append({
+                "kind": kind,
+                "client": c,
+                "t_send": s,
+                "t_done": None,
+                "outcome": "incomplete",
+                "error": "drain timeout",
+            })
         try:
             rec = stream_request(base, body, a.timeout, a.api_key, t0)
         except (OSError, http.client.HTTPException, ValueError) as e:
-            rec = {"t_send": s, "t_done": time.time() - t0, "error": str(e)[:200] or type(e).__name__}
+            rec = {
+                "t_send": s,
+                "t_done": time.time() - t0,
+                "outcome": "failed",
+                "error": str(e)[:200] or type(e).__name__,
+            }
         rec.update({"kind": kind, "client": c})
         with changed:
             if time.monotonic() <= deadline:
@@ -477,10 +582,12 @@ def run(a) -> int:
         th.start()
     for th in threads[:a.clients]:
         th.join(timeout=max(0.0, end - time.monotonic()))
+    drain_start = time.monotonic()
     with changed:
         stop.set()
         deadline = min(end, time.monotonic()) + drain
         changed.wait_for(lambda: all(r["t_done"] is not None for r in reqs), max(0.0, deadline - time.monotonic()))
+        drain_duration = max(0.0, time.monotonic() - drain_start)
         done = sorted(reqs, key=lambda r: r["t_send"])
     records = []
     try:
@@ -488,10 +595,10 @@ def run(a) -> int:
     except (OSError, http.client.HTTPException, ValueError):
         pass
     server = server_summary(records, tiers, t0, a.warmup, a.duration) if (records or tiers) else None
-    summary = summarize(done, a.warmup, a.duration, server)
+    summary = summarize(done, a.warmup, a.duration, server, drain_duration=drain_duration)
     out = {"label": a.label, "rep": a.rep, "seed": a.seed, "clients": a.clients, "duration": a.duration,
-           "warmup": a.warmup, "started": t0, "model": model, "max_context": max_context, "url": base,
-           "summary": summary, "requests": done,
+           "warmup": a.warmup, "drain_duration": round(drain_duration, 3), "started": t0, "model": model,
+           "max_context": max_context, "url": base, "summary": summary, "requests": done,
            "server_records": [r for r in records if (r.get("time") or 0) >= t0],
            "tiers": [[round(t, 1), n] for t, n in tiers]}
     if a.out:

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Spec: docs/maya-core/spec/backend-table.md
 # Project Maya - qwen4moe
 #
 # metal_flatten.py - one Metal Shading Language source from a .metal entry file and the headers it includes, for the

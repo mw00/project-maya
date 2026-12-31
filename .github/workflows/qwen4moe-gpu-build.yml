@@ -1,9 +1,9 @@
-# The Qwen4 MoE engine (src/qwen4moe) compiled for every GPU backend on Linux, in the vendors' devel containers -
+# The Qwen4 MoE engine (maya-core) compiled for every GPU backend on Linux, in the vendors' devel containers -
 # compile-only: GitHub's runners have no GPU, so nothing here runs on one (the GPU runs are the test PCs' Step 9).
-# Plan item 4.8. Each job runs tools/qwen4/ci/build_backend.sh for its backend: it configures and builds maya-qwen4moe
-# and the test programs with the backend on (cmake/qwen4moe.cmake; its configure-time checks run there once it has
+# Plan item 4.8. Each job runs tools/qwen4/ci/build_backend.sh for its backend: it configures and builds maya-core
+# and the test programs with the backend on (cmake/maya-core.cmake; its configure-time checks run there once it has
 # them), then compiles every kernel with tools/qwen4/gpu_compile_check.sh (its lint first) for the job's targets. Kernel
-# sources are picked up as they land (src/qwen4moe/gpu/*.cu, src/qwen4moe/sycl/*.cpp, their headers): no edit here.
+# sources are picked up as they land (maya-core/gpu/*.cu, maya-core/sycl/*.cpp, their headers): no edit here.
 #
 #   job     image (a pinned tag)                             targets
 #   cuda12  nvidia/cuda:12.9.2-devel-ubuntu24.04             sm_70, sm_60, sm_61 (CUDA 13 dropped them)
@@ -17,7 +17,7 @@
 # When it runs (plan 4.8, decision D1: the owner pays for the minutes). [sure]: GitHub's documented behaviour.
 # [likely]: documented less plainly, not yet seen in this repo. The first job, `gate` (tools/qwen4/ci/ci_gate.sh, about
 # one Linux minute), applies the policy; the build jobs run only when it says so. Never on an ordinary push.
-#   - A push to qwen4moe, or to a branch whose name starts with qwen4moe, that changes a path listed under `paths` and
+#   - A push to a branch whose name starts with maya-core or qwen4moe, that changes a path listed under `paths` and
 #     whose head (newest) commit message holds the word "milestone" (any letter case), or contains "[qwen4-gpu]". Any
 #     other push costs nothing: one that changes none of the paths starts no run [sure]; one without the word or the
 #     marker starts a run whose jobs are all skipped [sure]. GitHub matches paths against the first 300 changed files
@@ -39,14 +39,14 @@ name: qwen4moe-gpu-build
 
 on:
   push:
-    branches: ["qwen4moe**"]  # qwen4moe and the branches named after it (no tags); the gate reads the message
+    branches: ["maya-core**", "qwen4moe**"]  # engine branches (no tags); the gate reads the message
     paths:
-      - "src/qwen4moe/**"
-      - "cmake/qwen4moe.cmake"
+      - "maya-core/**"
+      - "cmake/maya-core.cmake"
       - "CMakeLists.txt"
-      - "tests/qwen4moe/CMakeLists.txt"
-      - "tests/qwen4moe/**.cpp"
-      - "tests/qwen4moe/**.h"
+      - "tests/maya-core/CMakeLists.txt"
+      - "tests/maya-core/**.cpp"
+      - "tests/maya-core/**.h"
       - "third_party/ggml/ggml-common.h"
       - "tools/qwen4/gpu_compile_check.sh"
       - "tools/qwen4/ci/build_backend.sh"

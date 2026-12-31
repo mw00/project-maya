@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 # Project Maya - qwen4moe
 # Specification: llama.cpp PR #33626 (commit c1ba741d), MIT. Decisions D7-D9: docs/QWEN4MOE_PLAN.md, section 6.
-"""Fit planner for maya-qwen4moe (Qwen4-35B-A3B): where each part of a quant goes, the largest context that fits,
+"""Fit planner for maya-core (Qwen4-35B-A3B): where each part of a quant goes, the largest context that fits,
 and the quant the setup suggests (decision D7).
 
     qwen4moe_fit.py --gpu 32 [--gpu 32 ...] --ram 128 [--vendor nvidia|amd|intel] [--unified] [--os linux|windows]
@@ -21,7 +22,7 @@ Python API, for the setup (tools/qwen4moe_setup.py):
     pick = suggest(hw)                                   # pick["quant"], ["context"], ["mode"], ["rule"], ["why"],
                                                          #   ["floor"] and ["floor_why"] (D7's room for the context)
     rows = context_rows(hw, "UD-Q4_K_XL")                 # the context menu: each context's cache and mode
-    engine_cache_bytes(geometry, n_ctx, n_seq=1, kv="f16")                 # maya-qwen4moe's cache bytes, by part
+    engine_cache_bytes(geometry, n_ctx, n_seq=1, kv="f16")                 # maya-core's cache bytes, by part
     cache_bytes(geometry, n_ctx, n_seq=1, kv="f16", n_rs_seq=0, mtp=True)   # llama.cpp's, the cross-reference
     describe(plan)                                       # the plan as text lines
 
@@ -50,7 +51,7 @@ What goes where (a layer split, as llama.cpp places layers):
   * What neither VRAM nor RAM holds is not a refusal: the plan's mode is "drive" and those bytes are read from the
     drive as they are used, slower (owner, 4 Dec 2026).
 
-The plans use the engine's cache layout (engine_cache_bytes, docs/qwen4moe/GPU_DESIGN.md 2.5, 3.6, 3.7): per token
+The plans use the engine's cache layout (engine_cache_bytes, docs/maya-core/GPU_DESIGN.md 2.5, 3.6, 3.7): per token
 and QSA layer K, V and the pooled-key share only (23,232 B in F16 with the MTP layer), per sequence its fixed state and
 RESTORE_POINTS restore points of it. llama.cpp's bytes for the same settings (c1ba741d), exactly, are kept beside it
 as a cross-reference (cache_bytes, checked against llama_get_memory_breakdown on the tiny GGUFs; "llama_cpp_total" in
@@ -247,7 +248,7 @@ def cache_bytes(geom: dict, n_ctx: int, n_seq: int = 1, kv="f16", n_rs_seq: int 
 
 def engine_cache_bytes(geom: dict, n_ctx: int, n_seq: int = 1, kv="f16", restore_points: int = RESTORE_POINTS,
                        mtp: bool = True) -> dict:
-    """The bytes maya-qwen4moe keeps for n_ctx inputs per sequence and n_seq sequences (docs/qwen4moe/GPU_DESIGN.md
+    """The bytes maya-core keeps for n_ctx inputs per sequence and n_seq sequences (docs/maya-core/GPU_DESIGN.md
     2.5, 3.6, 3.7): what fit() and suggest() plan with. Same keys as cache_bytes(), plus "restore_points".
 
     Per input and QSA layer (the MTP layer included when mtp is on): K and V, 2 * n_head_kv * head values, and the

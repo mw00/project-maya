@@ -70,7 +70,7 @@ need_cmd() { command -v "$1" >/dev/null 2>&1 || die "'$1' is needed: $2"; }
 for part in ${ONLY//,/ }; do
     case "$part" in cuda13 | cuda12 | rocm) ;; *) die "Q4_TC_ONLY: unknown part '$part' (cuda13, cuda12, rocm)" ;; esac
 done
-[ "$(uname -s)" = Linux ] || die "this installer is for Linux (Windows: see docs/qwen4moe/GPU_DESIGN.md, Portability)"
+[ "$(uname -s)" = Linux ] || die "this installer is for Linux (Windows: see docs/maya-core/GPU_DESIGN.md, Portability)"
 [ "$(uname -m)" = x86_64 ] || die "this installer is for x86_64"
 
 mkdir -p "$PREFIX_ARG"

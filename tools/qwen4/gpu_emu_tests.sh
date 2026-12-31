@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
 # Project Maya - qwen4moe
 #
-# Builds and runs the qwen4moe kernel tests on a machine without a GPU (docs/qwen4moe/GPU_DESIGN.md, sections 7.2 to
+# Builds and runs the qwen4moe kernel tests on a machine without a GPU (docs/maya-core/GPU_DESIGN.md, sections 7.2 to
 # 7.4):
-#   emu    every tests/qwen4moe/gpu/test_*.cpp under the CPU emulation at sub-group widths 16, 32 and 64
-#          (-DQ4_GPU_EMU -DQ4_EMU_WARP=W -ffp-contract=off), linked with the engine core (src/qwen4moe/*.cpp but
+#   emu    every tests/maya-core/gpu/test_*.cpp under the CPU emulation at sub-group widths 16, 32 and 64
+#          (-DQ4_GPU_EMU -DQ4_EMU_WARP=W -ffp-contract=off), linked with the engine core (maya-core/*.cpp but
 #          q4_main.cpp; never with the GPU libraries)
-#   sycl   every tests/qwen4moe/sycl/test_*.cpp with icpx -fsycl at sub-groups 16 and 32 (-fno-fast-math
+#   sycl   every tests/maya-core/sycl/test_*.cpp with icpx -fsycl at sub-groups 16 and 32 (-fno-fast-math
 #          -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt), run on the OpenCL CPU device
 #          (ONEAPI_DEVICE_SELECTOR=opencl:cpu), when a SYCL toolchain is found (tools/qwen4/sycl_toolchain.sh)
 #   asan   the emulation tests at width 32 with AddressSanitizer and UndefinedBehaviorSanitizer (the emulation then
 #          runs each GPU thread as an OS thread, so the sanitizers see every access of the kernels)
 #   tsan   test_layer at width 32 with ThreadSanitizer: the cases built on barriers and shuffles must run without a
 #          report, and the planted missing barrier (layer_race) must be reported as a data race
-#   exact  tests/qwen4moe/test_exact.cpp: the exact functions on a sample and at the edges (--exact-full: every one of
+#   exact  tests/maya-core/test_exact.cpp: the exact functions on a sample and at the edges (--exact-full: every one of
 #          the 2^32 inputs, minutes per thread)
 #   lint   the lint's negative test: planted rule breaks in scratch files, each of which tools/qwen4/
 #          gpu_compile_check.sh must reject while a clean file passes (needs one GPU toolchain for the gate to start;
 #          skipped without one)
 # Builds run in parallel (-j); test programs run one at a time. Logs and binaries stay in the work directory: the
-# engine core is compiled once and rebuilt when a source or a header of src/qwen4moe changes, a test program is
-# rebuilt when its command, its source, the core or any header of src/qwen4moe or tests/qwen4moe is newer.
+# engine core is compiled once and rebuilt when a source or a header of maya-core changes, a test program is
+# rebuilt when its command, its source, the core or any header of maya-core or tests/maya-core is newer.
 #
 #   tools/qwen4/gpu_emu_tests.sh [options] [NAME...]      NAME: test names to run (test_layer, test_decode, ...;
 #                                                         default all)
@@ -103,8 +103,8 @@ mkdir -p "$WORK" || die "cannot create $WORK"
 WORK=$(cd "$WORK" && pwd)
 mkdir -p "$WORK/bin" "$WORK/log" "$WORK/job"
 
-SRC="$ROOT/src/qwen4moe"
-TESTS="$ROOT/tests/qwen4moe"
+SRC="$ROOT/maya-core"
+TESTS="$ROOT/tests/maya-core"
 INC=(-I "$SRC" -I "$TESTS")
 CXXFLAGS=(-std=c++17 -O2 -ffp-contract=off -Wall -Wextra -Werror)
 CORE_FLAGS=(-std=c++17 -O2 -ffp-contract=off -Wall -Wextra)
@@ -128,7 +128,7 @@ fi
 
 # ------------------------------------------------------------------------------------------------------------------
 # the engine core: one archive per flavour (plain, sanitized), rebuilt per object when its source or any header of
-# src/qwen4moe is newer
+# maya-core is newer
 
 build_core() {  # build_core DIR FLAGS...: prints nothing, returns non-zero on a failed compile
     local dir=$1
@@ -249,7 +249,7 @@ if want sycl; then
         for f in "${sycl_srcs[@]+"${sycl_srcs[@]}"}"; do
             name=$(basename "$f" .cpp)
             named "$name" || continue
-            # a SYCL test may include its emulation twin (tests/qwen4moe/gpu/test_NAME.cpp)
+            # a SYCL test may include its emulation twin (tests/maya-core/gpu/test_NAME.cpp)
             for sg in ${SGS//,/ }; do
                 add_build "$name" "sycl$sg" "$WORK/bin/$name.sycl$sg" \
                     "$f;$TESTS/gpu/${name%_sycl}.cpp;$WORK/core/libq4_core.a" "$ICPX" -fsycl -std=c++17 -O2 \

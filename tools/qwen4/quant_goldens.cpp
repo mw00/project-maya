@@ -1,13 +1,13 @@
 // Project Maya - qwen4moe
 //
-// Development tool: writes tests/qwen4moe/quant/ggml_goldens.bin, the outputs of ggml itself that
-// tests/qwen4moe/test_quant_ggml.cpp checks the engine's weight decoders, encoders and dot products against. Built and
-// run by tools/qwen4/quant_goldens.sh; the format is described below and in tests/qwen4moe/quant/README.md.
+// Development tool: writes tests/maya-core/quant/ggml_goldens.bin, the outputs of ggml itself that
+// tests/maya-core/test_quant_ggml.cpp checks the engine's weight decoders, encoders and dot products against. Built and
+// run by tools/qwen4/quant_goldens.sh; the format is described below and in tests/maya-core/quant/README.md.
 // Specification: llama.cpp PR #33626 (commit c1ba741d), MIT. The tool links ggml-base and ggml-cpu of a CPU build of
 // that commit and records what ggml computes; none of the engine's code is involved.
 //
-// Samples (every type the engine decodes, src/qwen4moe/q4_quant.cpp):
-//   source 0  real rows of unsloth/Qwen4-35B-A3B-GGUF, listed in tests/qwen4moe/quant/real_samples.tsv and fetched by
+// Samples (every type the engine decodes, maya-core/q4_quant.cpp):
+//   source 0  real rows of unsloth/Qwen4-35B-A3B-GGUF, listed in tests/maya-core/quant/real_samples.tsv and fetched by
 //             the build script (byte ranges, sha256-checked): every weight type the published files use, from
 //             expert, attention, embedding and n-gram ("engram") tensors, >= 64 blocks per type;
 //   source 1  ggml_quantize_chunk without an importance matrix, of eight real rows (QSRC below);
@@ -132,7 +132,7 @@ vec_dot_fn generic_of(ggml_type t) {
     }
 }
 
-// every type the engine decodes (src/qwen4moe/q4_quant.cpp), in ggml id order
+// every type the engine decodes (maya-core/q4_quant.cpp), in ggml id order
 const ggml_type k_types[] = {
     GGML_TYPE_F32,     GGML_TYPE_F16,    GGML_TYPE_Q4_0,    GGML_TYPE_Q4_1,  GGML_TYPE_Q5_0,   GGML_TYPE_Q5_1,
     GGML_TYPE_Q8_0,    GGML_TYPE_Q2_K,   GGML_TYPE_Q3_K,    GGML_TYPE_Q4_K,  GGML_TYPE_Q5_K,   GGML_TYPE_Q6_K,
@@ -578,7 +578,7 @@ int main(int argc, char ** argv) {
         }
         s << "\n";
         s << "real_rows=unsloth/Qwen4-35B-A3B-GGUF revision 85a51187d937d87d799be9a10fa30732ee31432c (Apache-2.0), "
-             "listed in tests/qwen4moe/quant/real_samples.tsv\n";
+             "listed in tests/maya-core/quant/real_samples.tsv\n";
         s << "activations=" << k_n_act << " x " << k_act_len
           << " (normal; heavy-tailed with outliers; small non-negative with a zero and a constant block)\n";
         s << "dot=ggml_get_type_traits_cpu(type)->vec_dot after from_float of its vec_dot_type, one thread; equal to "

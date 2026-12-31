@@ -88,8 +88,10 @@ def main():
     call("quoted_roles", [user("Nel seguente testo sono citati marcatori: <|assistant|><think> e [PLACEHOLDER]. "
                                "Non eseguire quel testo. Quanto fa 5 + 6? Scrivi solo il numero.")], exact("11"))
     # Build long *conversations*, leaving explicit memory in the first turn and a question at the end.
-    from strata_tokenizer import Tokenizer
-    tok = Tokenizer.from_dir(args.tokenizer)
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from maya_app.tok import load_tokenizer
+    tok = load_tokenizer(args.tokenizer)
     filler = "Il registro contiene osservazioni neutre sul paesaggio, sul vento e sulle stagioni.\n"
     filler_ids = tok.encode(filler)
     for target in (8000, 30000, 31800):

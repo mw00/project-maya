@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Project Maya - qwen4moe
 """tools/test_qwen4moe_quants.py - Qwen4-35B-A3B's names (tools/maya_quants.py) and its CI check's chat
 (tools/ci/t1.py): each of unsloth's 23 GGUFs by unsloth's name (the 22 the setup offers, and BF16 which it does not:
@@ -47,7 +48,7 @@ OFFERED = (*FITQ_NAMES, *GGUF_OFFERED)
 CARD = ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high")
 
 
-def config(quant="UD-Q4_K_XL", key="ud-q4_k_xl", exe="/m/build/maya-qwen4moe"):
+def config(quant="UD-Q4_K_XL", key="ud-q4_k_xl", exe="/m/build/maya-core"):
     """A Qwen4 config as the setup writes it (maya.py write_config_qwen4moe)."""
     inst = {"family": "qwen4moe", "quant": quant, **({"qwen4moe_quant": key} if key else {}), "drafting": "auto"}
     return {"exe": exe, "args": ["--serve", "--model", f"/m/Qwen4-35B-A3B/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002"
@@ -252,7 +253,7 @@ class Configs(unittest.TestCase):
     def test_family_quant_and_tier(self):
         cfg = config()
         self.assertEqual(Q.family_of(cfg), Q.QWEN4)
-        self.assertEqual(Q.family_of({"exe": "C:/Maya/build/maya-qwen4moe.exe", "args": []}), Q.QWEN4)
+        self.assertEqual(Q.family_of({"exe": "C:/Maya/build/maya-core.exe", "args": []}), Q.QWEN4)
         self.assertEqual(Q.family_of({"exe": "/b/maya", "installer": {"family": "qwen4moe"}}), Q.QWEN4)
         self.assertEqual((Q.config_key(cfg), Q.tier_of(cfg)), ("ud-q4_k_xl", "UD-Q4_K_XL"))   # (no tier: its name)
         self.assertEqual(Q.config_key(config(key="UD-IQ1_S")), "ud-iq1_s")
@@ -280,40 +281,25 @@ class CiCheck(unittest.TestCase):
     """tools/ci/t1.py with a Qwen4 config: its family, its chat template, its tokenizer."""
 
     def test_family(self):
-        self.assertEqual(t1.family_of({"exe": "/b/maya-qwen4moe"}), "qwen4moe")
-        self.assertEqual(t1.family_of({"exe": "/b/maya", "installer": {"family": "qwen4moe"}}), "qwen4moe")
-        self.assertEqual(t1.family_of({"exe": "/b/maya-ling"}), "ling")
-        self.assertEqual(t1.family_of({"exe": "C:\\Maya\\build\\maya-qwen4moe.exe"}), "qwen4moe")   # (Windows)
-        self.assertEqual(t1.family_of({"exe": "maya-hy4.exe"}), "hy4")
-        self.assertEqual(t1.family_of({"exe": "/b/maya"}), "glm")
+        self.assertEqual(t1.family_of(config()), "qwen4moe")
+        self.assertEqual(t1.family_of({"family": "deepseek"}), "ds4")
+        self.assertEqual(t1.family_of({"model_id": "hy4"}), "hy4")
+        with self.assertRaises(ValueError):
+            t1.family_of({"exe": "/b/maya-core"})
 
     def test_template_file(self):
         with tempfile.TemporaryDirectory() as td:
-            tree, tok = Path(td) / "tree", Path(td) / "tok"
-            tok.mkdir()
-            for rel in t1.QWEN4_TEMPLATES:
-                (tree / rel).parent.mkdir(parents=True, exist_ok=True)
-                (tree / rel).write_text("x", encoding="utf-8")
-            self.assertEqual(t1.template_file("qwen4moe", tree, tok), tree / "tools" / "qwen4" / "chat_template.jinja")
-            (tree / t1.QWEN4_TEMPLATES[0]).unlink()                       # (Maya's copy not there: the vendored one)
-            self.assertEqual(t1.template_file("qwen4moe", tree, tok), tree / t1.QWEN4_TEMPLATES[1])
-            (tok / "chat_template.jinja").write_text("y", encoding="utf-8")   # (the tokenizer folder's own first)
-            self.assertEqual(t1.template_file("qwen4moe", tree, tok), tok / "chat_template.jinja")
-            self.assertEqual(t1.template_file("ling", tree, Path(td) / "none"),
-                             tree / "tools" / "ling" / "chat_template.jinja")
+            folder = Path(td)
+            (folder / "chat_template.jinja").write_text("custom {{ messages[-1].content }}", encoding="utf-8")
+            self.assertEqual(t1.chat_format("qwen4moe", folder)("Hi"), "custom Hi")
+            self.assertEqual(t1.chat_format("qwen4moe", folder / "model.gguf")("Hi"), "custom Hi")
 
-    @unittest.skipUnless(any((ROOT / p).is_file() for p in t1.QWEN4_TEMPLATES), "no Qwen4 chat template in this tree")
     def test_thinking_off_render(self):
-        """The request T1 sends: the template rendered with thinking off - the effort-off system turn, then an empty
-        think block (as tools/qwen4moe_setup.py's thinking_off writes it for --bench)."""
-        try:
-            fmt = t1.chat_format("qwen4moe", ROOT, ROOT / "no-tokenizer-here")
-        except ImportError as e:  # pragma: no cover - jinja2 missing
-            self.skipTest(str(e))
-        self.assertEqual(fmt("Hi"), "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n"
-                                    "Hi<|im_end|>\n<|im_start|>assistant\n<think></think>")
-        if S is not None:
-            self.assertEqual(fmt("Hi"), S.thinking_off("Hi"))
+        with tempfile.TemporaryDirectory() as td:
+            prompt = t1.chat_format("qwen4moe", Path(td))("Hi")
+            self.assertIn("Hi<|im_end|>", prompt)
+            self.assertIn("<|im_start|>assistant", prompt)
+            self.assertIn("</think>", prompt)
 
 
 if __name__ == "__main__":

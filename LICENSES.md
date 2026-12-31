@@ -1,81 +1,73 @@
 # Licences of Project Maya
 
-The root [MIT License](LICENSE) covers Project Maya except for the paths and third-party materials listed below.
-The Qwen4 and Mistral 5 Nano engines use the **Project Maya Attribution License 1.0**.
-The terms are identical. Each engine has its own Attribution Notice.
+Project Maya uses a clear split-licensing model:
 
-## Engines under the Project Maya Attribution License 1.0
+- The unified **MayaEngine (`maya-core`)** engine and built-in model modules use the **Apache License, Version 2.0** (`Apache-2.0`), accompanied by [NOTICE](NOTICE) and [TRADEMARKS.md](TRADEMARKS.md).
+- The application (`maya_app/`), the 16 public C ABI SDK headers under `maya-core/include/maya/` (excluding `maya_gpu.h`), packaging scripts (`packaging/`), `pyproject.toml`, `maya.py`, and general repository scripts remain under the root **[MIT License](LICENSE)**.
+- Third-party components under `third_party/` and model weights under `LICENSE.*` keep their own upstream notices.
 
-The following paths use the SPDX identifier `LicenseRef-Maya-Attribution-1.0`.
+<a id="engines-under-the-apache-license-2-0"></a>
+## MayaEngine (`maya-core`) under the Apache License, Version 2.0
 
-| Path | Its licence text |
+The following paths use the SPDX identifier `Apache-2.0` with [NOTICE](NOTICE) and [TRADEMARKS.md](TRADEMARKS.md):
+
+| Path | Licence text |
 | --- | --- |
-| `src/qwen4moe/` - the engine | [src/qwen4moe/LICENSE](src/qwen4moe/LICENSE) |
-| `tests/qwen4moe/` - its tests and fixtures | [tests/qwen4moe/LICENSE](tests/qwen4moe/LICENSE) |
-| `tools/qwen4/` - its tools (the tiny GGUF writer, the goldens, the oracle's build) | [tools/qwen4/LICENSE](tools/qwen4/LICENSE) |
-| `docs/qwen4moe/` - its documents | [docs/qwen4moe/LICENSE](docs/qwen4moe/LICENSE) |
-| `tools/qwen4moe_*.py` and `tools/test_qwen4moe_*.py` | the text in [src/qwen4moe/LICENSE](src/qwen4moe/LICENSE) |
-| `cmake/qwen4moe.cmake` | the text in [src/qwen4moe/LICENSE](src/qwen4moe/LICENSE) |
-| `src/nemochonk/` - the Mistral 5 Nano engine | [src/nemochonk/LICENSE](src/nemochonk/LICENSE) |
-| `tests/nemochonk/` - its tests and fixtures | [tests/nemochonk/LICENSE](tests/nemochonk/LICENSE) |
-| `tools/nemochonk/` - its tools, except the upstream chat template | [tools/nemochonk/LICENSE](tools/nemochonk/LICENSE) |
-| `tools/nemochonk_*.py` and `tools/test_setup_nemochonk.py` | [src/nemochonk/LICENSE](src/nemochonk/LICENSE) |
-| `include/maya/sycl_compat/nemochonk/` - engine-specific Intel support | [src/nemochonk/LICENSE](src/nemochonk/LICENSE) |
-| `cmake/nemochonk.cmake` | [src/nemochonk/LICENSE](src/nemochonk/LICENSE) |
+| `maya-core/` (including `maya-core/include/maya/maya_gpu.h`, excluding the other 16 public C ABI SDK headers) | [maya-core/LICENSE](maya-core/LICENSE) |
+| `models/` (built-in model modules) | [maya-core/LICENSE](maya-core/LICENSE) |
+| `tests/maya-core/` (engine tests and fixtures) | [tests/maya-core/LICENSE](tests/maya-core/LICENSE) |
+| `docs/maya-core/` (engine documentation) | [docs/maya-core/LICENSE](docs/maya-core/LICENSE) |
+| `tools/qwen4/` (except `chat_template.jinja`) | [tools/qwen4/LICENSE](tools/qwen4/LICENSE) |
+| `tools/qwen4moe_*.py` and `tools/test_qwen4moe_*.py` | [maya-core/LICENSE](maya-core/LICENSE) |
+| `cmake/maya-core.cmake` | [maya-core/LICENSE](maya-core/LICENSE) |
 
-One file under `tools/qwen4/` is not the engine's own: `tools/qwen4/chat_template.jinja` is a verbatim copy of
-llama.cpp's `models/templates/Qwen4-35B-A3B.jinja` at `c1ba741d`, so it stays under llama.cpp's MIT notice
-([ref/llama.cpp-qwen4/LICENSE](ref/llama.cpp-qwen4/LICENSE)), as `third_party/ggml/ggml-common.h` does below.
+The four `maya-core` `LICENSE` files (`maya-core/LICENSE`, `tests/maya-core/LICENSE`, `docs/maya-core/LICENSE`, and `tools/qwen4/LICENSE`) hold the exact unmodified Apache License, Version 2.0 text byte for byte.
 
-The Mistral model weights and upstream `tools/nemochonk/chat_template.jinja` retain their upstream terms.
-See the [Mistral model card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
+`maya-core` embeds both [maya-core/LICENSE](maya-core/LICENSE) and [NOTICE](NOTICE):
 
-Each engine embeds its own source directory’s licence. Run `maya-qwen4moe --licence` or
-`maya-nemochonk --licence` to print it. See [CONTRIBUTING.md](CONTRIBUTING.md#qwen4-engine-contributions)
-for the contribution terms.
+- `maya-core --version` and `maya-core --help` display the attribution line:
 
-### The Attribution Notice
+> MayaEngine (maya-core) by Peasant Smith / Project Maya - https://github.com/mw00/MayaEngine (Apache-2.0; see NOTICE)
 
-Condition 2 requires the applicable notice in the first section of the README, on the website’s main page if
-present, in the user interface and in release notes or announcements as specified in the licence.
+- `maya-core --licence` (or `--license`) prints the full unmodified Apache License, Version 2.0 text followed by [NOTICE](NOTICE).
 
-> Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+See [TRADEMARKS.md](TRADEMARKS.md) for brand and logo usage rules for **MayaEngine** and **Project Maya**, and [CONTRIBUTING.md](CONTRIBUTING.md#qwen4-engine-contributions) for the engine contribution terms.
 
-> Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+The 16 public C ABI SDK headers under `maya-core/include/maya/` (all headers there except `maya-core/include/maya/maya_gpu.h`, which remains `Apache-2.0`) are under the root MIT License.
 
-Each engine prints its notice on the second line of `--version`. The notice may be translated and the link
-shown as a hyperlink. It must otherwise remain intact.
+The numbers in `maya-core/src/quant/iq_grids.inc` are the fixed IQ codebooks required to read GGUF weights.
 
 ## Everything else: MIT
 
-Unless a path is listed above, it is under the MIT License in the root [LICENSE](LICENSE). That includes, in
-particular:
+Unless a path is listed in the Apache-2.0, third-party, or model-weight sections, it is under the MIT License in the root [LICENSE](LICENSE). That includes, in particular:
 
-- `serve/` - the shared server (the dashboard, the OpenAI-compatible API, the engines' glue, the `qwen4*` modules
-  included): MIT.
-- `maya.py`, `maya.sh`, `tools/maya_quants.py`, `tools/` generally (except the engine paths listed above), the
-  scripts and the workflows: MIT.
-- Shared headers and other engine code outside the paths listed above remain MIT.
-- `ref/` - the vendored llama.cpp reference (MIT, llama.cpp PR 33626 at `c1ba741d`): its own notices.
+- `maya_app/` (the unified application, installer, launcher, and clean-room web UI): MIT (subject to bundled asset notices below).
+- `maya-core/include/maya/*.h` and `mod.hpp` (all 16 public C ABI SDK headers, excluding `maya_gpu.h`): MIT.
+- `packaging/` (`packaging/linux/*` and `packaging/windows/*`) and `pyproject.toml`: MIT.
+- `maya.py`, `maya.sh`, `tools/maya_quants.py`, `tools/export_release_catalogue.py`, `tools/ci/check_clean.py`, and general scripts/workflows outside the engine paths listed above: MIT.
+
+### Bundled web UI assets
+
+- `maya_app/web/LICENSE.lucide.txt`: Lucide icons, ISC License.
+- `maya_app/web/fonts/OFL.txt`: Outfit font, SIL Open Font License 1.1.
+- `maya_app/web/preact.js`: Preact (MIT License) and htm (Apache License 2.0), bundled with their notices.
 
 ### third_party/
 
 Each directory under `third_party/` is under the notice it carries, and those notices apply to its files only:
 
-- `third_party/ggml/LICENSE` - ggml / llama.cpp, MIT (Copyright (c) 2023-2026 The ggml authors), including the
-  `ggml-common.h` quant-block layouts the engine includes.
-- `third_party/exllamav3/LICENSE` - exllamav3, MIT (Copyright (c) 2025 Turboderp).
-- `third_party/beellama.cpp/LICENSE` - beellama.cpp, MIT (Copyright (c) 2023-2026 The ggml authors, Anbeeld).
-- `third_party/wheels/` - Python wheels kept for offline installs, each under the licence in its own package
-  metadata.
+- `third_party/ggml/LICENSE`: ggml / llama.cpp, MIT (Copyright (c) 2023-2026 The ggml authors).
+- `third_party/exllamav3/LICENSE`: exllamav3, MIT (Copyright (c) 2025 Turboderp).
+- `third_party/beellama.cpp/LICENSE`: beellama.cpp, MIT (Copyright (c) 2023-2026 The ggml authors, Anbeeld).
+- `third_party/wheels/`: Python wheels kept for offline installs, each under the licence in its own package metadata.
 
 ### The models
 
-The model licence files at the root apply to the model files (the weights, the GGUFs and Maya's quants of them),
-not to Maya's code:
+The model licence files at the root apply to the model files (the weights, the GGUFs, and Maya's quants of them), not to Maya's code:
 
-- [LICENSE.qwen4](LICENSE.qwen4) - Qwen4-35B-A3B, Apache License 2.0.
-- [LICENSE.qwen-community-1.0](LICENSE.qwen-community-1.0) - the Qwen Community License 1.0.
-- [LICENSE.deepseek-v41](LICENSE.deepseek-v41) - DeepSeek-V4.1-Flash-1017, MIT.
-- [LICENSE.hy4-flash](LICENSE.hy4-flash) - Hy4-Flash, the Tencent Hy License 1.0.
-- [LICENSE.minimax-m31](LICENSE.minimax-m31) - MiniMax-M3.1-Flash, the MiniMax Community License.
+- [LICENSE.qwen4](LICENSE.qwen4): Qwen4-35B-A3B, Apache License 2.0.
+- [LICENSE.qwen-community-1.0](LICENSE.qwen-community-1.0): Qwen Community License 1.0.
+- [LICENSE.deepseek-v41](LICENSE.deepseek-v41): DeepSeek-V4.1-Flash-1017, MIT.
+- [LICENSE.hy4-flash](LICENSE.hy4-flash): Hy4-Flash, Tencent Hy License 1.0.
+- [Mistral 5 Nano model card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview): Mistral 5 Ecosystem Open-Weight License.
+- [LICENSE.minimax-m31](LICENSE.minimax-m31): MiniMax-M3.1-Flash, MiniMax Community License.

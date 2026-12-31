@@ -13,7 +13,7 @@
 #   ORACLE_BUILD_DIR  default <repo>/build/qwen4-oracle. The binary is ORACLE_BUILD_DIR/q4_oracle.
 # environment: JOBS (default 2) parallel build jobs; Q4O_ALLOW_OTHER_COMMIT=1 accepts a checkout at another commit.
 #
-# Then regenerate the dumps (tests/qwen4moe/oracle/README.md):
+# Then regenerate the dumps (tests/maya-core/oracle/README.md):
 #   python3 tools/qwen4/q4oracle.py generate --oracle ORACLE_BUILD_DIR/q4_oracle --twice
 
 set -euo pipefail

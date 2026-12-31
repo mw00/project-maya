@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
 # Project Maya - qwen4moe
 #
-# quant_goldens.sh: rebuilds tests/qwen4moe/quant/ggml_goldens.bin with tools/qwen4/quant_goldens.cpp.
+# quant_goldens.sh: rebuilds tests/maya-core/quant/ggml_goldens.bin with tools/qwen4/quant_goldens.cpp.
 # Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
 #
 # usage: tools/qwen4/quant_goldens.sh LLAMA_DIR [LLAMA_BUILD_DIR] [OUT]
 #   LLAMA_DIR        a llama.cpp checkout at commit c1ba741d (used as it is, never modified)
 #   LLAMA_BUILD_DIR  its CPU build with shared libraries, default LLAMA_DIR/build-cpu. The targets ggml-base and
 #                    ggml-cpu are built there when their libraries are missing (configured first if needed).
-#   OUT              default tests/qwen4moe/quant/ggml_goldens.bin
+#   OUT              default tests/maya-core/quant/ggml_goldens.bin
 # environment: Q4_QUANT_CACHE (default <repo>/build/qwen4-quant-rows) keeps the fetched rows; Q4_QUANT_WORK
 #              (default <repo>/build/qwen4-quant-goldens) the generator and its two outputs; JOBS (default 2) parallel
 #              build jobs; CXX (default g++); Q4O_ALLOW_OTHER_COMMIT=1 accepts a checkout at another commit.
 #
-# Steps: fetch the rows listed in tests/qwen4moe/quant/real_samples.tsv from unsloth/Qwen4-35B-A3B-GGUF at a pinned
+# Steps: fetch the rows listed in tests/maya-core/quant/real_samples.tsv from unsloth/Qwen4-35B-A3B-GGUF at a pinned
 # revision with HTTP range requests (about 180 KB in all; a response larger than the range asked for is refused, so
 # a server that ignores the range cannot start a whole-file download) and check each row's sha256; compile the
 # generator against ggml-base and ggml-cpu; run it twice and require byte-identical output; install OUT.
 # The goldens depend on the CPU features ggml-cpu was built for (they are recorded in the file); see
-# tests/qwen4moe/quant/README.md.
+# tests/maya-core/quant/README.md.
 
 set -euo pipefail
 
@@ -31,7 +31,7 @@ CXX=${CXX:-g++}
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
-TSV=$REPO/tests/qwen4moe/quant/real_samples.tsv
+TSV=$REPO/tests/maya-core/quant/real_samples.tsv
 
 usage() { awk 'NR < 4 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"; }
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
@@ -45,7 +45,7 @@ fi
 
 LLAMA_DIR=$1
 LLAMA_BUILD=${2:-$LLAMA_DIR/build-cpu}
-OUT=${3:-$REPO/tests/qwen4moe/quant/ggml_goldens.bin}
+OUT=${3:-$REPO/tests/maya-core/quant/ggml_goldens.bin}
 CACHE=${Q4_QUANT_CACHE:-$REPO/build/qwen4-quant-rows}
 WORK=${Q4_QUANT_WORK:-$REPO/build/qwen4-quant-goldens}
 

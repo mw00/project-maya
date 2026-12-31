@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/modules.md
+#include "modules.h"
+
+@declarations@
+namespace maya::loader {
+
+Registry @registry_name@([[maybe_unused]] const Paths &paths) {
+    Registry registry;
+@registrations@    return registry;
+}
+
+} // namespace maya::loader

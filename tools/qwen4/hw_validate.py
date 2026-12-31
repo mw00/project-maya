@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Project Maya - qwen4moe
-"""tools/qwen4/hw_validate.py - the hardware validation harness of maya-qwen4moe (docs/QWEN4MOE_PLAN.md, Step 9).
+"""tools/qwen4/hw_validate.py - the hardware validation harness of maya-core (docs/QWEN4MOE_PLAN.md, Step 9).
 
 Runs the rows of the hardware matrix on the PC it is started on and writes one result file per item plus a JSON and a
 Markdown report. Everything about a machine is an option (or a JSON profile of options kept outside the repository):
@@ -8,19 +8,19 @@ the GPU indices to use and the ones never to use, the lock files to hold during 
 the run, the free disk to keep, files to restore at the end. The code names no machine, user or address.
 
 Items (row:backend; every one can run alone with --rows, each takes the binaries the build row left, or --engine):
-  build    configure and build maya-qwen4moe and its tests for the backend (tests/qwen4moe standalone, build-q4-hw-*)
+  build    configure and build maya-core and its tests for the backend (tests/maya-core standalone, build-q4-hw-*)
   a        kernel parity: cpu = the whole ctest suite (the CPU reference and CPU lane); a GPU backend = the build's GPU
            kernel parity tests (ctest names matching --gpu-test-regex)
-  b        the engine contract (serve/test_qwen4moe_contract.py) on a tiny GGUF, and on the real model with --model
+  b        the engine contract (tests/maya-core/test_h30_maya_app_e2e.py) on a tiny GGUF, and on the real model with --model
   c        the tiny GGUFs: cpu = the llama.cpp goldens (ctest q4_test_oracle / q4_test_ref); every backend = greedy
            tokens chunked = one-shot, a second request in one session = a fresh process, a GPU backend = the CPU's;
            the row is known_fail / not_available when the goldens are, even when the token checks pass
   d        the real model (--model, a quant folder or a .gguf): load and answer fixed prompts; on the CPU the llama.cpp
-           goldens of the real file (tests/qwen4moe/real_oracle/compare.py, teacher-forced logits) when they are of
+           goldens of the real file (tests/maya-core/real_oracle/compare.py, teacher-forced logits) when they are of
            that file, else not_run (answered, not compared); a GPU backend's greedy tokens against the CPU's
   f        MTP drafting on and off give the same tokens (real model when given, else the tiny ones)
   j        pictures: the tiny mmproj (--mmproj) end to end, when the engine takes --mmproj
-  api      the server API (serve/server.py) answering a chat request through the engine, when the server wires it
+  api      the server API (maya_app/serve/http_server.py) answering a chat request through the engine, when the server wires it
   speed    speed lines from the engine's DONE lines (prompt and decode tokens a second), tiny and real
 An item that needs a binary, a backend or an option the engine does not have yet is "not_available", never "pass".
 Statuses: pass, fail, known_fail (only --known-fail ctest names failed), not_available, not_run (a prerequisite is
@@ -66,7 +66,7 @@ BACKENDS = ("cpu", "cuda", "hip", "sycl")
 ROWS = ("build", "a", "b", "c", "d", "f", "j", "api", "speed")
 GPU_ROWS = frozenset(("a", "b", "c", "d", "f", "j", "api", "speed"))  # rows that hold the GPU (on a GPU backend)
 STATUSES = ("pass", "fail", "known_fail", "not_available", "not_run", "stopped", "error")
-EXE_NAME = "maya-qwen4moe" + (".exe" if os.name == "nt" else "")
+EXE_NAME = "maya-core" + (".exe" if os.name == "nt" else "")
 NOT_BUILT = re.compile(r"backend is not built|not built into|unknown argument|needs cpu, cuda, hip or sycl")
 
 # fixed prompts: token ids of the tiny vocabularies (every id below 512), and texts for the real model
@@ -798,7 +798,7 @@ class Guard:
 
 
 # ------------------------------------------------------------------------------------------------------------------
-# the engine, spoken to over its stdio protocol (docs/qwen4moe/PROTOCOL.md)
+# the engine, spoken to over its stdio protocol (docs/maya-core/PROTOCOL.md)
 # ------------------------------------------------------------------------------------------------------------------
 
 class EngineError(Exception):
@@ -1054,7 +1054,7 @@ class Harness:
     # build commands ------------------------------------------------------------------------------------------------
     def configure_cmd(self, backend):
         b = self.build_dir(backend)
-        cmd = ["cmake", "-S", self.repo / "tests" / "qwen4moe", "-B", b, "-G", self.args.generator,
+        cmd = ["cmake", "-S", self.repo / "tests" / "maya-core", "-B", b, "-G", self.args.generator,
                "-DCMAKE_BUILD_TYPE=Release"]
         if backend == "cuda":
             arch = self.args.cuda_arch or ";".join(sorted({g["arch"] for g in self.gpus_for("cuda") if g.get("arch")})) \
@@ -1080,15 +1080,16 @@ class Harness:
         return cmd + (["-R", regex] if regex else [])
 
     def contract_env(self, backend, gguf):
-        env = {"MAYA_TEST_Q4_ENGINE": str(self.exe(backend)), "MAYA_TEST_Q4_GGUF": str(gguf)}
+        env = {"MAYA_CORE_BIN": str(self.exe(backend)), "MAYA_TEST_TINY_GGUF": str(gguf)}
         extra = self.engine_args(backend)[2:]  # without --max-context (the test sets its own)
         if extra:
             env["MAYA_TEST_ARGS"] = shlex.join(extra)
         env.update(self.gpu_env(backend))
         return env
 
-    def pytest_cmd(self):
-        return [sys.executable, "-m", "pytest", "serve/test_qwen4moe_contract.py", "-q", "-p", "no:cacheprovider"]
+    def contract_cmd(self):
+        return [sys.executable, "-m", "unittest", "discover", "-s", "tests/maya-core",
+                "-p", "test_h30_maya_app_e2e.py", "-k", "test_real_maya_core_help_and_live_http_roundtrip", "-v"]
 
     # the plan (dry run) ------------------------------------------------------------------------------------------------
     def plan_of(self, it):
@@ -1111,9 +1112,9 @@ class Harness:
                     show(self.ctest_cmd(b, self.args.gpu_test_regex), env=env, shell=sh)], \
                 ["not_available until the build lists GPU kernel parity tests"]
         if it.row == "b":
-            cmds = [show(self.pytest_cmd(), env=self.contract_env(b, tiny), cwd=cwd, shell=sh)]
+            cmds = [show(self.contract_cmd(), env=self.contract_env(b, tiny), cwd=cwd, shell=sh)]
             if real:
-                cmds.append(show(self.pytest_cmd(), env=self.contract_env(b, real), cwd=cwd, shell=sh))
+                cmds.append(show(self.contract_cmd(), env=self.contract_env(b, real), cwd=cwd, shell=sh))
             return cmds, []
         if it.row == "c":
             cmds = [show(self.ctest_cmd(b, r"q4_test_(oracle|ref)$"), shell=sh)] if b == "cpu" else []
@@ -1126,7 +1127,7 @@ class Harness:
                 return [], ["not_run without --model"]
             cmds = [eng(real) + f"   # {len(REAL_PROMPTS)} prompts, GEN {self.tokens(True)} greedy"]
             if b == "cpu":
-                cmds.append(show([sys.executable, "tests/qwen4moe/real_oracle/compare.py", "--model", real, "--build",
+                cmds.append(show([sys.executable, "tests/maya-core/real_oracle/compare.py", "--model", real, "--build",
                                   self.build_dir("cpu")], cwd=cwd, shell=sh)
                             + "   # when the goldens are of this file")
             if b != "cpu":
@@ -1140,9 +1141,7 @@ class Harness:
             return [eng(real or tiny, ["--mmproj", self.args.mmproj or "<--mmproj>"])], \
                 ["not_available until the engine takes --mmproj" if not self.args.mmproj else "GENI with a picture"]
         if it.row == "api":
-            return [show([sys.executable, "serve/server.py", "--engine", "maya", "--config", "<out>/api/config.json",
-                          "--port", "<free port>"], env=env, cwd=cwd, shell=sh)], \
-                ["POST /v1/chat/completions; not_available until serve/server.py wires qwen4moe"]
+            return [eng(real or tiny)], ["Loopback maya_app server, POST /v1/chat/completions"]
         if it.row == "speed":
             cmds = [eng(tiny) + "   # 2 x GEN 64 greedy"]
             if real:
@@ -1432,7 +1431,7 @@ class Harness:
         if (self.tiny_dir / "q4tiny-full.gguf").is_file():
             return
         cmd = [sys.executable, self.repo / "tools" / "qwen4" / "make_tiny_gguf.py", "--out", self.tiny_dir,
-               "--variant", "all", "--check", self.repo / "tests" / "qwen4moe" / "tiny_manifest.json"]
+               "--variant", "all", "--check", self.repo / "tests" / "maya-core" / "tiny_manifest.json"]
         rc, text = self.runner.run(cmd, self.log_of(it), cwd=self.repo, timeout=self.args.timeout)
         if rc != 0:
             raise EngineError("making the tiny GGUFs failed: " + tail(text))
@@ -1474,12 +1473,12 @@ class Harness:
         return out
 
     def real_prompts(self, model):
-        sys.path.insert(0, str(self.repo / "serve"))
+        sys.path.insert(0, str(self.repo))
         try:
-            import qwen4_tokenizer
+            from maya_app.tok import from_gguf
         finally:
             sys.path.pop(0)
-        tok = qwen4_tokenizer.Qwen4Tokenizer.from_gguf(str(model))
+        tok = from_gguf(str(model))
         prompts = [tok.encode(f"<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n", parse_special=True)
                    for q in REAL_PROMPTS]
         return prompts, tok
@@ -1527,12 +1526,11 @@ class Harness:
         return self.ctest(it, "^(" + "|".join(map(re.escape, gpu_tests)) + ")$", env=self.gpu_env(it.backend))
 
     def contract(self, it, gguf):
-        rc, text = self.runner.run(self.pytest_cmd(), self.log_of(it), env=self.contract_env(it.backend, gguf),
+        rc, text = self.runner.run(self.contract_cmd(), self.log_of(it), env=self.contract_env(it.backend, gguf),
                                    cwd=self.repo, timeout=self.args.timeout)
-        m = re.findall(r"^=*\s*(\d+ \w+.*? in [\d.]+s.*?)\s*=*$", text, re.M)
-        summary = m[-1] if m else tail(text, 1)
-        if rc == 5 or re.fullmatch(r"\d+ skipped.*", summary):
-            return "not_run", "every contract test was skipped: " + summary
+        summary = tail(text, 2)
+        if rc == 0 and ("skipped=" in text or "Ran 1 test in" not in text):
+            return "not_run", "engine contract did not run: " + summary
         return ("pass" if rc == 0 else "fail"), summary
 
     def row_b(self, it, guard):
@@ -1640,10 +1638,10 @@ class Harness:
             (f" ({'; '.join(notes)})" if notes else ""), det
 
     def real_goldens(self, it, real, n, n_prompts, det):
-        """Row d on the CPU: the llama.cpp c1ba741d goldens of the real file (tests/qwen4moe/real_oracle, plan 8.2a,
+        """Row d on the CPU: the llama.cpp c1ba741d goldens of the real file (tests/maya-core/real_oracle, plan 8.2a,
         teacher-forced logits) when they are of this file; loading and answering alone is never a pass."""
         answered = f"loaded and answered {n_prompts} prompts ({n} tokens greedy)"
-        gdir = self.repo / "tests" / "qwen4moe" / "real_oracle"
+        gdir = self.repo / "tests" / "maya-core" / "real_oracle"
         try:
             part1 = json.loads((gdir / "manifest.json").read_text(encoding="utf-8"))["model"]["parts"][0]
         except (OSError, ValueError, KeyError, IndexError, TypeError):
@@ -1779,63 +1777,39 @@ class Harness:
         return p
 
     def row_api(self, it, guard):
-        server = self.repo / "serve" / "server.py"
-        if not server.is_file() or "qwen4moe" not in server.read_text(encoding="utf-8", errors="replace"):
-            return "not_available", "serve/server.py does not wire maya-qwen4moe yet", {}
         miss = self.need_exe(it.backend)
         if miss:
             return "not_available", miss, {}
         self.ensure_tiny(it)
-        import socket
         import urllib.request
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        model = self.real_model() or self.tiny_dir / "q4tiny-full.gguf"
-        cfg = {"exe": str(self.exe(it.backend)), "args": ["--serve", "--model", str(model)]
-               + self.engine_args(it.backend), "cwd": str(self.repo), "model_name": "qwen4moe-hw",
-               "tokenizer": str(model), "log": str(self.outdir / "logs" / f"{it.key}-engine.log")}
-        cdir = self.outdir / "api"
-        cdir.mkdir(parents=True, exist_ok=True)
-        (cdir / "config.json").write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-        env = dict(self.gpu_env(it.backend), XDG_CONFIG_HOME=str(cdir / "xdg"))
-        log = open(self.log_of(it), "ab")
-        p = self.runner.popen([sys.executable, server, "--engine", "maya", "--config", cdir / "config.json",
-                               "--host", "127.0.0.1", "--port", str(port)], cwd=self.repo, stdout=log,
-                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=full_env(env))
-        base = f"http://127.0.0.1:{port}"
+        sys.path.insert(0, str(self.repo))
         try:
-            t0 = time.monotonic()
-            while True:
-                guard.check()
-                if p.poll() is not None:
-                    return "fail", f"the server exited ({p.returncode}) before it answered", {}
-                try:
-                    with urllib.request.urlopen(base + "/v1/models", timeout=5) as r:
-                        if r.status == 200:
-                            break
-                except OSError:
-                    pass
-                if time.monotonic() - t0 > 900:
-                    return "fail", "the server did not answer /v1/models in 900 s", {}
-                time.sleep(2)
-            body = json.dumps({"model": "qwen4moe-hw", "max_tokens": 8, "temperature": 0,
-                               "messages": [{"role": "user", "content": "Hello"}]}).encode()
-            req = urllib.request.Request(base + "/v1/chat/completions", data=body,
-                                         headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=600) as r:
-                ans = json.loads(r.read().decode())
-            text = ans["choices"][0]["message"].get("content")
-            usage = ans.get("usage", {})
-            if not usage.get("completion_tokens"):
-                return "fail", "the chat answer carried no tokens", {"answer": ans}
-            return "pass", f"/v1/chat/completions answered ({usage.get('completion_tokens')} tokens)", \
-                {"text": text, "usage": usage}
+            from maya_app.chat import get_dialect
+            from maya_app.serve import EngineProcess, TokAdapter, create_server
+            from maya_app.tok import load_tokenizer
         finally:
-            self.runner.kill(p)
-            p.wait()
-            self.runner.forget(p)
-            log.close()
+            sys.path.pop(0)
+        model = self.real_model() or self.tiny_dir / "q4tiny-full.gguf"
+        command = [str(self.exe(it.backend)), "--serve", "--model", str(model), *self.engine_args(it.backend)]
+        tok = TokAdapter(load_tokenizer(model))
+        guard.check()
+        with EngineProcess(command, cwd=self.repo, env=full_env(self.gpu_env(it.backend)), ready_timeout=900) as engine:
+            with create_server(engine, port=0, model_id="qwen4moe-hw", tokenizer=tok, enable_web_ui=False,
+                               dialect=get_dialect("qwen4moe"), data_dir=self.outdir / "api") as server:
+                host, port = server.start_background()
+                body = json.dumps({"model": "qwen4moe-hw", "max_tokens": 8, "temperature": 0,
+                                   "messages": [{"role": "user", "content": "Hello"}]}).encode()
+                req = urllib.request.Request(f"http://{host}:{port}/v1/chat/completions", data=body,
+                                             headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=600) as response:
+                    ans = json.load(response)
+                guard.check()
+                text = ans["choices"][0]["message"].get("content")
+                usage = ans.get("usage", {})
+                if not usage.get("completion_tokens"):
+                    return "fail", "the chat answer carried no tokens", {"answer": ans}
+                return "pass", f"/v1/chat/completions answered ({usage['completion_tokens']} tokens)", {
+                    "text": text, "usage": usage}
 
     def row_speed(self, it, guard):
         self.ensure_tiny(it)

@@ -1,6 +1,6 @@
 # Project Maya - qwen4moe
 #
-# Package maya-qwen4moe.exe for the release: the exe, the runtime DLLs cmake copied beside it (amdhip64*.dll and the
+# Package maya-core.exe for the release: the exe, the runtime DLLs cmake copied beside it (amdhip64*.dll and the
 # rest for HIP, sycl*.dll and the rest for SYCL; none for CUDA, whose cudart is linked statically) and the Visual C++
 # runtime the exe imports, app-local. The zip then starts on a Windows PC that has the GPU driver but neither the
 # toolkit nor the Visual C++ redistributable installed: the repo builds with the dynamic CRT (CMakeLists.txt sets
@@ -10,12 +10,12 @@
 #   tools/qwen4/ci/package_engine.ps1 BUILD_DIR NAME OUT_DIR
 #
 #   BUILD_DIR  a build directory of tools/qwen4/ci/build_backend.ps1
-#   NAME       the job's name ("cpu", "cuda12", ...); the zip is maya-qwen4moe-windows-NAME.zip
+#   NAME       the job's name ("cpu", "cuda12", ...); the zip is maya-core-windows-NAME.zip
 #   OUT_DIR    where the exe is staged and the zip written
 #
 # Under GitHub Actions the path of the zip also goes to the step output `zip` (GITHUB_OUTPUT).
 # Output: the staged files with their sizes, then one line `packaged <zip> (<MiB> MiB, <n> files)`.
-# Exit status: 0 when the zip is written, 1 when the build has no maya-qwen4moe.exe, the Visual C++ runtime cannot be
+# Exit status: 0 when the zip is written, 1 when the build has no maya-core.exe, the Visual C++ runtime cannot be
 # found or the zip failed, 2 for a usage error.
 
 $ErrorActionPreference = 'Stop'
@@ -35,10 +35,10 @@ if (-not (Test-Path -LiteralPath $Build)) {
 # ------------------------------------------------------------------------------------------------------------------
 # the exe
 
-$exe = Get-ChildItem -LiteralPath $Build -Recurse -File -Filter 'maya-qwen4moe.exe' -ErrorAction SilentlyContinue |
+$exe = Get-ChildItem -LiteralPath $Build -Recurse -File -Filter 'maya-core.exe' -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -notmatch '[\\/]CMakeFiles[\\/]' } | Select-Object -First 1
 if (-not $exe) {
-    [Console]::Error.WriteLine("package_engine: the build made no maya-qwen4moe.exe to package (in $Build)")
+    [Console]::Error.WriteLine("package_engine: the build made no maya-core.exe to package (in $Build)")
     exit 1
 }
 
@@ -47,7 +47,7 @@ if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -F
 $null = New-Item -ItemType Directory -Force -Path $stage
 Copy-Item -LiteralPath $exe.FullName -Destination $stage
 
-# the backend's runtime DLLs, which cmake/qwen4moe.cmake copies beside the exe (HIP, SYCL)
+# the backend's runtime DLLs, which cmake/maya-core.cmake copies beside the exe (HIP, SYCL)
 $beside = @(Get-ChildItem -LiteralPath $exe.DirectoryName -Filter '*.dll' -File)
 foreach ($d in $beside) { Copy-Item -LiteralPath $d.FullName -Destination $stage }
 
@@ -108,12 +108,12 @@ foreach ($d in $crt.dlls) { Copy-Item -LiteralPath $d.FullName -Destination $sta
 # ------------------------------------------------------------------------------------------------------------------
 # the zip
 
-$zip = Join-Path $Out "maya-qwen4moe-windows-$Name.zip"
+$zip = Join-Path $Out "maya-core-windows-$Name.zip"
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
 $files = @(Get-ChildItem -LiteralPath $stage -File)
 
-Write-Host "maya-qwen4moe.exe from $($exe.FullName)"
+Write-Host "maya-core.exe from $($exe.FullName)"
 Write-Host "Visual C++ runtime from $($crt.dir)"
 Write-Host "packaged ${zip}:"
 foreach ($f in $files) { Write-Host ("  {0} ({1} KiB)" -f $f.Name, [Math]::Round($f.Length / 1KB)) }

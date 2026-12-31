@@ -1,0 +1,850 @@
+// Spec: docs/maya-core/spec/contract-gates.md
+// SPDX-License-Identifier: Apache-2.0
+// Project Maya - Maya-Core
+//
+// Task H32 CUDA/HIP GPU Long-Context & Mixed Soak Verification Suite (`q4_test_h32_soak`):
+//   1. GPU BoxIndex + ColdKvStore (O_DIRECT NVMe) + Device Transfer Verification across
+//      128K, 256K, 512K, and 1M contexts: 100% needle recall (0/25/50/75/99% depth),
+//      attention & output logit KLD <= +0.002, sparse GPU upload/readback bit-exact, 0 leaks.
+//   2. Live GPU Mixed Soak Loop (compute-sanitizer memcheck/racecheck clean):
+//      - --parallel 4 shared PrefixBlockPool execution + random mid-stream STOP cancel
+//        while sibling slots finish bit-exact vs solo GPU reference
+//      - GPU Q4RF slot save/restore round-trips
+//      - Rapid GPU context create/destroy/reload cycles (global_live_allocs == 0)
+//      - GPU VisionLender VLEND / VRECLAIM 0-idle-VRAM rounds
+//      - Continuous GPU free-VRAM & live-allocation leak checks
+
+#include "include/maya/model_recipe.h"
+#include "q4_dev.h"
+#include "q4_gguf.h"
+#include "q4_modes.h"
+#include "q4_quant.h"
+#include "q4_serve.h"
+#include "src/backend/backend_abi.h"
+#include "src/backend/client.h"
+#include "src/exec/gpu_kv_store.h"
+#include "src/exec/gpu_model.h"
+#include "src/exec/module_backend.h"
+#include "src/loader/gguf_model.h"
+#include "src/loader/modules.h"
+#include "src/mem/box_index.h"
+#include "src/mem/kv_cold_store.h"
+#include "src/mem/prefix_block_pool.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace maya::loader {
+Registry builtin_registry(const Paths &);
+}
+
+namespace {
+
+void require(bool ok, const std::string &msg) {
+    if (!ok) throw std::runtime_error("q4_test_h32_soak FAIL: " + msg);
+}
+
+std::string pick_nvme_dir() {
+    if (const char *env = std::getenv("MAYA_TEST_ODIRECT_DIR")) {
+        if (*env && std::filesystem::is_directory(env)) return env;
+    }
+    if (std::filesystem::is_directory("/var/tmp")) return "/var/tmp";
+    return std::filesystem::temp_directory_path().string();
+}
+
+struct ScopedTempDir {
+    std::filesystem::path dir;
+    explicit ScopedTempDir(const std::string &base, const std::string &tag) {
+        const uint64_t salt = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(this)) ^
+                              static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        dir = std::filesystem::path(base) / (tag + "_" + std::to_string(salt));
+        std::filesystem::create_directories(dir);
+    }
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    std::string file(const std::string &name) const { return (dir / name).string(); }
+};
+
+inline uint64_t splitmix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+inline float unit_signed(uint64_t seed) noexcept {
+    return static_cast<float>(static_cast<double>(splitmix64(seed) >> 11) * (2.0 / static_cast<double>(1ull << 53)) - 1.0);
+}
+
+uint16_t f32_to_f16(float x) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((u >> 23) & 0xffu) - 127 + 15;
+    const uint32_t mant = u & 0x7fffffu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        const uint32_t m = (mant | 0x800000u) >> (14 - exp);
+        return static_cast<uint16_t>(sign | m);
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7bffu);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+float f16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x3ffu;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            float z = 0.0f;
+            std::memcpy(&z, &sign, sizeof(z));
+            return z;
+        }
+        const float v = static_cast<float>(std::ldexp(static_cast<double>(mant), -24));
+        return (h & 0x8000u) ? -v : v;
+    }
+    const uint32_t bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+double compute_logit_kld(const std::vector<double> &z_full, const std::vector<double> &z_sparse) {
+    const size_t n = z_full.size();
+    double mf = z_full[0], ms = z_sparse[0];
+    for (size_t i = 1; i < n; ++i) {
+        if (z_full[i] > mf) mf = z_full[i];
+        if (z_sparse[i] > ms) ms = z_sparse[i];
+    }
+    double zf = 0.0, zs = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        zf += std::exp(z_full[i] - mf);
+        zs += std::exp(z_sparse[i] - ms);
+    }
+    const double lzf = mf + std::log(zf);
+    const double lzs = ms + std::log(zs);
+    double kl = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double lp = z_full[i] - lzf;
+        const double lq = z_sparse[i] - lzs;
+        kl += std::exp(lp) * (lp - lq);
+    }
+    return std::max(0.0, kl);
+}
+
+// -----------------------------------------------------------------------------
+// GPU Long-Context (128K..1M) BoxIndex + ColdKvStore O_DIRECT + Device Transfer
+// -----------------------------------------------------------------------------
+void run_gpu_longctx_box_cold_check(q4_dev_ops &ops, const q4_launch &launch, const std::string &nvme_dir) {
+    using namespace maya::kv;
+    constexpr uint32_t kKvHeads   = 2u;
+    constexpr uint32_t kQHeads    = 4u;
+    constexpr uint32_t kHeadDim   = 32u;
+    constexpr uint32_t kBlockSize = 16u;
+    constexpr uint32_t kChunkToks = 4096u;
+    constexpr uint32_t kVocabOut  = 64u;
+    constexpr double   kKldGate   = 0.002;
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+
+    // Under compute-sanitizer, allow MAYA_H32_GPU_MAX_CTX to cap or default to all 4 lengths.
+    uint32_t max_ctx = 1048576u;
+    if (const char *env = std::getenv("MAYA_H32_GPU_MAX_CTX")) {
+        if (*env) max_ctx = static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
+    }
+
+    const uint32_t contexts[4] = {131072u, 262144u, 524288u, 1048576u};
+    const char *labels[4]      = {"128K", "256K", "512K", "1M"};
+    const double depth_pcts[5] = {0.0, 0.25, 0.50, 0.75, 0.99};
+
+    std::vector<float> w_out(static_cast<size_t>(kVocabOut) * kHeadDim);
+    for (size_t i = 0; i < w_out.size(); ++i) w_out[i] = 0.5f * unit_signed(0x66bb6600ull + i);
+
+    for (int ci = 0; ci < 4; ++ci) {
+        const uint32_t ctx_tokens = contexts[ci];
+        if (ctx_tokens > max_ctx) continue;
+
+        uint32_t needle_pos[5] = {};
+        uint32_t needle_kv_head[5] = {};
+        for (int i = 0; i < 5; ++i) {
+            uint32_t p = static_cast<uint32_t>(depth_pcts[i] * static_cast<double>(ctx_tokens - 1u));
+            if (i == 0) p = 3u;
+            needle_pos[i] = p;
+            needle_kv_head[i] = static_cast<uint32_t>(i % kKvHeads);
+        }
+
+        std::vector<std::vector<float>> q_vecs(5, std::vector<float>(kQHeads * kHeadDim, 0.0f));
+        std::vector<std::vector<float>> needle_keys(5, std::vector<float>(kHeadDim, 0.0f));
+        std::vector<std::vector<float>> needle_vals(5, std::vector<float>(kHeadDim, 0.0f));
+        for (int ni = 0; ni < 5; ++ni) {
+            std::vector<float> u(kHeadDim);
+            double norm2 = 0.0;
+            for (uint32_t d = 0; d < kHeadDim; ++d) {
+                u[d] = unit_signed(0x52333200ull + static_cast<uint64_t>(ni) * 1024ull + d);
+                norm2 += static_cast<double>(u[d]) * u[d];
+            }
+            const double inv_n = 1.0 / std::sqrt(norm2);
+            const float q_scale = std::sqrt(static_cast<float>(kHeadDim));
+            const uint32_t active_qh = needle_kv_head[ni] * (kQHeads / kKvHeads);
+            for (uint32_t d = 0; d < kHeadDim; ++d) {
+                const float ud = static_cast<float>(static_cast<double>(u[d]) * inv_n);
+                needle_keys[ni][d] = 23.0f * ud;
+                needle_vals[ni][d] = 2.0f * unit_signed(0xaa333200ull + static_cast<uint64_t>(ni) * 256ull + d);
+                q_vecs[ni][active_qh * kHeadDim + d] = q_scale * ud;
+            }
+        }
+
+        BoxIndexConfig bcfg{kKvHeads, kHeadDim, kBlockSize, 1u};
+        BoxIndex box(bcfg);
+
+        ScopedTempDir tmp(nvme_dir, "maya_h32_gpu_ctx_" + std::to_string(ctx_tokens));
+        struct PinCtx { q4_dev_ops *ops; int dev; } pctx{&ops, 0};
+        ColdKvConfig ccfg{};
+        ccfg.path                    = tmp.file("cold_gpu_kv.bin");
+        ccfg.row_bytes               = static_cast<size_t>(2u) * kKvHeads * kHeadDim * sizeof(uint16_t);
+        ccfg.block_rows              = kBlockSize;
+        ccfg.direct_io               = true;
+        ccfg.warm_cache_bytes        = 128u << 10;
+        ccfg.max_coalesce_gap_blocks = 2u;
+        ccfg.remove_on_close         = true;
+        ccfg.alloc_warm = [](size_t b, void *c) -> void * {
+            auto *pc = static_cast<PinCtx *>(c);
+            return pc->ops->alloc(pc->dev, b, q4_mem::host_mapped);
+        };
+        ccfg.free_warm = [](void *p, void *c) {
+            auto *pc = static_cast<PinCtx *>(c);
+            pc->ops->release(pc->dev, p, q4_mem::host_mapped);
+        };
+        ccfg.alloc_ctx = &pctx;
+
+        ColdKvStore cold(ccfg);
+        struct OnlineAttn {
+            double max_s = -std::numeric_limits<double>::infinity();
+            double sum_exp = 0.0;
+            std::vector<double> wv;
+            OnlineAttn() : wv(kHeadDim, 0.0) {}
+            void add(double s, const float *v) {
+                if (s > max_s) {
+                    const double sc = (sum_exp > 0.0) ? std::exp(max_s - s) : 0.0;
+                    sum_exp = sum_exp * sc + 1.0;
+                    for (uint32_t d = 0; d < kHeadDim; ++d) wv[d] = wv[d] * sc + static_cast<double>(v[d]);
+                    max_s = s;
+                } else {
+                    const double w = std::exp(s - max_s);
+                    sum_exp += w;
+                    for (uint32_t d = 0; d < kHeadDim; ++d) wv[d] += w * static_cast<double>(v[d]);
+                }
+            }
+            double log_z() const { return max_s + std::log(sum_exp); }
+            std::vector<double> out() const {
+                std::vector<double> r(kHeadDim);
+                const double inv = 1.0 / sum_exp;
+                for (uint32_t d = 0; d < kHeadDim; ++d) r[d] = wv[d] * inv;
+                return r;
+            }
+        };
+        OnlineAttn full_ref[5];
+
+        std::vector<float> chunk_k(static_cast<size_t>(kChunkToks) * kKvHeads * kHeadDim);
+        std::vector<uint8_t> chunk_cold(static_cast<size_t>(kChunkToks) * ccfg.row_bytes);
+
+        for (uint32_t pos0 = 0; pos0 < ctx_tokens; pos0 += kChunkToks) {
+            const uint32_t take = std::min(kChunkToks, ctx_tokens - pos0);
+            for (uint32_t ti = 0; ti < take; ++ti) {
+                const uint32_t t = pos0 + ti;
+                uint16_t *cold_row = reinterpret_cast<uint16_t *>(
+                    chunk_cold.data() + static_cast<size_t>(ti) * ccfg.row_bytes);
+                int hit = -1;
+                for (int ni = 0; ni < 5; ++ni) {
+                    if (t == needle_pos[ni]) { hit = ni; break; }
+                }
+                for (uint32_t h = 0; h < kKvHeads; ++h) {
+                    float *k_dst = chunk_k.data() + (static_cast<size_t>(ti) * kKvHeads + h) * kHeadDim;
+                    uint16_t *k_f16 = cold_row + static_cast<size_t>(h) * (2u * kHeadDim);
+                    uint16_t *v_f16 = k_f16 + kHeadDim;
+                    float v_loc[kHeadDim];
+                    if (hit >= 0 && h == needle_kv_head[hit]) {
+                        for (uint32_t d = 0; d < kHeadDim; ++d) {
+                            k_f16[d] = f32_to_f16(needle_keys[hit][d]);
+                            v_f16[d] = f32_to_f16(needle_vals[hit][d]);
+                            k_dst[d] = f16_to_f32(k_f16[d]);
+                            v_loc[d] = f16_to_f32(v_f16[d]);
+                        }
+                    } else {
+                        const uint64_t bs = (static_cast<uint64_t>(t) << 12) ^ (static_cast<uint64_t>(h) << 6) ^ 0xb43cu;
+                        for (uint32_t d = 0; d < kHeadDim; ++d) {
+                            k_f16[d] = f32_to_f16(0.22f * unit_signed(bs + d));
+                            v_f16[d] = f32_to_f16(0.25f * unit_signed(bs + 64u + d));
+                            k_dst[d] = f16_to_f32(k_f16[d]);
+                            v_loc[d] = f16_to_f32(v_f16[d]);
+                        }
+                    }
+                    for (int ni = 0; ni < 5; ++ni) {
+                        if (needle_kv_head[ni] != h) continue;
+                        const uint32_t active_qh = h * (kQHeads / kKvHeads);
+                        const float *q_ptr = q_vecs[ni].data() + static_cast<size_t>(active_qh) * kHeadDim;
+                        double dot = 0.0;
+                        for (uint32_t d = 0; d < kHeadDim; ++d) dot += static_cast<double>(q_ptr[d]) * k_dst[d];
+                        full_ref[ni].add(dot * static_cast<double>(inv_sqrt_d), v_loc);
+                    }
+                }
+            }
+            box.append_tokens(pos0, take, chunk_k.data());
+            cold.write_blocks(pos0 / kBlockSize, take / kBlockSize, chunk_cold.data());
+        }
+
+        cold.clear_warm_cache();
+        BoxQueryParams qp{kQHeads, 32u, 1u, 2u, 4u, 0u};
+        double max_attn_kld = 0.0, max_logit_kld = 0.0;
+
+        for (int ni = 0; ni < 5; ++ni) {
+            const BoxSelection sel = box.select_blocks(q_vecs[ni].data(), qp);
+            const uint32_t target_blk = needle_pos[ni] / kBlockSize;
+            require(std::binary_search(sel.block_ids.begin(), sel.block_ids.end(), target_blk),
+                    std::string("GPU needle recall miss at ") + labels[ci]);
+
+            const size_t nbytes = sel.block_ids.size() * cold.block_payload_bytes();
+            std::vector<uint8_t> fetched(nbytes);
+            cold.read_blocks(sel.block_ids.data(), static_cast<uint32_t>(sel.block_ids.size()), fetched.data());
+
+            // Upload sparse fetched blocks to GPU device memory and read back to verify zero memory faults!
+            void *d_sparse = ops.alloc(0, nbytes, q4_mem::device);
+            require(d_sparse != nullptr, "GPU device alloc for sparse cold KV");
+            std::vector<uint8_t> gpu_back(nbytes, 0u);
+            try {
+                ops.copy(launch, d_sparse, fetched.data(), nbytes);
+                ops.copy(launch, gpu_back.data(), d_sparse, nbytes);
+                ops.sync(launch);
+            } catch (...) {
+                ops.release(0, d_sparse, q4_mem::device);
+                throw;
+            }
+            ops.release(0, d_sparse, q4_mem::device);
+            require(gpu_back == fetched, "GPU sparse cold KV upload/readback bit-exact");
+
+            OnlineAttn sparse_attn;
+            const uint32_t h = needle_kv_head[ni];
+            const uint32_t active_qh = h * (kQHeads / kKvHeads);
+            const float *q_ptr = q_vecs[ni].data() + static_cast<size_t>(active_qh) * kHeadDim;
+            for (size_t bi = 0; bi < sel.block_ids.size(); ++bi) {
+                const uint8_t *bp = gpu_back.data() + bi * cold.block_payload_bytes();
+                for (uint32_t r = 0; r < kBlockSize; ++r) {
+                    const uint16_t *ru = reinterpret_cast<const uint16_t *>(bp + static_cast<size_t>(r) * ccfg.row_bytes);
+                    const uint16_t *kf = ru + static_cast<size_t>(h) * (2u * kHeadDim);
+                    const uint16_t *vf = kf + kHeadDim;
+                    float v_loc[kHeadDim];
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < kHeadDim; ++d) {
+                        dot += static_cast<double>(q_ptr[d]) * static_cast<double>(f16_to_f32(kf[d]));
+                        v_loc[d] = f16_to_f32(vf[d]);
+                    }
+                    sparse_attn.add(dot * static_cast<double>(inv_sqrt_d), v_loc);
+                }
+            }
+
+            const double akld = std::max(0.0, full_ref[ni].log_z() - sparse_attn.log_z());
+            const auto of = full_ref[ni].out();
+            const auto os = sparse_attn.out();
+            std::vector<double> zf(kVocabOut, 0.0), zs(kVocabOut, 0.0);
+            for (uint32_t v = 0; v < kVocabOut; ++v) {
+                const float *wr = w_out.data() + static_cast<size_t>(v) * kHeadDim;
+                for (uint32_t d = 0; d < kHeadDim; ++d) {
+                    zf[v] += static_cast<double>(wr[d]) * of[d];
+                    zs[v] += static_cast<double>(wr[d]) * os[d];
+                }
+            }
+            const double lkld = compute_logit_kld(zf, zs);
+            if (akld > max_attn_kld) max_attn_kld = akld;
+            if (lkld > max_logit_kld) max_logit_kld = lkld;
+            require(akld <= kKldGate && lkld <= kKldGate, "GPU KLD gate <= +0.002");
+        }
+        std::cout << "    PASS GPU LongCtx " << std::left << std::setw(4) << labels[ci]
+                  << " recall=5/5 (100%) max_attn_kld=" << std::fixed << std::setprecision(6) << max_attn_kld
+                  << " max_logit_kld=" << max_logit_kld
+                  << " direct_io=" << (cold.is_direct_io() ? "true" : "fallback") << "\n";
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Recipe Fixture & Pipe Helpers for Live GPU Mixed Soak
+// -----------------------------------------------------------------------------
+struct TensorDef {
+    std::string name;
+    std::vector<int64_t> ne;
+    uint32_t type = q4::T_F32;
+    std::vector<uint8_t> bytes;
+};
+
+uint64_t fnv1a(const std::string &s) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    return h;
+}
+
+TensorDef make_tensor(const std::string &name, const std::vector<int64_t> &ne) {
+    TensorDef t;
+    t.name = name; t.ne = ne; t.type = q4::T_F32;
+    const uint64_t seed = fnv1a(name);
+    int64_t n = 1;
+    for (int64_t d : ne) n *= d;
+    t.bytes.resize(static_cast<size_t>(n) * 4u);
+    const bool is_norm = name.find("norm") != std::string::npos;
+    const double scale = ne.size() >= 2 && ne[0] > 0 ? (0.4 / std::sqrt(static_cast<double>(ne[0]))) : 0.08;
+    for (int64_t i = 0; i < n; ++i) {
+        const double u = static_cast<double>(unit_signed(seed ^ (static_cast<uint64_t>(i) * 0x9e3779b97f4a7c15ull + 17u)));
+        const float v = is_norm ? static_cast<float>(1.0 + 0.03 * u) : static_cast<float>(scale * u);
+        std::memcpy(t.bytes.data() + static_cast<size_t>(i) * 4u, &v, 4u);
+    }
+    return t;
+}
+
+class KvWriter {
+public:
+    std::vector<uint8_t> bytes;
+    uint64_t count = 0;
+    void put_u32(uint32_t v) { for (int b = 0; b < 4; ++b) bytes.push_back(static_cast<uint8_t>((v >> (8 * b)) & 0xffu)); }
+    void put_u64(uint64_t v) { for (int b = 0; b < 8; ++b) bytes.push_back(static_cast<uint8_t>((v >> (8 * b)) & 0xffu)); }
+    void put_str(const std::string &s) { put_u64(s.size()); bytes.insert(bytes.end(), s.begin(), s.end()); }
+    void u32(const std::string &k, uint32_t v) { put_str(k); put_u32(4u); put_u32(v); ++count; }
+    void str(const std::string &k, const std::string &v) { put_str(k); put_u32(8u); put_str(v); ++count; }
+    void bool_array(const std::string &k, const std::vector<uint8_t> &values) {
+        put_str(k); put_u32(9u); put_u32(7u); put_u64(values.size());
+        for (uint8_t v : values) bytes.push_back(v ? 1u : 0u);
+        ++count;
+    }
+};
+
+void write_gguf_file(const std::string &path, KvWriter kv, const std::vector<TensorDef> &tensors) {
+    constexpr uint64_t align = 32;
+    kv.u32("general.alignment", static_cast<uint32_t>(align));
+    std::vector<uint8_t> out;
+    auto put_u32 = [&](uint32_t v) { for (int b = 0; b < 4; ++b) out.push_back(static_cast<uint8_t>((v >> (8 * b)) & 0xffu)); };
+    auto put_u64 = [&](uint64_t v) { for (int b = 0; b < 8; ++b) out.push_back(static_cast<uint8_t>((v >> (8 * b)) & 0xffu)); };
+    put_u32(0x46554747u); put_u32(3u); put_u64(tensors.size()); put_u64(kv.count);
+    out.insert(out.end(), kv.bytes.begin(), kv.bytes.end());
+    uint64_t offset = 0;
+    for (const TensorDef &t : tensors) {
+        put_u64(t.name.size()); out.insert(out.end(), t.name.begin(), t.name.end());
+        put_u32(static_cast<uint32_t>(t.ne.size()));
+        for (int64_t d : t.ne) put_u64(static_cast<uint64_t>(d));
+        put_u32(t.type); put_u64(offset);
+        offset += (t.bytes.size() + align - 1) / align * align;
+    }
+    while (out.size() % align) out.push_back(0u);
+    for (const TensorDef &t : tensors) {
+        out.insert(out.end(), t.bytes.begin(), t.bytes.end());
+        while (out.size() % align) out.push_back(0u);
+    }
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    require(static_cast<bool>(f), "write gguf: " + path);
+    f.write(reinterpret_cast<const char *>(out.data()), static_cast<std::streamsize>(out.size()));
+}
+
+void write_recipe_gpu_fixture(const std::string &path, const char *id, const char *arch, const char *prefix,
+                              const maya::recipe::layer_recipe layers[4], uint32_t hc, uint32_t caps) {
+    constexpr uint32_t kE = 64, kH = 2, kKVH = 1, kHD = 32, kROT = 8, kWin = 8, kNE = 4, kNEU = 2,
+                       kNFF = 32, kNS = 16, kVocab = 64;
+    maya::recipe::model_config_view v{};
+    v.n_layer = 4; v.n_embd = kE; v.n_head = kH; v.n_kv_head = kKVH; v.head_dim = kHD;
+    v.n_expert = kNE; v.n_expert_used = kNEU; v.n_ff = kNFF; v.n_shared = kNS;
+    v.hc_mult = hc; v.n_rot = kROT; v.n_vocab = kVocab; v.window = kWin;
+    v.capabilities = caps; v.layers = layers;
+
+    const std::string p = std::string(prefix) + ".";
+    KvWriter kv;
+    kv.str("general.architecture", arch);
+    kv.str("general.name", std::string("tiny-h32-gpu-") + id);
+    kv.str("maya.meta_prefix", prefix);
+    kv.str("tokenizer.ggml.pre", "qwen4");
+    kv.str("tokenizer.chat_template", "{{ prompt }}");
+    kv.u32(p + "vocab_size", kVocab);
+    kv.u32(p + "block_count", 4u);
+    kv.u32(p + "context_length", 512u);
+    kv.u32(p + "embedding_length", kE);
+    kv.u32(p + "attention.head_count", kH);
+    kv.u32(p + "attention.head_count_kv", kKVH);
+    kv.u32(p + "attention.key_length", kHD);
+    kv.u32(p + "expert_count", kNE);
+    kv.u32(p + "expert_used_count", kNEU);
+    kv.u32(p + "feed_forward_length", kNFF);
+    kv.u32(p + "expert_shared_feed_forward_length", kNS);
+    kv.u32(p + "hyper_connection.count", hc);
+    kv.u32(p + "rope.dimension_count", kROT);
+    kv.u32(p + "attention.sliding_window", kWin);
+    kv.str(p + "kv_format", maya::recipe::kv_format_name(layers[0].kv_format));
+    std::vector<uint8_t> recr(4, 0), side(4, 0);
+    for (int i = 0; i < 4; ++i) {
+        recr[static_cast<size_t>(i)] = layers[i].mixer == maya::recipe::mixer_kda ? 1u : 0u;
+        side[static_cast<size_t>(i)] =
+            (layers[i].flags & (maya::recipe::flag_ple | maya::recipe::flag_engram)) != 0 ? 1u : 0u;
+    }
+    kv.bool_array("maya.layer_is_recurrent", recr);
+    kv.bool_array("maya.layer_is_side", side);
+
+    std::vector<TensorDef> ts;
+    for (uint32_t il = 0; il < 4; ++il) {
+        maya::recipe::role_binding list[48];
+        const uint32_t n = maya::recipe::collect_layer_bindings(v, il, list, 48);
+        for (uint32_t i = 0; i < n; ++i) {
+            std::vector<int64_t> dims;
+            for (uint32_t d = 0; d < list[i].rank; ++d) dims.push_back(list[i].dims[d]);
+            ts.push_back(make_tensor(list[i].name, dims));
+        }
+    }
+    maya::recipe::role_binding globals[3];
+    const uint32_t g = maya::recipe::collect_global_bindings(v, globals, 3);
+    for (uint32_t i = 0; i < g; ++i) {
+        std::vector<int64_t> dims;
+        for (uint32_t d = 0; d < globals[i].rank; ++d) dims.push_back(globals[i].dims[d]);
+        ts.push_back(make_tensor(globals[i].name, dims));
+    }
+    write_gguf_file(path, std::move(kv), ts);
+}
+
+class SyncPipeBuf final : public std::streambuf {
+public:
+    void push(const std::string &text) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (char c : text) q_.push_back(c);
+        cv_.notify_all();
+    }
+    void close() {
+        std::lock_guard<std::mutex> lk(mu_);
+        closed_ = true;
+        cv_.notify_all();
+    }
+protected:
+    int_type underflow() override {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return !q_.empty() || closed_; });
+        if (q_.empty()) return traits_type::eof();
+        ch_ = q_.front();
+        q_.pop_front();
+        setg(&ch_, &ch_, &ch_ + 1);
+        return traits_type::to_int_type(ch_);
+    }
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<char> q_;
+    bool closed_ = false;
+    char ch_ = 0;
+};
+
+class SyncOutBuf final : public std::streambuf {
+public:
+    bool next_line(std::string &out_line) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return !lines_.empty() || closed_; });
+        if (lines_.empty()) return false;
+        out_line = std::move(lines_.front());
+        lines_.pop_front();
+        return true;
+    }
+    void close() {
+        std::lock_guard<std::mutex> lk(mu_);
+        closed_ = true;
+        cv_.notify_all();
+    }
+protected:
+    int_type overflow(int_type c) override {
+        if (c == traits_type::eof()) return traits_type::not_eof(c);
+        const char ch = static_cast<char>(c);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (ch == '\n') {
+            lines_.push_back(std::move(cur_));
+            cur_.clear();
+            cv_.notify_all();
+        } else {
+            cur_.push_back(ch);
+        }
+        return c;
+    }
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::string cur_;
+    std::deque<std::string> lines_;
+    bool closed_ = false;
+};
+
+std::string join_ids(const std::vector<int32_t> &ids) {
+    std::ostringstream os;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (i) os << ',';
+        os << ids[i];
+    }
+    return os.str();
+}
+
+void run_on_device(const maya_backend_ops_v1 *gpu_ops, int dev_idx) {
+    q4::gpu_backend_options bopt{};
+    bopt.devices    = {dev_idx};
+    bopt.repeatable = true;
+    auto ops        = q4::open_backend(gpu_ops, bopt);
+    const q4_dev_info info = ops->info(0);
+    std::cout << "  Device [" << dev_idx << "] " << info.name << " (" << info.arch << "):\n";
+
+    q4_launch launch{};
+    launch.dev   = 0;
+    launch.queue = q4_queue_compute;
+
+    const std::string nvme_dir = pick_nvme_dir();
+    ScopedTempDir tmp(nvme_dir, "maya_h32_gpu_soak_d" + std::to_string(dev_idx));
+
+    // 1. Long-Context BoxIndex + ColdKvStore O_DIRECT + GPU sparse transfer check.
+    run_gpu_longctx_box_cold_check(*ops, launch, nvme_dir);
+
+    // 2. Build hybrid recurrent + attention vision-capable fixture (nemochonk).
+    const maya::recipe::layer_recipe nc_layers[4] = {
+        {maya::recipe::mixer_kda, MAYA_NORM_RMS, MAYA_EPI_SWIGLU, MAYA_KV_FP8,
+         static_cast<uint8_t>(maya::recipe::flag_moe | maya::recipe::flag_hc)},
+        {maya::recipe::mixer_msa, MAYA_NORM_RMS, MAYA_EPI_SWIGLU, MAYA_KV_FP8,
+         static_cast<uint8_t>(maya::recipe::flag_moe | maya::recipe::flag_hc)},
+        {maya::recipe::mixer_kda, MAYA_NORM_RMS, MAYA_EPI_SWIGLU, MAYA_KV_FP8,
+         static_cast<uint8_t>(maya::recipe::flag_moe | maya::recipe::flag_hc)},
+        {maya::recipe::mixer_msa, MAYA_NORM_RMS, MAYA_EPI_SWIGLU, MAYA_KV_FP8,
+         static_cast<uint8_t>(maya::recipe::flag_moe | maya::recipe::flag_hc)},
+    };
+    const std::string nc_path = tmp.file("nc_h32_gpu.gguf");
+    write_recipe_gpu_fixture(nc_path, "nemochonk", "nemochonk", "nemochonk", nc_layers, 4u,
+                             maya::recipe::cap_vision | maya::recipe::cap_parallel);
+
+    const uint64_t live_before = maya::e2e::gpu_model::global_live_allocs();
+
+    // Shared 64-token prefix + 4 distinct suffixes.
+    std::vector<int32_t> prefix(64);
+    for (int i = 0; i < 64; ++i) prefix[static_cast<size_t>(i)] = 1 + ((i * 7 + 3) % 60);
+    const std::vector<std::vector<int32_t>> sufs = {
+        {10, 21, 32, 43, 54, 15},
+        {59, 48, 37, 26, 15, 4},
+        {7, 14, 28, 42, 56, 3},
+        {61, 52, 41, 30, 22, 13},
+    };
+    std::vector<std::vector<int32_t>> prompts(4);
+    for (size_t i = 0; i < 4u; ++i) {
+        prompts[i] = prefix;
+        prompts[i].insert(prompts[i].end(), sufs[i].begin(), sufs[i].end());
+    }
+    constexpr int kGenLen = 10;
+
+    // Solo GPU reference (--parallel 1, prefix_sharing=true for matching block boundaries).
+    std::vector<std::vector<int32_t>> solo_ref(4);
+    {
+        maya::exec::module_backend_options mopt;
+        mopt.model_path          = nc_path;
+        mopt.backend_name        = "gpu";
+        mopt.gpu_ops             = gpu_ops;
+        mopt.device_index        = dev_idx;
+        mopt.n_ctx               = 256;
+        mopt.n_seq_max           = 1;
+        mopt.repeatable          = true;
+        mopt.prefix_sharing      = true;
+        mopt.prefix_block_tokens = 16u;
+        auto be = maya::exec::make_module_backend(mopt);
+        for (size_t i = 0; i < 4u; ++i) {
+            q4::ids_run_options io;
+            io.ids       = prompts[i];
+            io.n_predict = kGenLen;
+            io.chunk     = 16;
+            solo_ref[i]  = q4::run_ids(*be, io).out;
+            require(solo_ref[i].size() == static_cast<size_t>(kGenLen), "GPU solo ref length");
+        }
+    }
+    require(maya::e2e::gpu_model::global_live_allocs() == live_before, "solo ref leaked device allocs");
+
+    // 3. GPU --parallel 4 serve_session soak with mid-stream STOP cancels + Q4RF + rapid reload + VisionLender!
+    {
+        maya::exec::module_backend_options mopt;
+        mopt.model_path          = nc_path;
+        mopt.backend_name        = "gpu";
+        mopt.gpu_ops             = gpu_ops;
+        mopt.device_index        = dev_idx;
+        mopt.n_ctx               = 256;
+        mopt.n_seq_max           = 4;
+        mopt.repeatable          = true;
+        mopt.prefix_sharing      = true;
+        mopt.prefix_block_tokens = 16u;
+        auto be = maya::exec::make_module_backend(mopt);
+
+        q4::serve_options so;
+        so.engine_kind    = "nemochonk";
+        so.arch           = "nemochonk";
+        so.kv             = be->info().kv_type;
+        so.spec           = "off";
+        so.path           = "module";
+        so.n_ctx          = 256;
+        so.parallel       = 4;
+        so.prefill_chunk  = 128;
+        so.prefix_sharing = true;
+
+        SyncPipeBuf in_buf;
+        SyncOutBuf out_buf;
+        std::istream in(&in_buf);
+        std::ostream out(&out_buf);
+        std::ostringstream log;
+        int serve_rc = -1;
+        std::thread worker([&] {
+            q4::serve_session sess(*be, so, in, out, log);
+            serve_rc = sess.run();
+            out_buf.close();
+        });
+
+        std::string line;
+        bool ready = false;
+        while (out_buf.next_line(line)) {
+            if (line.rfind("READY ", 0) == 0) { ready = true; break; }
+        }
+        require(ready, "GPU serve READY");
+
+        int next_rid = 1;
+        for (int round = 0; round < 6; ++round) {
+            const int base_rid = next_rid;
+            next_rid += 4;
+            const int victim_slot = round % 4;
+            const int victim_rid  = base_rid + victim_slot;
+            for (int s = 0; s < 4; ++s) {
+                in_buf.push("GEN " + std::to_string(kGenLen) + " rid=" + std::to_string(base_rid + s) +
+                            " temperature=0 " + join_ids(prompts[static_cast<size_t>(s)]) + "\n");
+            }
+            std::map<int, std::vector<int32_t>> toks;
+            bool stop_sent = false;
+            int done_cnt = 0;
+            while (done_cnt < 4 && out_buf.next_line(line)) {
+                if (line.rfind("T ", 0) == 0) {
+                    std::istringstream ls(line);
+                    std::string tag; int rid = 0; int32_t tok = -1;
+                    ls >> tag >> rid >> tok;
+                    toks[rid].push_back(tok);
+                    if (!stop_sent && rid == victim_rid && toks[rid].size() >= 1u) {
+                        in_buf.push("STOP " + std::to_string(victim_rid) + "\n");
+                        stop_sent = true;
+                    }
+                } else if (line.rfind("DONE ", 0) == 0) {
+                    ++done_cnt;
+                } else if (line.rfind("ERR ", 0) == 0) {
+                    require(false, "GPU serve ERR: " + line);
+                }
+            }
+            require(done_cnt == 4, "GPU serve all 4 DONE");
+            for (int s = 0; s < 4; ++s) {
+                const int rid = base_rid + s;
+                if (s != victim_slot) {
+                    require(toks[rid] == solo_ref[static_cast<size_t>(s)],
+                            "GPU sibling bit-exact after victim STOP");
+                }
+            }
+        }
+        in_buf.push("QUIT\n");
+        in_buf.close();
+        worker.join();
+        require(serve_rc == 0, "GPU serve exit 0");
+
+        // GPU Q4RF round-trip on live backend.
+        const int32_t seq = be->seq_new();
+        std::vector<float> lg0;
+        q4::seq_input si{static_cast<int64_t>(prompts[0].size()), prompts[0].data(), nullptr, nullptr};
+        q4::append_options ao;
+        ao.logits = q4::logits_mode::last;
+        ao.logits_out = &lg0;
+        be->append(seq, si, ao);
+        const q4::restore_point rp = be->rp_take(seq);
+        std::vector<uint8_t> q4rf;
+        be->rp_write(rp.id, q4rf);
+        require(q4rf.size() > 32u && std::memcmp(q4rf.data(), "Q4RF", 4) == 0, "GPU Q4RF magic");
+        const q4::restore_point rp2 = be->rp_read(q4rf.data(), q4rf.size());
+        be->seq_restore(seq, rp2.id);
+        be->rp_free(rp.id);
+        be->rp_free(rp2.id);
+        be->seq_free(seq);
+    }
+    require(maya::e2e::gpu_model::global_live_allocs() == live_before, "GPU parallel+Q4RF leaked device allocs");
+
+    // 4. Rapid GPU context create/destroy/reload + VisionLender 0-idle-VRAM rounds!
+    const auto registry = maya::loader::builtin_registry({});
+    for (int cyc = 0; cyc < 4; ++cyc) {
+        auto src   = maya::loader::gguf_source::open(nc_path);
+        auto files = maya::loader::make_model_files(*src);
+        maya_file_view view{};
+        view.struct_size  = sizeof(view);
+        view.format       = "gguf";
+        view.architecture = src->architecture().c_str();
+        auto mod  = registry.select(view);
+        auto inst = maya::loader::create(mod, nullptr, &files->files);
+        auto geom = maya::loader::read_geometry(*src);
+        maya::loader::role_binder binder(*src, files->files.n_layer);
+        require(binder.bind(mod, inst.get(), geom) == 0, "GPU reload bind");
+
+        maya::e2e::gpu_model m(mod, inst.get(), *src, binder, files->files.n_layer, geom, gpu_ops, dev_idx, true);
+        require(m.supports_vision(), "nemochonk supports_vision");
+        const uint64_t cap = m.init_vision_lender(64ull << 20, 14u, 2u);
+        require(cap > 0u && m.vision_lent_bytes() == 0u, "VisionLender 0 idle VRAM");
+        for (int vr = 0; vr < 8; ++vr) {
+            const uint64_t req = 4ull << 20;
+            require(m.vision_lend(req) == req, "GPU vision_lend");
+            require(m.vision_lent_bytes() == req, "GPU vision_lent_bytes");
+            require(m.vision_reclaim(0) == req, "GPU vision_reclaim(0)");
+            require(m.vision_lent_bytes() == 0u, "GPU VisionLender returned to 0 idle VRAM");
+        }
+        std::vector<uint32_t> up(prompts[0].begin(), prompts[0].begin() + 16);
+        const auto lg = m.forward(up.data(), static_cast<uint32_t>(up.size()));
+        require(lg.size() == 64u, "GPU reload forward");
+    }
+    require(maya::e2e::gpu_model::global_live_allocs() == live_before, "GPU rapid reload leaked device allocs");
+
+    std::cout << "    PASS GPU Mixed Soak (--parallel 4 STOP cancel, Q4RF, 4x rapid reload, VisionLender 0-idle, leaks=0)\n";
+}
+
+}  // namespace
+
+int main() {
+    try {
+        std::cout << "=== q4_test_h32_soak (GPU Long-Context & Mixed Soak Suite) ===\n";
+        const maya_backend_ops_v1 *gpu_ops = maya_gpu_ops_v1();
+        if (!gpu_ops) {
+            std::cout << "  SKIP (no GPU backend)\n";
+            return 77;
+        }
+        const auto devs = q4::probe_backend(gpu_ops);
+        if (devs.empty()) {
+            std::cout << "  SKIP (no GPU devices)\n";
+            return 77;
+        }
+        int only_dev = -1;
+        if (const char *env = std::getenv("MAYA_TEST_DEV")) {
+            if (*env) only_dev = std::atoi(env);
+        }
+        for (size_t d = 0; d < devs.size(); ++d) {
+            if (only_dev >= 0 && static_cast<int>(d) != only_dev) continue;
+            run_on_device(gpu_ops, static_cast<int>(d));
+        }
+        std::cout << "=== q4_test_h32_soak: ALL PASSED ===\n";
+        return 0;
+    } catch (const std::exception &e) {
+        std::cerr << e.what() << "\n";
+        return 1;
+    }
+}

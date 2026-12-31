@@ -1,0 +1,121 @@
+{
+  "spec": "docs/maya-core/spec/modules.md",
+  "schema": 1,
+  "id": "qwen38",
+  "display_name": "Qwen-3.8-Flash-Next",
+  "module_abi": {
+    "major": 1,
+    "minor": 0
+  },
+  "formats": [
+    "gguf",
+    "fitq"
+  ],
+  "gguf_architecture": [
+    "qwen38"
+  ],
+  "hf_model_types": [
+    "qwen38"
+  ],
+  "capabilities": {
+    "vision": true,
+    "mtp": true,
+    "parallel": true
+  },
+  "hardware": {
+    "backends": [
+      "cpu",
+      "cuda",
+      "hip",
+      "sycl"
+    ],
+    "min_cuda_cc": 60
+  },
+  "config_schema": {
+    "n_layer": "u32",
+    "n_embd": "u32",
+    "n_head": "u32",
+    "n_kv_head": "u32",
+    "head_dim": "u32",
+    "n_expert": "u32",
+    "n_expert_used": "u32",
+    "n_ff": "u32",
+    "n_shared": "u32",
+    "hc_mult": "u32",
+    "n_rot": "u32",
+    "n_vocab": "u32",
+    "window": "u32"
+  },
+  "metadata_keys": [
+    "general.architecture",
+    "tokenizer.ggml.pre",
+    "qwen38.block_count",
+    "qwen38.context_length",
+    "qwen38.embedding_length",
+    "qwen38.expert_count",
+    "qwen38.kv_format",
+    "qwen38.attention.head_count",
+    "qwen38.attention.head_count_kv",
+    "qwen38.attention.key_length",
+    "qwen38.expert_used_count",
+    "qwen38.feed_forward_length",
+    "qwen38.expert_shared_feed_forward_length",
+    "qwen38.hyper_connection.count",
+    "qwen38.rope.dimension_count",
+    "qwen38.attention.sliding_window",
+    "qwen38.vocab_size"
+  ],
+  "defaults": {
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "ctx_max": 131072
+  },
+  "chat": {
+    "template": "from_model"
+  },
+  "info_keys": [
+    {
+      "key": "kv_format",
+      "label": "KV format",
+      "unit": "enum"
+    },
+    {
+      "key": "experts_vram",
+      "label": "Experts in VRAM",
+      "unit": "count"
+    },
+    {
+      "key": "draft_accepted",
+      "label": "Drafts accepted",
+      "unit": "count"
+    },
+    {
+      "key": "ple_direct_io",
+      "label": "PLE direct I/O",
+      "unit": "bool"
+    },
+    {
+      "key": "max_experts",
+      "label": "Routed experts per layer",
+      "unit": "count"
+    }
+  ],
+  "policy": {
+    "ple_direct_io": true,
+    "ple_never_ram": true,
+    "max_experts": 512,
+    "default_top_k": 10,
+    "vision_runtime": "cpu_first"
+  },
+  "side_files": [
+    {
+      "kind": "ple_table",
+      "access": "direct_io",
+      "ram_load": false
+    }
+  ],
+  "tests": {
+    "prompts": 4,
+    "templates": 2
+  }
+}

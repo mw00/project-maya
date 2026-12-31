@@ -9,9 +9,9 @@
 # LLAMA_BUILD is a CPU build of that checkout with at least the llama target built (tools/qwen4/oracle/build.sh
 # makes one). Shared libraries are found in <build>/bin, static ones in <build>/src and <build>/ggml/src.
 #
-# Clean room (docs/QWEN4MOE_PLAN.md section 4, tools/check_qwen4moe_clean.py R2): the oracle links llama.cpp's own
+# Clean room (docs/QWEN4MOE_PLAN.md section 4, tools/ci/check_clean.py R2): the oracle links llama.cpp's own
 # libraries only (llama, ggml, ggml-cpu, ggml-base), each found with NO_DEFAULT_PATH under LLAMA_BUILD, and includes
-# llama.cpp's headers and the test kit's dump format (tests/qwen4moe/q4o.h). The llama.cpp checkout and its build
+# llama.cpp's headers and the test kit's dump format (tests/maya-core/q4o.h). The llama.cpp checkout and its build
 # stay outside this repository.
 
 cmake_minimum_required(VERSION 3.16)
@@ -77,7 +77,7 @@ add_executable(q4_oracle q4_oracle.cpp)
 target_include_directories(q4_oracle PRIVATE
     "${LLAMA_SRC}/include"
     "${LLAMA_SRC}/ggml/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/qwen4moe")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/maya-core")
 target_link_libraries(q4_oracle PRIVATE ${Q4O_LIBS})
 
 if(Q4O_STATIC)

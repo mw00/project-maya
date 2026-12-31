@@ -1,0 +1,16 @@
+{
+  "spec": "docs/maya-core/spec/backend-table.md",
+  "schema": 1,
+  "id": "qwen4moe",
+  "display_name": "Qwen4 MoE",
+  "module_version": "1.0",
+  "module_abi": {"major": 1, "minor": 0},
+  "formats": ["gguf", "fitq"],
+  "gguf_architecture": ["qwen4exp"],
+  "hf_model_types": ["qwen4exp", "qwen4_moe"],
+  "cli_aliases": ["maya-qwen4moe"],
+  "legacy_engine": true,
+  "hardware": {"backends": ["cpu", "cuda", "hip", "sycl"]},
+  "capabilities": {"parallel": true, "vision": true, "mtp": true},
+  "chat": {"template": "from_model"}
+}

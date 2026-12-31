@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project Maya - qwen4moe
 #
-# The release check's build (docs/qwen4moe, the morning check): maya-qwen4moe for one backend, into one folder.
+# The release check's build (docs/maya-core, the morning check): maya-core for one backend, into one folder.
 #
 #   tools/qwen4/smoke/build.sh BACKEND [BUILD_DIR]
 #
@@ -48,12 +48,12 @@ esac
 bash "$ROOT/tools/qwen4/ci/build_backend.sh" "$BACKEND" "$TARGETS" "$BUILD"
 rc=$?
 if [ "$rc" = 0 ]; then
-    exe=$BUILD/maya-qwen4moe
-    [ -f "$exe" ] || exe=$ROOT/$BUILD/maya-qwen4moe
+    exe=$BUILD/maya-core
+    [ -f "$exe" ] || exe=$ROOT/$BUILD/maya-core
     if [ -f "$exe" ]; then
         echo "[smoke] engine: $exe"
     else
-        echo "[smoke] the build passed but maya-qwen4moe is not in $BUILD: say so in the release note" >&2
+        echo "[smoke] the build passed but maya-core is not in $BUILD: say so in the release note" >&2
         exit 1
     fi
 fi

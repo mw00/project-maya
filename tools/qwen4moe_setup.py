@@ -1,39 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
 # Project Maya - qwen4moe
-"""Qwen4-35B-A3B's setup, for maya.py (the "qwen4moe" family, engine maya-qwen4moe, docs/QWEN4MOE_PLAN.md 3B).
+"""Qwen4-35B-A3B model discovery, planning and calibration helpers.
 
-maya.py runs the steps (the PC, the choices, the build, the download, the config) with its own helpers; this module
-holds what is Qwen4's own, without importing maya.py, so that it is tested on a fake install (tools/
-test_setup_qwen4moe.py):
-
-  - the 22 GGUF quants of unsloth's repo the setup offers (NOT_OFFERED: BF16 is known but not offered) and the names
-    Maya takes for them: the setup id "qwen4-ud-q4_k_xl", the quant's name "UD-Q4_K_XL" (--qwen4moe-quant),
-    "Qwen4-35B-A3B-UD-Q4_K_XL"; tools/maya_quants.py's ids,
-    names on screen and config names ("Qwen4-35B-A3B · UD-Q4_K_XL", maya-qwen4-ud-q4_k_xl.json) are the
-    ones used - this module's own only where that module does not know the family;
-  - the files, from the download manifest (MANIFEST, plan 8.1) with their sizes and sha256: a quant's numbered parts
-    (its last part holds only the engram table, per_layer_token_embd.weight), the four engram tables of the repo's
-    engram/ folder, the MTP file, the vision files (mmproj);
-  - the options: another engram table instead of the quant's own last file (loaded with --ple; the quant's own table
-    file is then not downloaded), the updated Q8_0 MTP file from Maya's repo (default) or the MTP block built into
-    every main file, pictures with mmproj-F16 (the default, plan D9), BF16, F32 or none;
-  - the quant suggested for a PC (plan D7), how a quant runs there (the fit planner's verdict: resident, hybrid,
-    unified memory or drive - a quant is never refused as too big, it runs from the drive, slower - with the cache's
-    memory at each context of the menu, 8K to the native 1M at 128K by default), the Q8_0 cache by default with F16
-    the option (owner, 4 Dec 2026), an integrated-memory PC's budget, the disk space a download needs, the groups
-    maya.py's offer_download downloads (one a folder of the repo), the tokenizer (serve/qwen4_tokenizer.py) and the
-    config's arguments;
-  - the calibration store (tools/qwen4moe_cal.py, src/qwen4moe/q4_cal.h): its path in the model folder, what this PC
-    measured for the file (cal_summary, for the setup's output), and the expert profile a backend learned beside it -
-    the numbers themselves stay the engine's, read at every start, so a recalibration needs no setup again.
-
-A model folder mirrors the repo: <folder>/UD-Q4_K_XL/<parts>, <folder>/engram/, <folder>/MTP/, <folder>/mmproj-*.gguf,
-so a folder that `hf download --local-dir` filled is used in place; a quant's parts straight in the folder are found
-too.  The engine reads the GGUF files in place (--model, the first part): nothing is converted.
-
-The manifest's form (tools/qwen/download_unsloth.json's conventions; any of these is read): "repo", "revision",
-"license"; "files": {path in the repo: [bytes, sha256]}; "quants": {"UD-Q4_K_XL": {"folder"?, "files": {name or path:
-[bytes, sha256]}, "table"?: "IQ4_NL"}}; "engram" / "mtp" / "vision": {"repo"?, "revision"?, "folder"?, "files": {...}}.
-A file is told by its path: the quant's folder, engram-<TYPE>.gguf_file, mtp-*.gguf, mmproj-<TYPE>.gguf."""
+These helpers read existing installer metadata and produce maya-core arguments for
+developer tools and smoke tests. The user-facing setup command lives in maya_app.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -49,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(Path(__file__).resolve().parent) not in sys.path:      # (this module's folder: qwen4moe_cal.py)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import qwen4moe_cal as cal_store  # noqa: E402  (the calibration store, src/qwen4moe/q4_cal.h)
+import qwen4moe_cal as cal_store  # noqa: E402  (the calibration store, maya-core/q4_cal.h)
 
 
 # Maya's quant table (tools/maya_quants.py) is handed in by the Maya side: maya_quants registers itself here when it
@@ -69,7 +40,9 @@ def _q():
 
 
 FAMILY = "qwen4moe"                       # maya.py's family, the config's installer.family
-ENGINE = "maya-qwen4moe"                  # the build target and the engine binary's name
+ENGINE = "maya-core"                      # the build target and the engine binary's name
+OLD_ENGINE = "maya-qwen4moe"              # alias for two releases
+ENGINE_NAMES = (ENGINE, OLD_ENGINE)
 MODEL = "Qwen4-35B-A3B"                   # the model, the model folder's name, the files' prefix
 SHOWN = "Qwen4-35B-A3B"                   # on screen, before the quant: "Qwen4-35B-A3B · UD-Q4_K_XL"
 SEP = " · "
@@ -79,16 +52,14 @@ LICENSE = "Apache-2.0"
 # the download manifest (plan 8.1): every file the setup downloads, pinned by the repo's commit, size and sha256 -
 # tools/maya_quants.py's QWEN4_MANIFEST, the one name the setup and the Models page's catalog read it by
 MANIFEST = ROOT / "tools" / "qwen4" / "download.json"   # (tools/maya_quants.py QWEN4_MANIFEST names the same file)
-TEMPLATE = ROOT / "tools" / "qwen4" / "chat_template.jinja"   # the model's own template, when a GGUF has none
 PROFILE = ROOT / "data" / "expert-profile-qwen4moe.bin"         # the engine's starting expert profile, once shipped
 DIR = cal_store.DIR_NAME                   # in the model folder: tokenizer/, the calibration store
 CAL_NAME = cal_store.CAL_NAME
-SOURCES = "sources.json"                  # beside tokenizer/: what it was made from
 
 # the engine's flags for the optional files (the setup writes one only where the built engine lists it in --help)
 PLE_FLAG, MTP_FLAG, MMPROJ_FLAG = "--ple", "--mtp", "--mmproj"
-# The compute backends maya-qwen4moe is built with: the CPU reference always, and the GPU backends its build carries
-# (src/qwen4moe/q4_main.cpp: --backend cuda / hip / sycl, one of them a build).  A build asks
+# The compute backends maya-core is built with: the CPU reference always, and the GPU backends its build carries
+# (maya-core/q4_main.cpp: --backend cuda / hip / sycl, one of them a build).  A build asks
 # the built program itself (engine_backends, its --backends line); ENGINE_BACKENDS stands for a build not made yet.
 ENGINE_BACKENDS = ("cpu", "cuda", "hip", "sycl")
 GPU_BACKENDS = ("cuda", "hip", "sycl")     # what a --backend may name; the engine's own list is ENGINE_BACKENDS
@@ -101,7 +72,7 @@ KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--eos", "--la
 ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 ISTA_QUANTS = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
 SEPARATE_TABLE = frozenset(ISTA_QUANTS)   # weight shard only in its repo; n-gram table loaded via --ple from Maya's repo
-# FITQ quants (FITQ 1.0, a trellis quant format; docs/qwen4moe/FITQ.md): one model.fitq a folder of Maya's own repo,
+# FITQ quants (FITQ 1.0, a trellis quant format; docs/maya-core/FITQ.md): one model.fitq a folder of Maya's own repo,
 # holding the trunk, its MTP layer and the n-gram table - no --ple, and --mtp by fitq_mtp's VRAM rule (or when asked);
 # pictures from the same mmproj file as the GGUF quants.  The manifest's "fitq" section pins them (repo, revision,
 # every file's size and sha256).
@@ -150,7 +121,7 @@ DEFAULT_MTP = "q8"                        # updated MTP weights (2026-12-07) fro
 VISION_CHOICES = ("F16", "BF16", "F32", "off")
 DEFAULT_VISION = "F16"                    # (plan D9: Volta has no BF16, F32 doubles the size for no gain)
 # Pictures in a --serve config: the engine reads the vision projector there (--mmproj, the Qwen3-VL tower on its CPU,
-# src/qwen4moe/q4_serve.cpp) and the server sends a chat's pictures as GENI (serve/qwen4moe_vision.py).  The setup
+# maya-core/q4_serve.cpp) and the server sends a chat's pictures as GENI (maya_app/serve).  The setup
 # downloads the projector (mmproj-F16.gguf by default, plan D9) and writes --mmproj into the config; without the file
 # a served model reads text only.  False would take the flag out of the configs again (--no-vision, or a setup that
 # finds a projector it cannot use).
@@ -651,7 +622,7 @@ def hw_of(vrams, ram_gb: float, unified: bool = False):
 
 
 def engine_cards(vrams) -> list:
-    """The graphics memory the engine's GPU backend plans on: every selected card (src/qwen4moe/q4_dev_backend.cpp
+    """The graphics memory the engine's GPU backend plans on: every selected card (maya-core/q4_dev_backend.cpp
     splits the model's layers across 1..N cards and keeps any overflow experts in RAM).  Integrated-memory PCs count
     one budget already (fit_verdict's unified branch)."""
     return [float(v or 0) for v in (vrams or [])]
@@ -659,7 +630,7 @@ def engine_cards(vrams) -> list:
 
 def cache_bytes(ctx: int, kv: str = DEFAULT_KV, quant: str | None = None, parallel: int = 1, table=None) -> int:
     """The cache a context of ctx tokens asks for, bytes: 10 attention layers x 2 KV heads x 256 x 2 (K and V) x the
-    format, the indexer's keys and the fixed DeltaNet state, plus the MTP layer's cache (docs/qwen4moe/GPU_DESIGN.md
+    format, the indexer's keys and the fixed DeltaNet state, plus the MTP layer's cache (docs/maya-core/GPU_DESIGN.md
     2.5, the CPU backend's count) - from the fit planner, which counts them layer by layer."""
     import qwen4moe_fit as QF
     try:
@@ -733,8 +704,8 @@ def where_text(mode: str | None, gpus: bool = True) -> str:
 def page_data(cfg: dict, fam: str, cur: dict, picked, machine_gpus, ram_gb, apu_gib=None) -> dict:
     """The Models page's Qwen4 figures for a config - {"qwen4moe_kv_bytes" (the cache's bytes a context token, by
     format), "qwen4moe_fit" (at each context the page offers, how the model runs there: the mode's name and its speed
-    note - owner, 4 Dec 2026)} - and {} for a config of any other family, so serve/models.py asks Qwen4's own module
-    without a branch of its own.  picked: the config's GPU indices; machine_gpus(backend): the PC's cards (serve/
+    note - owner, 4 Dec 2026)} - and {} for a config of any other family, so maya_app asks Qwen4's own module
+    without a branch of its own.  picked: the config's GPU indices; machine_gpus(backend): the PC's cards (maya_app/serve/
     models.py's); ram_gb(): this PC's RAM in GiB; apu_gib(cards): a unified-memory card's figure for the model
     (maya.hy4_apu_gib, optional).  The PC's own backend is asked, not the engine's: a config whose engine computes on
     the CPU (its build has no backend for this card, or the PC has no GPU) must not hide the card the fit is about
@@ -1224,14 +1195,6 @@ def mmproj_beside(where: Path) -> Path | None:
 
 
 # ---------------------------------------------------------------------------------------------------- tokenizer
-def tokenizer_hash() -> str:
-    """The tokenizer module's text: a change makes the setup write the tokenizer again."""
-    try:
-        return hashlib.sha256((ROOT / "serve" / "qwen4_tokenizer.py").read_bytes()).hexdigest()[:16]
-    except OSError:
-        return ""
-
-
 def is_fitq_file(path) -> bool:
     """Whether a model file is a FITQ one (by its name, or its first bytes)."""
     p = Path(path)
@@ -1245,52 +1208,24 @@ def is_fitq_file(path) -> bool:
 
 
 def tokenizer(first: Path, out: Path, own_template: Path | None = None, again: bool = False) -> tuple:
-    """<model folder>/maya-qwen4moe/tokenizer from the GGUF (serve/qwen4_tokenizer.py: tokenizer.json with pre
-    "qwen4", vocab.json, merges.txt, the chat template) - a FITQ model's from the tokenizer.json beside its .fitq
-    file, as the engine reads it: (its folder, a line to say).  The template: a
-    chat_template.jinja beside the model wins, else the GGUF's own, else tools/qwen4/chat_template.jinja.  Written
-    again only when the GGUF, the template or the tokenizer module changed."""
-    tdir = Path(out) / "tokenizer"
-    fitq = is_fitq_file(first)
-    sig = {"name": Path(first).name, "size": Path(first).stat().st_size, "tokenizer": tokenizer_hash(),
-           "template": hashlib.sha256(own_template.read_bytes()).hexdigest()[:16] if own_template else None}
-    if fitq:                                        # (its vocabulary is tokenizer.json beside it: a change shows)
-        tj = Path(first).parent / "tokenizer.json"
-        sig["tokenizer_json"] = tj.stat().st_size if tj.is_file() else None
-    try:
-        rec = json.loads((Path(out) / SOURCES).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        rec = {}
-    if not again and rec == sig and (tdir / "vocab.json").is_file() and (tdir / "tokenizer.json").is_file():
-        return tdir, f"tokenizer already written: {tdir}"
+    """Validate the source consumed by maya_app. GGUF tokenizers need no export."""
     import sys
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
-    from serve.qwen4_tokenizer import Qwen4Tokenizer, write_pack_dir
-    tok = Qwen4Tokenizer.from_hf_dir(Path(first).parent) if fitq else Qwen4Tokenizer.from_gguf(first)
-    write_pack_dir(tok, tdir)
-    embedded = tok.chat_template
-    if own_template is not None:
-        (tdir / "chat_template.jinja").write_text(own_template.read_text(encoding="utf-8"), encoding="utf-8")
-        said = "the chat template beside the model"
-    elif embedded:
-        said = "the model's own chat template" if fitq else "the GGUF's own chat template"
-        if TEMPLATE.is_file() and TEMPLATE.read_text(encoding="utf-8").strip() != embedded.strip():
-            said += f" (it differs from {TEMPLATE.relative_to(ROOT)}; the GGUF's is used, as llama.cpp does)"
-    else:
-        (tdir / "chat_template.jinja").write_text(TEMPLATE.read_text(encoding="utf-8"), encoding="utf-8")
-        said = f"the model's chat template ({TEMPLATE.relative_to(ROOT)}: the GGUF has none)"
-    (Path(out) / SOURCES).write_text(json.dumps(sig, indent=1), encoding="utf-8")
-    return tdir, f"tokenizer: {tdir} (pre {tok.pre}, {tok.n_vocab} tokens; {said})"
+    from maya_app.tok import load_tokenizer
+    if own_template is not None and not own_template.read_text(encoding="utf-8").strip():
+        raise ValueError(f"{own_template} contains an empty chat template")
+    source = Path(first).parent / "tokenizer.json" if is_fitq_file(first) else Path(first)
+    tok = load_tokenizer(source)
+    return source, f"tokenizer: {source} ({tok.vocab_size} tokens)"
 
 
-# ---------------------------------------------------------------------------------------------------- the config
 def engine_args(first: Path, ctx: int, kv: str, gpus, drafting: str, cal_file: Path,
                 reserve_gb: float | None = None, table: Path | None = None, mtp: Path | None = None,
                 mmproj: Path | None = None, backend: str = "cpu") -> list:
-    """The config's engine arguments (docs/qwen4moe/PROTOCOL.md 10.1): the GGUF read in place, the context, the
+    """The config's engine arguments (docs/maya-core/PROTOCOL.md 10.1): the GGUF read in place, the context, the
     cache, the backend (none: the engine's default, the CPU), the GPU ordinals (0..N-1 for CUDA/HIP because
-    serve/server.py exposes the selected cards via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES; raw ids for SYCL),
+    maya_app exposes the selected cards via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES; raw ids for SYCL),
     the reserve, drafting, the options' files, the calibration store, and the expert profile - the
     one a backend learned beside the store first, the shipped starting one otherwise."""
     args = ["--serve", "--model", str(first), "--max-context", str(int(ctx)),
@@ -1328,14 +1263,23 @@ def installer(key, quant: str, drafting: str, table: str | None, mtp: str, visio
             "engram": table, "mtp": mtp, **({"mtp_explicit": True} if mtp_explicit else {}), "vision": vision}
 
 
+def installed_exe(exe: Path) -> Path:
+    """Honour the configured name. For a single-binary install, try its sibling under the other name."""
+    if exe.stem not in ENGINE_NAMES or exe.suffix not in ("", ".exe") or exe.is_file():
+        return exe
+    other = exe.with_name((OLD_ENGINE if exe.stem == ENGINE else ENGINE) + exe.suffix)
+    return other if other.is_file() else exe
+
+
 def is_config(cfg: dict) -> bool:
     """A qwen4moe config: its installer record, or its engine."""
     inst = cfg.get("installer") if isinstance(cfg.get("installer"), dict) else {}
-    return inst.get("family") == FAMILY or Path(str(cfg.get("exe") or "")).name.startswith(ENGINE)
+    return inst.get("family") == FAMILY or (
+        not inst.get("family") and Path(str(cfg.get("exe") or "")).name.startswith(ENGINE_NAMES))
 
 
 def engine_version(exe) -> str | None:
-    """The built engine's version (`<exe> --version` prints `maya-qwen4moe <version>`); None when it cannot be run (not
+    """The built engine's version (`<exe> --version` prints `maya-core <version>`); None when it cannot be run (not
     built yet, another build machine): nothing measured is then used."""
     if not exe or not Path(exe).is_file():
         return None
@@ -1344,11 +1288,11 @@ def engine_version(exe) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     words = (r.stdout or "").strip().split()
-    return words[1] if r.returncode == 0 and len(words) >= 2 and words[0].startswith(ENGINE) else None
+    return words[1] if r.returncode == 0 and len(words) >= 2 and words[0].startswith(ENGINE_NAMES) else None
 
 
 def cal_tuning(cal_file, first: Path, engine: str | None, backend: str = "cpu") -> dict:
-    """What this PC measured for this model file, as the engine reads it (src/qwen4moe/q4_cal.h, PROTOCOL.md 8): the
+    """What this PC measured for this model file, as the engine reads it (maya-core/q4_cal.h, PROTOCOL.md 8): the
     store's `run` record for this model file, backend, engine version and PC - {"cpu_threads", "prefill_chunk", "when",
     "drafting"} with the values that will be used, or {} (no store, no record, another PC or build, a value that is not
     a number)."""
@@ -1391,7 +1335,7 @@ def cal_summary(cal_file, first: Path, exe, backend: str = "cpu") -> str:
 
 
 def profile_beside(cal_file) -> Path | None:
-    """The expert profile a backend learned for this store: beside it (src/qwen4moe/q4_cal.h), None when there is
+    """The expert profile a backend learned for this store: beside it (maya-core/q4_cal.h), None when there is
     none yet."""
     p = cal_store.profile_path(cal_file)
     return p if p.is_file() else None

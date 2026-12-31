@@ -1,6 +1,6 @@
 # Project Maya - qwen4moe
 #
-# Hardware validation of maya-qwen4moe on a Windows 11 PC with an Intel GPU, natively and in WSL2 (docs/QWEN4MOE_PLAN.md,
+# Hardware validation of maya-core on a Windows 11 PC with an Intel GPU, natively and in WSL2 (docs/QWEN4MOE_PLAN.md,
 # Step 9 and section 8), in one command: it checks that the PC is free, builds the engine and its tests for the CPU and
 # for SYCL on Windows (icx) and inside WSL2 (icpx), runs the harness rows the engine has (tools/qwen4/hw_validate.py) on
 # both, holds one GPU lock file for the whole GPU work, restores .wslconfig if the run had to change it, and leaves one
@@ -125,8 +125,8 @@ $Repo = (Resolve-Path -LiteralPath $Repo).Path
 $Harness = Join-Path $Repo "tools/qwen4/hw_validate.py"
 $Collect = Join-Path $PSScriptRoot "collect.py"
 if (-not (Test-Path -LiteralPath $Harness)) { Die "no harness at $Harness (is -Repo the qwen4moe checkout?)" }
-if (-not (Test-Path -LiteralPath (Join-Path $Repo "tests/qwen4moe/CMakeLists.txt"))) {
-    Die "no tests/qwen4moe/CMakeLists.txt in $Repo"
+if (-not (Test-Path -LiteralPath (Join-Path $Repo "tests/maya-core/CMakeLists.txt"))) {
+    Die "no tests/maya-core/CMakeLists.txt in $Repo"
 }
 if (-not $Out) { $Out = Join-Path $Repo "hw-results" }
 if ($MaxTemp -in @("off", "none", "no", "")) { $MaxTemp = "" }

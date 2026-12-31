@@ -1,6 +1,6 @@
 # tools/qwen4/hw - one command per test PC
 
-The hardware validation of maya-qwen4moe (docs/QWEN4MOE_PLAN.md, Step 9 and section 8) runs the harness
+The hardware validation of maya-core (docs/QWEN4MOE_PLAN.md, Step 9 and section 8) runs the harness
 tools/qwen4/hw_validate.py on each test PC. These scripts are the wrapper the lead starts there: they check that
 the PC is free, build the engine for that PC's backend, run the rows the engine has, hold the GPU lock, and leave
 one folder with the report.

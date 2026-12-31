@@ -73,7 +73,7 @@ def splash(model: str | None = None) -> Text:
     """The logo and the line under it, which names the model once the setup knows it (its first question)."""
     tagline = Text.assemble((f"Set up {model or 'your model'} ", INK), ("on your own GPUs.", f"italic {ACCENT_TEXT}"))
     lines = [gradient(row, "bold") for row in big("maya.")] + [
-        tagline, Text("─" * tagline.cell_len, LINE), Text("https://github.com/mw00/project-maya", f"italic {INK_SOFT}")]
+        tagline, Text("─" * tagline.cell_len, LINE), Text("https://github.com/mw00/MayaEngine", f"italic {INK_SOFT}")]
     return Text("\n", justify="center").join(lines)
 
 
@@ -159,7 +159,7 @@ def setup_card(app, spin: str) -> Text:
         done = sum(app.state[i] in ("done", "warn") for i in range(1, 9))
         progress = Text.assemble(bar(done / 8), (f"  {done} of 8 steps done", MUTED))
     else:
-        progress = Text("–", MUTED)
+        progress = Text("-", MUTED)
     return card([("Step", Text(f"{n} of 8 · {name}" if 0 < n < 9 else name, INK)), ("Now", now),
                  ("Progress", progress)])
 

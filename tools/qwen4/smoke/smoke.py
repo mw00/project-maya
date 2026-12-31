@@ -1,30 +1,9 @@
 #!/usr/bin/env python3
-# Project Maya - qwen4moe
-"""The morning release check of maya-qwen4moe (src/qwen4moe): one run of the engine on a quant, the three answers
-every release must give, and the speed standard of tools/maya_bench.py.
+# SPDX-License-Identifier: Apache-2.0
+# Spec: docs/maya-core/spec/test-runner.md
+"""Check a Qwen4 GGUF with the built engine and the v2 application server."""
 
-run.sh MODEL_DIR BACKEND calls this file; run.ps1 is the Windows twin and calls it too, so the two platforms check the
-same things in the same order.
-
-  1. the model folder: the quant's parts (unsloth's layout: the first part is what --model names), the n-gram table
-     (engram/*.gguf_file, --ple), the MTP drafter (the block inside the model file: a separate MTP/*.gguf is kept for
-     an engine whose --help lists --mtp, and this one does not) and the vision projector (mmproj-*.gguf, beside the
-     model or in the folder) are found as tools/qwen4moe_setup.py arranges them; a tokenizer is written from the
-     model's own GGUF into the run folder when the setup has not written one beside the model;
-  2. serve/server.py starts on that config and three fixed requests are asked through its OpenAI API: a chat answer
-     (prose), a code answer (Python) and a tool call; each must come back non-empty, in one piece, and without the
-     loop guard seeing a loop. The picture question: this engine refuses GENI (no vision tower in --serve yet, INFO
-     vision=none), so with --mmproj the vision tower alone is checked on a fixed picture instead, and the picture
-     request is reported as not servable;
-  3. the numbers: maya.py --bench (tools/maya_bench.py) on the same config - one engine session, the quiet-machine
-     check, prompt and decode tokens/s and what drafting chose. The bench starts its own engine, so the server is
-     stopped first (the bench refuses a machine another server holds);
-  4. one summary line on stdout; everything else goes to the run folder's smoke.log.
-
-Flags the engine does not have are not invented here: what is missing is said in the summary line (and in the
-release's note), never worked around silently.
-"""
-
+from contextlib import ExitStack
 import argparse
 import json
 import os
@@ -100,18 +79,6 @@ def side_files(model_dir: Path) -> dict:
             "mmproj": Q4S.mmproj_beside(model_dir) or first("mmproj-*.gguf", "mmproj*.gguf")}
 
 
-def tokenizer_dir(model_dir: Path, first: Path, run_dir: Path, log: Log) -> Path:
-    """The tokenizer the server reads: the setup's beside the model when it is there, else one written from the GGUF."""
-    made = model_dir / "maya-qwen4moe" / "tokenizer"
-    if (made / "vocab.json").is_file():
-        return made
-    from serve.qwen4_tokenizer import Qwen4Tokenizer, write_pack_dir
-    out = run_dir / "tokenizer"
-    write_pack_dir(Qwen4Tokenizer.from_gguf(first), out)
-    log(f"tokenizer written from {first.name} into {out}")
-    return out
-
-
 def quant_name(model_dir: Path, first: Path) -> str:
     """'UD-IQ1_S' from the first part's name (unsloth's layout), else the folder's name."""
     m = re.search(r"(UD-[A-Za-z0-9_]+)|(-Q[0-9][A-Za-z0-9_]*)", first.name)
@@ -122,43 +89,6 @@ def quant_name(model_dir: Path, first: Path) -> str:
 
 
 # ------------------------------------------------------------------------------------------------ the bench's line
-def bench_lines(verbose_log: Path) -> dict:
-    """What maya.py --bench wrote: decode / prompt medians, drafting, GPUs, the layout (its own file, maya-bench.txt)."""
-    text = ""
-    for p in (verbose_log, ROOT / "maya-bench.txt"):   # (this run's own log first: maya-bench.txt is the folder's last)
-        if p.is_file() and p.stat().st_size:
-            text = p.read_text(encoding="utf-8", errors="replace")
-            break
-    out = {"decode": None, "prompt": [], "drafting": "", "gpus": "", "layout": ""}
-    m = re.search(r"^\s*decode .*?median ([\d.]+)", text, re.M)
-    if m:
-        out["decode"] = float(m.group(1))
-    for m in re.finditer(r"^\s*prompt reading: (\d+)K tokens, median ([\d.]+)(?:\s*\([^)]*\))? tokens/s", text, re.M):
-        out["prompt"].append((int(m.group(1)), float(m.group(2))))
-    m = re.search(r"^\s*setup: .*?drafting: (.+)$", text, re.M)
-    if m:
-        out["drafting"] = m.group(1).strip()
-    m = re.search(r"^\s*GPUs: (.+?);", text, re.M)
-    if m:
-        out["gpus"] = m.group(1).strip()
-    m = re.search(r"^\s*layout: (.+)$", text, re.M)
-    if m:
-        out["layout"] = m.group(1).strip()
-    return out
-
-
-def missing_modules() -> list:
-    """What serve/frontend.py imports when the server starts, and what setup.py installs into Maya's .venv: a Python
-    without it ends the server at that import, before any line of its own - so "the server ended during the start"
-    would not name the cause, and this says it instead."""
-    gone = []
-    try:
-        import jinja2  # noqa: F401  (only its presence is checked: the server runs on this same interpreter)
-    except Exception:            # (ModuleNotFoundError, or an install that raises on import)
-        gone.append("jinja2")
-    return gone
-
-
 def tiers(engine: dict) -> str:
     """Where the experts live, from the engine's own INFO (experts, expert_slots = VRAM, ram_slots): every expert is in
     one of VRAM, RAM and the mapped file (the drive tier), so the last is the rest.  A start that leaves ram_slots out
@@ -188,41 +118,6 @@ def post(port: int, path: str, body: dict, timeout: float) -> dict:
 def get(port: int, path: str, timeout: float = 30) -> dict:
     with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as f:
         return json.load(f)
-
-
-def last_error(*paths: Path) -> str:
-    """The engine's or the server's last plain error line in these logs, the first log that has one ('' when none):
-    what a failed start says. The engine's own log is read first: its stderr goes there, the server's lines to its own."""
-    for path in paths:
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
-        except OSError:
-            continue
-        for x in reversed(lines):
-            x = x.strip()
-            if "error:" in x.lower() or x.startswith("[maya] WARNING"):
-                return x[:200]
-    return ""
-
-
-def wait_health(port: int, proc, limit_s: float, log: Log, engine_log: Path) -> dict:
-    """The server's /health, once it answers: the engine is loaded by then (READY) or the start failed."""
-    t0, said = time.time(), 0
-    while time.time() - t0 < limit_s:
-        if proc.poll() is not None:
-            why = last_error(engine_log, log.path)
-            raise Fail(f"the server ended during the start (exit {proc.returncode})" + (f": {why}" if why else "")
-                       + f"; the logs are in {log.path.parent}")
-        try:
-            h = get(port, "/health", timeout=5)
-            return h
-        except (urllib.error.URLError, OSError, ValueError):
-            pass
-        if time.time() - t0 > said + 60:
-            said = int(time.time() - t0)
-            log(f"  still starting: {said} s")
-        time.sleep(2)
-    raise Fail(f"the server did not answer on port {port} within {int(limit_s)} s; the logs are in {log.path.parent}")
 
 
 def repeated(text: str) -> str:
@@ -313,11 +208,11 @@ def engine_flags(engine: Path, log: Log) -> frozenset:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(add_help=True, description="The morning release check of maya-qwen4moe.")
+    ap = argparse.ArgumentParser(add_help=True, description="The morning release check of maya-core.")
     ap.add_argument("model_dir", type=Path, help="the model folder (unsloth's layout) or a GGUF of it")
     ap.add_argument("backend", choices=list(DEVICES), help="the backend the engine was built for")
     ap.add_argument("--build", type=Path, help="the build folder (default: build-q4-<backend>, else build-q4)")
-    ap.add_argument("--engine", type=Path, help="the engine binary (default: <build>/maya-qwen4moe)")
+    ap.add_argument("--engine", type=Path, help="the engine binary (default: <build>/maya-core)")
     ap.add_argument("--mmproj", type=Path, help="the vision projector (default: beside the model)")
     ap.add_argument("--ple", type=Path, help="the n-gram table file (default: engram/ in the model folder)")
     ap.add_argument("--mtp", type=Path, help="the drafter file (default: MTP/ in the model folder); passed only when the "
@@ -331,7 +226,6 @@ def main(argv=None) -> int:
     ap.add_argument("--ctx", type=int, default=16384, help="--max-context (default 16384: the bench's 8K prompt fits)")
     ap.add_argument("--kv", choices=["f16", "q8"], default="f16", help="the KV cache's format (default f16)")
     ap.add_argument("--drafting", default="auto", help="--drafting (default auto: what this PC measured)")
-    ap.add_argument("--bench-wait", type=float, default=10.0, help="minutes to wait for a quiet machine (default 10)")
     ap.add_argument("--answer-timeout", type=float, default=1800.0, help="seconds one answer may take (default 1800)")
     ap.add_argument("--start-timeout", type=float, default=SERVER_START_S,
                     help=f"seconds the engine may take to load (default {SERVER_START_S})")
@@ -357,7 +251,7 @@ def main(argv=None) -> int:
     log(f"qwen4moe smoke: {model_dir} on {a.backend}, run folder {run_dir}")
 
     build = a.build or (ROOT / f"build-q4-{a.backend}" if (ROOT / f"build-q4-{a.backend}").is_dir() else ROOT / "build-q4")
-    engine = a.engine or build / ("maya-qwen4moe.exe" if os.name == "nt" else "maya-qwen4moe")
+    engine = a.engine or build / ("maya-core.exe" if os.name == "nt" else "maya-core")
 
     def done(ok: bool, why: str = "", figures=None) -> int:
         """The one line: platform, backend, devices, quant, where the experts live, the speeds, PASS / FAIL."""
@@ -378,10 +272,6 @@ def main(argv=None) -> int:
 
     if not engine.is_file():
         return done(False, f"the engine is not built ({engine}) - run build.sh {a.backend}")
-    miss = missing_modules()
-    if miss:
-        return done(False, f"this Python has no {', '.join(miss)} for the server - set Q4_PYTHON to Maya's .venv "
-                           f"python ({ROOT / '.venv'}), or make it: python maya.py --setup")
     import qwen4moe_setup as Q4S
     first = Q4S.own_model(a.model_dir) if a.model_dir.is_file() else Q4S.own_model(model_dir)
     if first is None:
@@ -392,7 +282,7 @@ def main(argv=None) -> int:
     flags = engine_flags(engine, log)
     log(f"  engine --help: {len(flags)} flags listed" if flags else "  engine --help: no answer (no option file is passed)")
 
-    tok_dir = tokenizer_dir(model_dir, first, run_dir, log)
+    tok_dir = first
     engine_log = run_dir / "engine.log"      # (the engine's own stderr: the server writes it here, its lines beside)
     env = dict(os.environ)
     if a.vram_cap is not None:
@@ -424,15 +314,24 @@ def main(argv=None) -> int:
     log(f"  engine {engine} {a.backend}: {' '.join(args)}")
 
     # ---- 1. the answers, through the server's API
-    srv_log = open(run_dir / "server.log", "w", encoding="utf-8")
-    proc = subprocess.Popen([sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "maya",
-                             "--config", str(cfg_path), "--port", str(a.port)],
-                            cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=srv_log, stderr=subprocess.STDOUT, env=env)
+    from maya_app.chat import get_dialect
+    from maya_app.serve import EngineProcess, TokAdapter, create_server
+    from maya_app.tok import load_tokenizer
+
     bad, engine_info, picture = [], {}, "not asked"
+    resources = ExitStack()
     try:
-        health = wait_health(a.port, proc, a.start_timeout, log, engine_log)
-        log(f"  server ready: {health.get('model')}, context {health.get('max_context')}, images {health.get('images')}")
-        engine_info = (get(a.port, "/metrics", timeout=60).get("engine") or {})
+        logger = resources.enter_context(engine_log.open("w", encoding="utf-8"))
+        process = resources.enter_context(EngineProcess(
+            [str(engine), *args], env=env, cwd=ROOT, ready_timeout=a.start_timeout,
+            on_stderr_line=lambda line: print(line, file=logger, flush=True)))
+        server = resources.enter_context(create_server(
+            process, host="127.0.0.1", port=a.port, model_id="qwen4moe", data_dir=run_dir,
+            tokenizer=TokAdapter(load_tokenizer(first)), dialect=get_dialect("qwen4moe"), enable_web_ui=False))
+        _, a.port = server.start_background()
+        if not get(a.port, "/health").get("running"):
+            raise Fail("server did not reach READY")
+        engine_info = dict(process.info)
         requests = [
             ("chat", {"messages": [{"role": "user", "content": CHAT_Q}], "max_tokens": MAX_TOKENS}),
             ("code", {"messages": [{"role": "user", "content": CODE_Q}], "max_tokens": MAX_TOKENS}),
@@ -475,55 +374,38 @@ def main(argv=None) -> int:
                         log(f"    tool call: {fn.get('name')} {argv}")
                 if not ok_call:
                     bad.append("tool: no usable tool call in the answer")
-        # a picture request is refused by this engine (no vision tower in --serve): said, not asked
+        # Exercise the projector separately if present.
         if mmproj is not None:
             picture = picture_check(engine, mmproj, run_dir, log)
             if picture != "ok":
                 bad.append(f"vision: {picture}")
-            picture = f"tower {picture}, no picture request (the engine refuses GENI)"
+            picture = f"tower {picture}"
         else:
             picture = "no projector"
         log(f"  picture: {picture}")
-    except Fail as e:
+    except (Fail, RuntimeError, OSError, ValueError) as e:
         bad.append(str(e))
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        srv_log.close()
-        for _ in range(60):                           # (the port must be free before the bench starts)
-            try:
-                get(a.port, "/health", timeout=2)
-                time.sleep(0.5)
-            except (urllib.error.URLError, OSError, ValueError):
-                break
-        log(f"  server stopped (exit {proc.returncode})")
+        resources.close()
 
     if bad:
         log("answers: " + "; ".join(bad))
 
-    # ---- 2. the numbers, from maya.py's bench
     figures = {"tiers": tiers(engine_info)}
-    if a.no_bench:
-        log("bench: not asked (--no-bench)")
-    elif bad:
-        log("bench: not run (the answers did not pass; the speed standard runs on a build that answers)")
-    else:
-        cmd = [sys.executable, str(ROOT / "maya.py"), "--bench", "--config", str(cfg_path),
-               "--bench-wait", str(a.bench_wait)]
-        log("bench: " + " ".join(cmd))
-        b = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, env=dict(env, MAYA_SH="1"))
-        (run_dir / "bench.log").write_text((b.stdout or "") + (b.stderr or ""), encoding="utf-8")
-        log(f"  bench exit {b.returncode}: " + " ".join((b.stdout or "").strip().splitlines()[-1:]))
-        if b.returncode != 0:
-            why = next((x.strip() for x in (b.stdout or "").splitlines() if x.strip().startswith("[X]")), "")
-            why = re.sub(r"^\[[X!]\]\s*", "", why)
-            bad.append(f"bench: {why or 'it did not run'}")
-        figures.update(bench_lines(run_dir / "bench.log"))
-        if not figures.get("decode"):
-            bad.append("bench: no decode figure written")
+    if not a.no_bench and not bad:
+        result = run_dir / "timing.tsv"
+        cmd = [sys.executable, str(ROOT / "tools" / "ci" / "t1.py"), "--tree", str(ROOT),
+               "--engine", str(engine), "--config", str(cfg_path), "--gpus", a.devices or "0",
+               "--ctx", str(a.ctx), "--results", str(result), "--logs", str(run_dir)]
+        b = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, env=env)
+        (run_dir / "bench.log").write_text(b.stdout + b.stderr, encoding="utf-8")
+        if b.returncode:
+            bad.append("T1 failed, see bench.log")
+        else:
+            lines = result.read_text(encoding="utf-8").splitlines()
+            timing = dict(zip(lines[0].split("\t"), lines[-1].split("\t")))
+            figures["decode"] = float(timing["decode_tok_s(short/2K/code)"].split("/")[0])
+            figures["prompt"] = [(2, timing["prompt2K_tok_s"])]
 
     figs = {"quant": quant_name(model_dir, first), "gpus": figures.get("gpus"), "prompt": figures.get("prompt"),
             "decode": figures.get("decode"), "drafting": figures.get("drafting"), "tiers": tiers(engine_info)}

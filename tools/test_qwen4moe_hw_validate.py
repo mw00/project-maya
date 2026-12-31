@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Project Maya - qwen4moe
 """tools/test_qwen4moe_hw_validate.py - the hardware validation harness (tools/qwen4/hw_validate.py, plan Step 9).
 
@@ -5,7 +6,7 @@ Without a GPU: the options and profiles, the GPU detection parsers, the three co
 its tie rule, the machine rules (locks, hot flag, temperature stop killing only our own children, free disk, files
 restored), the dry run, resume, the report, and the GPU rows against a fake engine that speaks the stdio protocol:
 "not_available" when the engine has no such backend (never "pass"), pass when its tokens equal the CPU's, fail when
-they differ. With MAYA_TEST_Q4_ENGINE (a CPU maya-qwen4moe) and the tiny GGUFs in bench/qwen4moe, rows c and speed run
+they differ. With MAYA_TEST_Q4_ENGINE (a CPU maya-core) and the tiny GGUFs in bench/qwen4moe, rows c and speed run
 on the real engine too.
 
     python -m pytest tools/test_qwen4moe_hw_validate.py -q
@@ -61,7 +62,7 @@ FAKE_ENGINE = textwrap.dedent('''\
     if "--help" in args:
         print("usage: fake --serve --model F"); sys.exit(0)
     if backend != "cpu" and os.environ.get("FAKE_NOT_BUILT"):
-        sys.stderr.write("maya-qwen4moe: error: the " + backend + " backend is not built into this maya-qwen4moe yet\\n")
+        sys.stderr.write("maya-core: error: the " + backend + " backend is not built into this maya-core yet\\n")
         sys.exit(1)
     mtp = "1" if ("--drafting" in args and args[args.index("--drafting") + 1] == "mtp"
                   and os.environ.get("FAKE_MTP")) else "0"
@@ -387,12 +388,15 @@ class FakeEngineRuns(unittest.TestCase):
         rc, h, st = self.run_rows("f")
         self.assertEqual(st["f-cuda"], "pass", h.results["f-cuda"]["reason"])
 
-    def test_pictures_and_api_not_available(self):
+    def test_pictures_require_projector_and_api_answers(self):
+        from maya_app.tok import bytes_to_unicode, write_gguf_metadata
+        vocab = list(bytes_to_unicode().values()) + [f"<tok{i}>" for i in range(256, 500)]
+        (Path(self.tmp.name) / "tiny" / "q4tiny-full.gguf").write_bytes(
+            write_gguf_metadata({"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": vocab}))
         rc, h, st = self.run_rows("j,api")
         self.assertEqual(st["j-cuda"], "not_available")
         self.assertIn("--mmproj", h.results["j-cuda"]["reason"])
-        if "qwen4moe" not in (ROOT / "serve" / "server.py").read_text(errors="replace"):
-            self.assertEqual(st["api-cpu"], "not_available")
+        self.assertEqual(st["api-cpu"], "pass", h.results["api-cpu"]["reason"])
 
     def test_no_gpu_is_not_run(self):
         a = harness_args(self.tmp.name, "--backends", "cuda", "--rows", "c", "--engine", f"cuda={self.fake}")
@@ -588,7 +592,7 @@ class FakeEngineRuns(unittest.TestCase):
 
 
 @unittest.skipUnless(os.environ.get("MAYA_TEST_Q4_ENGINE") and (ROOT / "bench/qwen4moe/q4tiny-full.gguf").is_file(),
-                     "set MAYA_TEST_Q4_ENGINE (a CPU maya-qwen4moe) with the tiny GGUFs in bench/qwen4moe")
+                     "set MAYA_TEST_Q4_ENGINE (a CPU maya-core) with the tiny GGUFs in bench/qwen4moe")
 class RealEngineCpu(unittest.TestCase):
     def test_rows_c_and_speed(self):
         with tempfile.TemporaryDirectory() as tmp:

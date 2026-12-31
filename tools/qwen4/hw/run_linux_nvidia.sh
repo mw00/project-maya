@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project Maya - qwen4moe
 #
-# Hardware validation of maya-qwen4moe on a Linux PC with NVIDIA GPUs (docs/QWEN4MOE_PLAN.md, Step 9 and
+# Hardware validation of maya-core on a Linux PC with NVIDIA GPUs (docs/QWEN4MOE_PLAN.md, Step 9 and
 # section 8), in one command: it checks that the machine is free, builds the engine and its tests for the CPU and
 # for CUDA, runs the harness rows the engine has (tools/qwen4/hw_validate.py), holds a lock file per GPU while a
 # GPU item runs, and leaves one folder with the report (markdown and JSON). Nothing here names a machine, a user
@@ -130,7 +130,7 @@ case "$MAX_TEMP" in off | none | no | "") MAX_TEMP="" ;; esac
 REPO=$(cd -- "$REPO" 2>/dev/null && pwd) || die "no such checkout: $REPO"
 HARNESS=$REPO/tools/qwen4/hw_validate.py
 [ -f "$HARNESS" ] || die "no harness at $HARNESS (is --repo the qwen4moe checkout?)"
-[ -f "$REPO/tests/qwen4moe/CMakeLists.txt" ] || die "no tests/qwen4moe/CMakeLists.txt in $REPO"
+[ -f "$REPO/tests/maya-core/CMakeLists.txt" ] || die "no tests/maya-core/CMakeLists.txt in $REPO"
 [ -n "$OUT" ] || OUT=$REPO/hw-results
 
 command -v "$PY" >/dev/null 2>&1 || die "no interpreter: $PY (--python EXE, or Q4_PYTHON)"

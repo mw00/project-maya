@@ -1,6 +1,6 @@
 # Project Maya - qwen4moe
 #
-# The morning release check of maya-qwen4moe on Windows - the twin of run.sh, the same checks in the same order: the
+# The morning release check of maya-core on Windows - the twin of run.sh, the same checks in the same order: the
 # engine on a quant in MODEL_DIR, the three answers every release gives (chat, code, a tool call) through the server's
 # OpenAI API, and the speed standard of maya.py --bench. The checks themselves live in smoke.py (one file for both
 # platforms); this script finds Python and hands the arguments over unchanged.
@@ -12,7 +12,7 @@
 #   BACKEND    cpu | cuda | hip | sycl - the backend the engine was built for (build.ps1)
 #
 #   --build DIR          the build folder (default: build-q4-<BACKEND>, then build-q4)
-#   --engine FILE        the engine binary (default: maya-qwen4moe.exe in the build folder)
+#   --engine FILE        the engine binary (default: maya-core.exe in the build folder)
 #   --mmproj FILE        the vision projector (default: beside the model, mmproj-*.gguf)
 #   --ple FILE           the n-gram table (default: engram\*.gguf_file in the model folder)
 #   --mtp FILE           the drafter (default: MTP\*.gguf in the model folder); passed only when the engine's --help

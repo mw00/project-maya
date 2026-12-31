@@ -1,0 +1,65 @@
+{
+  "spec": "docs/maya-core/spec/modules.md",
+  "schema": 1,
+  "catalogue_version": "2.0.0",
+  "module_abi": {
+    "major": 1,
+    "minor": 0
+  },
+  "models": [
+    {
+      "id": "qwen4moe",
+      "display_name": "Qwen4 MoE",
+      "module_version": "1.0",
+      "formats": ["gguf", "fitq"],
+      "gguf_architecture": ["qwen4exp"],
+      "hf_model_types": ["qwen4exp", "qwen4_moe"],
+      "variants": ["moe"]
+    },
+    {
+      "id": "ik2",
+      "display_name": "Inkling 2 Mini",
+      "module_version": "1.0",
+      "formats": ["gguf"],
+      "gguf_architecture": ["inkling2", "inkling2_loop"],
+      "hf_model_types": ["inkling2"],
+      "variants": ["inkling2-mini"]
+    },
+    {
+      "id": "nemochonk",
+      "display_name": "NemoChonk (Mistral 5 Nano)",
+      "module_version": "1.0",
+      "formats": ["gguf"],
+      "gguf_architecture": ["nemochonk"],
+      "hf_model_types": ["nemochonk", "mistral5"],
+      "variants": ["nemochonk-nano-95b"]
+    },
+    {
+      "id": "glm53",
+      "display_name": "GLM-5.3-Flash",
+      "module_version": "1.0",
+      "formats": ["gguf", "exl3"],
+      "gguf_architecture": ["glm53", "glm5-next", "glm5next"],
+      "hf_model_types": ["glm5_3"],
+      "variants": ["glm53-flash"]
+    },
+    {
+      "id": "ds4",
+      "display_name": "DeepSeek-V4.1-Flash",
+      "module_version": "1.0",
+      "formats": ["gguf", "exl3"],
+      "gguf_architecture": ["deepseek4", "deepseek41"],
+      "hf_model_types": ["deepseek4", "deepseek41"],
+      "variants": ["deepseek-v4.1-flash"]
+    },
+    {
+      "id": "hy4",
+      "display_name": "Hy4-Flash",
+      "module_version": "1.0",
+      "formats": ["gguf"],
+      "gguf_architecture": ["hy4_flash", "hy_v4_flash", "hy4"],
+      "hf_model_types": ["hy4"],
+      "variants": ["hy4-flash"]
+    }
+  ]
+}

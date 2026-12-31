@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project Maya - qwen4moe
 #
-# The CI build of the qwen4moe engine (src/qwen4moe) for one backend: configure and build maya-qwen4moe and its test
+# The CI build of the qwen4moe engine (maya-core) for one backend: configure and build maya-core and its test
 # programs with the backend switched on, then compile every GPU kernel for the backend's targets. Used by
 # .github/workflows/qwen4moe-gpu-build.yml (Linux, compile-only, in the vendors' devel containers) and by the qwen4moe
 # job of .github/workflows/tests.yml (cpu, with the unit tests). tools/qwen4/ci/build_backend.ps1 is its Windows twin:
@@ -20,10 +20,10 @@
 #   toolchain  find the backend's compiler and check that it knows every target (exit 2 when not)
 #   configure  cmake -DCMAKE_BUILD_TYPE=Release (Ninja when installed) with MAYA_ENABLE_CUDA / _HIP / _SYCL=ON and the
 #              targets (CMAKE_CUDA_ARCHITECTURES, CMAKE_HIP_ARCHITECTURES, Q4_SYCL_TARGETS). The source is the
-#              top-level CMakeLists.txt with MAYA_QWEN4MOE_ONLY=ON and MAYA_BUILD_TESTS=ON once it defines that
-#              option, else tests/qwen4moe (the standalone build). cmake/qwen4moe.cmake builds the GPU library
+#              top-level CMakeLists.txt with MAYA_BUILD_TESTS=ON by default, or the standalone
+#              tests/maya-core build. cmake/maya-core.cmake builds the GPU library
 #              (q4_gpu, q4_sycl) as soon as kernel sources exist, and its configure-time checks run here.
-#   build      every target: maya-qwen4moe, the test programs and the GPU library. Nothing is run.
+#   build      every target: maya-core, the test programs and the GPU library. Nothing is run.
 #   tests      only with Q4_CI_TEST=1 (CI sets it for cpu: the runners have no GPU): ctest, which needs the tiny
 #              GGUFs in bench/qwen4moe (tools/qwen4/make_tiny_gguf.py)
 #   kernels    cuda, hip, sycl: tools/qwen4/gpu_compile_check.sh (its lint first) with the same compiler and targets
@@ -46,7 +46,7 @@
 #
 # Output: the log of each step (also kept in BUILD_DIR/q4-ci-<step>.log), then one summary line, which is written to
 # BUILD_DIR/q4-ci-summary.txt as well and, under GitHub Actions, to the step outputs `summary` and `engine` (the path
-# of the built maya-qwen4moe, empty when it was not built). The workflows append the summary line to the job summary.
+# of the built maya-core, empty when it was not built). The workflows append the summary line to the job summary.
 #
 # Local runs: cpu with the tests (after tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all), then the GPU
 # backends with the compilers of tools/qwen4/gpu_toolchains.sh PREFIX and tools/qwen4/sycl_toolchain.sh SPREFIX:
@@ -58,7 +58,7 @@
 #   tools/qwen4/ci/build_backend.sh hip "gfx1151;gfx1100;gfx1201;gfx942" build-q4-hip
 #   source SPREFIX/sycl_env.sh; tools/qwen4/ci/build_backend.sh sycl spir64 build-q4-sycl
 # The cuda and hip compilers of PREFIX are enough for the kernels step, not for CMake's GPU library (built once
-# src/qwen4moe/gpu/*.cu exist), which needs a full CUDA toolkit or ROCm install, as in CI's containers.
+# maya-core/gpu/*.cu exist), which needs a full CUDA toolkit or ROCm install, as in CI's containers.
 #
 # Exit status: 0 when every step passed, 1 when a step failed, 2 for a usage error or a missing compiler or target.
 
@@ -368,19 +368,15 @@ endgroup
 # configure
 
 if [ "$ENTRY" = auto ]; then
-    ENTRY=standalone
-    if grep -Eiq '^[[:space:]]*(option|set)[[:space:]]*\([[:space:]]*MAYA_QWEN4MOE_ONLY([[:space:]]|\))' \
-        "$ROOT/CMakeLists.txt" 2>/dev/null; then
-        ENTRY=top
-    fi
+    ENTRY=top
 fi
 if [ "$ENTRY" = top ]; then
     SRC_DIR=$ROOT
-    SRC_DESC="CMakeLists.txt, MAYA_QWEN4MOE_ONLY=ON"
-    args=(-DMAYA_QWEN4MOE_ONLY=ON -DMAYA_BUILD_TESTS=ON)
+    SRC_DESC="CMakeLists.txt"
+    args=(-DMAYA_BUILD_TESTS=ON)
 else
-    SRC_DIR="$ROOT/tests/qwen4moe"
-    SRC_DESC="tests/qwen4moe"
+    SRC_DIR="$ROOT/tests/maya-core"
+    SRC_DESC="tests/maya-core"
     args=()
 fi
 args=(-S "$SRC_DIR" -B "$BUILD" "${GEN[@]+"${GEN[@]}"}" -DCMAKE_BUILD_TYPE=Release "${args[@]+"${args[@]}"}")
@@ -388,7 +384,7 @@ if [ "${Q4_CI_EMU_TESTS:-$([ "$BACKEND" = cpu ] && echo 1 || echo 0)}" = 0 ]; th
     args+=(-DQ4_BUILD_EMU_TESTS=OFF)
 fi
 if [ "${Q4_CI_CCACHE:-0}" = 1 ] && command -v ccache >/dev/null 2>&1; then
-    args+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DQ4_VERSION=0.1.0-ci)
+    args+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DQ4_VERSION=2.0.0)
 fi
 case "$BACKEND" in
     cuda)
@@ -448,14 +444,14 @@ if [ "$ST_CONFIGURE" = ok ]; then
     endgroup
     if [ "$rc" = 0 ]; then ST_BUILD=ok; else ST_BUILD=FAILED; annotate "build failed (exit $rc)"; fi
 
-    ENGINE=$(find "$BUILD" -type f -name maya-qwen4moe -perm -u+x -not -path '*/CMakeFiles/*' 2>/dev/null | head -n 1)
+    ENGINE=$(find "$BUILD" -type f -name maya-core -perm -u+x -not -path '*/CMakeFiles/*' 2>/dev/null | head -n 1)
     n_progs=$(find "$BUILD" -type f -name 'q4_*' -perm -u+x -not -path '*/CMakeFiles/*' 2>/dev/null | wc -l)
     libs=$(find "$BUILD" -type f \( -name 'libq4_gpu.*' -o -name 'libq4_sycl.*' \) -not -path '*/CMakeFiles/*' \
         2>/dev/null | sed 's@.*/lib\(q4_[a-z]*\)\..*@\1@' | sort -u | tr '\n' ' ')
     libs=${libs% }
-    BUILT_DESC="${ENGINE:+maya-qwen4moe, }$((n_progs + 0)) test programs"
+    BUILT_DESC="${ENGINE:+maya-core, }$((n_progs + 0)) test programs"
     if [ "$BACKEND" != cpu ]; then
-        if [ "$BACKEND" = sycl ]; then kpat="$ROOT/src/qwen4moe/sycl/*.cpp"; else kpat="$ROOT/src/qwen4moe/gpu/*.cu"; fi
+        if [ "$BACKEND" = sycl ]; then kpat="$ROOT/maya-core/sycl/*.cpp"; else kpat="$ROOT/maya-core/gpu/*.cu"; fi
         if [ -n "$libs" ]; then
             BUILT_DESC="$BUILT_DESC, GPU library $libs"
         elif compgen -G "$kpat" >/dev/null; then
@@ -469,7 +465,7 @@ if [ "$ST_CONFIGURE" = ok ]; then
     fi
     if [ "$ST_BUILD" = ok ] && [ -z "$ENGINE" ]; then
         ST_BUILD=FAILED
-        annotate "the build passed but made no maya-qwen4moe"
+        annotate "the build passed but made no maya-core"
     fi
 else
     ST_BUILD=skipped

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project Maya - qwen4moe
 #
-# A SYCL 2020 toolchain for the engine's Intel backend (src/qwen4moe/sycl), installed on a Linux x86_64 machine without
+# A SYCL 2020 toolchain for the engine's Intel backend (maya-core/sycl), installed on a Linux x86_64 machine without
 # a GPU, without root and without touching the system: everything goes under one prefix.
 #
 #   tools/qwen4/sycl_toolchain.sh PREFIX

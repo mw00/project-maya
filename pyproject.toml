@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: MIT
+# Licensing split: maya_app (this Python package), public C ABI SDK headers (except maya_gpu.h),
+# web UI, and packaging scripts are MIT (LICENSE); the native maya-core engine and built-in model
+# modules are Apache-2.0 (maya-core/LICENSE, NOTICE, TRADEMARKS.md).
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "maya-engine"
+version = "2.0.0"
+description = "MayaEngine unified local LLM runtime, installer, and launcher"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT AND Apache-2.0" }
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
+]
+authors = [
+    { name = "MayaEngine Contributors" },
+]
+dependencies = []
+
+[project.optional-dependencies]
+crypto = ["cryptography>=41.0"]
+vision = ["Pillow>=10.0"]
+full = ["cryptography>=41.0", "Pillow>=10.0"]
+
+[project.urls]
+Homepage = "https://github.com/mw00/MayaEngine"
+Repository = "https://github.com/mw00/MayaEngine"
+Issues = "https://github.com/mw00/MayaEngine/issues"
+
+[project.scripts]
+maya = "maya_app.launch:main"
+
+[project.gui-scripts]
+maya-gui = "maya_app.launch:gui_main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["maya_app*"]
+
+[tool.setuptools.package-data]
+maya_app = [
+    "locales/*.json",
+    "**/*.json",
+    "**/*.css",
+    "**/*.js",
+    "**/*.html",
+    "**/*.svg",
+    "**/*.png",
+    "**/*.woff2",
+    "**/*.webmanifest",
+    "**/*.txt",
+]
+
+[tool.setuptools.exclude-package-data]
+maya_app = ["**/*.spec", "**/__pycache__/*", "**/*.pyc", "**/*.pyo"]

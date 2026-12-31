@@ -327,6 +327,26 @@ class RunTest(unittest.TestCase):
         self.assertNotIn("vram_hit", r["summary"])
         self.assertGreaterEqual(r["summary"]["turns"], 2)
 
+    def test_p203_boundary_crossing_send_time_cohort_and_completion_window(self):
+        reqs = [
+            {"kind": "turn", "t_send": 5.0, "t_first": 6.0, "t_done": 15.0, "output_tokens": 100, "outcome": "completed"},
+            {"kind": "turn", "t_send": 12.0, "t_first": 13.0, "t_done": 18.0, "output_tokens": 80, "outcome": "completed"},
+            {"kind": "turn", "t_send": 19.0, "t_first": 20.0, "t_done": 25.0, "output_tokens": 60, "outcome": "completed"},
+            {"kind": "turn", "t_send": 19.5, "t_first": None, "t_done": None, "output_tokens": 0, "outcome": "incomplete"},
+        ]
+        s = ab.summarize(reqs, warmup=10.0, duration=20.0, drain_duration=6.0)
+        mw = s["measured_window"]
+        cw = s["completion_window"]
+        self.assertEqual(mw["cohort_basis"], "send_time")
+        self.assertEqual(mw["admitted"], 3)
+        self.assertEqual(mw["completed"], 2)
+        self.assertEqual(mw["incomplete"], 1)
+        self.assertEqual(mw["failed"], 0)
+        self.assertTrue(mw["reconciled"])
+        self.assertEqual(cw["cohort_basis"], "completion_time")
+        self.assertEqual(cw["completed"], 2)
+        self.assertAlmostEqual(cw["output_tok_s"], 18.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

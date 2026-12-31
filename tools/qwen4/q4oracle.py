@@ -2,18 +2,18 @@
 # Project Maya - qwen4moe
 #
 # q4oracle.py: reader and writer of the Q4O1 dump format, plus the checks and the regeneration of the llama.cpp
-# oracle dumps of the qwen4moe tests (tests/qwen4moe/oracle/, written by tools/qwen4/oracle/q4_oracle.cpp).
+# oracle dumps of the qwen4moe tests (tests/maya-core/oracle/, written by tools/qwen4/oracle/q4_oracle.cpp).
 #
 # Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
 #
-# Q4O1 (the same bytes as tests/qwen4moe/q4o.h), every integer little endian, no padding:
+# Q4O1 (the same bytes as tests/maya-core/q4o.h), every integer little endian, no padding:
 #   char[4] "Q4O1", u32 record count, then per record:
 #   u32 name length, name (UTF-8, unique in the file), u32 dtype (0 f32, 1 i32, 2 i64), u32 ndim (0..8),
 #   u64 dims[ndim] (C order, the last one contiguous; ndim 0 is a scalar), then prod(dims) elements.
 #
 # Library use (numpy is optional for read/write, needed for the checks):
 #   import q4oracle
-#   f = q4oracle.read("tests/qwen4moe/oracle/q4tiny-full/batch.q4o")   # dict name -> Record, file order
+#   f = q4oracle.read("tests/maya-core/oracle/q4tiny-full/batch.q4o")   # dict name -> Record, file order
 #   logits = f["logits"].array()                                        # numpy array shaped like dims
 #   q4oracle.write("x.q4o", {"x": numpy_array, "n": q4oracle.Record("n", "i32", [], [7])})
 #
@@ -621,7 +621,7 @@ OTHER_SETTINGS = ([
 def _run(cmd):
     # llama.cpp rotates q, k and v of a quantised cache with a Hadamard matrix by default (llama-kv-cache.cpp, when
     # the head width is a multiple of 64); the engine does not, so pin the rotation off in every run's environment
-    # (the oracle itself sets it only for a non-quantised cache, docs/qwen4moe/GPU_DESIGN.md 4.0)
+    # (the oracle itself sets it only for a non-quantised cache, docs/maya-core/GPU_DESIGN.md 4.0)
     env = dict(os.environ, LLAMA_ATTN_ROT_DISABLE="1")
     p = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
     if p.returncode != 0:
@@ -637,7 +637,7 @@ def _models_used():
 
 
 def _check_models(bench, manifest):
-    """the GGUFs the dumps are made from must be the ones tests/qwen4moe/tiny_manifest.json pins: [problems]"""
+    """the GGUFs the dumps are made from must be the ones tests/maya-core/tiny_manifest.json pins: [problems]"""
     import hashlib
     with open(manifest) as fp:
         m = json.load(fp)
@@ -740,14 +740,14 @@ def main(argv=None):
     p.add_argument("a")
     p.add_argument("b")
     p = sub.add_parser("check")
-    p.add_argument("dir", nargs="?", default=os.path.join(repo, "tests", "qwen4moe", "oracle"))
+    p.add_argument("dir", nargs="?", default=os.path.join(repo, "tests", "maya-core", "oracle"))
     p = sub.add_parser("generate")
     p.add_argument("--oracle", required=True, help="the q4_oracle binary (tools/qwen4/oracle/build.sh)")
     p.add_argument("--bench", default=os.path.join(repo, "bench", "qwen4moe"), help="directory of the tiny GGUFs")
-    p.add_argument("--out", default=os.path.join(repo, "tests", "qwen4moe", "oracle"), help="committed dumps")
+    p.add_argument("--out", default=os.path.join(repo, "tests", "maya-core", "oracle"), help="committed dumps")
     p.add_argument("--full-out", default=os.path.join(repo, "bench", "qwen4moe", "oracle"),
                    help="full dumps (every eval-callback tensor), outside git; '' to skip")
-    p.add_argument("--manifest", default=os.path.join(repo, "tests", "qwen4moe", "tiny_manifest.json"),
+    p.add_argument("--manifest", default=os.path.join(repo, "tests", "maya-core", "tiny_manifest.json"),
                    help="refuse GGUFs whose sha256 differs from this manifest; '' to skip the check")
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--twice", action="store_true", help="run everything a second time and require identical bytes")

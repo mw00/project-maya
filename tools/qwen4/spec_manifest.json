@@ -7,7 +7,7 @@
  "projector": "qwen3vl_merger",
  "made_by": "tools/qwen4/make_spec_manifest.py (from the sources; do not edit by hand)",
  "notes": [
-  "src is file:line in llama.cpp at spec_commit; ref/llama.cpp-qwen4 holds byte-identical copies of the qwen4exp files",
+  "src is file:line in llama.cpp at spec_commit",
   "expressions: integers, 'strings', vars, il; has key key_or arr_len arr_len_or arr_at arr_has arr_max arr_max_sum arr_nz_common arr_ranges_ok is_arr has_tensor tensor_ne tensor_type count_layers max min is_recr is_ple; ?: || && == != < <= > >= + - * / % ! (C semantics, 64-bit)",
   "a key form {type: arr, elem, len_op, len} is an array of one of elem with len_op len; {type: T} a value of type T",
   "scalar_absent: a value that is not an array counts as absent; array_absent: an array counts as absent",
@@ -8546,8 +8546,6 @@
  },
  "template": {
   "path": "models/templates/Qwen4-35B-A3B.jinja",
-  "vendored": "ref/llama.cpp-qwen4/models/templates/Qwen4-35B-A3B.jinja",
-  "engine_copy": "tools/qwen4/chat_template.jinja",
   "sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
   "bytes": 11373
  },

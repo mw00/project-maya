@@ -1,0 +1,227 @@
+{
+  "spec": "docs/maya-core/spec/modules.md",
+  "schema": 1,
+  "id": "ds4",
+  "display_name": "DeepSeek-V4.1-Flash",
+  "module_version": "1.0",
+  "module_abi": {
+    "major": 1,
+    "minor": 0
+  },
+  "formats": [
+    "gguf",
+    "exl3"
+  ],
+  "gguf_architecture": [
+    "deepseek4",
+    "deepseek41"
+  ],
+  "hf_model_types": [
+    "deepseek4",
+    "deepseek41"
+  ],
+  "cli_aliases": [
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1214"
+  ],
+  "variants": [
+    {
+      "id": "deepseek-v4.1-flash",
+      "display_name": "DeepSeek-V4.1-Flash",
+      "real_gguf_architectures": [
+        "deepseek41",
+        "deepseek4"
+      ],
+      "layers": 40,
+      "n_embd": 5120,
+      "n_head": 64,
+      "n_kv_head": 1,
+      "kv_lora_rank": 512,
+      "q_lora_rank": 1280,
+      "n_expert": 384,
+      "n_expert_used": 6,
+      "n_ff": 2304,
+      "hc_mult": 4,
+      "engram_layers": [
+        1,
+        14
+      ],
+      "kv_source_layers": [
+        2,
+        8,
+        14,
+        20
+      ]
+    }
+  ],
+  "capabilities": {
+    "vision": true,
+    "mtp": false,
+    "parallel": true,
+    "drafter": "dspark"
+  },
+  "hardware": {
+    "backends": [
+      "cpu",
+      "cuda",
+      "hip",
+      "sycl"
+    ],
+    "min_cuda_cc": 60
+  },
+  "policy": {
+    "kv_default": "mla_fp4",
+    "kv_allowed": [
+      "mla_fp4",
+      "mla_fp8",
+      "f16"
+    ],
+    "kv_only_prefill_skip": true,
+    "engram_direct_io": true,
+    "engram_never_ram": true,
+    "lookahead_prefetch": true,
+    "helper_gpu_in_process": true,
+    "batched_parallel_verify": true,
+    "quant_decoders": [
+      "nvfp4",
+      "exl3",
+      "mxfp8",
+      "iq"
+    ]
+  },
+  "side_files": [
+    {
+      "role": "engram",
+      "row_type": "mxfp8",
+      "direct_io": true,
+      "optional": true
+    },
+    {
+      "role": "drafter",
+      "family": "dspark",
+      "optional": true
+    },
+    {
+      "role": "mmproj",
+      "optional": true
+    }
+  ],
+  "config_schema": {
+    "n_layer": "u32",
+    "n_embd": "u32",
+    "n_head": "u32",
+    "n_kv_head": "u32",
+    "head_dim": "u32",
+    "n_expert": "u32",
+    "n_expert_used": "u32",
+    "n_ff": "u32",
+    "n_shared": "u32",
+    "hc_mult": "u32",
+    "n_rot": "u32",
+    "n_vocab": "u32",
+    "window": "u32",
+    "q_lora_rank": "u32",
+    "kv_lora_rank": "u32",
+    "indexer_heads": "u32",
+    "indexer_dim": "u32",
+    "indexer_top_k": "u32",
+    "engram_heads": "u32",
+    "engram_head_dim": "u32"
+  },
+  "metadata_keys": [
+    "general.architecture",
+    "tokenizer.ggml.pre",
+    "ds4.block_count",
+    "ds4.context_length",
+    "ds4.embedding_length",
+    "ds4.expert_count",
+    "ds4.kv_format",
+    "ds4.attention.head_count",
+    "ds4.attention.head_count_kv",
+    "ds4.attention.key_length",
+    "ds4.expert_used_count",
+    "ds4.feed_forward_length",
+    "ds4.expert_shared_feed_forward_length",
+    "ds4.hyper_connection.count",
+    "ds4.rope.dimension_count",
+    "ds4.attention.sliding_window",
+    "ds4.vocab_size",
+    "deepseek41.block_count",
+    "deepseek41.context_length",
+    "deepseek41.embedding_length",
+    "deepseek41.attention.head_count",
+    "deepseek41.attention.head_count_kv",
+    "deepseek41.attention.key_length",
+    "deepseek41.attention.q_lora_rank",
+    "deepseek41.attention.output_lora_rank",
+    "deepseek41.attention.output_group_count",
+    "deepseek41.attention.sliding_window",
+    "deepseek41.attention.kv_source_layers",
+    "deepseek41.attention.indexer.head_count",
+    "deepseek41.attention.indexer.key_length",
+    "deepseek41.attention.indexer.top_k",
+    "deepseek41.attention.indexer.source_layers",
+    "deepseek41.attention.indexer.candidate_block_size",
+    "deepseek41.attention.indexer.candidate_source_layer",
+    "deepseek41.attention.indexer.candidate_top_k_blocks",
+    "deepseek41.expert_count",
+    "deepseek41.expert_used_count",
+    "deepseek41.expert_feed_forward_length",
+    "deepseek41.expert_weights_scale",
+    "deepseek41.hyper_connection.count",
+    "deepseek41.hyper_connection.sinkhorn_iterations",
+    "deepseek41.engram.layers",
+    "deepseek41.engram.head_count",
+    "deepseek41.engram.head_dim",
+    "deepseek41.engram.max_ngram_size",
+    "deepseek41.dspark.block_size",
+    "deepseek41.dspark.target_layers",
+    "deepseek41.rope.dimension_count",
+    "deepseek41.rope.freq_base",
+    "deepseek41.rope.scaling.type"
+  ],
+  "defaults": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "ctx_max": 262144
+  },
+  "chat": {
+    "template": "from_model"
+  },
+  "info_keys": [
+    {
+      "key": "kv_format",
+      "label": "KV format",
+      "unit": "enum"
+    },
+    {
+      "key": "experts_vram",
+      "label": "Experts in VRAM",
+      "unit": "count"
+    },
+    {
+      "key": "draft_accepted",
+      "label": "Drafts accepted",
+      "unit": "count"
+    },
+    {
+      "key": "engram_direct_io",
+      "label": "Engram direct I/O",
+      "unit": "bool"
+    },
+    {
+      "key": "kv_only_layers",
+      "label": "KV-only prefill skip layers",
+      "unit": "count"
+    },
+    {
+      "key": "helper_gpu_tasks",
+      "label": "Helper GPU tasks",
+      "unit": "count"
+    }
+  ],
+  "tests": {
+    "prompts": 4,
+    "templates": 2
+  }
+}

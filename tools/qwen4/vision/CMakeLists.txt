@@ -59,7 +59,7 @@ target_include_directories(mtmd_oracle PRIVATE
     "${LLAMA_SRC}/include"
     "${LLAMA_SRC}/ggml/include"
     "${LLAMA_SRC}/tools/mtmd"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/qwen4moe")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/maya-core")
 target_link_libraries(mtmd_oracle PRIVATE ${Q4V_LIBS})
 
 if(Q4V_STATIC)

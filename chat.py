@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A tiny terminal chat for a running Maya server (start it with run-<model>.bat / run-<model>.sh first).
+"""A tiny terminal chat for a running Maya server (start it with START-MAYA.bat launch / ./maya.sh launch first).
 
     python chat.py [--port 8080] [--think none|low|medium|high]
 

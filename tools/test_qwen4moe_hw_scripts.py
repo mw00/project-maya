@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Project Maya - qwen4moe
 """tools/test_qwen4moe_hw_scripts.py - the per-PC scripts of the hardware validation (tools/qwen4/hw/, plan Step 9).
 

@@ -1,6 +1,6 @@
 # Project Maya - qwen4moe
 #
-# The release check's build on Windows: maya-qwen4moe.exe for one backend, into one folder. run.ps1 is the check.
+# The release check's build on Windows: maya-core.exe for one backend, into one folder. run.ps1 is the check.
 #
 #   pwsh tools/qwen4/smoke/build.ps1 BACKEND [BUILD_DIR]
 #
@@ -170,7 +170,7 @@ if ($seven) {
         $jobs = $env:Q4_CI_JOBS
         if (-not $jobs) { $jobs = "$env:NUMBER_OF_PROCESSORS" }
         if (-not $jobs) { $jobs = "8" }
-        & $cmakeExe --build $BuildDir --target maya-qwen4moe -j $jobs
+        & $cmakeExe --build $BuildDir --target maya-core -j $jobs
         if ($LASTEXITCODE -ne 0) { $rc = 1 }
     }
     if ($env:Q4_CI_TEST -and $rc -eq 0) {
@@ -180,11 +180,11 @@ if ($seven) {
 }
 
 if ($rc -eq 0) {
-    $exe = Join-Path $BuildDir "maya-qwen4moe.exe"
+    $exe = Join-Path $BuildDir "maya-core.exe"
     if (Test-Path $exe) {
         Write-Host "[smoke] engine: $((Resolve-Path $exe).Path)"
     } else {
-        Write-Error "[smoke] the build passed but maya-qwen4moe.exe is not in ${BuildDir}: say so in the release note" -ErrorAction Continue
+        Write-Error "[smoke] the build passed but maya-core.exe is not in ${BuildDir}: say so in the release note" -ErrorAction Continue
         exit 1
     }
 }

@@ -6,10 +6,10 @@ Everything below was measured in the qwen4moe workspace (Ubuntu 24.04, 4 shared 
 outbound traffic through a policy proxy) on 2026-12-03, and checked again from a fresh install on 2026-12-04.
 
 **Status (2026-12-04): the last section's recommendation, each kernel written twice, is superseded.** The plan
-(`docs/QWEN4MOE_PLAN.md` 4.0: "Each kernel body is written once") and `docs/qwen4moe/GPU_DESIGN.md` (5.6) write every
-kernel body once, over `q4_item` and the helpers of `src/qwen4moe/gpu/q4_gpu.h`, and compile it as CUDA, HIP and the
-CPU emulation from a `.cu` file and as SYCL from a `.cpp` file in `src/qwen4moe/sycl/`. The self-test kernels
-(`src/qwen4moe/gpu/q4k_selftest.h`) give the same bits for every exact result under icpx at sub-groups 16 and 32 (on
+(`docs/QWEN4MOE_PLAN.md` 4.0: "Each kernel body is written once") and `docs/maya-core/GPU_DESIGN.md` (5.6) write every
+kernel body once, over `q4_item` and the helpers of `maya-core/gpu/q4_gpu.h`, and compile it as CUDA, HIP and the
+CPU emulation from a `.cu` file and as SYCL from a `.cpp` file in `maya-core/sycl/`. The self-test kernels
+(`maya-core/gpu/q4k_selftest.h`) give the same bits for every exact result under icpx at sub-groups 16 and 32 (on
 `opencl:cpu`) as under the emulation at 16, 32 and 64. The section's reasons still hold for the vendor fast paths
 (mma, WMMA/MFMA, `joint_matrix`/DPAS/ESIMD), which live in vendor files; the rest of this note (the install, the flags,
 the limits) stands.
@@ -73,7 +73,7 @@ fat binary also holds 8 Intel GPU ELF binaries (IntelGT product family 0x4fa = B
   and 8 for dg2 only (a kernel pinned to 8 is left out of the bmg binary). Pin kernels whose algorithm depends on the
   width with `[[sycl::reqd_sub_group_size(16)]]`: both generations have it, Xe2 has nothing narrower, and it is the
   width llama.cpp's SYCL backend uses on Intel (`GGML_SYCL_WARP_SIZE=16`). The engine's kernels carry `Q4S_KERNEL(NT)`
-  (`src/qwen4moe/sycl/q4_sycl.h`): the pinned sub-group width (`Q4_SYCL_SG`, 16 by default, or 32), the work-group
+  (`maya-core/sycl/q4_sycl.h`): the pinned sub-group width (`Q4_SYCL_SG`, 16 by default, or 32), the work-group
   size and `device_has()` (see GPU code below).
 - **XMX (`joint_matrix`) runs here only because this Xeon has AMX.** fp16 8x16x16 at sub-group 16 (the Xe2 shape)
   and 8x8x16 at sub-group 8 (the Xe-HPG shape) both matched the host exactly on `opencl:cpu`. With the CPU runtime
@@ -90,10 +90,10 @@ fat binary also holds 8 Intel GPU ELF binaries (IntelGT product family 0x4fa = B
 - The Intel packages are under the Intel End User License Agreement for Developer Tools. The toolchain lives outside the
   repository and nothing of it is committed.
 
-## Build flags (data for cmake/qwen4moe.cmake, which is not changed here)
+## Build flags (data for cmake/maya-core.cmake, which is not changed here)
 
 The SYCL branch builds as written when the C++ compiler is icpx: a scratch copy of the tree at `4d36e6e` (before that
-`c5a7c9d`) with a stand-in `src/qwen4moe/sycl/*.cpp`, configured with `-DCMAKE_CXX_COMPILER=icpx -DMAYA_ENABLE_SYCL=ON`,
+`c5a7c9d`) with a stand-in `maya-core/sycl/*.cpp`, configured with `-DCMAKE_CXX_COMPILER=icpx -DMAYA_ENABLE_SYCL=ON`,
 identified IntelLLVM 2026.2.0, built `q4_sycl` and linked every test with `-fsycl` (12 s a configuration at `-j2`).
 icpx then compiles the whole engine, and **icpx defaults to `-fp-model=fast`**: host and device get
 `-funsafe-math-optimizations -mreassociate -freciprocal-math -fapprox-func -fno-signed-zeros
@@ -113,7 +113,7 @@ Kernels differ in one more way: even with `-fno-fast-math`, DPC++ gives fp32 div
 (2.5 and 3 ulp), where nvcc and clang's HIP default to correctly rounded ones. `-foffload-fp32-prec-div
 -foffload-fp32-prec-sqrt` ask for those. DPC++ applies them at the link step, where it builds the device images (ocloc
 gets `-ze-fp32-correctly-rounded-divide-sqrt`, the JIT `-cl-fp32-correctly-rounded-divide-sqrt`); on the compile line
-alone they change nothing. The self-test builds with them. This change to `cmake/qwen4moe.cmake` passed at `4d36e6e`
+alone they change nothing. The self-test builds with them. This change to `cmake/maya-core.cmake` passed at `4d36e6e`
 with a plain `-DCMAKE_CXX_COMPILER=icpx` (no `CMAKE_CXX_FLAGS`): the 4 tests, and a fifth, scratch-only one that calls
 the stand-in SYCL source (its device image carries the two options and runs on `opencl:cpu`):
 
@@ -132,7 +132,7 @@ the stand-in SYCL source (its device image carries the two options and runs on `
     endif()
     set(_q4_fp_device_link -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
   endif()
-  target_compile_options(q4_core PUBLIC ${_q4_fp_host})                # tests and maya-qwen4moe inherit it
+  target_compile_options(q4_core PUBLIC ${_q4_fp_host})                # tests and maya-core inherit it
   target_compile_options(q4_sycl PRIVATE ${_q4_fp_device} -fsycl)      # replaces PRIVATE -fsycl
   target_link_options(q4_sycl PUBLIC -fsycl ${_q4_fp_device_link})     # replaces PUBLIC -fsycl
 ```
@@ -170,9 +170,9 @@ GPU code (DPC++ generates it at the link step):
 - **Device allocations over 4 GiB** also need Level Zero's relaxed size limit
   (`UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1`, or allocating through Level Zero itself, as llama.cpp does). Keeping
   every allocation, the expert pool included, in pieces under 4 GiB (and under the device's `max_mem_alloc_size`, to
-  be read on uranus) needs neither.
+  be read on `<arc-host>`) needs neither.
 
-## uranus (Windows + WSL)
+## Windows + WSL (Intel Arc host)
 
 - **Windows is the shipping build.** Install Visual Studio 2022 (MSVC toolset and Windows SDK) first, then the Intel
   oneAPI DPC++/C++ Compiler 2026.x (Base Toolkit or the standalone compiler); its installer hooks into VS. Work in the
@@ -185,13 +185,13 @@ GPU code (DPC++ generates it at the link step):
     Windows compiler has only `opencl-aot.exe`, which is for CPUs). Without AOT the driver compiles every kernel on
     first start; with it, that step goes away on the B580.
 - **Runtime on Windows.** The Arc driver provides Level Zero (`ze_loader.dll` and the GPU driver) and the GPU's OpenCL.
-  The SYCL runtime DLLs come with the compiler; a user without oneAPI needs them next to `maya-qwen4moe.exe`, or from
+  The SYCL runtime DLLs come with the compiler; a user without oneAPI needs them next to `maya-core.exe`, or from
   PyPI (`pip install dpcpp-cpp-rt==2026.2.1`, which has win_amd64 wheels) the way Maya already offers AMD's SDK wheels
   in `.venv`. From conda-forge's 2026.2 package lists and the Linux library dependencies, the set is `sycl9.dll`,
   `ur_win_proxy_loader.dll`, `ur_loader_shared.dll`, `ur_adapter_level_zero.dll`, `ur_adapter_level_zero_v2.dll`,
   `umf.dll`, and the Intel math runtime `libmmd.dll`, `svml_dispmd.dll`, `libirngmd.dll`, `libircmd.dll`. Confirm it on
-  uranus with `dumpbin /dependents` and a run from a folder that holds only those.
-- **WSL2 (Ubuntu) on uranus** runs this script unchanged for the Linux build and the CPU-device tests. To reach the Arc
+  `<arc-host>` with `dumpbin /dependents` and a run from a folder that holds only those.
+- **WSL2 (Ubuntu) on `<arc-host>`** runs this script unchanged for the Linux build and the CPU-device tests. To reach the Arc
   card from WSL2 it needs Intel's Linux GPU user-space packages, newer than Ubuntu's 23.43 (which predates Battlemage),
   and then `sycl-ls` should list `[level_zero:gpu]`. docs/WINDOWS.md notes that WSL2's GPU driver pins only about 1 GB
   of host RAM: use WSL for builds and smoke runs, and measure on Windows.
@@ -206,7 +206,7 @@ GPU code (DPC++ generates it at the link step):
 reasoning, and because its points still apply to the vendor fast paths.*
 
 **Recommendation (superseded): one algorithm per kernel, implemented twice:** CUDA/HIP (one `.cu` source through the
-portability header `src/qwen4moe/gpu/q4_gpu.h`, already in the tree) and SYCL, with everything that is not the
+portability header `maya-core/gpu/q4_gpu.h`, already in the tree) and SYCL, with everything that is not the
 parallel skeleton shared. Not SYCL for all three, and no SYCLomatic-style migration. The reasons:
 
 1. **SYCL for all three cannot meet decision 2 (every vendor on Windows and Linux).** llama.cpp's SYCL backend dropped
@@ -231,7 +231,7 @@ parallel skeleton shared. Not SYCL for all three, and no SYCLomatic-style migrat
    sub-groups 16 or 32 (8 too on Arc A). A single source would be full of `#if` exactly where speed matters.
 5. **Both halves can be run here, in two different ways.** The SYCL kernels run as the real compiler builds them, on
    the OpenCL CPU device at sub-groups 16, 32 and 64 (XMX kernels only on a CPU with AMX); the CUDA/HIP source runs as
-   plain C++ through `q4_gpu.h`'s CPU emulation (`-DQ4_GPU_EMU`, `src/qwen4moe/gpu/q4_gpu_emu.h`, warps of 16, 32 or
+   plain C++ through `q4_gpu.h`'s CPU emulation (`-DQ4_GPU_EMU`, `maya-core/gpu/q4_gpu_emu.h`, warps of 16, 32 or
    64).
    With a parity test against the CPU reference for each, in CI too, every algorithm has run twice before any GPU
    sees it, and writing the SYCL kernel next to its CUDA sibling checks the spec a second time.
@@ -243,7 +243,7 @@ parallel skeleton shared. Not SYCL for all three, and no SYCLomatic-style migrat
 - **Shared, compiler-neutral headers for the per-element math**: block decoders, FP16/BF16/FP8 conversion, rounding and
   the gate functions, which the CPU reference uses too. `q4_gpu.h` holds some of these as `Q4_DEV` functions (plain
   `inline` under icpx and the emulation, `__device__` under nvcc and hipcc; `Q4_HD` marks the ones the host may call
-  too); it now compiles under icpx as well, where it includes `src/qwen4moe/sycl/q4_sycl.h`.
+  too); it now compiles under icpx as well, where it includes `maya-core/sycl/q4_sycl.h`.
 - **The same primitive names on the SYCL side.** `q4_gpu.h`'s `q4_lane`, `q4_shfl_xor`, `q4_shfl`, `q4_warp_sum_i32`,
   `q4_warp_max`, `q4_sum16`, `q4_block_sum16` and `q4_block_max` map onto `sycl::sub_group` and the group algorithms
   the probe runs (`permute_group_by_xor`, `select_from_group`, `reduce_over_group`, local memory and `group_barrier`);

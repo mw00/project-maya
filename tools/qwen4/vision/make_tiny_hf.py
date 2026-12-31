@@ -30,9 +30,9 @@
 --out       where the checkpoints go (DIR/<variant>/), default bench/qwen4moe/hf (gitignored).
 --convert   runs LLAMA_CPP_DIR/convert_hf_to_gguf.py <checkpoint> --mmproj --outtype f32 --outfile
             <gguf-out>/mmproj-<variant>-f32.gguf with --python (a Python with the converter's requirements, torch
-            included; default: this interpreter). --gguf-out defaults to tests/qwen4moe/vision.
+            included; default: this interpreter). --gguf-out defaults to tests/maya-core/vision.
 --manifest  writes the checkpoint and GGUF sha256s, the tower geometry and the test bars (BARS) as JSON
-            (tests/qwen4moe/vision/manifest.json).
+            (tests/maya-core/vision/manifest.json).
 --check     compares the files just written with such a manifest (exit 4 on any difference).
 """
 
@@ -59,9 +59,9 @@ GENERATOR = "tools/qwen4/vision/make_tiny_hf.py"
 GENERATOR_VERSION = 1
 SEED_PREFIX = "q4vis"
 DEFAULT_OUT = "bench/qwen4moe/hf"
-DEFAULT_GGUF_OUT = "tests/qwen4moe/vision"
+DEFAULT_GGUF_OUT = "tests/maya-core/vision"
 
-# The text model the tower feeds (tests/qwen4moe/tiny_manifest.json, variant q4tiny-full) and the tiny vocabulary's
+# The text model the tower feeds (tests/maya-core/tiny_manifest.json, variant q4tiny-full) and the tiny vocabulary's
 # special ids (tools/qwen4/tiny_bpe.py: the Qwen3.5 special tokens from id 556).
 TEXT_PARTNER = "q4tiny-full"
 TEXT_N_EMBD = 64
@@ -101,7 +101,7 @@ VARIANTS = {
     "q4vis-deepstack": {"deepstack_visual_indexes": [1, 2]},
 }
 
-# The bars of tests/qwen4moe/test_vision.cpp against the libmtmd goldens (plan section 5: the test manifest holds every
+# The bars of tests/maya-core/test_vision.cpp against the libmtmd goldens (plan section 5: the test manifest holds every
 # number, each justified once by a measured run). A relative error is max |ours - libmtmd's| / max |libmtmd's| over
 # one record (or the rows compared). "measured" is the worst value of the run that set the bar (q4tiny-full and
 # q4vis-tiny, goldens of c1ba741d); test_vision prints the current values. Exact, without a bar: the sizes nx x ny,

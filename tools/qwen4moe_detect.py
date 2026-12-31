@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 # Project Maya - qwen4moe
 # Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
 #
-# Which engine runs a qwen4exp GGUF (docs/QWEN4MOE_PLAN.md, item 2.3): a Qwen4 MoE model (the qwen4moe engine), a
+# Which engine runs a qwen4exp GGUF (docs/QWEN4MOE_PLAN.md, item 2.3): a Qwen4 MoE model (Maya-Core), a
 # Qwen3.8 model (it stays on Maya's Qwen3.8 engine), a dense Qwen4 (refused), or a file that is no model at all.
 #
 # The facts it reads, each from the specification:
@@ -67,7 +68,7 @@ MOE_PROBE = "blk.0.ffn_gate_inp.weight"            # the router of the first lay
 PLE_TABLE_TENSOR = "per_layer_token_embd.weight"   # alone in its file: a PLE table
 
 # what a file is
-QWEN4MOE = "qwen4moe"        # a Qwen4 MoE model: the qwen4moe engine
+QWEN4MOE = "qwen4moe"        # a Qwen4 MoE model: Maya-Core
 QWEN38 = "qwen3.8"           # a Qwen3.8 model: Maya's Qwen3.8 engine (family "qwen")
 DENSE = "dense"              # a dense qwen4exp model (Qwen4ForCausalLM): refused (plan, decision 3)
 MTP_ONLY = "mtp-only"        # the MTP (NextN) layer alone: goes with its model, never listed or loaded as one
@@ -675,7 +676,7 @@ class Detection:
         facts = self.facts()
         facts = f" ({facts})" if facts else ""
         if self.kind == QWEN4MOE:
-            return f"{self.name}: Qwen4 MoE{facts} - the qwen4moe engine; {self.reason}"
+            return f"{self.name}: Qwen4 MoE{facts} - Maya-Core; {self.reason}"
         if self.kind == QWEN38:
             return f"{self.name}: Qwen3.8{facts} - Maya's Qwen3.8 engine; {self.reason}"
         if self.kind == DENSE:
@@ -760,7 +761,7 @@ def fitq_file(path: str | os.PathLike) -> str | None:
 
 def detect_fitq(path: str | os.PathLike) -> Detection:
     """What a FITQ 1.0 model file is (FITQ is a trellis quant format: one .fitq file in a model folder, its tokenizer
-    files beside it).  A Qwen4 MoE model is QWEN4MOE (the qwen4moe engine reads it in place); a dense one is refused;
+    files beside it).  A Qwen4 MoE model is QWEN4MOE (Maya-Core reads it in place); a dense one is refused;
     an incomplete or unreadable file is INVALID.  Never raises."""
     p = os.fspath(path)
     det = Detection(p, INVALID, files=[p])

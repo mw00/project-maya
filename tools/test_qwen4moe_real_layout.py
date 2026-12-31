@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 # Project Maya - qwen4moe
 # Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
 #
 # The real Qwen4 MoE release (Hugging Face unsloth/Qwen4-35B-A3B-GGUF at the revision its summary pins) against the
-# engine and the specification, from the headers alone: tests/qwen4moe/real/unsloth-Qwen4-35B-A3B-GGUF.json, written by
+# engine and the specification, from the headers alone: tests/maya-core/real/unsloth-Qwen4-35B-A3B-GGUF.json, written by
 # tools/qwen4/real_headers.py, holds every file's key/values and its tensors by role. No network and no weights are
-# needed. docs/qwen4moe/REAL_FILES.md explains the facts and what the engine must do with them.
+# needed. docs/maya-core/REAL_FILES.md explains the facts and what the engine must do with them.
 #
 #   a. every tensor type of every file has a decoder in the engine: the switch of make_format in
-#      src/qwen4moe/q4_quant.cpp is parsed here, so the test follows the code;
+#      maya-core/q4_quant.cpp is parsed here, so the test follows the code;
 #   b. each quant holds exactly the tensors its geometry keys imply, with their shapes: the shape table below is
 #      written from the specification (each role with its file:line), and the roles add up to the file sizes;
 #   c. the tiny fixture q4tiny-full holds the roles the real files hold (bench/qwen4moe, or generated into a temporary
@@ -42,13 +43,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "qwen4"))
 import real_headers as RH  # noqa: E402
 
-SUMMARY = ROOT / "tests" / "qwen4moe" / "real" / "unsloth-Qwen4-35B-A3B-GGUF.json"
-QUANT_CPP = ROOT / "src" / "qwen4moe" / "q4_quant.cpp"
-GGUF_H = ROOT / "src" / "qwen4moe" / "q4_gguf.h"
+SUMMARY = ROOT / "tests" / "maya-core" / "real" / "unsloth-Qwen4-35B-A3B-GGUF.json"
+QUANT_CPP = ROOT / "maya-core" / "q4_quant.cpp"
+GGUF_H = ROOT / "maya-core" / "q4_gguf.h"
 DETECT = ROOT / "tools" / "qwen4moe_detect.py"
 MAKE_TINY = ROOT / "tools" / "qwen4" / "make_tiny_gguf.py"
 TINY_DIR = ROOT / "bench" / "qwen4moe"
-TEMPLATE = ROOT / "tools" / "qwen4" / "chat_template.jinja"
 
 ARCH = "qwen4exp"
 A = ARCH + "."
@@ -357,13 +357,13 @@ def equivalent_forms(g: Geometry, il: int, name: str) -> list:
 # a. tensor types
 # ---------------------------------------------------------------------------------------------------------------------
 def engine_type_ids() -> dict:
-    """T_<NAME> -> id from the engine's enum (src/qwen4moe/q4_gguf.h)."""
+    """T_<NAME> -> id from the engine's enum (maya-core/q4_gguf.h)."""
     text = GGUF_H.read_text(encoding="utf-8")
     return {m.group(1): int(m.group(2)) for m in re.finditer(r"\bT_([A-Z0-9_]+)\s*=\s*(\d+)", text)}
 
 
 def engine_decoders() -> dict:
-    """The types make_format (src/qwen4moe/q4_quant.cpp) gives a decoder: name -> (block values, decoder)."""
+    """The types make_format (maya-core/q4_quant.cpp) gives a decoder: name -> (block values, decoder)."""
     text = QUANT_CPP.read_text(encoding="utf-8")
     start = text.index("format make_format(uint32_t type)")
     body = text[start:text.index("default:", start)]
@@ -395,7 +395,7 @@ class TestA_Types(unittest.TestCase):
         for t in used:
             # the summary's names (real_headers.GGML_TYPES, from ggml.h) and the engine's enum agree on the ids
             self.assertEqual(ids.get(t), type_ids()[t], f"type {t}: engine id {ids.get(t)}, ggml id {type_ids()[t]}")
-        # the types of the pinned release (docs/qwen4moe/REAL_FILES.md)
+        # the types of the pinned release (docs/maya-core/REAL_FILES.md)
         self.assertEqual(set(used), {"F32", "F16", "BF16", "Q8_0", "Q5_1", "Q4_K", "Q5_K", "Q6_K", "IQ1_S", "IQ1_M",
                                      "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS"})
 
@@ -465,7 +465,7 @@ class TestB_Shapes(unittest.TestCase):
                 self.assertEqual(len(kv(e, A + "ple.head_vocab_sizes")), g.ple_n_heads)
                 self.assertLessEqual(g.ple_rows_min, 2**31 - 1)
                 self.assertEqual(g.ssm_d_inner, g.value_dim)
-                # the facts docs/qwen4moe/REAL_FILES.md gives
+                # the facts docs/maya-core/REAL_FILES.md gives
                 self.assertEqual((g.n_embd, g.n_head, g.n_head_kv, g.head_k, g.n_expert, g.n_expert_used,
                                   g.n_ff_exp, g.n_ff_shexp, g.hc, g.hc_lr, g.n_vocab),
                                  (2048, 16, 2, 256, 256, 8, 512, 512, 4, 256, 248320))
@@ -487,15 +487,12 @@ class TestB_Shapes(unittest.TestCase):
         # every quant has the same role set
         self.assertEqual(len({tuple(v) for v in role_sets.values()}), 1, role_sets)
 
-    def test_chat_template_is_the_vendored_one(self):
-        # LF line ends, as in the GGUF's string (a CRLF checkout, core.autocrlf, hashes the same)
-        want = (hashlib.sha256(TEMPLATE.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-                if TEMPLATE.is_file() else None)
+    def test_chat_template_matches_the_gguf_fixture(self):
+        from fixture_template import CHAT_TEMPLATE_SHA256
         for q, parts in quant_sets().items():
             e = parts[0]
             _, v = e["kv"]["tokenizer.chat_template"]
-            if want:
-                self.assertEqual(v["sha256"], want, q)
+            self.assertEqual(v["sha256"], CHAT_TEMPLATE_SHA256, q)
             # one vocabulary everywhere (the MTP file included)
             for key in ("tokenizer.ggml.tokens", "tokenizer.ggml.merges", "tokenizer.ggml.token_type"):
                 self.assertEqual(e["kv"][key], entries()[MTP_FILE]["kv"][key], f"{q}: {key}")

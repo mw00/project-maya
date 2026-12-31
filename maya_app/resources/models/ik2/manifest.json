@@ -1,0 +1,206 @@
+{
+  "spec": "docs/maya-core/spec/modules.md",
+  "schema": 1,
+  "id": "ik2",
+  "display_name": "Inkling 2 Mini",
+  "module_version": "1.0",
+  "module_abi": {
+    "major": 1,
+    "minor": 0
+  },
+  "formats": [
+    "gguf"
+  ],
+  "gguf_architecture": [
+    "inkling2",
+    "inkling2_loop"
+  ],
+  "hf_model_types": [
+    "inkling2"
+  ],
+  "cli_aliases": [
+    "inkling-2-mini"
+  ],
+  "variants": [
+    {
+      "id": "inkling2-mini",
+      "display_name": "Inkling 2 Mini (26B)",
+      "real_gguf_architectures": [
+        "inkling2",
+        "inkling2_loop"
+      ],
+      "layers": 24,
+      "visits": 48,
+      "loop_core_start": 6,
+      "loop_core_end": 18,
+      "num_loops": 3,
+      "n_embd": 2304,
+      "n_head": 24,
+      "n_kv_head": 8,
+      "head_dim": 128,
+      "n_expert": 128,
+      "n_expert_used": 8,
+      "n_ff": 1152,
+      "sliding_window": 1024
+    }
+  ],
+  "capabilities": {
+    "vision": true,
+    "mtp": false,
+    "parallel": true,
+    "drafter": "dspark"
+  },
+  "hardware": {
+    "backends": [
+      "cpu",
+      "cuda",
+      "hip",
+      "sycl"
+    ],
+    "min_cuda_cc": 60
+  },
+  "policy": {
+    "kv_default": "f16",
+    "kv_allowed": [
+      "f16",
+      "fp8"
+    ],
+    "expert_parallel": true,
+    "rope": "none_relative_bias",
+    "drafter_formats": [
+      "dflash_gguf",
+      "mtp_safetensors"
+    ],
+    "vision_projector": "inkling2v"
+  },
+  "side_files": [
+    {
+      "role": "drafter",
+      "family": "dspark",
+      "gguf_architecture": "dflash",
+      "optional": true
+    },
+    {
+      "role": "mmproj",
+      "projector_type": "inkling2v",
+      "optional": true
+    }
+  ],
+  "config_schema": {
+    "n_layer": "u32",
+    "n_embd": "u32",
+    "n_head": "u32",
+    "n_kv_head": "u32",
+    "head_dim": "u32",
+    "n_expert": "u32",
+    "n_expert_used": "u32",
+    "n_ff": "u32",
+    "n_shared": "u32",
+    "hc_mult": "u32",
+    "n_rot": "u32",
+    "n_vocab": "u32",
+    "window": "u32",
+    "num_loops": "u32",
+    "loop_core_start": "u32",
+    "loop_core_end": "u32",
+    "loop_gate_rank": "u32",
+    "relative_extent": "u32",
+    "relative_length": "u32",
+    "attn_res_block_size": "u32"
+  },
+  "metadata_keys": [
+    "general.architecture",
+    "tokenizer.ggml.pre",
+    "ik2.block_count",
+    "ik2.context_length",
+    "ik2.embedding_length",
+    "ik2.expert_count",
+    "ik2.kv_format",
+    "ik2.attention.head_count",
+    "ik2.attention.head_count_kv",
+    "ik2.attention.key_length",
+    "ik2.expert_used_count",
+    "ik2.feed_forward_length",
+    "ik2.expert_shared_feed_forward_length",
+    "ik2.hyper_connection.count",
+    "ik2.rope.dimension_count",
+    "ik2.attention.sliding_window",
+    "ik2.vocab_size",
+    "inkling2.block_count",
+    "inkling2.context_length",
+    "inkling2.embedding_length",
+    "inkling2.expert_count",
+    "inkling2.expert_used_count",
+    "inkling2.feed_forward_length",
+    "inkling2.expert_feed_forward_length",
+    "inkling2.expert_weights_scale",
+    "inkling2.attention.head_count",
+    "inkling2.attention.head_count_kv",
+    "inkling2.attention.key_length",
+    "inkling2.attention.value_length",
+    "inkling2.attention.sliding_window",
+    "inkling2.attention.sliding_window_pattern",
+    "inkling2.attention.layer_norm_rms_epsilon",
+    "inkling2.attention.qk_clip",
+    "inkling2.attention.relative_clip",
+    "inkling2.attention.relative_extent",
+    "inkling2.attention.relative_length",
+    "inkling2.attention.log_scale_alpha",
+    "inkling2.attention.log_scale_floor",
+    "inkling2.attn_res.block_size",
+    "inkling2.activation.situ_beta",
+    "inkling2.activation.situ_linear_beta",
+    "inkling2.final_logit_softcapping",
+    "inkling2.shortconv.l_cache",
+    "inkling2.num_loops",
+    "inkling2.loop.core_start",
+    "inkling2.loop.core_end",
+    "inkling2.loop.gate_rank",
+    "inkling2.vocab_size",
+    "inkling2.vocab_size_unpadded"
+  ],
+  "defaults": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "ctx_max": 262144
+  },
+  "chat": {
+    "template": "from_model"
+  },
+  "info_keys": [
+    {
+      "key": "kv_format",
+      "label": "KV format",
+      "unit": "enum"
+    },
+    {
+      "key": "experts_vram",
+      "label": "Experts in VRAM",
+      "unit": "count"
+    },
+    {
+      "key": "draft_accepted",
+      "label": "Drafts accepted",
+      "unit": "count"
+    },
+    {
+      "key": "ep_devices",
+      "label": "Expert-parallel devices",
+      "unit": "count"
+    },
+    {
+      "key": "loop_visits",
+      "label": "Layer visits",
+      "unit": "count"
+    },
+    {
+      "key": "vision_lent_bytes",
+      "label": "Vision lent VRAM",
+      "unit": "bytes"
+    }
+  ],
+  "tests": {
+    "prompts": 4,
+    "templates": 2
+  }
+}

@@ -1,0 +1,150 @@
+{
+  "spec": "docs/maya-core/spec/modules.md",
+  "schema": 1,
+  "id": "hy4",
+  "display_name": "Hy4-Flash",
+  "module_version": "1.0",
+  "module_abi": {
+    "major": 1,
+    "minor": 0
+  },
+  "formats": [
+    "gguf"
+  ],
+  "gguf_architecture": [
+    "hy4_flash",
+    "hy_v4_flash",
+    "hy4"
+  ],
+  "hf_model_types": [
+    "hy4"
+  ],
+  "capabilities": {
+    "vision": false,
+    "mtp": false,
+    "parallel": true,
+    "drafter": "dfly2"
+  },
+  "policy": {
+    "uneven_tp_host_ar": true,
+    "kv_ring_ssd_spill": true,
+    "engram_direct_io": true,
+    "swa_sinks_rel_bias": true,
+    "drafter_room_invariant": true,
+    "side_table_ram_bytes": 0
+  },
+  "side_files": [
+    {
+      "kind": "engram",
+      "suffix": ".engram.bin",
+      "io": "direct",
+      "optional": true
+    },
+    {
+      "kind": "dfly2",
+      "suffix": ".dfly2.gguf",
+      "io": "mapped",
+      "optional": true
+    }
+  ],
+  "hardware": {
+    "backends": [
+      "cpu",
+      "cuda",
+      "hip",
+      "sycl"
+    ],
+    "min_cuda_cc": 60
+  },
+  "config_schema": {
+    "n_layer": "u32",
+    "n_embd": "u32",
+    "n_head": "u32",
+    "n_kv_head": "u32",
+    "head_dim": "u32",
+    "n_expert": "u32",
+    "n_expert_used": "u32",
+    "n_ff": "u32",
+    "n_shared": "u32",
+    "hc_mult": "u32",
+    "n_rot": "u32",
+    "n_vocab": "u32",
+    "window": "u32"
+  },
+  "metadata_keys": [
+    "general.architecture",
+    "tokenizer.ggml.pre",
+    "hy4.block_count",
+    "hy4.context_length",
+    "hy4.embedding_length",
+    "hy4.expert_count",
+    "hy4.kv_format",
+    "hy4.attention.head_count",
+    "hy4.attention.head_count_kv",
+    "hy4.attention.key_length",
+    "hy4.attention.kv_lora_rank",
+    "hy4.expert_used_count",
+    "hy4.feed_forward_length",
+    "hy4.expert_feed_forward_length",
+    "hy4.expert_shared_feed_forward_length",
+    "hy4.hyper_connection.count",
+    "hy4.rope.dimension_count",
+    "hy4.attention.sliding_window",
+    "hy4.leading_dense_block_count",
+    "hy4.vocab_size"
+  ],
+  "defaults": {
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "ctx_max": 131072
+  },
+  "chat": {
+    "template": "from_model"
+  },
+  "info_keys": [
+    {
+      "key": "kv_format",
+      "label": "KV format",
+      "unit": "enum"
+    },
+    {
+      "key": "experts_vram",
+      "label": "Experts in VRAM",
+      "unit": "count"
+    },
+    {
+      "key": "draft_accepted",
+      "label": "Drafts accepted",
+      "unit": "count"
+    },
+    {
+      "key": "tp_uneven_host_ar",
+      "label": "Uneven TP + host AR",
+      "unit": "bool"
+    },
+    {
+      "key": "kv_ring_spill",
+      "label": "KV ring + SSD spill",
+      "unit": "bool"
+    },
+    {
+      "key": "engram_direct_io",
+      "label": "Engram direct I/O",
+      "unit": "bool"
+    },
+    {
+      "key": "drafter",
+      "label": "Drafter family",
+      "unit": "enum"
+    },
+    {
+      "key": "tensor_map",
+      "label": "Tensor map",
+      "unit": "enum"
+    }
+  ],
+  "tests": {
+    "prompts": 4,
+    "templates": 2
+  }
+}

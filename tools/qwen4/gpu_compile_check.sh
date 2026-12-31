@@ -2,15 +2,15 @@
 # Project Maya - qwen4moe
 #
 # Compile-only check of the qwen4moe GPU kernels for every target architecture, on a machine with or without a GPU.
-# Each src/qwen4moe/gpu/*.cu is compiled to an object file (nothing is linked, no GPU runtime is needed), and each
-# src/qwen4moe/gpu/*.h is compiled on its own (a one-line file that includes it), for:
+# Each maya-core/gpu/*.cu is compiled to an object file (nothing is linked, no GPU runtime is needed), and each
+# maya-core/gpu/*.h is compiled on its own (a one-line file that includes it), for:
 #   CUDA   sm_70 sm_75 sm_80 sm_86 sm_89 sm_90 sm_120      every nvcc found compiles the ones it supports: CUDA 12.0
 #          (sm_60 sm_61 sm_100 on request)                  sm_60..sm_90, CUDA 13 sm_75..sm_120 (the oldest and the
 #                                                           newest toolkit, so the overlap is compiled twice)
 #   HIP    gfx906 gfx90a gfx942 (wave64) gfx1030 gfx1100 (wave32), and gfx1101 gfx1102 gfx1150 gfx1151 gfx1200
 #          gfx1201 when the compiler knows them; gfx1200/gfx1201 fall back to the gfx12 stand-in of gpu_toolchains.sh
-#   SYCL   when icpx is found (tools/qwen4/sycl_toolchain.sh): every src/qwen4moe/sycl/*.cpp and *.h, and the headers
-#          of src/qwen4moe/gpu but those that declare CUDA/HIP launchers, at sub-groups 16 and 32, for spir64 and,
+#   SYCL   when icpx is found (tools/qwen4/sycl_toolchain.sh): every maya-core/sycl/*.cpp and *.h, and the headers
+#          of maya-core/gpu but those that declare CUDA/HIP launchers, at sub-groups 16 and 32, for spir64 and,
 #          when ocloc is there, ahead of time for the Arc B580 and A770 (intel_gpu_bmg_g21, intel_gpu_acm_g10; linked
 #          into a shared object, since DPC++ compiles the device code at the link)
 # with the engine's flags (-O3, no implicit FMA contraction: nvcc --fmad=false, clang -ffp-contract=off, icpx
@@ -18,7 +18,7 @@
 # all-warnings, ptxas --warning-as-error, host -Wall -Wextra -Werror -Wdouble-promotion; clang and icpx -Wall -Wextra
 # -Werror -Wdouble-promotion (an implicit float -> double promotion is an error; SYCL kernels also carry device_has(),
 # so any FP64 in one fails the compile). q4g_selftest.cu and sycl/q4s_selftest.cpp instantiate every helper of
-# q4_gpu.h as device code. A lint pass first checks the kernel rules of docs/qwen4moe/GPU_DESIGN.md section 5:
+# q4_gpu.h as device code. A lint pass first checks the kernel rules of docs/maya-core/GPU_DESIGN.md section 5:
 #   - no vendor API, built-in index, barrier, __shared__ or #pragma unroll in kernel files (everything goes through
 #     q4_gpu.h), no legacy or migration layer (dpct, sycl_compat, maya/ headers) in SYCL files;
 #   - no double and no long (32 bits on Windows) anywhere, and no floating literal without the f suffix (0.5 is a
@@ -33,7 +33,7 @@
 #                           variables of a sourced env.sh, else nvcc on PATH and /opt/rocm or hipcc on PATH)
 #     --sycl PREFIX         use the SYCL toolchain of tools/qwen4/sycl_toolchain.sh PREFIX (default: a sourced
 #                           sycl_env.sh, else icpx on PATH)
-#     --src DIR             kernel directory (default: src/qwen4moe/gpu of this checkout)
+#     --src DIR             kernel directory (default: maya-core/gpu of this checkout)
 #     --sycl-src DIR        SYCL directory (default: the sycl directory beside --src)
 #     --only LIST           toolchains to use, comma list of: cuda12 cuda13 nvcc hip gfx12 sycl16 sycl32 (default:
 #                           all found)
@@ -59,7 +59,7 @@ usage() {
 }
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-SRC="$ROOT/src/qwen4moe/gpu"
+SRC="$ROOT/maya-core/gpu"
 TC_PREFIX=""
 SYCL_PREFIX=""
 SYCL_SRC=""
@@ -249,7 +249,7 @@ fi
 [ ${#TCS[@]} -gt 0 ] || die "no GPU compiler found (tools/qwen4/gpu_toolchains.sh PREFIX, then --toolchains PREFIX)"
 
 # ------------------------------------------------------------------------------------------------------------------
-# lint: the kernel rules (docs/qwen4moe/GPU_DESIGN.md, section 5)
+# lint: the kernel rules (docs/maya-core/GPU_DESIGN.md, section 5)
 
 lint_fail=0
 lint_report() {  # lint_report FILE WHAT HITS
@@ -406,7 +406,7 @@ for f in "${FILES[@]+"${FILES[@]}"}"; do
     [ -f "$f" ] || { say "no such file: $f"; lint_fail=1; continue; }
     case "$(basename "$f")" in q4_gpu_emu.h) continue ;; esac  # the CPU emulation header is not a GPU file
     case "$f" in
-        # Pascal sm_6x CUDA-only files (excluded from HIP/SYCL in cmake/qwen4moe.cmake)
+        # Pascal sm_6x CUDA-only files (excluded from HIP/SYCL in cmake/maya-core.cmake)
         */q4g_p4.cu | */q4g_p4.h | */q4k_attn_p4.h | */q4k_f32_p4.h | */q4k_fitq_p4_gemm.h | \
             */q4k_head_p4.h | */q4k_i8g128_p4.h | */q4k_qsa_p4.h)
             add_jobs "$f" cuda ;;

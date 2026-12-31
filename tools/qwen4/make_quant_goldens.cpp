@@ -1,6 +1,6 @@
 // Project Maya - qwen4moe
 //
-// Development tool: writes tests/qwen4moe/quant_goldens.bin, the reference outputs that tests/qwen4moe/test_quant.cpp
+// Development tool: writes tests/maya-core/quant_goldens.bin, the reference outputs that tests/maya-core/test_quant.cpp
 // checks the engine's weight decoders and encoders against (see make_quant_goldens.md for how to build and run it).
 // Specification: llama.cpp PR #33626 (commit c1ba741d), MIT. This tool links ggml (libggml-base from a CPU build of
 // that commit) and records what ggml's own code produces for deterministic inputs: the type traits' to_float, the

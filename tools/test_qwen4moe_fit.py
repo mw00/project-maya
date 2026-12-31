@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 # Project Maya - qwen4moe
 """Tests for the qwen4moe fit planner, tools/qwen4moe_fit.py, and its quant table, tools/qwen4/quant_table.json.
 
@@ -14,7 +15,7 @@
      linked against libllama;
    * PRINTED: the buffer sizes llama-simple prints (KV cache, recurrent state, indexer cache, MiB with 2 decimals)
      at -c 1000, 3000 and 8000.
-   The tiny geometries are read from tests/qwen4moe/tiny_manifest.json; when bench/qwen4moe/q4tiny-*.gguf exist
+   The tiny geometries are read from tests/maya-core/tiny_manifest.json; when bench/qwen4moe/q4tiny-*.gguf exist
    (tools/qwen4/make_tiny_gguf.py), the planner's GGUF header reader must give the same geometry and file sizes.
 3. Edge cases: no GPU, a GPU too small for the trunk, a GPU smaller than its reserve, too little RAM, an unknown
    quant, a context above 1M, a context that does not fit, the setup's reserves, a unified pool, Maya's PC record.
@@ -42,7 +43,7 @@ qt = F.qt
 GIB, MIB = 1 << 30, 1 << 20
 FIT = os.path.join(HERE, "qwen4moe_fit.py")
 MAKE_TABLE = os.path.join(HERE, "qwen4", "make_quant_table.py")
-MANIFEST = os.path.join(ROOT, "tests", "qwen4moe", "tiny_manifest.json")
+MANIFEST = os.path.join(ROOT, "tests", "maya-core", "tiny_manifest.json")
 BENCH = os.path.join(ROOT, "bench", "qwen4moe")
 
 # (tiny variant, n_ctx, n_seq_max, n_rs_seq, K/V types, the target or the MTP draft context, llama.cpp's bytes)

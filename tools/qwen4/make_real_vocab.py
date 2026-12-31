@@ -8,16 +8,16 @@
              them, with no tensors and without the keys that describe the tensors or the split (general.file_type,
              general.quantization_version, quantize.*, split.*).  The source is the header of one of the repo's
              GGUFs, read with HTTP range requests (its first ~11 MB, never tensor data), or a local file (--from).
-             Then it checks the file: the pinned facts below (EXPECT), the chat template against the vendored one,
+             Then it checks the file: the pinned facts below (EXPECT), the template digest against the chat cases,
              Hugging Face's own reading of the repo (its API's eos token and template), and llama.cpp's
              vocabulary-only load (llama-tokenize's log: n_vocab, n_merges, the special tokens).
              Beside it, real-vocab.source.json records where it came from.
   check-all  builds the same file from the header of every main GGUF of the repo (each quant's first file): all
              must be byte-identical; the tokenizer keys of the MTP file must be identical too.
-  cases      writes tests/qwen4moe/tokenizer/real_cases.json: the texts to encode (the tiny goldens' texts, what a
-             248k vocabulary makes interesting, every prompt of tests/qwen4moe/chat/render_goldens.json) and the
+  cases      writes tests/maya-core/tokenizer/real_cases.json: the texts to encode (the tiny goldens' texts, what a
+             248k vocabulary makes interesting, every prompt of tests/maya-core/chat/render_goldens.json) and the
              id runs to decode.
-  goldens    writes tests/qwen4moe/tokenizer/real_goldens.json: llama-tokenize's ids for every text with special
+  goldens    writes tests/maya-core/tokenizer/real_goldens.json: llama-tokenize's ids for every text with special
              tokens parsed and not (llama-tokenize -f TEXT --ids --no-escape [--no-parse-special]; the second run
              only where the text holds a control token's text, the one place the two modes can differ); and from a
              small program against libllama (its source is below; compiled here): llama_token_to_piece of every id,
@@ -72,10 +72,9 @@ def main_file(quant: str) -> str:
 
 
 VOCAB_OUT = ROOT / "bench" / "qwen4moe" / "real-vocab.gguf"
-CASES_OUT = ROOT / "tests" / "qwen4moe" / "tokenizer" / "real_cases.json"
-GOLDENS_OUT = ROOT / "tests" / "qwen4moe" / "tokenizer" / "real_goldens.json"
-RENDER_GOLDENS = ROOT / "tests" / "qwen4moe" / "chat" / "render_goldens.json"
-VENDORED_TEMPLATE = ROOT / "ref" / "llama.cpp-qwen4" / "models" / "templates" / "Qwen4-35B-A3B.jinja"
+CASES_OUT = ROOT / "tests" / "maya-core" / "tokenizer" / "real_cases.json"
+GOLDENS_OUT = ROOT / "tests" / "maya-core" / "tokenizer" / "real_goldens.json"
+RENDER_GOLDENS = ROOT / "tests" / "maya-core" / "chat" / "render_goldens.json"
 DEFAULT_LLAMA = Path(os.environ.get("LLAMA_CPP_DIR", "/home/user/ggml-org/llama.cpp"))
 SPEC_COMMIT = "c1ba741d"
 SEED = 20261204
@@ -129,7 +128,7 @@ def hf_url(path: str, repo: str = REPO, revision: str = REVISION) -> str:
 def _https_get(url: str, headers: dict, timeout: float = 300):
     """(status, the response headers (case-insensitive), body)."""
     ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE") or None)
-    req = urllib.request.Request(url, headers={"User-Agent": "maya-qwen4moe-vocab/1", **headers})
+    req = urllib.request.Request(url, headers={"User-Agent": "maya-core-vocab/1", **headers})
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
         return r.status, r.headers, r.read()
 
@@ -378,13 +377,14 @@ def cmd_vocab(a) -> dict:
         raise SystemExit("\n".join(problems))
     template = v.get("tokenizer.chat_template")
     tsha = hashlib.sha256(template.encode("utf-8", "surrogateescape")).hexdigest()
-    vendored = VENDORED_TEMPLATE.read_bytes() if VENDORED_TEMPLATE.is_file() else None
-    same_template = vendored is not None and hashlib.sha256(vendored).hexdigest() == tsha
+    cases = RENDER_GOLDENS.with_name("render_cases.json")
+    expected = json.loads(cases.read_text(encoding="utf-8"))["template"]["sha256"]
+    same_template = tsha == expected
     print(f"chat template: {len(template)} characters, sha256 {tsha[:16]}..., "
-          f"{'byte-identical to' if same_template else 'DIFFERENT from'} {VENDORED_TEMPLATE.relative_to(ROOT)}")
+          f"{'matches' if same_template else 'DIFFERS from'} {cases.relative_to(ROOT)}")
     record = {"vocab_file": os.path.relpath(out, ROOT), "size": len(data), "sha256": digest, "source": origin,
               "kept_keys": keep, "dropped_keys": drop, "chat_template_sha256": tsha,
-              "chat_template_is_vendored": same_template}
+              "chat_template_matches_cases": same_template}
     tokens = v.get("tokenizer.ggml.tokens")
     record["facts"] = {"tokens": len(tokens), "merges": len(v.get("tokenizer.ggml.merges")),
                        "eos": [v.get("tokenizer.ggml.eos_token_id"), tokens[v.get("tokenizer.ggml.eos_token_id")]],
@@ -513,7 +513,7 @@ CATEGORIES = {
                "selectors, tags, noncharacters, private use, lone surrogates",
     "long": "long texts: prose, a long Chinese text, JSON, base64, a minified script, random Unicode",
     "random": "random strings over a palette of scripts and symbols, and random code points (seeded)",
-    "render": "every prompt in tests/qwen4moe/chat/render_goldens.json (the server's real prompts)",
+    "render": "every prompt in tests/maya-core/chat/render_goldens.json (the server's real prompts)",
 }
 
 DECODE_CATEGORIES = {
@@ -797,14 +797,8 @@ def build_cases(vocab_path: Path) -> dict:
     unused = [t for t, ty in zip(tokens, types) if ty == 5]
     sys.path.insert(0, str(HERE))
     import make_tokenize_goldens as tiny        # noqa: E402  (the tiny goldens' texts)
-    fix_chars: list[str] = []
-    try:
-        sys.path.insert(0, str(ROOT / "serve"))
-        import qwen4_tokenizer as qt            # noqa: E402  (only for the characters whose class differs)
-        chars, _ = qt.class_fix()
-        fix_chars = sorted(chars)[:: max(1, len(chars) // 24)][:24]
-    except ImportError:
-        pass
+    # Include combining marks, format controls and Unicode space separators.
+    fix_chars = list("\u0300\u0301\u0308\u034f\u00a0\u1680\u2000\u2007\u200b\u200d\u2028\u202f\u205f\u3000\ufeff")
     rng = random.Random(SEED)
     pairs: list[tuple[str, str]] = [("tiny", t) for t in tiny.texts(controls, ["hello", "world", "Hello", "Worlds",
                                                                             "\u4e2d\u6587", "the", "zzz", "qqq"],
@@ -824,7 +818,7 @@ def build_cases(vocab_path: Path) -> dict:
             encode.append({"id": f"render:{name}", "category": "render", "text": prompt})
     return {
         "about": "Project Maya - qwen4moe: the inputs of the real-vocabulary tokenizer goldens "
-                 "(tests/qwen4moe/tokenizer/real_goldens.json), made by tools/qwen4/make_real_vocab.py cases. "
+                 "(tests/maya-core/tokenizer/real_goldens.json), made by tools/qwen4/make_real_vocab.py cases. "
                  "encode: texts, each tokenized with special tokens parsed and not; decode: id runs.",
         "vocab": {"file": os.path.relpath(vocab_path, ROOT), "sha256": sha256_file(vocab_path)},
         "categories": CATEGORIES,
@@ -1365,7 +1359,7 @@ def cmd_goldens(a) -> dict:
     golden = {
         "about": "Project Maya - qwen4moe: tokenizer goldens of the real Qwen4-35B-A3B vocabulary for "
                  "serve/qwen4_tokenizer.py, made by tools/qwen4/make_real_vocab.py goldens from "
-                 "tests/qwen4moe/tokenizer/real_cases.json.  encode: per case id, llama-tokenize's ids with special "
+                 "tests/maya-core/tokenizer/real_cases.json.  encode: per case id, llama-tokenize's ids with special "
                  "tokens parsed (special) and not (plain, only where it differs); llama_detokenize gives each text "
                  "back from them.  decode: per case id, llama_detokenize(remove_special false) with unparse_special "
                  "true (special) and false (plain), hex.  piece_blocks: llama_token_to_piece of every id with "

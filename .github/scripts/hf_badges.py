@@ -1,24 +1,24 @@
-# The README's download badges: each model's all-time Hugging Face downloads written as a small SVG into OUT_DIR, so the
-# README shows files from this repository's `badges` branch and never waits on an outside badge service (GitHub's image
+# Download badges (one SVG per model) built from Hugging Face's API and committed to the orphan `badges` branch.
+# Kept as static files in this repo instead of calling shields.io so the README loads cleanly and never depends
+# on an outside badge service (GitHub's image
 # proxy gives up after a few seconds, and a slow one showed as a bare link).  Run daily by .github/workflows/badges.yml.
 import json, sys, urllib.request
 from pathlib import Path
 
+# Excluded out-of-scope legacy families (mm3, ling, qwen38, glm53-744b, ik2-small) are filtered from v2 badges (P2-02).
+EXCLUDED_BADGE_NAMES = frozenset({"glm53", "inkling-small", "minimax", "qwen38", "ling"})
+
 # (file name, label, Hugging Face repo or repos whose all-time downloads are summed)
+# Strictly scoped to the 6 in-scope Maya Core v2 families: qwen4moe, ik2 (Mini), nemochonk, glm53 (Flash), ds4, hy4.
 BADGES = [
     ("deepseek1214", "DeepSeek-V4.1-Flash-1214 Maya downloads", ("peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",)),
     ("deepseek", "DeepSeek-V4.1-Flash-1017 Maya downloads", ("peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF",)),
-    ("glm53", "GLM-5.3 Maya downloads", ("peasantsmith/GLM-5.3-Maya-GGUF",)),
-    ("inkling-small", "Inkling 2 Small downloads", ("peasantsmith/Inkling-2-Small-GGUF",)),
-    ("minimax", "MiniMax-M3.1-Flash Maya downloads", ("peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF",)),
     ("glm", "GLM-5.3-Flash Maya downloads", (
         "peasantsmith/GLM-5.3-Flash-Maya-GGUF",
         "peasantsmith/GLM-5.3-Flash-Maya-M-Derisked-IQ2_S-GGUF",
     )),
     ("hy41", "Hy4.1-Flash Maya downloads", ("peasantsmith/Hy4.1-Flash-Maya-GGUF",)),
     ("hy4", "Hy4-Flash Maya downloads", ("peasantsmith/Hy4-Flash-Maya-GGUF",)),
-    ("qwen38", "Qwen3.8-Flash-Next downloads", ("peasantsmith/CYBER-FROST-3.8-PS-GUFF",)),
-    ("ling", "Ling-3.2-air Maya downloads", ("peasantsmith/Ling-3.2-air-Maya-GGUF",)),
     ("nemochonk", "Mistral 5 Nano Maya downloads", ("peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",)),
     ("qwen4", "Qwen4-35B-A3B Maya downloads", (
         "peasantsmith/Qwen4-35B-A3B-FITQ",
@@ -88,7 +88,8 @@ def main(out=None) -> int:
             continue
         (out_dir / f"{name}.svg").write_text(svg(label, f"{n:,}"), encoding="utf-8")
         print(f"{name}: {n:,}")
-    return 1 if failed == len(BADGES) else 0
+    # Fail non-zero on ANY partial or total fetch failure so stale totals are never masked (P2-02).
+    return 1 if failed > 0 else 0
 
 
 if __name__ == "__main__":

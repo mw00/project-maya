@@ -57,7 +57,7 @@
 --quantize also runs llama-quantize on q4tiny-wide for every type in QUANT_TYPES and on q4tiny-conv for
 every type in CONV_QUANT_TYPES (binary from --llama-quantize, $LLAMA_QUANTIZE or PATH); failures are
 reported (exit 3).
---manifest writes the file names, sha256 and key hparams as JSON (tests/qwen4moe/tiny_manifest.json;
+--manifest writes the file names, sha256 and key hparams as JSON (tests/maya-core/tiny_manifest.json;
 the quantized entries of an existing manifest are kept when --quantize is not given);
 --check compares the files just written with such a manifest (exit 4 on any difference).
 --variant all also writes the file layouts into <out>/layouts/.
@@ -850,7 +850,7 @@ def write_layouts(out_dir: str, vocab: "tiny_bpe.TinyVocab") -> dict:
          "refuse: hyper_connection.count 2, the model's 4", sp=twin)
 
     # the --mtp file of q4tiny-full with one thing changed: a token's text, one more token, the norm epsilon.
-    # maya-qwen4moe checks an MTP file's vocabulary and hyperparameters against the model's (plan 2.1b); llama.cpp
+    # maya-core checks an MTP file's vocabulary and hyperparameters against the model's (plan 2.1b); llama.cpp
     # runs each as the draft-mtp model of q4tiny-trunk (common/speculative.cpp checks a vocabulary for draft-simple)
     runs = "draft-mtp runs it as the -md of q4tiny-trunk.gguf"
     tokens = list(vocab.tokens)
@@ -874,7 +874,7 @@ def write_layouts(out_dir: str, vocab: "tiny_bpe.TinyVocab") -> dict:
          "refuse: its attention.layer_norm_rms_epsilon is 1e-05, the model's is 1e-06")
 
     # the --ple-only file of q4tiny-full with other PLE metadata, with too few rows, and without any key. llama.cpp
-    # takes the PLE metadata from the model file and only the table from this one; maya-qwen4moe also checks the
+    # takes the PLE metadata from the model file and only the table from this one; maya-core also checks the
     # table file's PLE keys, when it has them, against the model's (plan 2.1b)
     offsets = list(spec.ple_offsets)
     offsets[-1] += 8  # the last head's rows move up by 8: still inside the table's rows
