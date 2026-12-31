@@ -4,6 +4,18 @@
 
 namespace maya::ds4 {
 
+inline bool index_all_requested(const char* value) {
+    return value && value[0] == '1' && value[1] == '\0';
+}
+
+// For an ordinary, unmapped row, topk_kernel writes [0, n) when k >= n.
+// Return zero unless both the keys and their candidate blocks fit in full.
+inline int index_all_blocks(int n, int k, int planned, int block_size, int block_limit) {
+    if (n <= 0 || n > 512 || k != n || planned != n || block_size <= 0) return 0;
+    const int blocks = 1 + (n - 1) / block_size;
+    return blocks <= block_limit ? blocks : 0;
+}
+
 // Maximum per-block candidate capacity staged in topk_merge_kernel's dynamic shared memory
 // (each entry holds one float value + one int position = 8 bytes).
 constexpr int kTopkMergeCapMax = 8192;

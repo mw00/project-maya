@@ -188,7 +188,8 @@ public:
     bool load(const Options& o, std::string& err);
 
     /// Feeds `token` at position pos(); with logits, the next token's logits are left on the head's device.
-    bool step(int token, bool logits, std::string& err);
+    /// Only ordinary generation with both draft sources disabled sets plain_decode.
+    bool step(int token, bool logits, std::string& err, bool plain_decode = false);
     /// Feeds n tokens (windows of up to 16, or a long run in chunks of prefill_chunk); the last `logits_rows` of them get
     /// logits (logits_rows > 16: only a run of one chunk or window).  `after`: the prompt's tokens still to come in
     /// later feeds (a piece of it) - a long prompt's skip counts its kept rows from the prompt's end.
