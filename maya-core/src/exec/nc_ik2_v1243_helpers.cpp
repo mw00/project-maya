@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 
 namespace maya::v1243 {
 
@@ -172,6 +173,27 @@ bool ik2_allow_cape_pool(int pool_size, int T, int E, int K,
 int ik2_clamp_case_skip(int requested_skip, int K) {
     if (requested_skip <= 0 || K <= 1) return 0;
     return std::min(requested_skip, K - 1);
+}
+
+int ik2_parse_profimoe_drop(const char *val) {
+    if (val == nullptr || *val == '\0') return 0;
+    char *end = nullptr;
+    const long parsed = std::strtol(val, &end, 10);
+    if (end == val) return 0;
+    const int n = static_cast<int>(parsed);
+    if (n == 1) return 2;
+    return (n >= 2 && n <= 4) ? n : 0;
+}
+
+int ik2_resolve_profimoe_drop(int drop_count, int K) {
+    if (K != 8 || drop_count <= 0 || drop_count > 4) return 0;
+    return drop_count;
+}
+
+bool ik2_allow_profimoe(int drop_count, int case_skip, int T, int E, int K, bool repeatable) {
+    if (repeatable || case_skip > 0) return false;
+    if (T != 1 || E <= 0 || E > 128 || K != 8) return false;
+    return drop_count > 0 && drop_count <= 4 && drop_count < K;
 }
 
 }  // namespace maya::v1243

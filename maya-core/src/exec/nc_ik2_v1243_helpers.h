@@ -84,9 +84,13 @@ uint64_t nc_effective_reserve_bytes(uint64_t reserve_bytes, uint64_t external_us
 // Parses a comma-separated GPU flag list like "1,0,1" into per-GPU booleans.
 std::vector<bool> nc_parse_gpu_flag_list(const std::string &csv, size_t n_gpus);
 
-// ---- ik2 IK2_CAPE_POOL (fa27b5d7) & IK2_CASE_SKIP (c5cbaff2) policies -----------------------------
+// ---- ik2 IK2_CAPE_POOL (fa27b5d7), IK2_CASE_SKIP (c5cbaff2), and MAYA_IK2_PROFIMOE policies -------
 bool ik2_allow_cape_pool(int pool_size, int T, int E, int K,
                          bool all_logits, bool is_multi_gpu, bool is_recording);
 int  ik2_clamp_case_skip(int requested_skip, int K);
+// Parses MAYA_IK2_PROFIMOE env string: "1" -> drop 2 of 8 (paper default), "2".."4" -> drop count, else 0.
+int  ik2_parse_profimoe_drop(const char *val);
+int  ik2_resolve_profimoe_drop(int drop_count, int K);
+bool ik2_allow_profimoe(int drop_count, int case_skip, int T, int E, int K, bool repeatable);
 
 }  // namespace maya::v1243

@@ -1624,6 +1624,7 @@ void q4s_ik2_ext(sycl::queue & q, const q4a_ik2 & a, const q4s_ext_ctx * ctx) {
         }
         case q4_ik2_cape_pool:
         case q4_ik2_case_skip:
+        case q4_ik2_profimoe:
             throw q4::error("ik2_ext: v1243 op " + std::to_string(a.op) + " uses CUDA/HIP fast path; use portable fallback on SYCL");
         default:
             throw q4::error("ik2_ext: unknown op " + std::to_string(a.op));

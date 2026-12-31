@@ -41,6 +41,12 @@ void ik2_case_skip_route(int device_id, void *stream,
                          int32_t *d_top_ids, float *d_top_wts, uint32_t *d_skipped_mask,
                          float scale, int32_t E, int32_t K, int32_t case_skip);
 
+// ik2 MAYA_IK2_PROFIMOE decode expert pruning with PAA and first-order OMR (arXiv:2612.38535).
+void ik2_profimoe_route(int device_id, void *stream,
+                        const float *d_logits, const float *d_bias, const float *d_sd_t,
+                        int32_t *d_top_ids, float *d_top_wts, uint32_t *d_skipped_mask,
+                        float scale, int32_t E, int32_t K, int32_t profimoe_drop);
+
 // Standalone device helpers for Track 3B plain-C++ GPU tests.
 void *v1243b_dev_alloc(int device_id, size_t bytes);
 void  v1243b_dev_free(int device_id, void *ptr);

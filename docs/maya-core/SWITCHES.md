@@ -1,4 +1,5 @@
 <!-- Project Maya - qwen4moe -->
+<!-- Spec: docs/maya-core/spec/modules.md -->
 
 # qwen4moe: every switch and its default
 
@@ -110,3 +111,4 @@ are what the engine runs.
 | `MAYA_Q4_GPU_EXPERT_LEND_CHECK` | `1`: after every step, compares each expert staged in lent VRAM with its RAM copy and stops on a difference |
 | `MAYA_Q4_GPU_RAM_EXPERTS_STATS` | `1`: what the RAM-held experts cost, and the share of expert picks served from VRAM, at the end; `2`: also as the model runs |
 | `MAYA_Q4_GPU_KERNELS2_STATS` | Intel: how often the rebuilt kernels ran, at the end |
+| `MAYA_IK2_PROFIMOE` | Inkling-2 (CUDA/HIP decode, `K=8`): `1` drops the 2 lowest-salience experts (`2`–`4` sets the drop count directly) and rescales surviving expert weights by `1 / (0.5 + 0.5 * cov)` (ProFiMoE, arXiv:2612.38535). Lossy; off by default (`0` / unset, bit-exact with stock; ignored under `--repeatable` or when `IK2_CASE_SKIP` is active) |

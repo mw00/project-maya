@@ -208,16 +208,42 @@ void ik2_case_skip_route(int device_id, void *stream,
     if (E > q4k_case_nt || K > 16) throw std::invalid_argument("ik2_case_skip_route: E <= 128, K <= 16 required");
     Q4G_CHECK(Q4G(SetDevice)(device_id));
     q4a_ik2_case_skip a{};
-    a.logits       = d_logits;
-    a.bias         = d_bias;
-    a.sd_t         = d_sd_t;
-    a.top_ids      = d_top_ids;
-    a.top_wts      = d_top_wts;
-    a.skipped_mask = d_skipped_mask;
-    a.scale        = scale;
-    a.E            = E;
-    a.K            = K;
-    a.case_skip    = case_skip;
+    a.logits        = d_logits;
+    a.bias          = d_bias;
+    a.sd_t          = d_sd_t;
+    a.top_ids       = d_top_ids;
+    a.top_wts       = d_top_wts;
+    a.skipped_mask  = d_skipped_mask;
+    a.scale         = scale;
+    a.E             = E;
+    a.K             = K;
+    a.case_skip     = case_skip;
+    a.profimoe_drop = 0;
+    void (*k)(const q4a_ik2_case_skip) = &q4g_ik2_case_skip_entry<q4k_case_nt>;
+    Q4_LAUNCH(k, dim3(1u, 1u, 1u), dim3((unsigned) q4k_case_nt), q4a_ik2_cape_lds(q4k_case_nt),
+              reinterpret_cast<q4g_stream_t>(stream), a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void ik2_profimoe_route(int device_id, void *stream,
+                        const float *d_logits, const float *d_bias, const float *d_sd_t,
+                        int32_t *d_top_ids, float *d_top_wts, uint32_t *d_skipped_mask,
+                        float scale, int32_t E, int32_t K, int32_t profimoe_drop) {
+    if (E <= 0 || K <= 0) return;
+    if (E > q4k_case_nt || K > 16) throw std::invalid_argument("ik2_profimoe_route: E <= 128, K <= 16 required");
+    Q4G_CHECK(Q4G(SetDevice)(device_id));
+    q4a_ik2_case_skip a{};
+    a.logits        = d_logits;
+    a.bias          = d_bias;
+    a.sd_t          = d_sd_t;
+    a.top_ids       = d_top_ids;
+    a.top_wts       = d_top_wts;
+    a.skipped_mask  = d_skipped_mask;
+    a.scale         = scale;
+    a.E             = E;
+    a.K             = K;
+    a.case_skip     = 0;
+    a.profimoe_drop = profimoe_drop;
     void (*k)(const q4a_ik2_case_skip) = &q4g_ik2_case_skip_entry<q4k_case_nt>;
     Q4_LAUNCH(k, dim3(1u, 1u, 1u), dim3((unsigned) q4k_case_nt), q4a_ik2_cape_lds(q4k_case_nt),
               reinterpret_cast<q4g_stream_t>(stream), a);

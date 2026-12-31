@@ -108,6 +108,30 @@ int main() {
               "ik2 CASE_SKIP: clamps to [0, K-1] so at least 1 expert survives");
     }
 
+    // 7. ik2 MAYA_IK2_PROFIMOE policy & env parser guards (arXiv:2612.38535)
+    {
+        check(ik2_parse_profimoe_drop(nullptr) == 0 && ik2_parse_profimoe_drop("") == 0 &&
+                  ik2_parse_profimoe_drop("0") == 0 && ik2_parse_profimoe_drop("-1") == 0 &&
+                  ik2_parse_profimoe_drop("5") == 0 && ik2_parse_profimoe_drop("off") == 0,
+              "ik2 PROFIMOE: disabled for unset/0/negative/out-of-range/non-numeric");
+        check(ik2_parse_profimoe_drop("1") == 2 && ik2_parse_profimoe_drop("2") == 2 &&
+                  ik2_parse_profimoe_drop("3") == 3 && ik2_parse_profimoe_drop("4") == 4,
+              "ik2 PROFIMOE: maps 1 -> drop 2 (paper default) and 2..4 -> direct drop count");
+        check(ik2_resolve_profimoe_drop(2, 8) == 2 && ik2_resolve_profimoe_drop(4, 8) == 4 &&
+                  ik2_resolve_profimoe_drop(2, 6) == 0 && ik2_resolve_profimoe_drop(5, 8) == 0,
+              "ik2 PROFIMOE: resolves drop count only for K=8 and 1..4");
+        check(ik2_allow_profimoe(2, 0, 1, 128, 8, false),
+              "ik2 PROFIMOE: allowed for decode (T=1, E<=128, K=8, case_skip=0, non-repeatable)");
+        check(!ik2_allow_profimoe(2, 1, 1, 128, 8, false),
+              "ik2 PROFIMOE: deferred when IK2_CASE_SKIP is active");
+        check(!ik2_allow_profimoe(2, 0, 1, 128, 8, true),
+              "ik2 PROFIMOE: blocked under --repeatable");
+        check(!ik2_allow_profimoe(2, 0, 4, 128, 8, false),
+              "ik2 PROFIMOE: blocked for prefill / multi-token T > 1");
+        check(!ik2_allow_profimoe(2, 0, 1, 128, 6, false),
+              "ik2 PROFIMOE: blocked when K != 8");
+    }
+
     std::printf("=== Result: %s (failures=%d) ===\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

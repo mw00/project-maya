@@ -15516,7 +15516,7 @@ struct gpu_model::impl {
         if (!repeatable_ && launch_.mode.fast && dev_info_.backend == "hip" && T >= 1u && T <= 8u &&
             HD == 128u && (E & 3u) == 0u && NE <= 128u && NEU <= 16u &&
             ik2_exl3_loader_.find(phys, maya::exl3_ik2::Exl3Role::FfnGateInp) == nullptr &&
-            fast_ops_.ik2_cape_pool <= 0 && fast_ops_.ik2_case_skip <= 0) {
+            fast_ops_.ik2_cape_pool <= 0 && fast_ops_.ik2_case_skip <= 0 && fast_ops_.ik2_profimoe <= 0) {
             const q4_wdesc &w_rt = upload_mat(need(role(visit, ik2_ffn_gate_inp), "ik2 ffn_gate_inp"));
             if (w_rt.type == q4::T_F32 && w_rt.data != nullptr) {
                 const size_t split_base = 8u * static_cast<size_t>(H) * 8u * 130u;
@@ -15545,6 +15545,7 @@ struct gpu_model::impl {
                 if (ok_flag != 0) rdna_router_done = true;
             }
         }
+        bool ik2_prune_active = false;
         if (!rdna_router_done) {
         if (const auto *ex_ginp = ik2_exl3_loader_.find(phys, maya::exl3_ik2::Exl3Role::FfnGateInp)) {
             ik2_exl3_run_dense(*ex_ginp, d_fn, d_rlog, T);
@@ -15552,17 +15553,26 @@ struct gpu_model::impl {
             gpu_mm_tensor(need(role(visit, ik2_ffn_gate_inp), "ik2 ffn_gate_inp"), d_fn, d_rlog, T);
         }
         {
+            const bool has_v1243_gpu = (dev_info_.backend == "cuda" || dev_info_.backend == "hip");
             const bool use_cape =
-                !repeatable_ && fast_ops_.ik2_cape_pool > 0 && NE <= 128u && NEU <= 16u &&
+                has_v1243_gpu && !repeatable_ && fast_ops_.ik2_cape_pool > 0 && NE <= 128u && NEU <= 16u &&
                 maya::v1243::ik2_allow_cape_pool(fast_ops_.ik2_cape_pool, static_cast<int>(T),
                                                  static_cast<int>(NE), static_cast<int>(NEU),
                                                  /*all_logits=*/false,
                                                  /*is_multi_gpu=*/(!stage_first_ || !stage_last_ || tp_cfg_.tp_degree > 1u),
                                                  /*is_recording=*/(d_pos_ptr != nullptr));
             const int case_skip =
-                (!repeatable_ && !use_cape && T == 1u && NE <= 128u && NEU <= 16u && fast_ops_.ik2_case_skip > 0)
+                (has_v1243_gpu && !repeatable_ && !use_cape && T == 1u && NE <= 128u && NEU <= 16u &&
+                 fast_ops_.ik2_case_skip > 0)
                     ? maya::v1243::ik2_clamp_case_skip(fast_ops_.ik2_case_skip, static_cast<int>(NEU))
                     : 0;
+            const int profimoe_drop =
+                (has_v1243_gpu && !use_cape &&
+                 maya::v1243::ik2_allow_profimoe(fast_ops_.ik2_profimoe, case_skip, static_cast<int>(T),
+                                                 static_cast<int>(NE), static_cast<int>(NEU), repeatable_))
+                    ? maya::v1243::ik2_resolve_profimoe_drop(fast_ops_.ik2_profimoe, static_cast<int>(NEU))
+                    : 0;
+            ik2_prune_active = (case_skip > 0 || profimoe_drop > 0);
             q4a_ik2 rt{};
             rt.T = static_cast<int32_t>(T);
             rt.n_expert = static_cast<int32_t>(NE);
@@ -15584,7 +15594,14 @@ struct gpu_model::impl {
                 void *d_mask = ensure_buf(d_ik2_cape_mask_, mask_words * sizeof(uint32_t));
                 rt.op = q4_ik2_case_skip;
                 rt.mode = case_skip;
-                rt.w = d_rlog;  // fallback logits reference
+                rt.w = upload_f32(role(visit, ik2_ffn_down_scale));
+                rt.aux_out = static_cast<float *>(d_mask);
+            } else if (profimoe_drop > 0) {
+                const size_t mask_words = (static_cast<size_t>(NE) + 31u) / 32u;
+                void *d_mask = ensure_buf(d_ik2_cape_mask_, mask_words * sizeof(uint32_t));
+                rt.op = q4_ik2_profimoe;
+                rt.mode = profimoe_drop;
+                rt.w = upload_f32(role(visit, ik2_ffn_down_scale));
                 rt.aux_out = static_cast<float *>(d_mask);
             } else {
                 rt.op = q4_ik2_sigmoid_router;
@@ -15825,6 +15842,7 @@ struct gpu_model::impl {
                     mu.up_cap = ik2_cfg_.situ_linear_beta;
                     mu.x = d_fn;
                     mu.sel = d_sel;
+                    mu.wts = ik2_prune_active ? d_wts : nullptr;
                     mu.out = d_act;
                     if (gu_t) {
                         mu.w_gu = w_gu_d;
@@ -15853,6 +15871,7 @@ struct gpu_model::impl {
                     md.n_expert = static_cast<int32_t>(NE);
                     md.k_used = static_cast<int32_t>(NEU);
                     md.fast_moe = repeatable_ ? 0 : 1;
+                    md.mode = ik2_prune_active ? 1 : 0;
                     md.x = d_act;
                     md.sel = d_sel;
                     md.wts = d_wts;

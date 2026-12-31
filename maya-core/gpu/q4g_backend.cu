@@ -5679,7 +5679,8 @@ class q4g_ops final : public q4g_ops_base {
     }
     void ik2_ext(const q4_launch & l, const q4a_ik2 & a) override {
         note_x_write(l.dev);
-        if ((a.op == q4_ik2_sigmoid_router || a.op == q4_ik2_cape_pool || a.op == q4_ik2_case_skip) &&
+        if ((a.op == q4_ik2_sigmoid_router || a.op == q4_ik2_cape_pool || a.op == q4_ik2_case_skip ||
+             a.op == q4_ik2_profimoe) &&
             a.sel_out != nullptr && a.n_expert > 0) {
             tls().ik2_sel_ptr = a.sel_out;
             tls().ik2_sel_ne  = a.n_expert;
@@ -5695,6 +5696,12 @@ class q4g_ops final : public q4g_ops_base {
             maya::v1243::ik2_case_skip_route(runtime_id(l.dev), stream(l), a.x, a.y_in, a.w,
                                              a.sel_out, a.wts_out, reinterpret_cast<uint32_t *>(a.aux_out),
                                              a.route_scale, a.n_expert, a.k_used, a.mode);
+            return;
+        }
+        if (a.op == q4_ik2_profimoe) {
+            maya::v1243::ik2_profimoe_route(runtime_id(l.dev), stream(l), a.x, a.y_in, a.w,
+                                            a.sel_out, a.wts_out, reinterpret_cast<uint32_t *>(a.aux_out),
+                                            a.route_scale, a.n_expert, a.k_used, a.mode);
             return;
         }
 #endif
