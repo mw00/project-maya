@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/gguf-quant-blocks.md
 // Project Maya - qwen4moe
 //
 // Tests for the qwen4moe GGUF reader (maya-core/q4_gguf.cpp).
@@ -264,6 +266,75 @@ void test_split(const std::string & dir) {
     std::remove(p2.c_str());
 }
 
+void test_split_metadata_only(const std::string & dir) {
+    const std::string prefix = dir + "/q4split_meta";
+    const std::string p1 = prefix + "-00001-of-00002.gguf";
+    const std::string p2 = prefix + "-00002-of-00002.gguf";
+    auto ts = sample_tensors();
+
+    // Unpadded 0-tensor metadata-only first shard (e.g. llama.cpp gguf-split / Unsloth split GGUFs):
+    // header + KVs end at an unaligned byte offset without trailing alignment padding.
+    writer kvw;
+    uint64_t n_kv = 0;
+    sample_kvs(kvw, n_kv);
+    kvw.kv_u16("split.no", 0); ++n_kv;
+    kvw.kv_u16("split.count", 2); ++n_kv;
+    kvw.kv_i32("split.tensors.count", (int32_t) ts.size()); ++n_kv;
+    // Ensure total file size is intentionally not a multiple of default alignment (32).
+    if ((24 + kvw.b.size()) % 32 == 0) {
+        kvw.kv_str("test.unalign", "x");
+        ++n_kv;
+    }
+    writer w1;
+    w1.put<uint32_t>(0x46554747u);
+    w1.put<uint32_t>(3);
+    w1.put<uint64_t>(0);
+    w1.put<uint64_t>(n_kv);
+    w1.b.insert(w1.b.end(), kvw.b.begin(), kvw.b.end());
+    CHECK(w1.b.size() % 32 != 0);
+    save(p1, w1.b);
+
+    save(p2, build(32, [&](writer & w, uint64_t & n) {
+        w.kv_u16("split.no", 1); ++n;
+        w.kv_u16("split.count", 2); ++n;
+        w.kv_i32("split.tensors.count", (int32_t) ts.size()); ++n;
+    }, ts));
+
+    auto f = q4::gguf_model_file::open(p1);
+    CHECK(f->n_parts() == 2);
+    CHECK(f->tensors().size() == ts.size());
+    std::string arch;
+    CHECK(f->get("general.architecture", arch) && arch == "qwen4exp");
+    const q4::gguf_tensor * g = f->tensor("blk.0.ffn_gate_exps.weight");
+    CHECK(g && g->part == 1 && g->data[0] == 1);
+
+    // Non-empty tensor list truncated before aligned tensor data must still fail.
+    const std::string p_bad = dir + "/q4_gguf_test_trunc_pre_data.gguf";
+    writer wbad;
+    wbad.put<uint32_t>(0x46554747u);
+    wbad.put<uint32_t>(3);
+    wbad.put<uint64_t>(1);
+    wbad.put<uint64_t>(0);
+    wbad.str("t");
+    wbad.put<uint32_t>(1);
+    wbad.put<int64_t>(4);
+    wbad.put<uint32_t>(q4::T_F32);
+    wbad.put<uint64_t>(0);
+    CHECK(wbad.b.size() % 32 != 0);
+    save(p_bad, wbad.b);
+    bool threw = false;
+    try {
+        q4::gguf_model_file::open(p_bad);
+    } catch (const q4::error & e) {
+        threw = std::string(e.what()).find("truncated before the tensor data") != std::string::npos;
+    }
+    CHECK(threw);
+
+    std::remove(p1.c_str());
+    std::remove(p2.c_str());
+    std::remove(p_bad.c_str());
+}
+
 int dump(const char * path) {
     try {
         auto f = q4::gguf_model_file::open(path);
@@ -301,6 +372,7 @@ int main(int argc, char ** argv) {
     test_plain(dir, 64);
     test_truncated(dir);
     test_split(dir);
+    test_split_metadata_only(dir);
     if (g_fail) {
         std::fprintf(stderr, "test_gguf: %d check(s) failed\n", g_fail);
         return 1;

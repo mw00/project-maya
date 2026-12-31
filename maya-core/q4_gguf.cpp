@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Spec: docs/maya-core/SPEC.md
+// Spec: docs/maya-core/spec/gguf-quant-blocks.md
 // Project Maya - Maya-Core
 //
 // GGUF reader: see q4_gguf.h.
@@ -835,7 +835,10 @@ parsed_file parse_mapped_file(std::unique_ptr<mapped_file> mf_in) {
         pf.tensors.push_back(std::move(ti));
     }
 
-    // the data section starts at the next multiple of the alignment
+    // the data section starts at the next multiple of the alignment; metadata-only split shards have no tensor data
+    if (pf.tensors.empty()) {
+        return pf;
+    }
     const uint64_t data_off = (c.pos() + alignment - 1) / alignment * alignment;
     if (data_off > mf.size()) {
         throw error(path + ": truncated before the tensor data");
