@@ -2270,6 +2270,7 @@ default anyway through `MAYA_DS4_LOAD_DROP_CACHE` (above), with this boundary-pa
 |---|---|---|
 | `DS4_COPY_DROP_CACHE` | `0` (the release is on through `MAYA_DS4_LOAD_DROP_CACHE`) | `1`: after all three matrices and both NUMA parts of an expert have copied successfully, release whole source pages. Linux uses `POSIX_FADV_DONTNEED`; Windows uses `VirtualUnlock` to remove them from this process's working set while preserving their file-backed contents for a later fault. Partial boundary pages are retained. Global eviction remains advisory, and pages shared with another process can remain cached. |
 | `DS4_COPY_DIRECT` | `0` | `1`: copy expert data through the existing Linux direct-I/O descriptor and a reusable per-worker 4 KiB-aligned staging buffer. The exact bytes are then copied to the NUMA destination. Unsupported or failed direct reads fall back to buffered reads; startup reports direct and fallback byte counts. |
+| `DS4_COPY_DIRECT_THREADS` | `12` | the threads that copy the CPU lane's experts into RAM (1-64). With `DS4_COPY_DIRECT=1` fewer threads can read an NVMe drive faster, since the threads compete for its queue and for the cores; the best count in the one measurement so far lay below the host's physical cores: 8 cores / 16 threads copied a 99.8 GB arena in 41.8 / 39.8 / 45.4 / 52.6 / 92.6 s with 4 / 6 / 7 / 8 / 12 threads. |
 
 Put the variables in a model config's `env`, for example:
 
