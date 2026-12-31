@@ -721,9 +721,117 @@ FITQ_VNNI_ATTR static void strip_avx512vnni(int8_t code, const uint8_t* strip_da
     kDispatch[(int) code + 1](strip_data, K, a_q, xsum, nt, acc_out);
 }
 
-// AVX2 fallback (uses fast scalar tile decode + AVX2 maddubs/maddwd)
+// Eight consecutive states produce two rows. Compute the word indices and
+// per-lane shifts at compile time, including the wrap at the first state.
+template <int8_t Code>
+struct TrellisAVX2 {
+    static constexpr bool split = Code == kT3p5 || Code == kT4;
+    static constexpr int step = split ? kCodes[Code].kS_c : kCodes[Code].kS;
+    static constexpr int words = 64 * step / 32;
+
+    struct Window {
+        int start, hi[8]{}, lo[8]{}, left[8]{}, right[8]{};
+
+        constexpr Window(int g) : start(g ? std::min(words - 8, g * step / 4 - 1) : -4) {
+            for (int i = 0; i < 8; ++i) {
+                const int last = (8 * g + i + 1) * step - 1;
+                lo[i] = last / 32 - start;
+                hi[i] = lo[i] - 1;
+                left[i] = (last & 31) + 1;
+                right[i] = 32 - left[i];
+            }
+        }
+    };
+    static constexpr Window windows[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+
+    FITQ_AVX2_ATTR static inline __m256i load(const void* p) {
+        return _mm256_loadu_si256(static_cast<const __m256i*>(p));
+    }
+
+    FITQ_AVX2_ATTR static inline __m256i broadcast(const void* p) {
+        return _mm256_broadcastsi128_si256(_mm_loadu_si128(static_cast<const __m128i*>(p)));
+    }
+
+    FITQ_AVX2_ATTR static inline __m256i decode(const uint32_t* w, int g) {
+        const Window& win = windows[g];
+        // Form the wrapping window from the tail and head of this stream.
+        // All other loads are clamped to end at or before the last word.
+        const __m256i v = g ? load(w + win.start)
+                            : _mm256_inserti128_si256(broadcast(w + words - 4),
+                                  _mm_loadu_si128(reinterpret_cast<const __m128i*>(w)), 1);
+        const __m256i hi = _mm256_permutevar8x32_epi32(v, load(win.hi));
+        const __m256i lo = _mm256_permutevar8x32_epi32(v, load(win.lo));
+        __m256i x = _mm256_or_si256(_mm256_sllv_epi32(hi, load(win.left)), _mm256_srlv_epi32(lo, load(win.right)));
+        if constexpr (!split) {
+            const __m256i prod = _mm256_mullo_epi32(x, broadcast(kSyAvK));
+            const __m256i mask = _mm256_and_si256(prod, _mm256_set1_epi32((int) kSyAvM));
+            return _mm256_add_epi32(prod, _mm256_add_epi32(mask, _mm256_slli_epi32(mask, 4)));
+        } else {
+            if constexpr (Code == kT3p5) x = _mm256_and_si256(x, _mm256_set1_epi32(0x00FFFFFF));
+            const __m256i mask = _mm256_set1_epi32(0x0F0F0F0F);
+            const __m256i prod = _mm256_mullo_epi32(x, broadcast(kSplitK0));
+            __m256i coarse = _mm256_add_epi32(_mm256_and_si256(prod, mask),
+                                              _mm256_and_si256(_mm256_srli_epi32(prod, 4), mask));
+            if constexpr (Code == kT4) {
+                coarse = _mm256_add_epi32(coarse, _mm256_and_si256(_mm256_mullo_epi32(x, broadcast(kSplitK1)), mask));
+            }
+            const uint32_t* f = w + words + 2 * g;
+            __m256i fine = _mm256_setr_epi32(f[0], f[0], f[0], f[0], f[1], f[1], f[1], f[1]);
+            fine = _mm256_srlv_epi32(fine, _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6));
+            fine = _mm256_and_si256(fine, _mm256_set1_epi32(0x03030303));
+            return _mm256_add_epi32(coarse, _mm256_slli_epi32(fine, 2));
+        }
+    }
+
+    template <bool Single>
+    FITQ_AVX2_ATTR static void dot(const uint8_t* data, int64_t K, const int8_t* a_q,
+                                   const int32_t* xsum, int nt, int32_t* out) {
+        const int n = Single ? 1 : nt;
+        __m256i acc[Single ? 1 : 16][8];
+        const __m256i v80 = _mm256_set1_epi8((char) 0x80u);
+        const __m256i ones16 = _mm256_set1_epi16(1);
+        for (int t = 0; t < n; ++t)
+            for (auto& lane : acc[t]) lane = _mm256_setzero_si256();
+
+        for (int64_t k = 0; k < K; k += 16, data += 4 * kCodes[Code].W) {
+            __m256i q[8];
+            for (int g = 0; g < 8; ++g) q[g] = decode(reinterpret_cast<const uint32_t*>(data), g);
+            for (int t = 0; t < n; ++t) {
+                const __m256i a = broadcast(a_q + t * K + k);
+                for (int g = 0; g < 8; ++g) acc[t][g] = acc_pair_avx2(acc[t][g], q[g], a, split, v80, ones16);
+            }
+        }
+        for (int t = 0; t < n; ++t) {
+            const int32_t bias = split ? 0 : 128 * xsum[t];
+            for (int g = 0; g < 8; ++g) {
+                __m256i s = acc[t][g];
+                s = _mm256_add_epi32(s, _mm256_shuffle_epi32(s, 0x4E));
+                s = _mm256_add_epi32(s, _mm256_shuffle_epi32(s, 0xB1));
+                out[16 * t + 2 * g]     = _mm256_extract_epi32(s, 0) + bias;
+                out[16 * t + 2 * g + 1] = _mm256_extract_epi32(s, 4) + bias;
+            }
+        }
+    }
+
+    FITQ_AVX2_ATTR static void run(const uint8_t* data, int64_t K, const int8_t* a_q,
+                                   const int32_t* xsum, int nt, int32_t* out) {
+        if (nt == 1) dot<true>(data, K, a_q, xsum, nt, out);
+        else dot<false>(data, K, a_q, xsum, nt, out);
+    }
+};
+
+// AVX2 strip dot. Keep scalar tile decoding for the remaining codes and larger batches.
 FITQ_AVX2_ATTR static void strip_avx2(int8_t code, const uint8_t* strip_data, int64_t K, const int8_t* a_q,
                                       const int32_t* xsum, int64_t nt, int32_t* acc_out) {
+    if (nt >= 1 && nt <= 16 && K > 0 && K % 16 == 0) {
+        switch (code) {
+            case kT2p5: return TrellisAVX2<kT2p5>::run(strip_data, K, a_q, xsum, (int) nt, acc_out);
+            case kT3:   return TrellisAVX2<kT3>::run(strip_data, K, a_q, xsum, (int) nt, acc_out);
+            case kT3p5: return TrellisAVX2<kT3p5>::run(strip_data, K, a_q, xsum, (int) nt, acc_out);
+            case kT4:   return TrellisAVX2<kT4>::run(strip_data, K, a_q, xsum, (int) nt, acc_out);
+        }
+    }
+
     const int64_t tiles_k = K / 16;
     const size_t  tb      = code >= 0 ? tile_bytes(code) : 0u;
     const __m256i v80     = _mm256_set1_epi8((char) 0x80u);

@@ -186,6 +186,27 @@ static void test_strip_dot_bit_exact(std::mt19937& rng) {
     }
 }
 
+// Probe each column separately so a misplaced byte cannot cancel another
+// one. Include the last shared tile batch and the first larger batch.
+static void test_strip_columns() {
+    std::mt19937 rng(137);
+    for (int8_t code : {fq::kT2p5, fq::kT3, fq::kT3p5, fq::kT4}) {
+        std::vector<uint8_t> strip;
+        fill_random_streams(code, 16, 16, strip, rng);
+        int8_t aq[17 * 16] = {};
+        int32_t sum[17], got[17 * 16], ref[17 * 16];
+        for (int t = 0; t < 17; ++t) {
+            sum[t] = t % 2 ? -127 : 127;
+            aq[t * 16 + t % 16] = (int8_t) sum[t];
+        }
+        ref_strip_dot(code, strip.data(), 16, aq, 17, ref);
+        for (int nt : {1, 16, 17}) {
+            fq::cpu_strip_dot(code, strip.data(), 16, aq, sum, nt, got);
+            CHECK(std::equal(ref, ref + nt * 16, got), "column mismatch code=%s nt=%d", fq::code_name(code), nt);
+        }
+    }
+}
+
 static void test_mat_accuracy_and_tp4(std::mt19937& rng) {
     std::printf("[Test 3 & 4] cpu_mat_a8 vs canonical FP32, expert_mats==expert_blob, and exact TP4 sharding...\n");
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -606,6 +627,7 @@ int main() {
     std::printf("ds4_fitq_test: SIMD tier = %s (level %d)\n", fq::cpu_tier_name(), fq::cpu_tier());
     std::mt19937 rng(42);
     test_decoders(rng);
+    test_strip_columns();
     test_strip_dot_bit_exact(rng);
     test_mat_accuracy_and_tp4(rng);
     test_mxfp4_compaction(rng);
