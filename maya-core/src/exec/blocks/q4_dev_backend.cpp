@@ -561,7 +561,33 @@ class dev_backend final : public q4::backend {
         so.zero_tail    = false;
         so.pool         = step_pool_.get();
         so.n_slots      = n_s_;
-        builder_.reset(new q4_step_builder(m, Tc_, false, so, nullptr));
+        // the PLE row cache (MAYA_Q4_PLE_CACHE_MB, or gpu_backend_options::ple_cache_mb): default min(512, RAM/16)
+        // MiB; a budget of at least the table's bytes holds the whole table, read in the background at start
+        int64_t ple_mb = opt.ple_cache_mb;
+        if (const char * e = std::getenv("MAYA_Q4_PLE_CACHE_MB")) {
+            const std::string v(e);
+            if (v == "off" || v == "0") {
+                ple_mb = 0;
+            } else if (v == "auto" || v.empty()) {
+                ple_mb = -1;
+            } else {
+                ple_mb = std::atoll(e);
+            }
+        }
+        if (m.hp().has_ple() && ple_mb != 0) {
+            const q4_ple_table t   = q4_ple_table_of(m);
+            const uint64_t     byt = ple_mb > 0 ? ((uint64_t) ple_mb << 20)
+                                                : (ple_mb < 0 ? q4_ple_cache::default_budget() : 0ull);
+            const uint64_t     cap = q4_ple_cache::rows_for_budget(t, byt);
+            if (cap > 0) {
+                std::fprintf(stderr, "maya-qwen4moe: PLE row cache: %llu of %llu rows (%llu bytes each), %s\n",
+                             (unsigned long long) cap, (unsigned long long) t.n_rows,
+                             (unsigned long long) t.row_bytes,
+                             cap >= t.n_rows ? "the whole table, read in the background" : "that many rows by size");
+                ple_cache_.reset(new q4_ple_cache(t, cap, true));
+            }
+        }
+        builder_.reset(new q4_step_builder(m, Tc_, false, so, ple_cache_.get()));
         const q4_step_layout & lay = builder_->layout();
         out_cap_                   = std::min<int32_t>(64, Tc_);
 
@@ -7665,6 +7691,7 @@ class dev_backend final : public q4::backend {
     std::unique_ptr<q4_expert_tiers> tiers_;
     std::unique_ptr<q4_kv_pages>     pages_;
     std::unique_ptr<q4::thread_pool> step_pool_;
+    std::unique_ptr<q4_ple_cache>    ple_cache_;  // MAYA_Q4_PLE_CACHE_MB / gpu_backend_options::ple_cache_mb
     std::unique_ptr<q4_step_builder> builder_;
     std::vector<std::vector<uint8_t>> rec_h_;
     std::vector<uint8_t *>           rec_pin_;
