@@ -142,6 +142,36 @@ namespace fq = maya::ds4::fitq;
 
 namespace {
 
+// Opt-in mitigation from karminski/deepseek-v4.1-flash-1214-issue-pov (see docs/SETTINGS.md).
+// One block per token. Both dots use the same unmodified, concatenated four HC rows.
+constexpr int kHowCanWidth = 4 * 5120;
+constexpr int kHowCanThreads = 256;
+__global__ void correct_hc15(float* h, const float* basis) {
+    pdl_wait();
+    pdl_trigger();
+    float* row = h + (size_t) blockIdx.x * kHowCanWidth;
+    const int lane = threadIdx.x;
+    __shared__ float sx[kHowCanThreads], sy[kHowCanThreads];
+    float x = 0, y = 0;
+    for (int j = lane; j < kHowCanWidth; j += kHowCanThreads) {
+        const float r = row[j];
+        x = fmaf(r, basis[j], x);
+        y = fmaf(r, basis[j + kHowCanWidth], y);
+    }
+    sx[lane] = x;
+    sy[lane] = y;
+    __syncthreads();
+    for (int k = kHowCanThreads / 2; k > 0; k >>= 1) {
+        if (lane < k) {
+            sx[lane] += sx[lane + k];
+            sy[lane] += sy[lane + k];
+        }
+        __syncthreads();
+    }
+    for (int j = lane; j < kHowCanWidth; j += kHowCanThreads)
+        row[j] -= sx[0] * basis[j] + sy[0] * basis[j + kHowCanWidth];
+}
+
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -772,6 +802,7 @@ std::vector<float> rope_freqs(int dim, int original, double base, double factor,
 
 // ------------------------------------------------------------------ devices, layers
 struct Dev {
+    float* hc15_basis = nullptr;
     int id = 0;
     cudaStream_t st = nullptr;
     cudaEvent_t ev = nullptr;
@@ -5812,6 +5843,34 @@ struct Model::Impl {
             CK(mem_info(&d.free0, &d.total));
         }
         late_read();   // (#1026: what this PC's start and requests took after the plan before - kept free beside it)
+        const char* basis_path = ds4_env("DS4_HOWCAN_BASIS");
+        if (!o.vision_only && basis_path && *basis_path) {
+            if (g.dim != 5120 || g.hc != 4 || g.nl != 40) {
+                err = "MAYA_DS4_HOWCAN_BASIS requires 40 layers, HC=4, dim=5120";
+                return false;
+            }
+            std::vector<float> basis(2 * kHowCanWidth);
+            const size_t bytes = basis.size() * sizeof(float);
+            std::ifstream in(basis_path, std::ios::binary);
+            if (!in.read(reinterpret_cast<char*>(basis.data()), bytes) || in.peek() != EOF) {
+                err = "MAYA_DS4_HOWCAN_BASIS needs the 163840-byte raw basis (see docs/SETTINGS.md)";
+                return false;
+            }
+            // Reject a wrong layer, layout or export. The extractor checks SHA-256.
+            const auto* raw = reinterpret_cast<const unsigned char*>(basis.data());
+            uint64_t hash = 14695981039346656037ULL;
+            for (size_t i = 0; i < bytes; ++i) hash = (hash ^ raw[i]) * 1099511628211ULL;
+            if (hash != 0xf76c3206c13bcd81ULL) {
+                err = "MAYA_DS4_HOWCAN_BASIS does not match the 1214 L15 basis";
+                return false;
+            }
+            for (Dev& d : devs) {
+                CK(cudaSetDevice(d.id));
+                if (!dalloc(d, d.hc15_basis, basis.size(), err)) return false;
+                CK(cudaMemcpy(d.hc15_basis, basis.data(), bytes, cudaMemcpyHostToDevice));
+            }
+            std::fprintf(stderr, "ds4: 1214 How can projection enabled after layer 15 (rank 2)\\n");
+        }
         // abliteration: the direction read once, a copy on every device (projected out at each hc_post: ablate())
         if (!o.ablate.empty() && !o.vision_only) {
             abl_scale = o.ablate_scale;
@@ -15932,6 +15991,7 @@ struct Model::Impl {
             std::snprintf(tag, sizeof tag, " ablate=%016llx:%08x", (unsigned long long) h, (unsigned) sb);
             id << tag;
         }
+        if (!devs.empty() && devs.front().hc15_basis) id << " howcan=L15-1e93d5b9";
         return id.str();
     }
     std::string slot_identity() const {
@@ -28597,6 +28657,10 @@ struct Model::Impl {
             ablate(d, c.acc, T, wp, s, mi);
             hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s, h_inv_buf, g.eps);
             c.h_inv_valid = (h_inv_buf != nullptr && H == 4);
+            if (L0.il == 15 && d.hc15_basis) {
+                pdl_launch(correct_hc15, T, kHowCanThreads, 0, s, c.h, d.hc15_basis);
+                c.h_inv_valid = false;
+            }
             CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 3, true);
             kick(s);
@@ -28649,7 +28713,9 @@ struct Model::Impl {
         c.fitq_x_prep_ptr = nullptr;
         c.fitq_x_prep_n   = 0;
         const float* nxt_norm = nullptr;
-        if (H == 4 && D <= 8192 && L0.il + 1 < g.nl && !away(L0.il + 1)) {
+        // A fused next-layer norm would read the pre-projection residual and may defer the AR tail.
+        const bool project_hc = L0.il == 15 && d.hc15_basis;
+        if (!project_hc && H == 4 && D <= 8192 && L0.il + 1 < g.nl && !away(L0.il + 1)) {
             const Layer& L1 = L[(size_t) L0.il + 1];
             if (L1.grp == L0.grp && L1.eg < 0 && !L1.back && mi < L1.nm && member(L1, mi).dev == l.dev)
                 nxt_norm = member(L1, mi).attn_norm;
@@ -28880,6 +28946,10 @@ struct Model::Impl {
                             nxt_norm != nullptr ? c.x : nullptr, nxt_norm != nullptr ? c.x16 : nullptr);
         }
         c.h_inv_valid = (h_inv_buf != nullptr && H == 4);
+        if (L0.il == 15 && d.hc15_basis) {
+            pdl_launch(correct_hc15, T, kHowCanThreads, 0, s, c.h, d.hc15_basis);
+            c.h_inv_valid = false;
+        }
         c.x_pre_valid = (nxt_norm != nullptr);
         if (acc_dump != nullptr) {
             std::vector<float> av((size_t) T * (size_t) D);
@@ -36399,6 +36469,8 @@ struct Model::Impl {
             ablate(d, d.moe_out, T, wp, s, mi);
             if (!lp) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
+            if (L0.il == 15 && d.hc15_basis)
+                pdl_launch(correct_hc15, T, kHowCanThreads, 0, s, d.h, d.hc15_basis);
             if (acc_dump != nullptr) {
                 std::vector<float> av((size_t) T * (size_t) D);
                 CK(cudaStreamSynchronize(s));
@@ -36533,6 +36605,8 @@ struct Model::Impl {
         ablate(d, d.moe_out, T, wp, s, mi);
         hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
+        if (L0.il == 15 && d.hc15_basis)
+            pdl_launch(correct_hc15, T, kHowCanThreads, 0, s, d.h, d.hc15_basis);
         if (acc_dump != nullptr) {
             std::vector<float> av((size_t) T * (size_t) D);
             CK(cudaStreamSynchronize(s));
