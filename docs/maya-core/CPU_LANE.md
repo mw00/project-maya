@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Spec: docs/maya-core/spec/backend-table.md -->
 # Project Maya - qwen4moe: the CPU kernel lane (generic, AVX2, AVX-512)
 
 The CPU lane carries the matrix products and the routed-expert (MoE) FFN of maya-core's CPU backend. It reads the
@@ -188,6 +190,9 @@ The quantizer defines the formats and gives the same bytes in every lane. For ea
   - `d = amax / 127.0f` and `id = 127.0f / amax`, both in FP32;
   - `q = round_half_even(x * id)`, so `|q| <= 127`. The generic code rounds with `(v + 12582912.0f) - 12582912.0f`
     (1.5 · 2^23), which equals `rint`, `nearbyint` and `_mm256_cvtps_epi32` under the default rounding mode.
+    The AVX2 lane has its own quantizers, which round with `vcvtps2dq`, and the AVX-512 lane keeps them: 512-bit
+    ones slowed the kernels around them on Cascade Lake and gained little on Zen 5. The hybrid kernels
+    (`q4_cpu_hybrid_sprint.cpp`) call the quantizer of the lane they run in.
 
 The value a block stands for is `d * q`. The rounding error is at most `d/2 + 3u|x|` per value (u = 2^-24), and
 `|x|` for a block read as zero. The test checks this bound; its worst case reaches 1.000 of it, on blocks read as
