@@ -229,6 +229,29 @@ def write_gguf_metadata(
     return bytes(buf)
 
 
+# Tekken (Mistral NemoChonk / Mistral 5) "tekken-num3", llama.cpp
+# LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3. Both the "tekken" and "tekken-num3" GGUF profile names
+# share this pattern and set ignore_merges. Needs the third-party `regex` module for the
+# \p{L} Unicode property classes.
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])(?:[^a-z]))*(?:(?=[\p{L}\p{M}])(?:[^A-Z]))+"
+    r"|[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])(?:[^a-z]))+(?:(?=[\p{L}\p{M}])(?:[^A-Z]))*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+try:
+    import regex as _regex
+except ImportError:  # pragma: no cover - the tekken profiles need the third-party module
+    _regex = None
+
+
+def _tekken_num3_pattern():
+    if _regex is None:
+        raise GGUFError("the tekken pre-tokenizer needs the third-party 'regex' module")
+    return _regex.compile(TEKKEN_NUM3_PATTERN)
+
+
 _GGUF_PRE_PROFILES: dict[str, tuple[PreTokRule, ...]] = {
     "default": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
     "gpt-2": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
@@ -257,9 +280,6 @@ _GGUF_PRE_PROFILES: dict[str, tuple[PreTokRule, ...]] = {
         PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),
     ),
     "llama3": (
-        PreTokRule("regex_find", re.compile(r"'(?:[sdmt]|ll|ve|re)|[^\r\n\w]?\w+|\d{1,3}| ?[^\s\w]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", re.IGNORECASE)),
-    ),
-    "tekken": (
         PreTokRule("regex_find", re.compile(r"'(?:[sdmt]|ll|ve|re)|[^\r\n\w]?\w+|\d{1,3}| ?[^\s\w]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", re.IGNORECASE)),
     ),
     "smollm": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
@@ -520,11 +540,20 @@ def from_gguf(
     token_types = kv.get("tokenizer.ggml.token_type") or []
     pre_name = kv.get("tokenizer.ggml.pre")
     pre_rules: tuple[PreTokRule, ...] | None = None
+    ignore_merges = False
     if pre_name is not None and str(pre_name).strip():
         pre_key = str(pre_name).strip().lower()
-        if pre_key not in _GGUF_PRE_PROFILES:
+        if pre_key in ("tekken", "tekken-num3"):
+            # Tekken (Mistral NemoChonk / Mistral 5), llama.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3:
+            # both names share one pattern and set ignore_merges (an exact whole-piece vocab hit
+            # is emitted directly, only leftovers reach BPE). Needs the third-party `regex` module
+            # for \p{L} Unicode property classes.
+            pre_rules = (PreTokRule("regex_find", _tekken_num3_pattern()),)
+            ignore_merges = True
+        elif pre_key in _GGUF_PRE_PROFILES:
+            pre_rules = _GGUF_PRE_PROFILES[pre_key]
+        else:
             raise GGUFError(f"Unsupported GGUF tokenizer.ggml.pre profile: {pre_name!r}")
-        pre_rules = _GGUF_PRE_PROFILES[pre_key]
 
     normalizer_steps: list[tuple[str, Any]] = []
     if kv.get("tokenizer.ggml.normalizer.nfc"):
@@ -593,6 +622,7 @@ def from_gguf(
         vocab,
         merges=merges,
         pretokenize_rules=pre_rules,
+        ignore_merges=ignore_merges,
         **common_kwargs,
     )
 

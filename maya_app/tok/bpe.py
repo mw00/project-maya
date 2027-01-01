@@ -497,6 +497,7 @@ class ByteLevelBPETokenizer(BaseTokenizer):
         pretokenize_pattern: str | None = DEFAULT_BPE_PRETOKENIZE_PATTERN,
         pretokenize_rules: Sequence[PreTokRule] | None = None,
         add_prefix_space: bool = False,
+        ignore_merges: bool = False,
         chat_template: str | None = None,
         normalizer_steps: Sequence[tuple[str, Any]] = (),
     ) -> None:
@@ -522,6 +523,9 @@ class ByteLevelBPETokenizer(BaseTokenizer):
             tuple(pretokenize_rules) if pretokenize_rules is not None else None
         )
         self.add_prefix_space = bool(add_prefix_space)
+        # Tekken-family pre-tokenizers (llama.cpp ignore_merges): an exact whole-piece vocab hit is
+        # emitted directly, only leftovers go through BPE (see _encode_chunk).
+        self.ignore_merges = bool(ignore_merges)
         self._piece_cache: dict[str, tuple[str, ...]] = {}
 
     def _bpe(self, token_str: str) -> tuple[str, ...]:
@@ -566,6 +570,9 @@ class ByteLevelBPETokenizer(BaseTokenizer):
             if not piece:
                 continue
             byte_str = "".join(b2u[b] for b in piece.encode("utf-8"))
+            if self.ignore_merges and byte_str in vocab:
+                out.append(vocab[byte_str])
+                continue
             for sym in self._bpe(byte_str):
                 tid = vocab.get(sym)
                 if tid is not None:
