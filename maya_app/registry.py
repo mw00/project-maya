@@ -759,7 +759,7 @@ _ARCH_TO_CANONICAL: Dict[str, str] = {
     "nemochonk": "nemochonk",
     "mistral5": "nemochonk",
     "mistral": "nemochonk",
-    "glm53": "glm53",
+    "glm53": "glm53", "glm5_3": "glm53",
     "glm5-next": "glm53",
     "glm5next": "glm53",
     "glm4_moe": "glm53",
