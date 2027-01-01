@@ -1518,36 +1518,35 @@ def _parse_anthropic_tool_choice(
 
 
 def _apply_tool_choice_filter(
-    outcome: GenerationOutcome,
-    mode: str,
-    forced_name: str | None,
+    outcome: GenerationOutcome, mode: str, forced_name: str | None,
+    tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
-    """Enforce parsed ``tool_choice`` constraints on the collected ``GenerationOutcome``."""
+    """Bind only complete, directly emitted argument objects to a forced name."""
     if mode == "none":
         outcome.tool_calls = []
-        if outcome.finish_reason == "tool_calls":
-            outcome.finish_reason = "stop"
-        return
-    if mode == "named" and forced_name:
-        matched = [tc for tc in outcome.tool_calls if tc.name == forced_name]
-        if matched:
-            outcome.tool_calls = matched
-            outcome.finish_reason = "tool_calls"
-            return
-        # If the model returned JSON arguments directly without a call wrapper, bind to forced_name.
-        raw_txt = (outcome.answer_text or "").strip()
-        args_obj: dict[str, Any] = {}
-        if raw_txt.startswith("{") and raw_txt.endswith("}"):
+    elif mode == "named" and forced_name:
+        if outcome.tool_calls:
+            outcome.tool_calls = [tc for tc in outcome.tool_calls if tc.name == forced_name]
+        elif outcome.finish_reason in ("stop", "stop_sequence"):
             try:
-                parsed = json.loads(raw_txt)
-                if isinstance(parsed, Mapping):
-                    args_obj = dict(parsed)
-            except ValueError:
-                pass
-        outcome.tool_calls = [ToolCall(id=f"call_{uuid.uuid4().hex[:12]}", name=forced_name, arguments=args_obj)]
+                args = strict_json_loads(outcome.answer_text)
+            except (ValueError, RecursionError):
+                return
+            if not isinstance(args, dict):
+                return
+            for tool in tools or ():
+                fn = tool.get("function", tool)
+                if not isinstance(fn, Mapping) or fn.get("name") != forced_name:
+                    continue
+                schema = fn.get("parameters", fn.get("input_schema", {}))
+                required = schema.get("required", []) if isinstance(schema, Mapping) else None
+                if not isinstance(required, list) or any(not isinstance(k, str) or k not in args for k in required):
+                    return
+            outcome.tool_calls = [ToolCall(id=f"call_{uuid.uuid4().hex[:12]}", name=forced_name, arguments=args)]
+    if mode in ("named", "required") and outcome.tool_calls:
         outcome.finish_reason = "tool_calls"
-    elif mode == "required" and outcome.tool_calls:
-        outcome.finish_reason = "tool_calls"
+    elif not outcome.tool_calls and outcome.finish_reason == "tool_calls":
+        outcome.finish_reason = "stop"
 
 
 # ---------------------------------------------------------------------------
@@ -6734,7 +6733,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     eff_tc_mode, eff_tc_name = _effective_tool_choice(
                         forced_server_satisfied=forced_server_satisfied
                     )
-                    _apply_tool_choice_filter(outcome, eff_tc_mode, eff_tc_name)
+                    _apply_tool_choice_filter(outcome, eff_tc_mode, eff_tc_name, tools)
                     if not (allow_server_mcp and outcome.tool_calls):
                         break
                     srv_calls, cli_calls = mcp_mgr.partition_tool_calls(
@@ -6814,7 +6813,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                         eff_tc_mode, eff_tc_name = _effective_tool_choice(
                             forced_server_satisfied=forced_server_satisfied
                         )
-                        _apply_tool_choice_filter(final_out, eff_tc_mode, eff_tc_name)
+                        _apply_tool_choice_filter(final_out, eff_tc_mode, eff_tc_name, tools)
                         outcome = final_out
                         break
                     next_tools = merged_tools if forced_server_satisfied else tools
@@ -7008,7 +7007,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                         eff_tc_mode_r, eff_tc_name_r = _effective_tool_choice(
                             forced_server_satisfied=forced_server_satisfied_r
                         )
-                        _apply_tool_choice_filter(outcome, eff_tc_mode_r, eff_tc_name_r)
+                        _apply_tool_choice_filter(outcome, eff_tc_mode_r, eff_tc_name_r, tools)
                         if not (allow_server_mcp and outcome.tool_calls):
                             break
                         srv_calls, cli_calls = mcp_mgr.partition_tool_calls(
@@ -7097,7 +7096,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                             eff_tc_mode_r, eff_tc_name_r = _effective_tool_choice(
                                 forced_server_satisfied=forced_server_satisfied_r
                             )
-                            _apply_tool_choice_filter(outcome, eff_tc_mode_r, eff_tc_name_r)
+                            _apply_tool_choice_filter(outcome, eff_tc_mode_r, eff_tc_name_r, tools)
                             break
                         next_tools_r = merged_tools if forced_server_satisfied_r else tools
                         cur_pids, cur_pics = _prepare_prompt_and_pictures(cur_messages, tools_override=next_tools_r)
@@ -7296,7 +7295,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 eff_tc_mode_s, eff_tc_name_s = _effective_tool_choice(
                     forced_server_satisfied=forced_server_satisfied_s
                 )
-                _apply_tool_choice_filter(outcome, eff_tc_mode_s, eff_tc_name_s)
+                _apply_tool_choice_filter(outcome, eff_tc_mode_s, eff_tc_name_s, tools)
                 if not (allow_server_mcp and outcome.tool_calls):
                     break
                 srv_calls_s, cli_calls_s = mcp_mgr_s.partition_tool_calls(
@@ -7374,7 +7373,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     eff_tc_mode_s, eff_tc_name_s = _effective_tool_choice(
                         forced_server_satisfied=forced_server_satisfied_s
                     )
-                    _apply_tool_choice_filter(outcome, eff_tc_mode_s, eff_tc_name_s)
+                    _apply_tool_choice_filter(outcome, eff_tc_mode_s, eff_tc_name_s, tools)
                     break
                 next_tools_s = merged_tools if forced_server_satisfied_s else tools
                 cur_pids_s, cur_pics_s = _prepare_prompt_and_pictures(cur_messages_s, tools_override=next_tools_s)
@@ -7642,7 +7641,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     tools=tools,
                     id_slot=id_slot,
                 )
-                _apply_tool_choice_filter(outcome, anth_tc_mode, anth_tc_name)
+                _apply_tool_choice_filter(outcome, anth_tc_mode, anth_tc_name, tools)
             except EngineError as exc:
                 self._send_anthropic_error(503, self._safe_engine_error_message(exc), "api_error")
                 return
