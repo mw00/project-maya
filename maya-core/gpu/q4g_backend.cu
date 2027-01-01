@@ -7305,7 +7305,7 @@ class q4g_ops final : public q4g_ops_base {
                            int32_t x_rows, float * y, int32_t ldy, int32_t T_slots, const int32_t * bucket,
                            const int32_t * tiles, int32_t ntile, bool apply_w_scale, bool reuse_x,
                            bool fuse_swiglu, float clamp_limit, bool fuse_sqrelu,
-                           int32_t max_experts) {
+                           int32_t max_experts, const int32_t * x_sel = nullptr) {
         if (max_experts <= 0) {
             throw q4::error("GPU backend: moe_pf_grouped_mm requires positive max_experts");
         }
@@ -7383,11 +7383,11 @@ class q4g_ops final : public q4g_ops_base {
                 const q4g_tc_bufs & tb  = tc_buf(l.dev, 0, (uint64_t) x_rows * (uint64_t) ldk, 0, (uint64_t) x_rows, 0, false);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
                 q4g_pf_tc(s, am, tb, reuse_x, x_div, fuse_swiglu, x_rows, clamp_limit, fuse_sqrelu, nullptr, 0,
-                          max_experts);
+                          max_experts, x_sel);
                 return (fuse_swiglu || fuse_sqrelu);
 #else
                 (void) fuse_swiglu; (void) clamp_limit; (void) fuse_sqrelu;
-                q4g_pf_tc(s, am, tb, reuse_x, x_div, false, x_rows, 0.0f, false, nullptr, 0, max_experts);
+                q4g_pf_tc(s, am, tb, reuse_x, x_div, false, x_rows, 0.0f, false, nullptr, 0, max_experts, x_sel);
                 return false;
 #endif
             }
@@ -7428,7 +7428,7 @@ class q4g_ops final : public q4g_ops_base {
                 const int64_t       ldk       = q4k_tc_ldk(am.w.n_in);
                 const q4g_tc_bufs & tb =
                     tc_buf(l.dev, 0, (uint64_t) phys_rows * (uint64_t) ldk, 0, (uint64_t) phys_rows, 0, false);
-                q4g_pf_tc(s, am, tb, reuse_x, 1, false, phys_rows, 0.0f, false, nullptr, 0, max_experts);
+                q4g_pf_tc(s, am, tb, reuse_x, 1, false, phys_rows, 0.0f, false, nullptr, 0, max_experts, x_sel);
                 return false;
             }
 #endif
@@ -7575,7 +7575,7 @@ class q4g_ops final : public q4g_ops_base {
                         am.epi   = q4_epi_scale;
                         am.alpha = w_g.scale;
                     }
-                    q4g_pf_tc(s, am, tb, false, top_k, false, tc, 0.0f, false, nullptr, 0, n_expert);
+                    q4g_pf_tc(s, am, tb, false, top_k, false, tc, 0.0f, false, nullptr, 0, n_expert, sel_c);
                     am.w     = w_u;
                     am.epi   = (w_u.type != q4::T_F8_E4M3 && w_u.scale != 1.0f) ? q4_epi_scale : q4_epi_none;
                     am.alpha = (am.epi == q4_epi_scale) ? w_u.scale : 1.0f;
@@ -7597,7 +7597,7 @@ class q4g_ops final : public q4g_ops_base {
                 float * const tmp_g = tmp_gu;
                 float * const tmp_u = tmp_gu + (int64_t) t_slots * n_out;
                 moe_pf_grouped_mm(l, w_g, x_c, n_in, top_k, tc, tmp_g, n_out, t_slots, bucket, tiles, ntile, true, false,
-                                  false, 0.0f, false, n_expert);
+                                  false, 0.0f, false, n_expert, sel_c);
                 moe_pf_grouped_mm(l, w_u, x_c, n_in, top_k, tc, tmp_u, n_out, t_slots, bucket, tiles, ntile, true,
                                   w_g.type == w_u.type, false, 0.0f, false, n_expert);
                 q4a_moe_pf_epi ep{};
@@ -7850,7 +7850,8 @@ class q4g_ops final : public q4g_ops_base {
                 Q4G_CHECK(Q4G(MemsetAsync)(lane, 0, (size_t) t_slots * (size_t) ldlane * sizeof(float), s));
             }
             moe_pf_grouped_mm(l, w_d, act + (int64_t) t0 * k0 * lda, lda, 1, t_slots, lane, ldlane, tc * k_il, bucket,
-                              tiles, ntile, apply_w_scale, false, false, 0.0f, false, n_expert);
+                              tiles, ntile, apply_w_scale, false, false, 0.0f, false, n_expert,
+                              (lsel == k0 && k0 == k_il) ? sel_c : nullptr);
             if (!skip_combine) {
                 q4a_moe_pf_epi cp{};
                 cp.x        = lane;

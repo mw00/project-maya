@@ -464,7 +464,7 @@ Q4_DEV void q4k_pftc_x_512(const q4_item & it, unsigned char * lds, const q4a_tc
         const int g = tid >> 5;
         const int l = tid & 31;
         const int t = it.bx() * 8 + g;
-        if (t >= a.T) {
+        if (!q4k_tc_x_row_live(a, t)) {
             return;
         }
         const float * src = a.x + (int64_t) t * a.ldx;
@@ -533,7 +533,7 @@ Q4_DEV void q4k_pftc_x_2048(const q4_item & it, unsigned char * lds, const q4a_t
         const int     lt   = tid & 127;
         const int     t    = it.bx() * 2 + g;
         float *       sm   = q4_lds_take<float>(lds, 16);
-        const bool    live = (t < a.T);
+        const bool    live = q4k_tc_x_row_live(a, t);
         const float * src  = live ? (a.x + (int64_t) t * a.ldx) : a.x;
         const bool    a16  = (((uintptr_t) src & 15u) == 0u);
         float         rv[4][4];
@@ -607,7 +607,7 @@ Q4_DEV void q4k_pftc_x_8192(const q4_item & it, unsigned char * lds, const q4a_t
     const int ldk = a.ldk;
     if (n <= 8192 && (n & 7) == 0 && (ldk & 7) == 0) {
         const int t = it.bx();
-        if (t >= a.T) {
+        if (!q4k_tc_x_row_live(a, t)) {
             return;
         }
         float *       sm  = q4_lds_take<float>(lds, 16);
@@ -4278,7 +4278,8 @@ bool q4g_pf_tc_supported();
 bool q4g_pf_tc_ampere_enabled();
 void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reuse_x = false, int32_t x_div = 1,
                bool fuse_swiglu = false, int32_t x_rows = 0, float clamp_limit = 0.0f, bool fuse_sqrelu = false,
-               const float * down_wts = nullptr, int32_t down_k0 = 0, int32_t max_experts = 0);
+               const float * down_wts = nullptr, int32_t down_k0 = 0, int32_t max_experts = 0,
+               const int32_t * x_sel = nullptr);
 void q4g_pf_tc_q4_0_imma_gu(q4g_stream_t s, const q4_wdesc & w_g, const q4_wdesc & w_u, const float * x, int32_t ldx,
                             int32_t x_rows, int32_t x_div, float * out, int32_t ldy, int32_t T_slots,
                             const int32_t * cols, const int32_t * tiles, int32_t n_tiles, float clamp_limit,

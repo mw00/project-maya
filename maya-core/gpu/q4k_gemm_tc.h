@@ -150,21 +150,34 @@ Q4_DEV float q4k_tc_block_max(const q4_item & it, float * sm, float v) {
 // Grid: (T), NT = 256. Single HBM read for n_in <= 8192 (registers hold up to 32 floats/thread).
 
 struct q4a_tc_x {
-    const float * x;
-    int32_t       ldx;
-    int32_t       n_in;
-    int32_t       ldk;
-    int32_t       T;
-    uint16_t *    x16;
-    uint16_t *    x16_lo;
-    float *       inv_cs;
+    const float *   x;
+    int32_t         ldx;
+    int32_t         n_in;
+    int32_t         ldk;
+    int32_t         T;
+    uint16_t *      x16;
+    uint16_t *      x16_lo;
+    float *         inv_cs;
+    const int32_t * sel   = nullptr;
+    int32_t         sel_k = 1;
 };
+
+Q4_DEV bool q4k_tc_x_row_live(const q4a_tc_x & a, int t) {
+    if (t >= a.T) return false;
+    if (a.sel == nullptr) return true;
+    if (a.sel_k <= 1) return a.sel[t] >= 0;
+    const int64_t base = (int64_t) t * a.sel_k;
+    for (int k = 0; k < a.sel_k; ++k) {
+        if (a.sel[base + k] >= 0) return true;
+    }
+    return false;
+}
 
 template <int NT, bool SPLIT>
 Q4_DEV void q4k_tc_x_to_f16(const q4_item & it, unsigned char * lds, const q4a_tc_x & a) {
     static_assert(NT == Q4_TC_NT, "q4k_tc_x_to_f16: NT is 256");
     const int t = it.bx();
-    if (t >= a.T) {
+    if (!q4k_tc_x_row_live(a, t)) {
         return;
     }
     const int     tid    = it.tid();

@@ -387,7 +387,12 @@ static bool q4g_pf_tc_hip_kernel_ready(int dev, const void * fn, int req_nt, siz
 bool q4g_pf_tc_volta_type_ok(uint32_t wtype) {
     switch (wtype) {
         case q4::T_IQ2_XXS:
+        case q4::T_IQ2_XS:
+        case q4::T_IQ2_S:
         case q4::T_IQ3_XXS:
+        case q4::T_IQ3_S:
+        case q4::T_MXFP4:
+        case q4::T_Q3_K:
         case q4::T_Q4_K:
         case q4::T_Q6_K:
         case q4::T_Q8_0:
@@ -482,7 +487,7 @@ bool q4g_pf_tc_ampere_enabled() {
 
 void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reuse_x, int32_t x_div, bool fuse_swiglu,
                int32_t x_rows, float clamp_limit, bool fuse_sqrelu, const float * down_wts, int32_t down_k0,
-               int32_t max_experts) {
+               int32_t max_experts, const int32_t * x_sel) {
     const int32_t eff_max_experts = (max_experts > 0) ? max_experts : a.max_experts;
     q4a_mm a_chk = a;
     a_chk.max_experts = eff_max_experts;
@@ -531,6 +536,8 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reu
         xa.x16    = b.x16;
         xa.x16_lo = nullptr;
         xa.inv_cs = b.inv_cs;
+        xa.sel    = x_sel;
+        xa.sel_k  = (x_div > 1) ? x_div : 1;
         auto *   kx  = &q4k_pftc_x_entry<Q4_TC_NT>;
         unsigned gx  = (unsigned) n_xr;
         size_t   lds = 16 * sizeof(float);
@@ -800,7 +807,12 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reu
         int cur_dev = 0;
         Q4G_CHECK(Q4G(GetDevice)(&cur_dev));
         const int cur_cc = q4g_pf_tc_dev_cc_cached(cur_dev);
-        if (a.n_tiles > 0 && cur_cc == 70 && q4g_pf_tc_volta_type_ok(a.w.type)) {
+        static const int32_t volta_narrow_max_t = []() -> int32_t {
+            const char *ev = std::getenv("MAYA_Q4_VOLTA_NARROW_MAX_T");
+            if (ev && ev[0]) return std::atoi(ev);
+            return 32;
+        }();
+        if (a.n_tiles > 0 && a.T <= volta_narrow_max_t && cur_cc == 70 && q4g_pf_tc_volta_type_ok(a.w.type)) {
             void (*k16)(const q4a_pf_tc) = nullptr;
             void (*k32)(const q4a_pf_tc) = nullptr;
             size_t lds16 = 0u, lds32 = 0u;
@@ -814,7 +826,12 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reu
             lds32 = q4k_pf_tc_volta_bn_lds<128, 64, 32, q4::T_##T>();                         \
             break;
                     Q4_VBN_CASE(IQ2_XXS)
+                    Q4_VBN_CASE(IQ2_XS)
+                    Q4_VBN_CASE(IQ2_S)
                     Q4_VBN_CASE(IQ3_XXS)
+                    Q4_VBN_CASE(IQ3_S)
+                    Q4_VBN_CASE(MXFP4)
+                    Q4_VBN_CASE(Q3_K)
                     Q4_VBN_CASE(Q4_K)
                     Q4_VBN_CASE(Q6_K)
                     Q4_VBN_CASE(Q8_0)
@@ -832,7 +849,12 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reu
             lds32 = q4k_pf_tc_volta_bn_lds<Q4_PFTC_NT, Q4_PFTC_A_BM, 32, q4::T_##T>();        \
             break;
                     Q4_VBN_CASE(IQ2_XXS)
+                    Q4_VBN_CASE(IQ2_XS)
+                    Q4_VBN_CASE(IQ2_S)
                     Q4_VBN_CASE(IQ3_XXS)
+                    Q4_VBN_CASE(IQ3_S)
+                    Q4_VBN_CASE(MXFP4)
+                    Q4_VBN_CASE(Q3_K)
                     Q4_VBN_CASE(Q4_K)
                     Q4_VBN_CASE(Q6_K)
                     Q4_VBN_CASE(Q8_0)
