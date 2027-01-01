@@ -15,6 +15,7 @@
 #include "multi_gpu_plan.h"
 #include "q4_dev.h"
 #include "step_graph.h"
+#include "tp_allreduce_policy.h"
 
 #include <cstdint>
 #include <functional>
@@ -27,14 +28,6 @@ namespace maya::exec {
 
 class ExpertWorkerPool;
 class TpWorkerPool;
-
-enum class TpAllReduceTransport : uint8_t {
-    Auto          = 0,  // Probe full P2P -> p2p-bf16-direct, else host-bf16 (or p2p-bf16-copy if requested)
-    P2pBf16Direct = 1,  // 1-hop P2P BF16 direct read in symmetric reduce kernel
-    P2pBf16Copy   = 2,  // Async P2P BF16 copy staging + local symmetric reduce
-    HostBf16      = 3,  // Pinned host BF16 gather -> fixed-order FP32 sum -> H2D broadcast
-    ExactFp64     = 4,  // Deterministic FP64 host all-reduce (--repeatable)
-};
 
 const char *tp_allreduce_transport_name(TpAllReduceTransport t);
 TpAllReduceTransport parse_tp_allreduce_transport(const std::string &name);

@@ -33,6 +33,8 @@ controls concurrent slots. Use `--kv-capabilities` to check cache support before
 a format. Backend and module capabilities vary. See the [interface inventory](maya-core/PARITY.md)
 and [commands](FLAGS.md).
 
+For tensor parallelism, `MAYA_TP_ALLREDUCE_MODE` defaults to `auto`. With automatic selection, `fp64`, `host-fp64`, `repeatable`, `exact` and `exact-fp64` select an exact host sum even with `MAYA_Q4_GPU_PEER=0` or `off`. Peer-off still blocks direct and copy modes. Exact sums can change the last output tokens.
+
 For existing installs, see [migration and recovery](LEGACY_MODELS.md). The
 [v1.2.48 settings reference](https://github.com/mw00/MayaEngine/blob/v1.2.48/docs/SETTINGS.md)
 documents the old engine-specific variables.

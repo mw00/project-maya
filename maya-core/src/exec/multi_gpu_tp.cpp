@@ -61,20 +61,9 @@ q4_launch make_launch(int dev, bool repeatable) {
     return l;
 }
 
-bool peer_disabled_by_env() {
-    const char *peer_env = std::getenv("MAYA_Q4_GPU_PEER");
-    return peer_env != nullptr && (std::strcmp(peer_env, "0") == 0 || std::strcmp(peer_env, "off") == 0);
-}
-
-TpAllReduceTransport env_override_transport(TpAllReduceTransport requested) {
-    if (requested == TpAllReduceTransport::ExactFp64) return requested;
-    if (peer_disabled_by_env()) return TpAllReduceTransport::HostBf16;
-    if (requested != TpAllReduceTransport::Auto) return requested;
-    const char *env = std::getenv("MAYA_TP_ALLREDUCE_MODE");
-    if (env != nullptr && env[0] != '\0') {
-        return parse_tp_allreduce_transport(env);
-    }
-    return TpAllReduceTransport::Auto;
+TpAllReduceTransport env_override_transport(TpAllReduceTransport requested, bool repeatable) {
+    const char *mode = requested == TpAllReduceTransport::Auto ? std::getenv("MAYA_TP_ALLREDUCE_MODE") : nullptr;
+    return resolve_tp_allreduce_transport(requested, repeatable, std::getenv("MAYA_Q4_GPU_PEER"), mode);
 }
 
 // Convert our transport enum to maya::tp::AllReduceMode wire value:
@@ -351,20 +340,7 @@ const char *tp_allreduce_transport_name(TpAllReduceTransport t) {
 }
 
 TpAllReduceTransport parse_tp_allreduce_transport(const std::string &name) {
-    if (name.empty() || name == "auto") return TpAllReduceTransport::Auto;
-    if (name == "direct" || name == "p2p-bf16-direct" || name == "p2p_direct") {
-        return TpAllReduceTransport::P2pBf16Direct;
-    }
-    if (name == "copy" || name == "p2p-bf16-copy" || name == "p2p_copy") {
-        return TpAllReduceTransport::P2pBf16Copy;
-    }
-    if (name == "host" || name == "host-bf16" || name == "host_bf16") {
-        return TpAllReduceTransport::HostBf16;
-    }
-    if (name == "fp64" || name == "host-fp64" || name == "repeatable") {
-        return TpAllReduceTransport::ExactFp64;
-    }
-    return TpAllReduceTransport::Auto;
+    return tp_allreduce_mode(name);
 }
 
 // =============================================================================
@@ -404,8 +380,8 @@ MultiGpuAllReduce::MultiGpuAllReduce(q4_dev_ops &ops, std::vector<int> devices, 
     if (root_rank_ < 0 || static_cast<size_t>(root_rank_) >= devices_.size()) {
         throw std::invalid_argument("MultiGpuAllReduce: root_rank out of range");
     }
-    const TpAllReduceTransport req_init = env_override_transport(preferred_transport_);
-    if (repeatable_ || req_init == TpAllReduceTransport::ExactFp64) {
+    const TpAllReduceTransport req_init = env_override_transport(preferred_transport_, repeatable_);
+    if (req_init == TpAllReduceTransport::ExactFp64) {
         effective_transport_ = TpAllReduceTransport::ExactFp64;
     } else if (devices_.size() > 1u && devices_.size() <= 8u) {
         ensure_tp_comm(max_floats > 0u ? max_floats : 8192u);
@@ -538,8 +514,8 @@ void MultiGpuAllReduce::destroy_tp_comm(bool rethrow_errors) {
 }
 
 void MultiGpuAllReduce::ensure_tp_comm(size_t n_floats) {
-    const TpAllReduceTransport req = env_override_transport(preferred_transport_);
-    if (repeatable_ || req == TpAllReduceTransport::ExactFp64) {
+    const TpAllReduceTransport req = env_override_transport(preferred_transport_, repeatable_);
+    if (req == TpAllReduceTransport::ExactFp64) {
         effective_transport_ = TpAllReduceTransport::ExactFp64;
         return;
     }
@@ -1148,7 +1124,7 @@ void MultiGpuAllReduce::all_reduce_sum(const std::vector<float *> &rank_bufs, ui
     if (rank_bufs.size() != n_ranks) throw std::invalid_argument("all_reduce_sum: rank_bufs size mismatch");
     if (n_ranks <= 1u || n_floats == 0u) return;
 
-    if (repeatable_ || env_override_transport(preferred_transport_) == TpAllReduceTransport::ExactFp64) {
+    if (env_override_transport(preferred_transport_, repeatable_) == TpAllReduceTransport::ExactFp64) {
         // Exact deterministic FP64 host all-reduce in fixed rank order via fast pinned double-buffered pool.
         all_reduce_fp64_impl(rank_bufs, n_floats, broadcast, active_mask, nullptr);
         return;
