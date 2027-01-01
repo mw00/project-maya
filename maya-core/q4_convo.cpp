@@ -1,3 +1,5 @@
+// Spec: docs/maya-core/spec/mongrelkv.md
+// SPDX-License-Identifier: Apache-2.0
 // Project Maya - Maya-Core
 //
 // The conversation state of the protocol loop: see q4_convo.h. The file layout is docs/maya-core/STATE.md section 4.
@@ -365,6 +367,7 @@ struct convo::impl {
         uint64_t                      used   = 0;
         bool                          pinned = false;
         steering_binding              steer;
+        std::string                   cache_salt;
 
         uint64_t bytes() const {
             uint64_t b = state.size() + hist.size() * sizeof(int32_t);
@@ -389,6 +392,9 @@ struct convo::impl {
         std::vector<suspended_point>  pts;
         bool                          pinned = false;
         steering_binding              steer;
+        std::string                   cache_salt;
+        std::string                   mongrel_salt;
+        int64_t                       mongrel_min_pos = 0;
     };
 
     backend &     be;
@@ -413,6 +419,12 @@ struct convo::impl {
     uint64_t               kept_b = 0;
     // the exact steering binding (Q4CV v2, G20) of the live sequence and active request
     steering_binding       live_steer;
+    // MongrelKV isolation salt (empty for standard text conversations; "mongrelkv:<sha256>" when injected).
+    // Isolated conversations never alias standard text caches and are never stashed in kept RAM or Q4CV SSD slots.
+    std::string            mongrel_salt;
+    int64_t                mongrel_min_pos = 0;
+    // Standard request prefix-cache salt (empty for default/unsalted standard requests).
+    std::string            cache_salt;
 
     // Isolated keep=0 read-only ephemeral fork state: never evicts, modifies, or exposes real owners.
     bool                                  eph_active             = false;
@@ -567,13 +579,19 @@ struct convo::impl {
             std::vector<convo_image_span> restored_spans = trim_spans_to(saved.spans, (int64_t) restored_hist.size());
             const bool                    restored_pin   = saved.pinned;
             const steering_binding        restored_steer = saved.steer;
+            std::string                   restored_salt  = saved.cache_salt;
+            std::string                   restored_mk    = saved.mongrel_salt;
+            const int64_t                 restored_mkmin = saved.mongrel_min_pos;
             rp_unwind.dismiss();
-            live       = std::move(restored_hist);
-            live_spans = std::move(restored_spans);
-            pinned     = restored_pin;
-            live_steer = restored_steer;
-            pts        = std::move(restored_pts);
-            pts_bytes  = restored_pts_bytes;
+            live            = std::move(restored_hist);
+            live_spans      = std::move(restored_spans);
+            pinned          = restored_pin;
+            live_steer      = restored_steer;
+            cache_salt      = std::move(restored_salt);
+            mongrel_salt    = std::move(restored_mk);
+            mongrel_min_pos = restored_mkmin;
+            pts             = std::move(restored_pts);
+            pts_bytes       = restored_pts_bytes;
             eph_suspended_live.reset();
         } catch (const std::exception & e) {
             const std::string primary_err =
@@ -838,15 +856,16 @@ struct convo::impl {
     }
 
     int64_t prepare_ephemeral(const std::vector<int32_t> & ids, bool cold,
-                              const std::vector<convo_image_span> & spans) {
+                              const std::vector<convo_image_span> & spans, const std::string & req_cache_salt) {
         const steering_binding target_steer = has_pending_eph_steer ? eph_steer : live_steer;
         has_pending_eph_steer               = false;
         eph_steer                           = target_steer;
 
-        // 1. Evaluate read-only prefix hits across live (only on exact steering match) and kept owners.
+        // 1. Evaluate read-only prefix hits across live (exact steering + cache_salt + non-MongrelKV) and kept owners.
         int64_t at_live = -1;
         int64_t r_live  = 0;
-        if (!cold && !live.empty() && seq >= 0 && live_steer == target_steer) {
+        if (!cold && !live.empty() && seq >= 0 && live_steer == target_steer &&
+            mongrel_salt.empty() && cache_salt == req_cache_salt) {
             r_live = reach(live, live_spans, live_positions(), ids, spans, &at_live);
         }
 
@@ -855,7 +874,7 @@ struct convo::impl {
         int64_t at_best = -1;
         if (io && !cold) {
             for (size_t i = 0; i < kept.size(); ++i) {
-                if (kept[i].steer != target_steer) {
+                if (kept[i].steer != target_steer || kept[i].cache_salt != req_cache_salt) {
                     continue;
                 }
                 int64_t       at = -1;
@@ -946,10 +965,13 @@ struct convo::impl {
                             "state_io");
             }
             std::unique_ptr<suspended_live_state> saved(new suspended_live_state());
-            saved->hist   = live;
-            saved->spans  = trim_spans_to(live_spans, (int64_t) live.size());
-            saved->pinned = pinned;
-            saved->steer  = live_steer;
+            saved->hist            = live;
+            saved->spans           = trim_spans_to(live_spans, (int64_t) live.size());
+            saved->pinned          = pinned;
+            saved->steer           = live_steer;
+            saved->cache_salt      = cache_salt;
+            saved->mongrel_salt    = mongrel_salt;
+            saved->mongrel_min_pos = mongrel_min_pos;
             be.seq_write(seq, saved->state);
             saved->pts.reserve(pts.size());
             for (const point & p : pts) {
@@ -981,6 +1003,9 @@ struct convo::impl {
             live.clear();
             live_spans.clear();
             pinned = false;
+            cache_salt.clear();
+            mongrel_salt.clear();
+            mongrel_min_pos = 0;
 
             if (use_live) {
                 try {
@@ -1265,7 +1290,8 @@ struct convo::impl {
     // is kept and the live one goes on as it is. allow_evict: false for keep=0 read-only forks so no existing kept
     // owner is ever evicted by budget or slot limits.
     void set_aside(bool move, bool allow_evict = true) {
-        if (live.empty() || seq < 0) {
+        if (live.empty() || seq < 0 || !mongrel_salt.empty()) {
+            // (a MongrelKV-isolated conversation is never set aside into shared slots)
             return;
         }
         if (!allow_evict && o.keep_max > 0 && (int) kept.size() >= o.keep_max) {
@@ -1313,9 +1339,10 @@ struct convo::impl {
             }
             return;
         }
-        c.used   = ++tick;
-        c.pinned = pinned;
-        c.steer  = live_steer;
+        c.used       = ++tick;
+        c.pinned     = pinned;
+        c.steer      = live_steer;
+        c.cache_salt = cache_salt;
         say(fmt("maya-core: slots: set aside a conversation of %zu tokens (%.1f MiB, %zu restore points%s)",
                 c.hist.size(), mib(cb), c.pts.size(), c.pinned ? ", kept for its next turn" : ""));
         kept_b += cb;
@@ -1329,6 +1356,7 @@ struct convo::impl {
             live.clear();
             live_spans.clear();
             pinned = false;
+            cache_salt.clear();
         }
     }
 
@@ -1364,14 +1392,18 @@ struct convo::impl {
             }
             throw;
         }
-        pinned = false;
+        pinned          = false;
+        cache_salt      = std::move(c.cache_salt);
+        mongrel_salt.clear();
+        mongrel_min_pos = 0;
         say(fmt("maya-core: slots: took back a conversation of %zu tokens (%zu restore points)", live.size(),
                 pts.size()));
     }
 
     // --- the prompt path ---------------------------------------------------------------------------------------
     int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & mk, std::vector<int64_t> & snap_at,
-                    bool cold, const std::vector<convo_image_span> & spans = {}, bool keep_slot = true) {
+                    bool cold, const std::vector<convo_image_span> & spans = {}, bool keep_slot = true,
+                    const std::string & req_cache_salt = {}) {
         if (eph_active || eph_suspended_live || has_pending_releases() || live_seq_needs_cleanup) {
             end_ephemeral(/*clear_pending_steer=*/false);
         }
@@ -1380,7 +1412,7 @@ struct convo::impl {
         plan_prot.clear();
         written_n = 0;
         if (!keep_slot) {
-            return prepare_ephemeral(ids, cold, spans);
+            return prepare_ephemeral(ids, cold, spans, req_cache_salt);
         }
         has_pending_eph_steer = false;
         get_seq();
@@ -1389,16 +1421,23 @@ struct convo::impl {
         }
         const int64_t n = (int64_t) ids.size();
 
+        // Standard text requests MUST NEVER reuse or alias a MongrelKV-isolated live sequence.
+        if (!mongrel_salt.empty()) {
+            drop();
+            get_seq();
+        }
+
+        const bool same_salt = (cache_salt == req_cache_salt);
         int64_t at_live = -1;
-        int64_t r_live  = cold ? 0 : reach(live, live_spans, live_positions(), ids, spans, &at_live);
+        int64_t r_live  = (cold || !same_salt) ? 0 : reach(live, live_spans, live_positions(), ids, spans, &at_live);
 
         // a kept conversation that goes further (never for a cold request: every prompt is read from token 0;
-        // exact steering_binding match required so steered/unsteered/different-scale states never cross-contaminate)
+        // exact steering_binding and cache_salt match required so states never cross-contaminate)
         size_t  best   = SIZE_MAX;
         int64_t r_best = r_live;
         if (io && !cold) {
             for (size_t i = 0; i < kept.size(); ++i) {
-                if (kept[i].steer != live_steer) {
+                if (kept[i].steer != live_steer || kept[i].cache_salt != req_cache_salt) {
                     continue;
                 }
                 int64_t       at = -1;
@@ -1445,7 +1484,7 @@ struct convo::impl {
                 if (cut_saves) {
                     set_aside(r_live == 0);
                     pinned = false;  // (the copy holds the pin)
-                    r_live = reach(live, live_spans, live_positions(), ids, spans, &at_live);
+                    r_live = same_salt ? reach(live, live_spans, live_positions(), ids, spans, &at_live) : 0;
                 }
             }
         }
@@ -1471,6 +1510,7 @@ struct convo::impl {
             live_spans.clear();
             free_all_points();
         }
+        cache_salt = req_cache_salt;
         const int64_t reused = (int64_t) live.size();
 
         // len - 1, when the live state ends right there
@@ -1652,6 +1692,9 @@ struct convo::impl {
         live.clear();
         live_spans.clear();
         pinned = false;
+        mongrel_salt.clear();
+        mongrel_min_pos = 0;
+        cache_salt.clear();
         free_all_points();
         // Finding 29: Route failed live cleanup through the shared retained-owner / ambiguity routine
         // and preserve BOTH concurrent errors if both pending and live releases fail.
@@ -1705,7 +1748,8 @@ struct convo::impl {
             return;
         }
         std::vector<kept_conv> all;
-        if (eph_suspended_live && !eph_suspended_live->hist.empty()) {
+        if (eph_suspended_live && !eph_suspended_live->hist.empty() &&
+            eph_suspended_live->mongrel_salt.empty() && eph_suspended_live->cache_salt.empty()) {
             // Preserve the real suspended live owner (including after a failed restoration attempt)
             // without mutating `tick` or exposing ephemeral fork state.
             kept_conv c;
@@ -1723,7 +1767,8 @@ struct convo::impl {
                 c.pts.push_back(std::move(k));
             }
             all.push_back(std::move(c));
-        } else if (!(eph_active && eph_uses_live_seq) && !live.empty() && seq >= 0) {
+        } else if (!(eph_active && eph_uses_live_seq) && !live.empty() && seq >= 0 &&
+                   mongrel_salt.empty() && cache_salt.empty()) {
             kept_conv c;
             try {
                 c.hist  = live;
@@ -1746,6 +1791,9 @@ struct convo::impl {
         }
         std::vector<size_t> order;
         for (size_t i = 0; i < kept.size(); ++i) {
+            if (!kept[i].cache_salt.empty()) {
+                continue;  // salted conversations are never written to shared Q4CV files
+            }
             order.push_back(i);
         }
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return kept[a].used > kept[b].used; });
@@ -2073,8 +2121,9 @@ int32_t convo::seq() {
 }
 
 int64_t convo::prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at,
-                       bool cold, const std::vector<convo_image_span> & spans, bool keep_slot) {
-    return p_->prepare(ids, m, snap_at, cold, spans, keep_slot);
+                       bool cold, const std::vector<convo_image_span> & spans, bool keep_slot,
+                       const std::string & cache_salt) {
+    return p_->prepare(ids, m, snap_at, cold, spans, keep_slot, cache_salt);
 }
 
 void convo::read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done,
@@ -2131,12 +2180,77 @@ void convo::end_ephemeral() {
 }
 
 void convo::keep() {
-    if (p_->eph_active) return;
+    if (p_->eph_active || !p_->mongrel_salt.empty()) return;
     p_->pinned = !p_->live.empty();
 }
 
 void convo::drop() {
     p_->drop();
+}
+
+void convo::inject_mongrel_kv(const std::vector<int32_t> & prefix_ids, const std::vector<uint8_t> & q4rs_state,
+                              const std::string & isolation_salt) {
+    impl & P = *p_;
+    if (isolation_salt.rfind("mongrelkv:", 0) != 0 || prefix_ids.empty()) {
+        throw error("inject_mongrel_kv: invalid isolation salt or empty prefix");
+    }
+    if (P.eph_active || P.eph_suspended_live || P.has_pending_releases() || P.live_seq_needs_cleanup) {
+        P.end_ephemeral();
+    }
+    const bool keep_on = P.io && (P.o.keep_max > 0 || P.pinned);
+    if (keep_on && P.mongrel_salt.empty() && !P.live_steer.active() &&
+        ((int64_t) P.live.size() >= P.o.keep_min || P.pinned)) {
+        P.set_aside(true);
+    } else {
+        P.drop();
+    }
+    const int32_t s = P.get_seq();
+    try {
+        P.be.seq_read(s, q4rs_state.data(), q4rs_state.size());
+        if (P.be.seq_len(s) != (int64_t) prefix_ids.size()) {
+            throw error("inject_mongrel_kv: hydrated state length does not match prefix token count");
+        }
+    } catch (...) {
+        P.drop();
+        throw;
+    }
+    P.live            = prefix_ids;
+    P.live_spans.clear();
+    P.mongrel_salt    = isolation_salt;
+    P.mongrel_min_pos = (int64_t) prefix_ids.size();
+    P.cache_salt.clear();
+    P.pinned          = false;
+    P.written_n       = 0;
+}
+
+int64_t convo::prepare_mongrel_continuation(const std::vector<int32_t> & ids, const convo_marks & mk,
+                                            std::vector<int64_t> & snap_at) {
+    impl & P = *p_;
+    snap_at.clear();
+    P.plan_roots.clear();
+    P.plan_prot.clear();
+    P.written_n = 0;
+    if (P.mongrel_salt.empty() || P.live.empty() || (int64_t) P.live.size() < P.mongrel_min_pos) {
+        throw error("prepare_mongrel_continuation: no active MongrelKV-hydrated sequence");
+    }
+    if (ids.size() <= P.live.size() || !std::equal(P.live.begin(), P.live.end(), ids.begin())) {
+        throw error("prepare_mongrel_continuation: prompt tokens do not extend the hydrated MHSP prefix");
+    }
+    const int64_t reused = (int64_t) P.live.size();
+    P.plan(ids, mk, reused, snap_at);
+    return reused;
+}
+
+const std::string & convo::isolation_salt() const {
+    return p_->mongrel_salt;
+}
+
+const std::string & convo::cache_salt() const {
+    return p_->cache_salt;
+}
+
+int64_t convo::injected_prefix_len() const {
+    return p_->mongrel_min_pos;
 }
 
 void convo::load() {

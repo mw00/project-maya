@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Spec: docs/maya-core/spec/packs.md
 # Spec: docs/maya-core/spec/web-ui.md
+# Spec: docs/maya-core/spec/mongrelkv.md
 """Unified CLI entry point for ``maya_app`` driving ``maya-core`` end-to-end.
 
 Subcommands and modes:
@@ -1130,6 +1131,12 @@ NATIVE_SERVE_COMPATIBLE_OPTIONS: frozenset[str] = frozenset(
         "--dflash",
         "--control-vector-layer-range",
         "--prefix-sharing",
+        "--enable-mongrel-kv-dir",
+        "--mongrel-kv-max-inline-bytes",
+        "--mongrel-kv-hmac-key-file",
+        "--mongrel-kv-system-prompt-sha256",
+        "--mongrel-kv-base-fingerprint",
+        "--mongrel-kv-expected-oscar-rv-folded",
         # Native boolean flags accepted by maya-core --serve
         "-h",
         "--help",
@@ -1139,6 +1146,9 @@ NATIVE_SERVE_COMPATIBLE_OPTIONS: frozenset[str] = frozenset(
         "--engram-ram",
         "--ignore-cal",
         "--recalibrate",
+        "--mongrel-kv-allow-inline",
+        "--mongrel-kv-require-system-prompt-sha256",
+        "--mongrel-kv-require-base-fingerprint",
     }
 )
 _NATIVE_RECOGNIZED_FLAGS: frozenset[str] = NATIVE_SERVE_COMPATIBLE_OPTIONS | NATIVE_NON_SERVE_ONLY_OPTIONS
@@ -2091,6 +2101,7 @@ def create_unified_runtime_server(
     mcp_config: Optional[config_store.MCPConfig] = None,
     require_existing_companions: Optional[bool] = None,
     terminal: Optional[Any] = None,
+    mongrelkv_policy: Optional[Any] = None,
 ) -> Tuple[Any, serve.EngineProcess, Optional[Any], LaunchSpec]:
     """ONE shared runtime factory used by BOTH ``launch.py`` and ``cli.py serve`` (A10/A18/A25/P0-08/P1-01).
 
@@ -2243,6 +2254,7 @@ def create_unified_runtime_server(
             explicit_cli_context=eff_explicit_cli_ctx,
             production=production,
             mcp_config=mcp_config,
+            mongrelkv_policy=mongrelkv_policy,
         )
 
         def _unified_engine_factory(spec: serve.ModelRuntimeSpec) -> serve.EngineProcess:
@@ -2695,6 +2707,16 @@ def _build_serve_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ready-timeout", type=float, default=600.0, help="Engine READY stall timeout in seconds")
     ap.add_argument("--lazy-load", action="store_true", help="Start HTTP server immediately and load model on first request (#1682)")
     ap.add_argument("--control-api-key", default=None, help="Separate API key authorizing control endpoints and control sessions (P0-S1)")
+    ap.add_argument("--enable-mongrel-kv-dir", action="append", default=[], metavar="DIR", help="Allowlist directory for MongrelKV binary memory pages (repeatable; disabled by default)")
+    ap.add_argument("--mongrel-kv-allow-inline", action="store_true", help="Allow opt-in inline base64 MongrelKV page payloads (disabled by default)")
+    ap.add_argument("--mongrel-kv-max-inline-bytes", type=int, default=serve.mongrelkv.MAX_PAGE_BYTES, help="Maximum decoded byte size for inline MongrelKV pages (<= 256 MiB)")
+    ap.add_argument("--mongrel-kv-hmac-key-file", default=None, help="File containing HMAC-SHA256 key for MongrelKV sidecar manifest verification")
+    ap.add_argument("--mongrel-kv-system-prompt-sha256", default=None, help="Required manifest system_prompt_sha256 (64 lowercase hex)")
+    ap.add_argument("--mongrel-kv-base-fingerprint", default=None, help="Required manifest base_fingerprint.vo_basis_sha256 (64 lowercase hex)")
+    ap.add_argument("--mongrel-kv-require-system-prompt-sha256", action="store_true", help="Require verified manifest system_prompt_sha256 on every MongrelKV page")
+    ap.add_argument("--mongrel-kv-require-base-fingerprint", action="store_true", help="Require verified manifest base_fingerprint on every MongrelKV page")
+    ap.add_argument("--mongrel-kv-expected-oscar-rv-folded", choices=["true", "false"], default=None, help="Require exact boolean base_fingerprint.is_oscar_rv_folded")
+    ap.add_argument("--mongrel-kv-immutable-page-cache", action="store_true", help="Opt-in path-keyed immutable disk page cache (default off; TOCTOU-safe digest cache always active)")
     return ap
 
 
@@ -2845,6 +2867,45 @@ def _cmd_serve(
     auto_restart_env = str(active_env.get("MAYA_AUTO_RESTART", "1")).strip().lower()
     auto_restart = (not known.no_auto_restart) and auto_restart_env not in ("0", "false", "off", "no")
 
+    mk_hmac_key: Optional[bytes] = None
+    if getattr(known, "mongrel_kv_hmac_key_file", None):
+        try:
+            mk_hmac_key = serve.load_hmac_key_file(known.mongrel_kv_hmac_key_file)
+        except serve.MongrelKVRequestError as exc:
+            print(f"maya_app serve: error: {exc}", file=sys.stderr)
+            return 2
+    elif active_env.get("MAYA_MONGRELKV_HMAC_KEY"):
+        mk_hmac_key = str(active_env["MAYA_MONGRELKV_HMAC_KEY"]).encode("utf-8")
+    mk_policy = serve.MongrelKVPolicy(
+        allowed_dirs=tuple(getattr(known, "enable_mongrel_kv_dir", None) or ()),
+        allow_inline_pages=bool(getattr(known, "mongrel_kv_allow_inline", False)),
+        max_inline_bytes=min(
+            max(1, int(getattr(known, "mongrel_kv_max_inline_bytes", serve.mongrelkv.MAX_PAGE_BYTES))),
+            serve.mongrelkv.MAX_PAGE_BYTES,
+        ),
+        hmac_key=mk_hmac_key,
+        require_hmac=mk_hmac_key is not None,
+        expected_system_prompt_sha256=getattr(known, "mongrel_kv_system_prompt_sha256", None),
+        require_system_prompt_sha256=bool(
+            getattr(known, "mongrel_kv_require_system_prompt_sha256", False)
+            or getattr(known, "mongrel_kv_system_prompt_sha256", None)
+        ),
+        expected_base_fingerprint=getattr(known, "mongrel_kv_base_fingerprint", None),
+        require_base_fingerprint=bool(
+            getattr(known, "mongrel_kv_require_base_fingerprint", False)
+            or getattr(known, "mongrel_kv_base_fingerprint", None)
+        ),
+        expected_is_oscar_rv_folded=(
+            None
+            if getattr(known, "mongrel_kv_expected_oscar_rv_folded", None) is None
+            else getattr(known, "mongrel_kv_expected_oscar_rv_folded") == "true"
+        ),
+        immutable_page_cache=bool(getattr(known, "mongrel_kv_immutable_page_cache", False)),
+    )
+    mk_engine_args = mk_policy.to_engine_args()
+    if getattr(known, "mongrel_kv_hmac_key_file", None):
+        mk_engine_args.extend(["--mongrel-kv-hmac-key-file", str(known.mongrel_kv_hmac_key_file)])
+
     engine_env: Optional[Dict[str, str]] = dict(env) if env is not None else None
     if str(opts.get("backend") or "").lower() == "sycl":
         sel_gpus = runtime_parity.parse_gpu_index_list(opts.get("gpus"))
@@ -2881,7 +2942,7 @@ def _cmd_serve(
             paths=paths,
             host=host,
             port=port,
-            extra_engine_args=[*cfg_extra_args, *trans.passthrough],
+            extra_engine_args=[*cfg_extra_args, *trans.passthrough, *mk_engine_args],
             base_env=engine_env,
             parallel=parallel,
             ready_timeout=float(known.ready_timeout),
@@ -2906,6 +2967,7 @@ def _cmd_serve(
             explicit_cli_context=(int(opts["ctx_max"]) if (explicit_ctx_cli and opts.get("ctx_max") is not None) else None),
             mcp_config=(merged_mcp_cfg if (base_mcp_cfg is not None or overlay_mcp_cfg is not None) else None),
             require_existing_companions=bool(active_cfg_doc is not None),
+            mongrelkv_policy=mk_policy,
         )
         if hasattr(signal, "SIGTERM"):
             try:

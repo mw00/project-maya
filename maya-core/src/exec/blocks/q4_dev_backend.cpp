@@ -1417,6 +1417,7 @@ class dev_backend final : public q4::backend {
 
     // --- state as bytes (docs/maya-core/STATE.md) --------------------------------------------------------------
     bool state_io() const override { return true; }
+    const q4::hparams * model_hparams() const override { return &m_.hp(); }
 
     void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
         check_seq(seq);

@@ -388,6 +388,45 @@
       "sycl": "shared interface",
       "os": "portable",
       "tested_on": "source inventory"
+    },
+    {
+      "id": "mongrelkv",
+      "feature": "MongrelKV external memory page hydration",
+      "covers": [
+        "flag:--enable-mongrel-kv-dir",
+        "flag:--mongrel-kv-allow-inline",
+        "flag:--mongrel-kv-base-fingerprint",
+        "flag:--mongrel-kv-expected-oscar-rv-folded",
+        "flag:--mongrel-kv-hmac-key-file",
+        "flag:--mongrel-kv-max-inline-bytes",
+        "flag:--mongrel-kv-require-base-fingerprint",
+        "flag:--mongrel-kv-require-system-prompt-sha256",
+        "flag:--mongrel-kv-system-prompt-sha256",
+        "key:mongrel_kv",
+        "key:mongrel_kv_formats",
+        "gen:cache_salt",
+        "gen:mongrel_kv_b64",
+        "gen:mongrel_kv_crc32",
+        "gen:mongrel_kv_path",
+        "gen:mongrel_kv_pos_offset",
+        "gen:mongrel_kv_sha256",
+        "gen:mongrel_kv_tenant"
+      ],
+      "status": "done",
+      "qwen4moe": [
+        "file:maya-core/q4_mongrelkv.cpp",
+        "file:maya-core/q4_serve.cpp",
+        "file:maya_app/serve/mongrelkv.py"
+      ],
+      "test": [
+        "tests/maya-core/test_mongrelkv.cpp",
+        "tests/maya-core/test_mongrelkv.py"
+      ],
+      "cuda": "shared interface",
+      "hip": "shared interface",
+      "sycl": "shared interface",
+      "os": "portable",
+      "tested_on": "source inventory"
     }
   ]
 }

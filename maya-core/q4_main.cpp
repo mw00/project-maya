@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Spec: docs/maya-core/spec/modules.md
+// Spec: docs/maya-core/spec/mongrelkv.md
 // Project Maya - Maya-Core
 //
 // maya-core, the Qwen4 MoE engine process: the command line, the start lines Maya's server and tools read
@@ -38,6 +39,7 @@
 #include "q4_model.h"
 #include "q4_modes.h"
 #include "q4_convo.h"
+#include "q4_mongrelkv.h"
 #include "q4_serve.h"
 #include "cpu/cpu_schedule_policy.h"
 #include "q4_threads.h"  // the physical-core thread count and the NUMA placement (q4_numa.h)
@@ -366,6 +368,9 @@ struct args {
     std::string mmproj;
     int64_t     enc_width  = 0;
     int64_t     enc_height = 0;
+    // MongrelKV opt-in security policy (--enable-mongrel-kv-dir, disabled by default)
+    q4::mongrelkv_policy mongrelkv;
+    std::string          mongrelkv_hmac_key_file;
 };
 
 // the Apache-2.0 + NOTICE attribution line of MayaEngine (maya-core) (see NOTICE and LICENSES.md):
@@ -508,6 +513,15 @@ const char * const USAGE =
     "                           or one picture through the tower alone with --encode-image\n"
     "  --dfly2 FILE             external DFly2 / DFly2.1 drafter GGUF (hy_v4_flash_dfly)\n"
     "  --dspark FILE            external DSpark XS2 drafter (dspark-xs2.json / dspark-xs2.bin or GGUF)\n"
+    "  --enable-mongrel-kv-dir DIR  opt-in allowlist directory for MongrelKV binary memory pages (repeatable; --serve)\n"
+    "  --mongrel-kv-allow-inline    allow opt-in inline base64 MongrelKV page payloads (--serve)\n"
+    "  --mongrel-kv-max-inline-bytes N  maximum inline MongrelKV payload size in bytes (1..268435456; --serve)\n"
+    "  --mongrel-kv-hmac-key-file FILE  0600 file containing HMAC-SHA256 key for sidecar manifest verification\n"
+    "  --mongrel-kv-system-prompt-sha256 HEX  require matching 64-hex manifest system_prompt_sha256\n"
+    "  --mongrel-kv-base-fingerprint HEX      require matching 64-hex manifest vo_basis_sha256\n"
+    "  --mongrel-kv-require-system-prompt-sha256  require verified manifest system_prompt_sha256\n"
+    "  --mongrel-kv-require-base-fingerprint      require verified manifest base_fingerprint\n"
+    "  --mongrel-kv-expected-oscar-rv-folded true|false  require exact base_fingerprint.is_oscar_rv_folded\n"
     "  --backends               list CPU and loaded GPU backends without probing devices, then exit\n"
     "  --packs                  report loaded packs and their devices, then exit\n"
     "  --version, --help        the version and the engine's Apache-2.0 / NOTICE attribution, or this text, then exit\n"
@@ -970,6 +984,81 @@ std::string parse_args(int argc, char ** argv, args & a) {
         } else if (f == "--mmproj") {
             if (v.empty()) return "--mmproj needs a file (the model's vision projector)";
             a.mmproj = v;
+        } else if (f == "--enable-mongrel-kv-dir") {
+#if !Q4_ENABLE_MONGRELKV
+            return "MongrelKV support is disabled in this build (-DQ4_ENABLE_MONGRELKV=OFF)";
+#else
+            if (v.empty()) {
+                return "--enable-mongrel-kv-dir needs a directory path";
+            }
+            a.mongrelkv.allowed_dirs.push_back(v);
+#endif
+        } else if (f == "--mongrel-kv-allow-inline") {
+#if !Q4_ENABLE_MONGRELKV
+            return "MongrelKV support is disabled in this build (-DQ4_ENABLE_MONGRELKV=OFF)";
+#else
+            a.mongrelkv.allow_inline_pages = true;
+#endif
+        } else if (f == "--mongrel-kv-max-inline-bytes") {
+#if !Q4_ENABLE_MONGRELKV
+            return "MongrelKV support is disabled in this build (-DQ4_ENABLE_MONGRELKV=OFF)";
+#else
+            if (!to_int(v, 1, (int64_t) (256u * 1024u * 1024u), n)) {
+                return "--mongrel-kv-max-inline-bytes needs an integer in 1..268435456";
+            }
+            a.mongrelkv.max_inline_bytes = (size_t) n;
+#endif
+        } else if (f == "--mongrel-kv-hmac-key-file") {
+#if !Q4_ENABLE_MONGRELKV
+            return "MongrelKV support is disabled in this build (-DQ4_ENABLE_MONGRELKV=OFF)";
+#else
+            if (v.empty()) {
+                return "--mongrel-kv-hmac-key-file needs a file path";
+            }
+            a.mongrelkv_hmac_key_file = v;
+            a.mongrelkv.require_hmac  = true;
+#endif
+        } else if (f == "--mongrel-kv-system-prompt-sha256") {
+#if !Q4_ENABLE_MONGRELKV
+            return "MongrelKV support is disabled in this build (-DQ4_ENABLE_MONGRELKV=OFF)";
+#else
+            if (v.size() != 64u) {
+                return "--mongrel-kv-system-prompt-sha256 needs a 64-hex SHA-256 digest";
+            }
+            a.mongrelkv.expected_system_prompt_sha256 = v;
+            a.mongrelkv.require_system_prompt_sha256  = true;
+#endif
+        } else if (f == "--mongrel-kv-base-fingerprint") {
+#if !Q4_ENABLE_MONGRELKV
+            return "MongrelKV support is disabled in this build (-DQ4_ENABLE_MONGRELKV=OFF)";
+#else
+            if (v.size() != 64u) {
+                return "--mongrel-kv-base-fingerprint needs a 64-hex vo_basis_sha256 digest";
+            }
+            a.mongrelkv.expected_base_fingerprint = v;
+            a.mongrelkv.require_base_fingerprint  = true;
+#endif
+        } else if (f == "--mongrel-kv-require-system-prompt-sha256") {
+#if !Q4_ENABLE_MONGRELKV
+            return "MongrelKV support is disabled in this build (-DQ4_ENABLE_MONGRELKV=OFF)";
+#else
+            a.mongrelkv.require_system_prompt_sha256 = true;
+#endif
+        } else if (f == "--mongrel-kv-require-base-fingerprint") {
+#if !Q4_ENABLE_MONGRELKV
+            return "MongrelKV support is disabled in this build (-DQ4_ENABLE_MONGRELKV=OFF)";
+#else
+            a.mongrelkv.require_base_fingerprint = true;
+#endif
+        } else if (f == "--mongrel-kv-expected-oscar-rv-folded") {
+#if !Q4_ENABLE_MONGRELKV
+            return "MongrelKV support is disabled in this build (-DQ4_ENABLE_MONGRELKV=OFF)";
+#else
+            if (v != "true" && v != "false") {
+                return "--mongrel-kv-expected-oscar-rv-folded needs 'true' or 'false'";
+            }
+            a.mongrelkv.expected_is_oscar_rv_folded = (v == "true") ? 1 : 0;
+#endif
         } else if (f == "--size") {
             const size_t x = v.find('x') == std::string::npos ? v.find('X') : v.find('x');
             if (x == std::string::npos || !to_int(v.substr(0, x), 1, 65536, n)) {
@@ -3589,6 +3678,22 @@ int run(int argc, char ** argv) {
             so.ablate_hash      = mod_ablate_bind.steering_hash;
             so.ablate_scale     = mod_ablate_bind.steering_scale;
             so.watchdog_s       = (double) watchdog;
+#if Q4_ENABLE_MONGRELKV
+            so.mongrelkv        = a.mongrelkv;
+            if (!a.mongrelkv_hmac_key_file.empty()) {
+                std::string key;
+                std::string kerr;
+                if (q4::mongrelkv_read_hmac_key_file(a.mongrelkv_hmac_key_file, key, kerr) != q4::mongrelkv_status::ok) {
+                    return fail(kerr, 2);
+                }
+                so.mongrelkv.hmac_key     = std::move(key);
+                so.mongrelkv.require_hmac = true;
+            } else if (const char * env_hmac = std::getenv("MAYA_MONGRELKV_HMAC_KEY");
+                       env_hmac != nullptr && env_hmac[0] != '\0') {
+                so.mongrelkv.hmac_key     = env_hmac;
+                so.mongrelkv.require_hmac = true;
+            }
+#endif
             for (size_t i = 0; i < vf.tokens.size(); ++i) {
                 if (vf.tokens[i] == "<|im_start|>") {
                     so.turn_id = (int32_t) i;
@@ -4366,6 +4471,23 @@ int run(int argc, char ** argv) {
     so.snapshot_written = written;
     so.no_reuse         = no_reuse;
     so.watchdog_s       = (double) watchdog;
+#if Q4_ENABLE_MONGRELKV
+    so.mongrelkv        = a.mongrelkv;
+    so.model_hp         = &hp;
+    if (!a.mongrelkv_hmac_key_file.empty()) {
+        std::string key;
+        std::string kerr;
+        if (q4::mongrelkv_read_hmac_key_file(a.mongrelkv_hmac_key_file, key, kerr) != q4::mongrelkv_status::ok) {
+            return fail(kerr, 2);
+        }
+        so.mongrelkv.hmac_key     = std::move(key);
+        so.mongrelkv.require_hmac = true;
+    } else if (const char * env_hmac = std::getenv("MAYA_MONGRELKV_HMAC_KEY");
+               env_hmac != nullptr && env_hmac[0] != '\0') {
+        so.mongrelkv.hmac_key     = env_hmac;
+        so.mongrelkv.require_hmac = true;
+    }
+#endif
     for (size_t i = 0; i < vf.tokens.size(); ++i) {
         if (vf.tokens[i] == "<|im_start|>") {
             so.turn_id = (int32_t) i;  // the turn token: restore points at the root and the last turn (7.2)

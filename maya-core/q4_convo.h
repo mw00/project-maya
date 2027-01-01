@@ -1,3 +1,5 @@
+// Spec: docs/maya-core/spec/mongrelkv.md
+// SPDX-License-Identifier: Apache-2.0
 // Project Maya - Maya-Core
 //
 // The conversation state of the protocol loop (docs/maya-core/PROTOCOL.md section 7): what one backend sequence holds,
@@ -161,7 +163,8 @@ class convo {
     // live conversation is still set aside (when keep is on, or pinned) and the prompt's points are planned as usual.
     // keep_slot: false for keep=0 read-only fork (hit prefix KV without erasing, refreshing, or evicting kept slots).
     int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at,
-                    bool cold = false, const std::vector<convo_image_span> & spans = {}, bool keep_slot = true);
+                    bool cold = false, const std::vector<convo_image_span> & spans = {}, bool keep_slot = true,
+                    const std::string & cache_salt = {});
     // After the append of ids[from..]: n_done of them were read; the points it took.
     void read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done, const std::vector<restore_point> & rps);
     // Records `n_reused` prefix tokens attached directly onto an empty sequence by a cross-slot
@@ -192,6 +195,21 @@ class convo {
     // After a failure on a keep=1 owner: nothing of the live conversation is trusted (the kept ones stay).
     // When an ephemeral keep=0 fork is active, disposes only of the ephemeral fork and preserves real owners.
     void drop();
+
+    // MongrelKV prefix/slot/SSD cache isolation: atomically hydrates `q4rs_state` into the live
+    // sequence under a cryptographic `mongrelkv:<sha256>` isolation salt. Isolated conversations
+    // never alias standard text prefix caches, are never saved into kept RAM slots or the Q4CV
+    // SSD file, and drop automatically when a standard request or a request with a different salt
+    // arrives.
+    void inject_mongrel_kv(const std::vector<int32_t> & prefix_ids, const std::vector<uint8_t> & q4rs_state,
+                           const std::string & isolation_salt);
+    // Plans restore points on the continuation suffix after inject_mongrel_kv() (never below the
+    // injected prefix boundary) and returns reused == prefix_ids.size().
+    int64_t prepare_mongrel_continuation(const std::vector<int32_t> & ids, const convo_marks & m,
+                                         std::vector<int64_t> & snap_at);
+    const std::string & isolation_salt() const;
+    const std::string & cache_salt() const;
+    int64_t             injected_prefix_len() const;
 
     // The file (no-ops without one or without backend::state_io). Never throw: a failure is a log line.
     void load();

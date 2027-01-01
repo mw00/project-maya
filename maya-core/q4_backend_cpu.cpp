@@ -1,3 +1,5 @@
+// Spec: docs/maya-core/spec/mongrelkv.md
+// SPDX-License-Identifier: Apache-2.0
 // Project Maya - Maya-Core
 //
 // The FP32 CPU reference engine (q4_ref) behind the backend interface (q4_backend.h). This file adapts calls; the
@@ -108,6 +110,7 @@ class cpu_backend final : public backend {
     }
 
     const backend_info & info() const override { return info_; }
+    const hparams *      model_hparams() const override { return &ref_.hp(); }
 
     backend_memory memory() const override {
         backend_memory r = mem_;

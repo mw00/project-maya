@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Spec: docs/maya-core/SPEC.md
+// Spec: docs/maya-core/spec/mongrelkv.md
 // Project Maya - Maya-Core
 //
 // maya-core --check-file (plan step 8.0): a GGUF file set against tools/qwen4/spec_manifest.json. q4_check.h
@@ -8628,6 +8628,15 @@ const cli_opt_spec * find_cli_opt(const std::string & tok) {
         {"--ablate-default", 1, cli_opt_owner::main_only, cli_mode_model_exec},
         {"--ablate-layer", 1, cli_opt_owner::main_only, cli_mode_model_exec},
         {"--ablate-scale", 1, cli_opt_owner::main_only, cli_mode_model_exec},
+        {"--enable-mongrel-kv-dir", 1, cli_opt_owner::main_only, cli_mode_serve},
+        {"--mongrel-kv-allow-inline", 0, cli_opt_owner::main_only, cli_mode_serve},
+        {"--mongrel-kv-max-inline-bytes", 1, cli_opt_owner::main_only, cli_mode_serve},
+        {"--mongrel-kv-hmac-key-file", 1, cli_opt_owner::main_only, cli_mode_serve},
+        {"--mongrel-kv-system-prompt-sha256", 1, cli_opt_owner::main_only, cli_mode_serve},
+        {"--mongrel-kv-base-fingerprint", 1, cli_opt_owner::main_only, cli_mode_serve},
+        {"--mongrel-kv-require-system-prompt-sha256", 0, cli_opt_owner::main_only, cli_mode_serve},
+        {"--mongrel-kv-require-base-fingerprint", 0, cli_opt_owner::main_only, cli_mode_serve},
+        {"--mongrel-kv-expected-oscar-rv-folded", 1, cli_opt_owner::main_only, cli_mode_serve},
         {"--gpus", 1, cli_opt_owner::main_only, cli_mode_backend_probe | cli_mode_plan | cli_mode_model_exec},
         {"--reserve-gb", 1, cli_opt_owner::main_only, cli_mode_probe | cli_mode_plan | cli_mode_model_exec},
         {"--layer-split", 1, cli_opt_owner::main_only, cli_mode_model_exec},
