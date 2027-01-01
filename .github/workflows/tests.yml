@@ -76,6 +76,7 @@ jobs:
           python tools/test_qwen4_parity.py
       - name: Application, upgrade and engine tooling tests
         run: |
+          python -m unittest discover -s tests -p test_image_references.py -v
           find tests/maya-core -name 'test_*.py' -print0 | sort -z |
             while IFS= read -r -d '' file; do
               python -m unittest discover -s "$(dirname "$file")" -p "$(basename "$file")" -v || exit 1

@@ -1,3 +1,5 @@
+# Spec: docs/maya-core/spec/model-template.md
+# Image reference contract: docs/app/image-references.md
 # SPDX-License-Identifier: MIT
 """Clean-room HTTP/1.1 chunked keep-alive server for Maya-Core.
 
@@ -88,6 +90,7 @@ from .web_api import (
     probe_nvme_temps,
     scan_leftover_files,
 )
+from .image_refs import ImageReferenceMiss, ImageReferences
 from .loop_guard import (
     ACTION_CLOSE_THINKING,
     ACTION_PENALTY,
@@ -1667,6 +1670,11 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: MayaHTTPServer  # type: ignore[assignment]
 
+    def handle_one_request(self) -> None:
+        self._image_scope = None
+        self._image_session_token = None
+        super().handle_one_request()
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         if self.server.log_callback is not None:
             self.server.log_callback(format % args)
@@ -1827,6 +1835,27 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.wfile.flush()
 
+    def end_headers(self) -> None:
+        token = getattr(self, "_image_session_token", None)
+        if token:
+            self.send_header("X-Maya-Image-Session", token)
+            self.send_header("Access-Control-Expose-Headers", "X-Maya-Image-Session")
+        super().end_headers()
+
+    def _image_request_scope(self) -> str:
+        # Only identities accepted by the existing authorization gate are usable.
+        owner = self._request_session_owner()
+        if owner:
+            return "session:" + owner
+        credential = self._accepted_api_credential()
+        if credential is not None:
+            return "key:" + hashlib.sha256(credential.encode()).hexdigest()
+        token = (self.headers.get("X-Maya-Image-Session") or "").strip()
+        if not re.fullmatch(r"[0-9a-f]{64}", token):
+            token = secrets.token_hex(32)
+        self._image_session_token = token
+        return "anonymous:" + token
+
     def _is_loopback_client(self) -> bool:
         addr = getattr(self, "client_address", None)
         if not addr:
@@ -1834,11 +1863,10 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         host = str(addr[0] or "").strip().lower()
         return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost")
 
-    def _is_authorized(self) -> bool:
+    def _accepted_api_credential(self) -> str | None:
+        """Return the accepted credential using the inference gate's matching priority."""
         expected = self.server.config.api_key
         ctrl_key = self.server.config.control_api_key
-        if not expected and not ctrl_key:
-            return True
         auth = self.headers.get("Authorization") or ""
         token = ""
         if auth.lower().startswith("bearer "):
@@ -1846,12 +1874,17 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         else:
             token = (self.headers.get("X-API-Key") or "").strip()
         if expected and token and hmac.compare_digest(token, expected):
-            return True
+            return expected
         if ctrl_key:
             ctrl_tok = (self.headers.get("X-Maya-Control-Key") or "").strip() or token
             if ctrl_tok and hmac.compare_digest(ctrl_tok, ctrl_key):
-                return True
-        return False
+                return ctrl_key
+        return None
+
+    def _is_authorized(self) -> bool:
+        if not self.server.config.api_key and not self.server.config.control_api_key:
+            return True
+        return self._accepted_api_credential() is not None
 
     def _is_wildcard_bind(self) -> bool:
         cfg_host = str(self.server.config.host or "127.0.0.1").strip().lower()
@@ -2155,6 +2188,14 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             {"error": {"message": message, "type": err_type, "code": None}},
         )
 
+    def _send_image_bad_request(self, exc: ValueError, *, prefix: str = "") -> None:
+        if isinstance(exc, ImageReferenceMiss):
+            self._send_json(400, {"error": {
+                "message": str(exc), "type": "BadRequestError", "param": None, "code": 400,
+            }})
+        else:
+            self._send_openai_error(400, prefix + str(exc))
+
     def _send_anthropic_error(self, status: int, message: str, err_type: str = "invalid_request_error") -> None:
         self._send_json(
             status,
@@ -2233,7 +2274,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, X-API-Key, X-Maya-Control-Key, X-Maya-Session, X-Maya-CSRF, X-Maya-Requested-With, anthropic-version",
+            "Content-Type, Authorization, X-API-Key, X-Maya-Control-Key, X-Maya-Session, X-Maya-CSRF, X-Maya-Requested-With, X-Maya-Image-Session, anthropic-version",
         )
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close" if close else "keep-alive")
@@ -2429,6 +2470,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 else:
                     self._send_openai_error(status, msg, "authentication_error")
                 return
+
+        if path in inference_paths:
+            self._image_scope = self._image_request_scope()
 
         post_handlers = {
             "/apply-template": self._handle_apply_template,
@@ -5355,6 +5399,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         snapshot: tuple[Any, Any, Any, Callable[..., str], str] | None = None,
+        image_scope: str | None = None,
     ) -> tuple[list[int], list[tuple[int, int, int, bytes]], list[dict[str, Any]], int, bool]:
         """Unified prompt rendering, pre-allocation image budget enforcement, and exact per-image prompt positions (P1-03 / P1-S4)."""
         if snapshot is not None:
@@ -5363,23 +5408,33 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             tokenizer = self.server.tokenizer
             renderer = self.server._template_renderer
 
+        scope = image_scope if image_scope is not None else getattr(self, "_image_scope", None)
         imgs = extract_prompt_images(messages)
         raw_images: list[bytes] = []
         remaining_encoded = MAX_REQUEST_ENCODED_IMAGE_BYTES
-        for img_spec in imgs:
-            # Pass remaining request encoded budget BEFORE base64 decoding (P1-S4)!
-            raw_bytes = extract_image_bytes(img_spec, remaining_encoded_bytes=remaining_encoded)
+        request_images: dict[str, bytes] = {}
+        for index, img_spec in enumerate(imgs):
+            image_id = img_spec.get("uuid")
+            raw_bytes = request_images.get(image_id) if image_id and scope else None
+            if raw_bytes is None and image_id:
+                raw_bytes = self.server.image_references.get(scope, image_id)
+            if raw_bytes is None:
+                if img_spec["kind"] == "reference":
+                    raise ImageReferenceMiss(f"Cache miss for image at index {index} but data is not provided.")
+                raw_bytes = extract_image_bytes(img_spec, remaining_encoded_bytes=remaining_encoded)
             remaining_encoded -= len(raw_bytes)
             if remaining_encoded < 0:
                 raise BadRequestError(
                     f"combined encoded image payload exceeds request limit ({MAX_REQUEST_ENCODED_IMAGE_BYTES} bytes)"
                 )
             raw_images.append(raw_bytes)
+            if image_id and scope:
+                request_images.setdefault(image_id, raw_bytes)
 
         # Decode and count images passing remaining decoded RGB budget BEFORE allocation (P1-S4)!
         decoded_images: list[tuple[int, bool, tuple[int, int, bytes]]] = []
         remaining_decoded = MAX_REQUEST_DECODED_IMAGE_BYTES
-        for raw_bytes in raw_images:
+        for img_spec, raw_bytes in zip(imgs, raw_images):
             cnt, is_exact, (w, h, rgb) = self.server.vision_counter.count_image(
                 raw_bytes,
                 max_decoded_bytes=remaining_decoded,
@@ -5389,6 +5444,19 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 raise BadRequestError(
                     f"combined decoded image payload exceeds request limit ({MAX_REQUEST_DECODED_IMAGE_BYTES} bytes)"
                 )
+            image_id = img_spec.get("uuid")
+            if image_id and scope:
+                bound = self.server.image_references.bind(scope, image_id, raw_bytes)
+                if bound != raw_bytes:
+                    # Concurrent first registration won. Charge its bytes as well.
+                    if len(bound) > len(raw_bytes) + remaining_encoded:
+                        raise BadRequestError("combined encoded image payload exceeds request limit")
+                    remaining_encoded += len(raw_bytes) - len(bound)
+                    remaining_decoded += len(rgb)
+                    cnt, is_exact, (w, h, rgb) = self.server.vision_counter.count_image(
+                        bound, max_decoded_bytes=remaining_decoded,
+                    )
+                    remaining_decoded -= len(rgb)
             decoded_images.append((int(cnt), bool(is_exact), (w, h, rgb)))
 
         # Replace each image content block in-place with a unique sentinel so we compute EXACT per-image prompt token positions (P1-03)!
@@ -5519,7 +5587,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             res = self._count_prompt_and_vision_tokens(body)
         except (ValueError, BadRequestError) as exc:
-            self._send_openai_error(400, str(exc))
+            self._send_image_bad_request(exc)
             return
         self._send_json(
             200,
@@ -5541,7 +5609,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             res = self._count_prompt_and_vision_tokens(body)
         except (ValueError, BadRequestError) as exc:
-            self._send_openai_error(400, str(exc))
+            self._send_image_bad_request(exc)
             return
         self._send_json(200, res)
 
@@ -5616,7 +5684,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 snapshot=snapshot,
             )
         except (BadRequestError, ValueError) as exc:
-            self._send_openai_error(400, str(exc))
+            self._send_image_bad_request(exc)
             return
 
         resp_id = f"resp_{uuid.uuid4().hex[:16]}"
@@ -6562,6 +6630,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 self._send_openai_error(400, "'id_slot' must be an integer >= -1")
                 return
 
+        image_scope = getattr(self, "_image_scope", None)
+
         def _prepare_prompt_and_pictures(
             msgs: Sequence[Mapping[str, Any]],
             *,
@@ -6575,6 +6645,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 enable_thinking=in_thinking if (enable_thinking is not None or in_thinking) else None,
                 reasoning_effort=reasoning_effort_val,
                 snapshot=snapshot,
+                image_scope=image_scope,
             )
             return pids, mmi_pics
 
@@ -6584,7 +6655,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             self._send_openai_error(400, str(exc))
             return
         except (BadRequestError, ValueError) as exc:
-            self._send_openai_error(400, f"invalid prompt image: {exc}")
+            self._send_image_bad_request(exc, prefix="invalid prompt image: ")
             return
 
         cmpl_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
@@ -6655,6 +6726,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 enable_thinking=in_thinking if (enable_thinking is not None or in_thinking) else None,
                 reasoning_effort=reasoning_effort_val,
                 snapshot=snapshot,
+                image_scope=image_scope,
             )
             return pids, mmi_pics
 
@@ -7965,6 +8037,7 @@ class MayaHTTPServer(ThreadingHTTPServer):
             validated_mcp_cfg = config_store.load_mcp_config_file(self.config.mcp_config_path, dedicated=True)
         self.mcp_manager = ServerMCPManager()
         live_vision_probe = getattr(self.engine, "count_image_tokens", None)
+        self.image_references = ImageReferences()
         self.vision_counter = VisionTokenCounter(
             exact_probe=(live_vision_probe if callable(live_vision_probe) else None),
         )
