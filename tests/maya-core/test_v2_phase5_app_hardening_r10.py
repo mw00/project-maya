@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Spec: docs/maya-core/spec/test-runner.md
 """Phase 5A App Hardening Round 10 regression and discriminating tests.
-
 Covers all 20 Round 10 findings (7 P0 / 11 P1 / 2 P2) plus probe_results polish:
   P0 (7): N13, A02, A03, A04, A13, A18, A30
   P1 (11): N08, A17, A24, L1 P1-05, L1 P1-08, N10, I01, N15, N16, N17, N18
@@ -380,6 +380,19 @@ def _build_real_signed_linux_installer(
 
 
 class TestPhase5AppHardeningR10(unittest.TestCase):
+    def setUp(self) -> None:
+        # These tests use synthetic signed bundles with CUDA/HIP packs and run on
+        # CPU-only CI hosts. Pin the host detection used by the v2.0.2 pack-selection
+        # guard so the tests do not depend on the machine's GPU or ROCm runtime.
+        patches = (
+            mock.patch.object(inst_mgr.InstallManager, "_detect_gpu_vendors", return_value={"cuda"}),
+            mock.patch.object(inst_mgr.InstallManager, "_detect_cuda_pack", return_value="cuda13"),
+            mock.patch.object(inst_mgr.InstallManager, "_linux_rocm_available", return_value=True),
+        )
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
     # ------------------------------------------------------------------
     # 1. P0 N13: Preserve .generations/notes/, refuse ambiguous .generations/,
     #            verify stale hashes before unlink, and exclusive temp names
@@ -1117,7 +1130,7 @@ class TestPhase5AppHardeningR10(unittest.TestCase):
                     if not switched["done"]:
                         switched["done"] = True
                         # Concurrent activation of b_hip (NO cuda13)!
-                        self_m.install_from_bundle(b_hip, probe_binary=False)
+                        self_m.install_from_bundle(b_hip, probe_binary=False, preferred_pack="hip")
                     return real_commit(self_m, *args, **kwargs)
 
                 paths1 = maya_paths.resolve_paths(data_dir=dd1)
@@ -1146,7 +1159,7 @@ class TestPhase5AppHardeningR10(unittest.TestCase):
                 def _switch_hip_to_cuda_once(self_m: inst_mgr.InstallManager, *args: Any, **kwargs: Any) -> Any:
                     if not switched2["done"]:
                         switched2["done"] = True
-                        self_m.install_from_bundle(b_cuda, probe_binary=False)
+                        self_m.install_from_bundle(b_cuda, probe_binary=False, preferred_pack="cuda13")
                     return real_commit(self_m, *args, **kwargs)
 
                 opts_cpu = inst_boot.BootstrapOptions(
@@ -1188,7 +1201,7 @@ class TestPhase5AppHardeningR10(unittest.TestCase):
                     if not rebased["done"]:
                         rebased["done"] = True
                         # Concurrent switch to b_hip right before lock acquisition forces real rebase!
-                        mgr2.install_from_bundle(b_hip, probe_binary=False)
+                        mgr2.install_from_bundle(b_hip, probe_binary=False, preferred_pack="hip")
                     return {
                         "config_path": dd2 / "config" / "models" / "maya-qwen4moe.json",
                         "config_bytes": json.dumps({"packs": list(pset)}).encode("utf-8"),
