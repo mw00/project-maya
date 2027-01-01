@@ -92,6 +92,7 @@ from .loop_guard import (
     ACTION_CLOSE_THINKING,
     ACTION_PENALTY,
     ACTION_STOP,
+    BOS_ID,
     LoopGuard,
     detect_tool_loop,
 )
@@ -101,6 +102,19 @@ from .models_control import (
     ModelsControlError,
     ModelsController,
 )
+
+def _guard_bos_id(tokenizer: Any, dialect: Any) -> int | None:
+    """Return BOS token ID for DeepSeek-V4.1-Flash (ds4) dialects, else None."""
+    if getattr(dialect, "name", None) != "ds4":
+        return None
+    bos = getattr(tokenizer, "bos_token_id", None)
+    if bos is None:
+        inner = getattr(tokenizer, "_tok", None)
+        bos = getattr(inner, "bos_token_id", None)
+    if bos is None:
+        return BOS_ID
+    return int(bos)
+
 
 MAYA_MAX_BODY_MIB_ENV = "MAYA_MAX_BODY_MIB"
 DEFAULT_MAX_BODY_MIB = 64.0
@@ -6015,6 +6029,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 guard = LoopGuard(
                     think_end=think_end_id,
                     in_thinking=in_thinking,
+                    bos_id=_guard_bos_id(tokenizer, dialect),
                 )
 
             current_prompt = list(prompt_ids)
