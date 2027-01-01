@@ -645,10 +645,7 @@ void CpuRamExpertLane::eval_cpu_expert_batch_into(const ExpertPool &pool, const 
         if (use_hybrid_sprint_matvec(w)) {
             q4::cpu::hybrid_gemm(w, x_in, w.n_in, M, y_out, w.n_out, nullptr);
         } else {
-            for (int64_t m = 0; m < M; ++m) {
-                q4::cpu::matvec(lane_, nullptr, w, x_in + static_cast<size_t>(m) * static_cast<size_t>(w.n_in),
-                                y_out + static_cast<size_t>(m) * static_cast<size_t>(w.n_out));
-            }
+            q4::cpu::matmul(lane_, nullptr, w, x_in, w.n_in, M, y_out, w.n_out);
         }
     };
 
@@ -893,6 +890,7 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
     // routing weights, scales, and tensor specs BEFORE staging or queueing ANY GPU work.
     for (size_t i = 0; i < n_sel; ++i) {
         const int32_t raw = args.h_sel[i];
+        if (raw == -1 && args.allow_masked_slots) continue;
         if (raw < 0 || static_cast<uint32_t>(raw) >= n_expert) {
             throw std::invalid_argument("CpuRamExpertLane::execute: expert id out of range");
         }
@@ -980,8 +978,10 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
     int32_t        cpu_t1       = 0;
     for (int32_t t = 0; t < T; ++t) {
         for (int32_t k = 0; k < k_used; ++k) {
-            const size_t   sidx = static_cast<size_t>(t) * static_cast<size_t>(k_used) + static_cast<size_t>(k);
-            const uint32_t eid  = static_cast<uint32_t>(args.h_sel[sidx]);
+            const size_t  sidx   = static_cast<size_t>(t) * static_cast<size_t>(k_used) + static_cast<size_t>(k);
+            const int32_t raw_id = args.h_sel[sidx];
+            if (raw_id == -1 && args.allow_masked_slots) continue;
+            const uint32_t eid   = static_cast<uint32_t>(raw_id);
             const float    wt   = args.h_wts[sidx];
             if (use_cpu_lane && pool.is_ram_resident(args.group, eid)) {
                 cpu_slots.push_back(SlotRef{t, eid, wt});
@@ -1380,8 +1380,13 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
                 h_sel_ptr = h_sel_vec.data();
             }
             for (size_t i = 0; i < n_sel; ++i) {
-                const uint32_t eid = static_cast<uint32_t>(args.h_sel[i]);
-                h_sel_ptr[i]       = (use_cpu_lane && pool.is_ram_resident(args.group, eid)) ? -1 : args.h_sel[i];
+                const int32_t raw_id = args.h_sel[i];
+                if (raw_id == -1 && args.allow_masked_slots) {
+                    h_sel_ptr[i] = -1;
+                    continue;
+                }
+                const uint32_t eid = static_cast<uint32_t>(raw_id);
+                h_sel_ptr[i]       = (use_cpu_lane && pool.is_ram_resident(args.group, eid)) ? -1 : raw_id;
             }
             ops.copy(launch, d_sel_vram_, h_sel_ptr, sel_bytes);
             if (h_sel_pinned_ == nullptr) {
@@ -1457,10 +1462,7 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
             if (use_hybrid_sprint_matvec(sub)) {
                 q4::cpu::hybrid_gemm(sub, x_in, w.n_in, M, y_base + static_cast<size_t>(r0), y_stride, nullptr);
             } else {
-                for (int64_t m = 0; m < M; ++m) {
-                    q4::cpu::matvec(lane_, nullptr, sub, x_in + static_cast<size_t>(m) * static_cast<size_t>(w.n_in),
-                                    y_base + static_cast<size_t>(m) * static_cast<size_t>(y_stride) + static_cast<size_t>(r0));
-                }
+                q4::cpu::matmul(lane_, nullptr, sub, x_in, w.n_in, M, y_base + static_cast<size_t>(r0), y_stride);
             }
         };
 

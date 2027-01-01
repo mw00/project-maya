@@ -190,6 +190,8 @@ struct HybridMoEArgs {
     bool           gpu_vram_inits_out           = false;
     // True when gpu_vram_batch_fn needs RAM slots masked to -1 in d_sel_vram for T > 8.
     bool           gpu_needs_masked_sel_prefill = false;
+    // True when h_sel may contain -1 masked slots (e.g. remote EP experts in multi-GPU TP).
+    bool           allow_masked_slots           = false;
 };
 
 class CpuRamExpertLane {
