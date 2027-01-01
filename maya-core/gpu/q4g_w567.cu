@@ -10,14 +10,13 @@
 #include "q4k_glm53.h"
 #include <atomic>
 #include "q4k_ds4.h"
+#include "q4k_engram_split.h"
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
 #    include "q4g_ctx.h"
 #endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
 #include "q4g_rdna_h41i.h"
 #endif
-
-#include <atomic>
 #include <string>
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_norm_rope_ext_entry(const maya_norm_rope_desc d) {
@@ -2269,13 +2268,14 @@ void q4g_ds4_ext(q4g_stream_t s, const q4a_ds4 & a, float * scratch, uint64_t sc
             Q4_LAUNCH(k, dim3(ceil_u((size_t) a.w_g.n_out, 16u), (unsigned) a.T, 1u), dim3(q4k_ds4_nt), lds, s, a);
             break;
         }
-        case q4_ds4_engram_decode: {
+        case q4_ds4_engram_decode:
             if (a.T <= 0 || a.E <= 0 || !a.out) return;
             if (a.mode != 0 && !a.raw_u8) throw q4::error("ds4_ext: engram_decode missing raw_u8");
-            Q4_LAUNCH((&q4k_ds4_engram_decode_entry<q4k_ds4_nt>),
-                      dim3(ceil_u((size_t) a.E, q4k_ds4_nt), (unsigned) a.T, 1u), dim3(q4k_ds4_nt), 0, s, a);
+            q4_for_each_engram_chunk(a, [&](const q4a_ds4 & part) {
+                Q4_LAUNCH((&q4k_ds4_engram_decode_entry<q4k_ds4_nt>),
+                          dim3(ceil_u((size_t) part.E, q4k_ds4_nt), (unsigned) part.T), dim3(q4k_ds4_nt), 0, s, part);
+            });
             break;
-        }
         case q4_ds4_gather_rows: {
             if (a.T <= 0 || a.E <= 0 || !a.x || !a.sel_in || !a.out) return;
             Q4_LAUNCH((&q4k_ds4_gather_rows_entry<q4k_ds4_nt>),
