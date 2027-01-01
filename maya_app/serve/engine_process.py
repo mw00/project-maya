@@ -1127,17 +1127,13 @@ class EngineProcess:
                 return False
             if rid is not None:
                 target_handle = self._slots_by_rid.get(rid)
-                if target_handle is not None and generation is not None and target_handle.generation != generation:
-                    return False
             elif slot_id is not None:
                 target_handle = self._slots_by_id.get(slot_id)
-                if target_handle is not None and generation is not None and target_handle.generation != generation:
-                    return False
             elif self.parallel == 1 and self._single_active_rid is not None:
                 target_handle = self._slots_by_rid.get(self._single_active_rid)
 
             if rid is not None or slot_id is not None:
-                if target_handle is None:
+                if target_handle is None or (generation is not None and target_handle.generation != generation):
                     return False
                 target_handle.cancelled.set()
             else:
@@ -1155,10 +1151,9 @@ class EngineProcess:
         else:
             cmd = "STOP"
         try:
-            self._write_line(cmd)
+            return self._write_line(cmd, target=target_handle)
         except OSError:
             return False
-        return True
 
     def pause(
         self,
@@ -1175,14 +1170,11 @@ class EngineProcess:
                 return False
             if rid is not None:
                 target_handle = self._slots_by_rid.get(rid)
-                if target_handle is not None and generation is not None and target_handle.generation != generation:
-                    return False
             elif slot_id is not None:
                 target_handle = self._slots_by_id.get(slot_id)
-                if target_handle is not None and generation is not None and target_handle.generation != generation:
+            if rid is not None or slot_id is not None:
+                if target_handle is None or (generation is not None and target_handle.generation != generation):
                     return False
-            if (rid is not None or slot_id is not None) and target_handle is None:
-                return False
             if target_handle is not None:
                 target_handle.paused.set()
 
@@ -1198,10 +1190,9 @@ class EngineProcess:
         else:
             cmd = f"PAUSE{suffix}"
         try:
-            self._write_line(cmd)
+            return self._write_line(cmd, target=target_handle)
         except OSError:
             return False
-        return True
 
     def health(self) -> dict[str, Any]:
         """Return a sanitized structured health & telemetry snapshot (P1-06)."""
@@ -1307,13 +1298,18 @@ class EngineProcess:
                 handle.finished.set()
             self._slot_cond.notify_all()
 
-    def _write_line(self, line: str) -> None:
+    def _write_line(self, line: str, *, target: SlotHandle | None = None) -> bool:
         with self._write_lock:
             proc = self._proc
+            # A bare control must precede the next GEN or be discarded. The
+            # slot lock in _resolve_handle is released before any pipe I/O.
+            if target is not None and self._resolve_handle(rid=target.rid, generation=target.generation) is not target:
+                return False
             if proc is None or proc.stdin is None or proc.stdin.closed:
                 raise OSError("engine stdin is closed")
             proc.stdin.write(line + "\n")
             proc.stdin.flush()
+            return True
 
     def _stderr_loop(self, stream: Any) -> None:
         if stream is None:
