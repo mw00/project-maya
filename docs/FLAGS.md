@@ -21,3 +21,7 @@ status keys and generation fields by feature. The [protocol](maya-core/PROTOCOL.
 explains which fields belong on the process connection.
 
 The old engine selector does not start a second binary. See [rollback](LEGACY_MODELS.md).
+
+| HTTP service option | Default | Effect |
+| --- | --- | --- |
+| `--enable-cuda-sleep` | off | Enable Linux CUDA host-RAM checkpoint controls; see [CUDA sleep](CUDA_SLEEP.md). |
