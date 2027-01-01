@@ -2113,6 +2113,9 @@ void q4g_ds4_ext(q4g_stream_t s, const q4a_ds4 & a, float * scratch, uint64_t sc
                     case q4::T_IQ2_S:   if (k256) kf = &q4k_ds4_moe_gu_clamp_fast_entry<q4k_ds4_nt, q4::T_IQ2_S>; break;
                     case q4::T_IQ3_XXS: if (k256) kf = &q4k_ds4_moe_gu_clamp_fast_entry<q4k_ds4_nt, q4::T_IQ3_XXS>; break;
                     case q4::T_IQ3_S:   if (k256) kf = &q4k_ds4_moe_gu_clamp_fast_entry<q4k_ds4_nt, q4::T_IQ3_S>; break;
+                    case q4::T_MXFP4:   kf = &q4k_ds4_moe_gu_clamp_fast_entry<q4k_ds4_nt, q4::T_MXFP4>; break;
+                    case q4::T_Q3_K:    if (k256) kf = &q4k_ds4_moe_gu_clamp_fast_entry<q4k_ds4_nt, q4::T_Q3_K>; break;
+                    case q4::T_IQ2_XS:  if (k256) kf = &q4k_ds4_moe_gu_clamp_fast_entry<q4k_ds4_nt, q4::T_IQ2_XS>; break;
                     default: break;
                 }
                 if (kf != nullptr) {
@@ -2159,6 +2162,9 @@ void q4g_ds4_ext(q4g_stream_t s, const q4a_ds4 & a, float * scratch, uint64_t sc
                     case q4::T_IQ2_S:   if (k256) kf = &q4k_ds4_moe_proj_fast_entry<q4k_ds4_nt, q4::T_IQ2_S>; break;
                     case q4::T_IQ3_XXS: if (k256) kf = &q4k_ds4_moe_proj_fast_entry<q4k_ds4_nt, q4::T_IQ3_XXS>; break;
                     case q4::T_IQ3_S:   if (k256) kf = &q4k_ds4_moe_proj_fast_entry<q4k_ds4_nt, q4::T_IQ3_S>; break;
+                    case q4::T_MXFP4:   kf = &q4k_ds4_moe_proj_fast_entry<q4k_ds4_nt, q4::T_MXFP4>; break;
+                    case q4::T_Q3_K:    if (k256) kf = &q4k_ds4_moe_proj_fast_entry<q4k_ds4_nt, q4::T_Q3_K>; break;
+                    case q4::T_IQ2_XS:  if (k256) kf = &q4k_ds4_moe_proj_fast_entry<q4k_ds4_nt, q4::T_IQ2_XS>; break;
                     default: break;
                 }
                 if (kf != nullptr) {
@@ -2207,6 +2213,9 @@ void q4g_ds4_ext(q4g_stream_t s, const q4a_ds4 & a, float * scratch, uint64_t sc
                     case q4::T_IQ2_S:   if (k256) kp = &q4k_ds4_moe_down_part_entry<q4k_ds4_nt, q4::T_IQ2_S>; break;
                     case q4::T_IQ3_XXS: if (k256) kp = &q4k_ds4_moe_down_part_entry<q4k_ds4_nt, q4::T_IQ3_XXS>; break;
                     case q4::T_IQ3_S:   if (k256) kp = &q4k_ds4_moe_down_part_entry<q4k_ds4_nt, q4::T_IQ3_S>; break;
+                    case q4::T_MXFP4:   kp = &q4k_ds4_moe_down_part_entry<q4k_ds4_nt, q4::T_MXFP4>; break;
+                    case q4::T_Q3_K:    if (k256) kp = &q4k_ds4_moe_down_part_entry<q4k_ds4_nt, q4::T_Q3_K>; break;
+                    case q4::T_IQ2_XS:  if (k256) kp = &q4k_ds4_moe_down_part_entry<q4k_ds4_nt, q4::T_IQ2_XS>; break;
                     default: break;
                 }
                 const uint64_t q_row_f = q4k_ds4_down_par_qrow_floats(a.w_g.n_in);
@@ -2248,6 +2257,9 @@ void q4g_ds4_ext(q4g_stream_t s, const q4a_ds4 & a, float * scratch, uint64_t sc
                     case q4::T_IQ2_S:   if (k256) kf = &q4k_ds4_moe_down_fast_entry<q4k_ds4_nt, q4::T_IQ2_S>; break;
                     case q4::T_IQ3_XXS: if (k256) kf = &q4k_ds4_moe_down_fast_entry<q4k_ds4_nt, q4::T_IQ3_XXS>; break;
                     case q4::T_IQ3_S:   if (k256) kf = &q4k_ds4_moe_down_fast_entry<q4k_ds4_nt, q4::T_IQ3_S>; break;
+                    case q4::T_MXFP4:   kf = &q4k_ds4_moe_down_fast_entry<q4k_ds4_nt, q4::T_MXFP4>; break;
+                    case q4::T_Q3_K:    if (k256) kf = &q4k_ds4_moe_down_fast_entry<q4k_ds4_nt, q4::T_Q3_K>; break;
+                    case q4::T_IQ2_XS:  if (k256) kf = &q4k_ds4_moe_down_fast_entry<q4k_ds4_nt, q4::T_IQ2_XS>; break;
                     default: break;
                 }
                 if (kf != nullptr) {
@@ -2332,6 +2344,12 @@ void q4g_ds4_check() {
                      "q4k_ds4_moe_gu_clamp_fast<256,IQ3_XXS>");
     q4g_check_kernel(&q4k_ds4_moe_gu_clamp_fast_entry<q4k_ds4_nt, q4::T_IQ3_S>, q4k_ds4_nt,
                      "q4k_ds4_moe_gu_clamp_fast<256,IQ3_S>");
+    q4g_check_kernel(&q4k_ds4_moe_gu_clamp_fast_entry<q4k_ds4_nt, q4::T_MXFP4>, q4k_ds4_nt,
+                     "q4k_ds4_moe_gu_clamp_fast<256,MXFP4>");
+    q4g_check_kernel(&q4k_ds4_moe_gu_clamp_fast_entry<q4k_ds4_nt, q4::T_Q3_K>, q4k_ds4_nt,
+                     "q4k_ds4_moe_gu_clamp_fast<256,Q3_K>");
+    q4g_check_kernel(&q4k_ds4_moe_gu_clamp_fast_entry<q4k_ds4_nt, q4::T_IQ2_XS>, q4k_ds4_nt,
+                     "q4k_ds4_moe_gu_clamp_fast<256,IQ2_XS>");
     q4g_check_kernel(&q4k_ds4_moe_proj_fast_entry<q4k_ds4_nt, q4::T_Q4_0>, q4k_ds4_nt,
                      "q4k_ds4_moe_proj_fast<256,Q4_0>");
     q4g_check_kernel(&q4k_ds4_moe_proj_fast_entry<q4k_ds4_nt, q4::T_Q4_K>, q4k_ds4_nt,
@@ -2350,6 +2368,12 @@ void q4g_ds4_check() {
                      "q4k_ds4_moe_proj_fast<256,IQ3_XXS>");
     q4g_check_kernel(&q4k_ds4_moe_proj_fast_entry<q4k_ds4_nt, q4::T_IQ3_S>, q4k_ds4_nt,
                      "q4k_ds4_moe_proj_fast<256,IQ3_S>");
+    q4g_check_kernel(&q4k_ds4_moe_proj_fast_entry<q4k_ds4_nt, q4::T_MXFP4>, q4k_ds4_nt,
+                     "q4k_ds4_moe_proj_fast<256,MXFP4>");
+    q4g_check_kernel(&q4k_ds4_moe_proj_fast_entry<q4k_ds4_nt, q4::T_Q3_K>, q4k_ds4_nt,
+                     "q4k_ds4_moe_proj_fast<256,Q3_K>");
+    q4g_check_kernel(&q4k_ds4_moe_proj_fast_entry<q4k_ds4_nt, q4::T_IQ2_XS>, q4k_ds4_nt,
+                     "q4k_ds4_moe_proj_fast<256,IQ2_XS>");
     q4g_check_kernel(&q4k_ds4_moe_down_fast_entry<q4k_ds4_nt, q4::T_Q4_0>, q4k_ds4_nt,
                      "q4k_ds4_moe_down_fast<256,Q4_0>");
     q4g_check_kernel(&q4k_ds4_moe_down_fast_entry<q4k_ds4_nt, q4::T_Q4_K>, q4k_ds4_nt,
@@ -2368,6 +2392,12 @@ void q4g_ds4_check() {
                      "q4k_ds4_moe_down_fast<256,IQ3_XXS>");
     q4g_check_kernel(&q4k_ds4_moe_down_fast_entry<q4k_ds4_nt, q4::T_IQ3_S>, q4k_ds4_nt,
                      "q4k_ds4_moe_down_fast<256,IQ3_S>");
+    q4g_check_kernel(&q4k_ds4_moe_down_fast_entry<q4k_ds4_nt, q4::T_MXFP4>, q4k_ds4_nt,
+                     "q4k_ds4_moe_down_fast<256,MXFP4>");
+    q4g_check_kernel(&q4k_ds4_moe_down_fast_entry<q4k_ds4_nt, q4::T_Q3_K>, q4k_ds4_nt,
+                     "q4k_ds4_moe_down_fast<256,Q3_K>");
+    q4g_check_kernel(&q4k_ds4_moe_down_fast_entry<q4k_ds4_nt, q4::T_IQ2_XS>, q4k_ds4_nt,
+                     "q4k_ds4_moe_down_fast<256,IQ2_XS>");
 #endif
     q4g_check_kernel(&q4k_ds4_sparse_attn_entry<q4k_ds4_nt>, q4k_ds4_nt, "q4k_ds4_sparse_attn<256>");
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)

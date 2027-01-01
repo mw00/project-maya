@@ -3497,10 +3497,88 @@ Q4_DEV float q4k_ds4_q4_0_dot_p1(const uint8_t * blk, const int * qu, float su) 
     return q4_f16_to_f32(h) * ((float) acc - 8.0f * su);
 }
 
+Q4_DEV uint32_t q4k_ds4_mxfp4_lut4(uint32_t w, int sh) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const uint32_t t  = (w >> sh) & 0x0f0f0f0fu;
+    const uint32_t s  = (t | (t >> 4)) & 0x00ff00ffu;
+    const uint32_t sl = (s | (s >> 8)) & 0xffffu;
+    // mq::fp4.twiceE2M1: {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12}
+    const uint32_t k0 = 0x03020100u, k1 = 0x0c080604u;
+    const uint32_t k2 = 0xfdfeff00u, k3 = 0xf4f8fafcu;
+    const uint32_t lo = q4f_perm(k0, k1, sl & 0x7777u);
+    const uint32_t hi = q4f_perm(k2, k3, sl & 0x7777u);
+    const uint32_t m  = ((t & 0x08080808u) >> 3) * 0xffu;
+    return (lo & ~m) | (hi & m);
+#else
+    uint32_t r = 0u;
+    Q4_UNROLL
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t nib = (w >> (8 * j + sh)) & 15u;
+        r |= (uint32_t) (uint8_t) mq::fp4.twiceE2M1[nib] << (8 * j);
+    }
+    return r;
+#endif
+}
+
+Q4_DEV float q4k_ds4_mxfp4_dot_p1(const uint8_t * blk, const int * qu) {
+    const float d = q4d_e8m0_half(blk[0]);
+    uint32_t raw[4];
+    memcpy(raw, blk + 1, 16);
+    int acc = 0;
+    Q4_UNROLL
+    for (int m = 0; m < 4; ++m) {
+        acc = q4_dp4a((int) q4k_ds4_mxfp4_lut4(raw[m], 0), qu[m], acc);
+        acc = q4_dp4a((int) q4k_ds4_mxfp4_lut4(raw[m], 4), qu[m + 4], acc);
+    }
+    return d * (float) acc;
+}
+
+Q4_DEV float q4k_ds4_q3_k_dot_p1(const uint8_t * blk, int i0, const int * qu) {
+    const uint8_t * const sc_b = blk + 96;
+    const float           d    = q4f_h16(blk + 108);
+    const int             si0  = i0 >> 4;
+    const int             si1  = si0 + 1;
+    auto                  sc_at = [&](int si) -> float {
+        const int lo = si < 8 ? (int) (sc_b[si] & 15u) : (int) (sc_b[si - 8] >> 4);
+        const int up = (int) ((sc_b[8 + (si & 3)] >> (2 * (si >> 2))) & 3u);
+        return d * (float) ((lo | (up << 4)) - 32);
+    };
+    const float           sc0 = sc_at(si0);
+    const float           sc1 = sc_at(si1);
+    const int             h   = i0 >> 7;
+    const int             k   = (i0 >> 5) & 3;
+    const int             sh2 = 2 * k;
+    const int             shh = 4 * h + k;
+    const uint8_t * const q2p = blk + 32 + 32 * h;
+    const uint8_t * const hbp = blk;
+    int i0_sum = 0;
+    int i1_sum = 0;
+    Q4_UNROLL
+    for (int m = 0; m < 8; ++m) {
+        const uint32_t q2w = q4q_ld32h(q2p + 4 * m);
+        const uint32_t hbw = q4q_ld32h(hbp + 4 * m);
+        const uint32_t q2  = (q2w >> sh2) & 0x03030303u;
+        const uint32_t hb  = (hbw >> shh) & 0x01010101u;
+        const int      w4  = (int) (q2 | ((hb ^ 0x01010101u) * 0xfcu));
+        if (m < 4) {
+            i0_sum = q4_dp4a(w4, qu[m], i0_sum);
+        } else {
+            i1_sum = q4_dp4a(w4, qu[m], i1_sum);
+        }
+    }
+    return sc0 * (float) i0_sum + sc1 * (float) i1_sum;
+}
+
 template <uint32_t TYPE>
 Q4_DEV float q4k_ds4_blk_dot_p1(const uint8_t * row, int u, const int * qu, float su) {
     if constexpr (TYPE == q4::T_Q4_0) {
         return q4k_ds4_q4_0_dot_p1(row + (uint64_t) u * 18u, qu, su);
+    } else if constexpr (TYPE == q4::T_MXFP4) {
+        return q4k_ds4_mxfp4_dot_p1(row + (uint64_t) u * 17u, qu);
+    } else if constexpr (TYPE == q4::T_Q3_K) {
+        const int      e0   = u << 5;
+        const uint64_t boff = (uint64_t) (e0 >> 8) * 110u;
+        return q4k_ds4_q3_k_dot_p1(row + boff, e0 & 255, qu);
     } else {
         using D             = q4d<TYPE>;
         using Q             = q4fq<TYPE>;
