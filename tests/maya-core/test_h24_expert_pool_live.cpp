@@ -3163,6 +3163,224 @@ void test_vision_vram_borrow_fault_injection_and_guards() {
     std::cout << "  PASS  h24_vision_borrow_guards  B-01..B-04,B-06,B-07,B-09 fault-injection/UMA/exclusivity leaks=0\n";
 }
 
+// -----------------------------------------------------------------------------
+// The staging area the layers of a card share for experts kept on the drive, and the RAM tier
+// count the pools of one process share
+// -----------------------------------------------------------------------------
+void test_shared_stage_arena_and_ram_tier_count() {
+    using namespace maya::exec;
+
+    // A. Forty layers with experts on the drive share one staging area, as DeepSeek's layers do: a
+    //    layer's lease stages every pick of a prompt, the next layer's lease takes the area over without
+    //    allocating, the first layer's staged picks lose their device storage while its resident experts
+    //    keep theirs, and a selection within the layer's own ring stages again.
+    {
+        constexpr uint32_t NL = 40, NE = 44, NIN = 64, NOUT = 32;  // 8192 B per expert
+        std::vector<float> raw0(static_cast<size_t>(NE) * NOUT * NIN), raw1(raw0.size());
+        for (size_t i = 0; i < raw0.size(); ++i) {
+            raw0[i] = static_cast<float>((i * 7u + 1u) % 509u) * 0.01f;
+            raw1[i] = static_cast<float>((i * 13u + 5u) % 503u) * 0.02f;
+        }
+        q4::gguf_tensor gt0{}, gt1{};
+        gt0.name = "blk.0.ffn_gate_exps.weight"; gt0.type = q4::T_F32;
+        gt0.ne[0] = NIN; gt0.ne[1] = NOUT; gt0.ne[2] = NE;
+        gt0.nbytes = raw0.size() * sizeof(float); gt0.data = reinterpret_cast<const uint8_t *>(raw0.data());
+        gt1       = gt0;
+        gt1.name  = "blk.1.ffn_gate_exps.weight";
+        gt1.data  = reinterpret_cast<const uint8_t *>(raw1.data());
+        const uint64_t exp_b = static_cast<uint64_t>(NOUT) * NIN * sizeof(float);
+
+        H24MockDevOps ops(64ull << 20, 64ull << 20, 1, /*integrated=*/false, "sycl");
+        q4_launch launch{};
+        ExpertPool pool;
+        for (uint32_t g = 0; g < NL; ++g) {
+            const uint32_t gid = pool.register_group(g, NE, {(g % 2u == 0u) ? &gt0 : &gt1});
+            require(gid == g, "stage arena: the layers are numbered as registered");
+        }
+        pool.finalize(ops, 0, launch, 0, {}, exp_b * 3u * NL, exp_b * 4u * NL);
+        pool.set_hysteresis(0, 0);
+
+        uint32_t ga = NL, gb = NL;
+        uint64_t most_on_drive = 0;
+        for (uint32_t g = 0; g < NL; ++g) {
+            uint64_t n_disk = 0, n_resident = 0;
+            for (uint32_t e = 0; e < NE; ++e) {
+                if (pool.policy().tier(g, e) == ExpertTier::Disk) ++n_disk; else ++n_resident;
+            }
+            most_on_drive = std::max<uint64_t>(most_on_drive, n_disk);
+            if (n_disk < 36u) continue;
+            if (n_resident >= 1u && ga == NL) ga = g;
+            else if (gb == NL && g != ga) gb = g;
+        }
+        require(ga < NL && gb < NL,
+                "stage arena: expected two layers with most experts on the drive, one of them with a resident expert");
+        const std::vector<float> &raw_a = (ga % 2u == 0u) ? raw0 : raw1;
+        const std::vector<float> &raw_b = (gb % 2u == 0u) ? raw0 : raw1;
+
+        std::vector<int32_t>                           disk_a, disk_b;
+        std::vector<std::pair<uint32_t, const uint8_t *>> kept_a;
+        for (uint32_t e = 0; e < NE; ++e) {
+            if (pool.policy().tier(ga, e) == ExpertTier::Disk) {
+                disk_a.push_back(static_cast<int32_t>(e));
+            } else {
+                kept_a.emplace_back(e, pool.wdesc(ga, 0).experts[e]);
+            }
+            if (pool.policy().tier(gb, e) == ExpertTier::Disk) disk_b.push_back(static_cast<int32_t>(e));
+        }
+        require(disk_a.size() > 32u && disk_b.size() > 32u,
+                "stage arena: expected more picks on the drive than one layer's ring holds");
+        for (const auto &[e, p] : kept_a) require(p != nullptr, "stage arena: a resident expert has no storage");
+        require(pool.stage_arena_bytes() >= most_on_drive * exp_b,
+                "stage arena: not planned for the largest layer's picks on the drive");
+        for (int32_t e : disk_a) {
+            require(pool.wdesc(ga, 0).experts[e] == nullptr,
+                    "stage arena: an expert on the drive has storage before staging");
+        }
+
+        const uint64_t live_before = pool.live_device_bytes();
+        pool.prepare_disk_experts(ops, launch, ga, disk_a.data(), disk_a.size());
+        for (int32_t e : disk_a) {
+            const uint8_t *p = pool.wdesc(ga, 0).experts[e];
+            require(p != nullptr &&
+                        std::memcmp(p, raw_a.data() + static_cast<size_t>(e) * NOUT * NIN, exp_b) == 0,
+                    "stage arena: the first layer's pick not staged or corrupted");
+        }
+        require(pool.live_device_bytes() == live_before,
+                "stage arena: the first layer's lease must allocate nothing");
+
+        pool.prepare_disk_experts(ops, launch, gb, disk_b.data(), disk_b.size());
+        for (int32_t e : disk_b) {
+            const uint8_t *p = pool.wdesc(gb, 0).experts[e];
+            require(p != nullptr &&
+                        std::memcmp(p, raw_b.data() + static_cast<size_t>(e) * NOUT * NIN, exp_b) == 0,
+                    "stage arena: the next layer's pick not staged or corrupted");
+        }
+        require(pool.live_device_bytes() == live_before,
+                "stage arena: the next layer's lease must take the area over without allocating");
+        for (int32_t e : disk_a) {
+            require(pool.wdesc(ga, 0).experts[e] == nullptr,
+                    "stage arena: the first layer's staged picks must give the area up to the next layer");
+        }
+        for (const auto &[e, p] : kept_a) {
+            require(pool.wdesc(ga, 0).experts[e] == p,
+                    "stage arena: the first layer's resident experts must keep their storage");
+        }
+        for (int32_t e : disk_b) {
+            require(pool.wdesc(gb, 0).experts[e] != nullptr,
+                    "stage arena: the next layer must keep the area while it holds the lease");
+        }
+
+        const uint32_t own_slots = pool.disk_ring_slots(ga);
+        require(own_slots >= 1u && own_slots < disk_a.size(),
+                "stage arena: the layer must get its own ring back when it gives the area up");
+        const size_t         few_n = static_cast<size_t>(std::min<uint32_t>(3u, own_slots));
+        std::vector<int32_t> few(disk_a.begin(), disk_a.begin() + static_cast<std::ptrdiff_t>(few_n));
+        pool.prepare_disk_experts(ops, launch, ga, few.data(), few.size());
+        for (int32_t e : few) {
+            const uint8_t *p = pool.wdesc(ga, 0).experts[e];
+            require(p != nullptr &&
+                        std::memcmp(p, raw_a.data() + static_cast<size_t>(e) * NOUT * NIN, exp_b) == 0,
+                    "stage arena: a pick within the layer's own ring not staged or corrupted");
+        }
+        require(pool.live_device_bytes() == live_before,
+                "stage arena: a selection within the own ring must allocate nothing");
+
+        // The case a long prompt shows: a chunk picks every expert of the layer that has no storage of
+        // its own, the RAM-tier ones among them, and all of them fit the area.
+        std::vector<int32_t> all_unstaged;
+        for (uint32_t e = 0; e < NE; ++e) {
+            if (pool.policy().tier(gb, e) != ExpertTier::Vram) all_unstaged.push_back(static_cast<int32_t>(e));
+        }
+        uint64_t most_unstaged = 0;
+        for (uint32_t g = 0; g < NL; ++g) {
+            uint64_t n = 0;
+            for (uint32_t e = 0; e < NE; ++e) {
+                if (pool.policy().tier(g, e) != ExpertTier::Vram) ++n;
+            }
+            most_unstaged = std::max<uint64_t>(most_unstaged, n);
+        }
+        require(all_unstaged.size() > disk_b.size(),
+                "stage arena: expected experts in RAM beside the ones on the drive");
+        require(pool.stage_arena_bytes() >= most_unstaged * exp_b,
+                "stage arena: the area must hold every expert of a layer that has no storage of its own");
+        // The area is paid for from the plan's budget: the batch goes into it although the card reports
+        // no free memory above its reserve floor, as a card does once the plan has used it.
+        ExternalVramReserve ext{};
+        ext.user_reserve_bytes      = 1ull << 30;
+        ext.reserve_covers_external = true;
+        ext.use_env_covers_flag     = false;
+        pool.set_external_reserve(ext);
+        ops.set_dev_free(0, 16ull << 20);
+        require(pool.vram_budget().effective_reserve_bytes > (1ull << 30),
+                "stage arena: expected a reserve floor on the pool");
+        pool.prepare_disk_experts(ops, launch, gb, all_unstaged.data(), all_unstaged.size());
+        for (int32_t e : all_unstaged) {
+            const uint8_t *p = pool.wdesc(gb, 0).experts[e];
+            require(p != nullptr &&
+                        std::memcmp(p, raw_b.data() + static_cast<size_t>(e) * NOUT * NIN, exp_b) == 0,
+                    "stage arena: a pick of every expert without storage: not staged or corrupted");
+        }
+        require(pool.live_device_bytes() == live_before,
+                "stage arena: a chunk that picks every expert of a layer without storage must allocate nothing");
+
+        pool.release();
+        require(ops.live_allocs == 0 && ops.double_frees == 0 && ops.live_event_count() == 0,
+                "stage arena: leaked allocations or events");
+    }
+
+    // B. The pools of one process share the RAM tier's budget: what the pools before it hold is not
+    //    available to a pool that follows, and the count falls when they are released.
+    {
+        constexpr uint32_t NE = 8, NIN = 64, NOUT = 32;  // 8192 B per expert
+        std::vector<float> raw(static_cast<size_t>(NE) * NOUT * NIN);
+        for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<float>((i * 17u) % 997u) * 0.01f;
+        q4::gguf_tensor gt{};
+        gt.name = "blk.0.ffn_gate_exps.weight"; gt.type = q4::T_F32;
+        gt.ne[0] = NIN; gt.ne[1] = NOUT; gt.ne[2] = NE;
+        gt.nbytes = raw.size() * sizeof(float); gt.data = reinterpret_cast<const uint8_t *>(raw.data());
+        const uint64_t exp_b = static_cast<uint64_t>(NOUT) * NIN * sizeof(float);
+
+        H24MockDevOps ops(64ull << 20, 64ull << 20, 1, /*integrated=*/false, "sycl");
+        q4_launch launch{};
+        const uint64_t held0 = ExpertPool::test_pageable_ram_tier_bytes_held();
+        const auto tiers = [](const ExpertPool &p) {
+            return "vram " + std::to_string(p.stats().vram_experts) + ", ram " + std::to_string(p.stats().ram_experts) +
+                   ", disk " + std::to_string(p.stats().disk_experts) + ", held " +
+                   std::to_string(ExpertPool::test_pageable_ram_tier_bytes_held());
+        };
+
+        ExpertPool first;
+        first.register_group(0, NE, {&gt});
+        first.finalize(ops, 0, launch, 0, {}, exp_b * 2u, 0u);
+        require(first.stats().vram_experts == 2u && first.stats().ram_experts == NE - 2u &&
+                    first.stats().disk_experts == 0u,
+                "RAM tier: the first pool takes the rest of the layer into RAM (" + tiers(first) + ")");
+        require(ExpertPool::test_pageable_ram_tier_bytes_held() == held0 + first.stats().ram_bytes,
+                "RAM tier: the first pool's RAM must be counted");
+
+        const int64_t taken_elsewhere = static_cast<int64_t>(1ull << 40);
+        ExpertPool::test_add_pageable_ram_tier_bytes_held(taken_elsewhere);
+        ExpertPool second;
+        second.register_group(0, NE, {&gt});
+        second.finalize(ops, 0, launch, 0, {}, exp_b * 2u, 0u);
+        require(second.stats().ram_experts == 0u,
+                "RAM tier: a pool must not take RAM the pools before it hold (" + tiers(second) + ")");
+        require(second.stats().vram_experts + second.stats().ram_experts + second.stats().disk_experts == NE,
+                "RAM tier: every expert of the second pool has a tier (" + tiers(second) + ")");
+        ExpertPool::test_add_pageable_ram_tier_bytes_held(-taken_elsewhere);
+        require(ExpertPool::test_pageable_ram_tier_bytes_held() == held0 + first.stats().ram_bytes,
+                "RAM tier: a pool without RAM adds nothing to the count");
+
+        second.release();
+        require(ExpertPool::test_pageable_ram_tier_bytes_held() == held0 + first.stats().ram_bytes,
+                "RAM tier: releasing a pool without RAM must leave the count");
+        first.release();
+        require(ExpertPool::test_pageable_ram_tier_bytes_held() == held0,
+                "RAM tier: releasing a pool must take its RAM off the count");
+        require(ops.live_allocs == 0 && ops.double_frees == 0, "RAM tier: leaked allocations");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3176,6 +3394,7 @@ int main() {
         test_audit_r2_expert_pool_counterexamples();
         test_vision_vram_borrow_and_restore();
         test_vision_vram_borrow_fault_injection_and_guards();
+        test_shared_stage_arena_and_ram_tier_count();
         std::cout << "q4_h24_expert_pool_live: ALL PASSED\n";
         return 0;
     } catch (const std::exception &e) {

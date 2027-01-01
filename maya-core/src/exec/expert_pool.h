@@ -623,6 +623,11 @@ public:
 
     uint32_t disk_ring_slots(uint32_t group) const;
     uint64_t disk_ring_bytes(uint32_t group) const;
+    // The staging area the layers of a card share for experts held on the drive (0 when none).
+    uint64_t stage_arena_bytes() const { return stage_arena_bytes_; }
+    // Tests: the RAM tier bytes the pools of this process hold that may use pageable RAM.
+    static uint64_t test_pageable_ram_tier_bytes_held() noexcept;
+    static void     test_add_pageable_ram_tier_bytes_held(int64_t delta) noexcept;
     uint64_t live_device_bytes() const;
     uint64_t peak_device_bytes() const;
 
@@ -798,6 +803,11 @@ private:
         uint64_t                   disk_ring_gen_seq = 0;
         uint32_t                   disk_ring_cursor  = 0;
         bool                       disk_ring_missing = false;
+        // While the group leases the pool's staging area these hold its own small ring.
+        void                      *disk_ring_own_ptr   = nullptr;
+        uint64_t                   disk_ring_own_bytes = 0;
+        uint32_t                   disk_ring_own_slots = 0;
+        bool                       disk_ring_leased    = false;
         bool                       quarantined       = false;
     };
 
@@ -805,6 +815,9 @@ private:
     void *try_alloc_aux_pinned_locked(size_t bytes);
     bool free_tracked(void *&p, q4_mem kind) noexcept;
     void free_tracked_val(void *p, q4_mem kind) noexcept { (void) free_tracked(p, kind); }
+    void *lease_stage_arena_locked(q4_dev_ops &ops, const q4_launch &launch, uint32_t group, uint64_t need_bytes);
+    void  detach_stage_arena_holder_locked(q4_dev_ops &ops, const q4_launch &launch);
+    void  account_pageable_ram_tier_locked() noexcept;
     int32_t register_chunk_locked(const AllocChunk &chunk);
     int32_t add_chunk_locked(const AllocChunk &ch) { return register_chunk_locked(ch); }
     void retain_undrained_alloc_locked(void *&p, uint64_t bytes, q4_mem kind, bool pageable) noexcept;
@@ -976,6 +989,11 @@ private:
     q4::gguf_model_file::mmap_lease persistent_mmap_lease_;
     HostMemoryQueryFn              host_mem_query_;
     DeviceLedgerRemainingFn        device_ledger_remaining_fn_;
+    void                          *stage_arena_ptr_           = nullptr;
+    uint64_t                       stage_arena_bytes_         = 0;
+    uint64_t                       stage_arena_planned_bytes_ = 0;
+    int32_t                        stage_arena_holder_        = -1;
+    uint64_t                       pageable_ram_tier_counted_ = 0;
     std::string                    quarantine_reason_;
     std::atomic<bool>              vision_borrow_active_{false};
 };
