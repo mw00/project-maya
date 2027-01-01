@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
+//
 // Project Maya - Maya-Core
 //
 // The AVX2 kernels of the CPU lane (q4_cpu.h; the arithmetic and the rules of this file: q4_cpu_kernels.h; the design:
@@ -19,7 +22,8 @@
 //                    scalar FP32 operations of the contract. Unsigned weights (Q4_K, Q5_K, Q5_1) skip the sign step.
 // A gemm decodes each weight block once per tile of tokens and gives every (row, token) the operations of its vec_dot;
 // a gemm of one token (a matvec) runs the fused vec_dot.
-// Not here: the activation quantizers (the generic ones run) and AVX-VNNI kernels (vpmaddwd applies each group's
+// Also here: both activation quantizers, with the bytes of the generic ones.
+// Not here: AVX-VNNI kernels (vpmaddwd applies each group's
 // multiplier in the same instruction that widens the pairs, which VNNI cannot do; see CPU_LANE.md).
 // Rules (q4_cpu_kernels.h): static functions only, no standard-library containers or algorithms, no global object with
 // a constructor; the IQ tables come from iq_tables.h; unaligned loads only (blocks sit at any
@@ -683,6 +687,99 @@ static void fitq_strip_avxvnni(int8_t code, const uint8_t * strip_data, int64_t 
 }
 #endif
 
+// ---------------------------------------------------------------------------------------------------------------
+// activation quantizers: the bytes of the generic ones (act_format in q4_cpu_kernels.h). x * id is rounded by
+// vcvtps2dq to the nearest integer, ties to even, as the generic lane's 1.5 * 2^23 addition does for |v| <= 127.
+
+K_INL float yquiet_nan() {
+    const uint32_t bits = 0x7FC00000u;
+    float          f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+// the scale d of a block and the multiplier id; false: every q of the block is 0
+template <int B> K_INL bool yquant_scale(const float * x, float & d, float & id) {
+    // |x| as integers: the order of the floats, with infinity and then the NaNs above every finite value
+    const __m256i mag = _mm256_set1_epi32(0x7FFFFFFF);
+    __m256i       m0  = _mm256_setzero_si256();
+    __m256i       m1  = _mm256_setzero_si256();
+    for (int j = 0; j < B; j += 16) {
+        m0 = _mm256_max_epu32(m0, _mm256_and_si256(ld256(x + j), mag));
+        m1 = _mm256_max_epu32(m1, _mm256_and_si256(ld256(x + j + 8), mag));
+    }
+    m0                 = _mm256_max_epu32(m0, m1);
+    __m128i m          = _mm_max_epu32(_mm256_castsi256_si128(m0), _mm256_extracti128_si256(m0, 1));
+    m                  = _mm_max_epu32(m, _mm_shuffle_epi32(m, 0x4E));
+    m                  = _mm_max_epu32(m, _mm_shuffle_epi32(m, 0xB1));
+    const uint32_t top = (uint32_t) _mm_cvtsi128_si32(m);
+    if (top > 0x7F7FFFFFu) {  // above FLT_MAX: NaN or infinity
+        d = yquiet_nan();
+        return false;
+    }
+    float amax;
+    std::memcpy(&amax, &top, 4);
+    if (!(amax >= k_act_tiny)) {
+        d = 0.0f;
+        return false;
+    }
+    d  = amax / 127.0f;
+    id = 127.0f / amax;
+    return true;
+}
+
+// 32 values into q; the result holds the int32 sums of each 4 of them
+K_INL __m256i yquant32(const float * x, __m256 id, int8_t * q) {
+    __m256i i[4];
+    for (int k = 0; k < 4; ++k) {
+        i[k] = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + 8 * k), id));
+    }
+    // the two packs work per 128-bit half: dwords 0, 4, 1, 5, 2, 6, 3, 7 of the result are in order
+    const __m256i p = _mm256_packs_epi16(_mm256_packs_epi32(i[0], i[1]), _mm256_packs_epi32(i[2], i[3]));
+    const __m256i v = _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(q), v);
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), v), _mm256_set1_epi16(1));
+}
+
+void yquant_q8_32(const float * x, int64_t n, int8_t * q, float * d, int16_t * s) {
+    for (int64_t b = 0; b < n / 32; ++b) {
+        float id;
+        if (!yquant_scale<32>(x + 32 * b, d[b], id)) {
+            std::memset(q + 32 * b, 0, 32);
+            s[b] = 0;
+            continue;
+        }
+        s[b] = (int16_t) hsum_i32(yquant32(x + 32 * b, _mm256_set1_ps(id), q + 32 * b));
+    }
+}
+
+void yquant_q8_256(const float * x, int64_t n, int8_t * q, float * d, int16_t * s) {
+    for (int64_t b = 0; b < n / 256; ++b) {
+        const float * xb = x + 256 * b;
+        int8_t *      qb = q + 256 * b;
+        int16_t *     sb = s + 16 * b;
+        float         id;
+        if (!yquant_scale<256>(xb, d[b], id)) {
+            std::memset(qb, 0, 256);
+            std::memset(sb, 0, 32);
+            continue;
+        }
+        const __m256 vid = _mm256_set1_ps(id);
+        for (int h = 0; h < 2; ++h) {
+            __m256i p[4];  // register c, 128-bit half l: the four partial sums of group 2 c + l
+            for (int c = 0; c < 4; ++c) {
+                p[c] = yquant32(xb + 128 * h + 32 * c, vid, qb + 128 * h + 32 * c);
+            }
+            const __m256i g = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]), _mm256_hadd_epi32(p[2], p[3]));
+            // groups 0, 2, 4, 6 in the low half and 1, 3, 5, 7 in the high one
+            const __m128i lo = _mm256_castsi256_si128(g);
+            const __m128i hi = _mm256_extracti128_si256(g, 1);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(sb + 8 * h),
+                             _mm_packs_epi32(_mm_unpacklo_epi32(lo, hi), _mm_unpackhi_epi32(lo, hi)));
+        }
+    }
+}
+
 }  // namespace
 
 #endif  // Q4_CPU_AVX2_KERNELS
@@ -716,6 +813,8 @@ void register_avx2(kernel_table & t, const cpu_features & f, char * extras, size
     t.fitq_strip        = fitq_strip_avx2;
     t.fitq_fwht         = fwht_blocks_avx2;
     t.fitq_quant_a8     = fitq_quant_a8_avx2;
+    t.quant[(int) act_format::q8_32]  = yquant_q8_32;
+    t.quant[(int) act_format::q8_256] = yquant_q8_256;
     if (f.f16c) {
         t.fitq_fp16_scale = fitq_fp16_scale_avx2;
     }

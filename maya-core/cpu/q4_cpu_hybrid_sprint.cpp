@@ -107,42 +107,18 @@ static inline void hs_scale_min_k4(const uint8_t * s, int j, int & sc, int & mn)
     }
 }
 
-// Subnormal-safe activation quantizer matching q4_cpu.cpp's contract bit-for-bit.
-static void hs_quant_block(const float * x, int64_t B, int8_t * q, float * d) noexcept {
-    float amax = 0.0f;
-    int   bad  = 0;
-    for (int64_t j = 0; j < B; ++j) {
-        const float a = std::fabs(x[j]);
-        bad |= !(a <= FLT_MAX);
-        amax = a > amax ? a : amax;
-    }
-    if (bad) {
-        *d = std::numeric_limits<float>::quiet_NaN();
-        std::memset(q, 0, static_cast<size_t>(B));
-        return;
-    }
-    if (!(amax >= k_act_tiny)) {
-        *d = 0.0f;
-        std::memset(q, 0, static_cast<size_t>(B));
-        return;
-    }
-    *d             = amax / 127.0f;
-    const float id = 127.0f / amax;
-    for (int64_t j = 0; j < B; ++j) {
-        const float v = x[j] * id;
-        const float r = (v + 12582912.0f) - 12582912.0f;
-        q[j]          = static_cast<int8_t>(static_cast<int>(r));
-    }
-}
-
 using ActPack = HybridActPack;
 
-static void hs_quantize_q8_32(const float * x, int64_t xs, int64_t T, int64_t n, ActPack & ap) {
-    ap.nb    = n / 32;
-    ap.s_per = ap.nb;
+// T rows of x in the format fmt (q8_32 or q8_256), by the CPU lane's quantizer for the ISA. Every lane gives the same
+// bytes (q4_cpu_kernels.h), so the ISA changes the speed only.
+static void hs_quantize(act_format fmt, const float * x, int64_t xs, int64_t T, int64_t n, SprintIsa level,
+                        ActPack & ap) {
+    const int64_t B = act_block(fmt);
+    ap.nb    = n / B;
+    ap.s_per = fmt == act_format::q8_256 ? ap.nb * 16 : ap.nb;
     ap.n     = n;
     ap.T     = T;
-    ap.block = 32;
+    ap.block = static_cast<int32_t>(B);
     const size_t Tsz  = static_cast<size_t>(T);
     const size_t nsz  = static_cast<size_t>(n);
     const size_t nbsz = static_cast<size_t>(ap.nb);
@@ -151,65 +127,23 @@ static void hs_quantize_q8_32(const float * x, int64_t xs, int64_t T, int64_t n,
     ap.q.resize(Tsz * nsz);
     ap.d.resize(Tsz * nbsz);
     ap.s.resize(Tsz * ssz);
-    bool any_zero = false;
-    for (int64_t t = 0; t < T; ++t) {
-        const size_t  ts = static_cast<size_t>(t);
-        const float * xt = x + ts * xssz;
-        int8_t *      qt = ap.q.data() + ts * nsz;
-        float *       dt = ap.d.data() + ts * nbsz;
-        int16_t *     st = ap.s.data() + ts * ssz;
-        for (int64_t b = 0; b < ap.nb; ++b) {
-            hs_quant_block(xt + 32 * b, 32, qt + 32 * b, dt + b);
-            any_zero |= (dt[b] == 0.0f);
-            int sum = 0;
-            for (int j = 0; j < 32; ++j) {
-                sum += qt[32 * b + j];
-            }
-            st[b] = static_cast<int16_t>(sum);
-        }
+    const lane * ln = lane_for(level == SprintIsa::Avx512 ? isa::avx512 : level == SprintIsa::Avx2 ? isa::avx2 : isa::generic);
+    if (ln == nullptr) {
+        ln = lane_for(isa::generic);
     }
-    ap.any_zero_block = any_zero;
-}
-
-static void hs_quantize_q8_256(const float * x, int64_t xs, int64_t T, int64_t n, ActPack & ap) {
-    ap.nb    = n / 256;
-    ap.s_per = ap.nb * 16;
-    ap.n     = n;
-    ap.T     = T;
-    ap.block = 256;
-    const size_t Tsz  = static_cast<size_t>(T);
-    const size_t nsz  = static_cast<size_t>(n);
-    const size_t nbsz = static_cast<size_t>(ap.nb);
-    const size_t ssz  = static_cast<size_t>(ap.s_per);
-    const size_t xssz = static_cast<size_t>(xs);
-    ap.q.resize(Tsz * nsz);
-    ap.d.resize(Tsz * nbsz);
-    ap.s.resize(Tsz * ssz);
+    for (size_t t = 0; t < Tsz; ++t) {
+        quantize_act(*ln, fmt, x + t * xssz, n, ap.q.data() + t * nsz, ap.d.data() + t * nbsz, ap.s.data() + t * ssz);
+    }
     bool any_zero = false;
-    for (int64_t t = 0; t < T; ++t) {
-        const size_t  ts = static_cast<size_t>(t);
-        const float * xt = x + ts * xssz;
-        int8_t *      qt = ap.q.data() + ts * nsz;
-        float *       dt = ap.d.data() + ts * nbsz;
-        int16_t *     st = ap.s.data() + ts * ssz;
-        for (int64_t b = 0; b < ap.nb; ++b) {
-            hs_quant_block(xt + 256 * b, 256, qt + 256 * b, dt + b);
-            any_zero |= (dt[b] == 0.0f);
-            for (int g = 0; g < 16; ++g) {
-                int sum = 0;
-                for (int j = 0; j < 16; ++j) {
-                    sum += qt[256 * b + 16 * g + j];
-                }
-                st[16 * b + g] = static_cast<int16_t>(sum);
-            }
-        }
+    for (const float d : ap.d) {
+        any_zero |= (d == 0.0f);
     }
     ap.any_zero_block = any_zero;
 }
 
 // --- Exact zero-block skip ---
 //
-// hs_quant_block() writes d == 0.0f (and all-zero q, all-zero sums) exactly when every |x| in the block is below
+// The quantizer writes d == 0.0f (and all-zero q, all-zero sums) exactly when every |x| in the block is below
 // k_act_tiny; a NaN/Inf input gives d = NaN, never 0. Such a block contributes (fd * 0) * 0 (Q4_K also
 // - (fm * 0) * 0), which is +-0 whenever the weight scales are finite, and acc + (+-0) == acc bit-for-bit because
 // an accumulator that starts at +0 can never become -0 under round-to-nearest. Skipping those blocks (no weight
@@ -4613,8 +4547,8 @@ void hybrid_gemm_q4_0(const void * w, size_t rb, int64_t n_in, int64_t n_out, co
     ActPack              fresh_ap;
     thread_local ActPack tls_ap;
     ActPack &            ap = cpu_repeatable_mode_enabled() ? fresh_ap : tls_ap;
-    hs_quantize_q8_32(x, xs, T, n_in, ap);
     const SprintIsa eff = resolve_sprint_isa(isa);
+    hs_quantize(act_format::q8_32, x, xs, T, n_in, eff, ap);
     rows_kernel_fn  fn  = gemm_q4_0_rows_scalar;
 #if Q4_HS_CAN_AVX512
     if (eff == SprintIsa::Avx512) {
@@ -4638,8 +4572,8 @@ void hybrid_gemm_q8_0(const void * w, size_t rb, int64_t n_in, int64_t n_out, co
     ActPack              fresh_ap;
     thread_local ActPack tls_ap;
     ActPack &            ap = cpu_repeatable_mode_enabled() ? fresh_ap : tls_ap;
-    hs_quantize_q8_32(x, xs, T, n_in, ap);
     const SprintIsa eff = resolve_sprint_isa(isa);
+    hs_quantize(act_format::q8_32, x, xs, T, n_in, eff, ap);
     rows_kernel_fn  fn  = gemm_q8_0_rows_scalar;
 #if Q4_HS_CAN_AVX512
     if (eff == SprintIsa::Avx512) {
@@ -4663,8 +4597,8 @@ void hybrid_gemm_mxfp4(const void * w, size_t rb, int64_t n_in, int64_t n_out, c
     ActPack              fresh_ap;
     thread_local ActPack tls_ap;
     ActPack &            ap = cpu_repeatable_mode_enabled() ? fresh_ap : tls_ap;
-    hs_quantize_q8_32(x, xs, T, n_in, ap);
     const SprintIsa eff = resolve_sprint_isa(isa);
+    hs_quantize(act_format::q8_32, x, xs, T, n_in, eff, ap);
     rows_kernel_fn  fn  = gemm_mxfp4_rows_scalar;
 #if Q4_HS_CAN_AVX512
     if (eff == SprintIsa::Avx512) {
@@ -4688,8 +4622,8 @@ void hybrid_gemm_q4_k(const void * w, size_t rb, int64_t n_in, int64_t n_out, co
     ActPack              fresh_ap;
     thread_local ActPack tls_ap;
     ActPack &            ap = cpu_repeatable_mode_enabled() ? fresh_ap : tls_ap;
-    hs_quantize_q8_256(x, xs, T, n_in, ap);
     const SprintIsa eff = resolve_sprint_isa(isa);
+    hs_quantize(act_format::q8_256, x, xs, T, n_in, eff, ap);
     rows_kernel_fn  fn  = gemm_q4_k_rows_scalar;
 #if Q4_HS_CAN_AVX512
     if (eff == SprintIsa::Avx512) {
@@ -4713,8 +4647,8 @@ void hybrid_gemm_q6_k(const void * w, size_t rb, int64_t n_in, int64_t n_out, co
     ActPack              fresh_ap;
     thread_local ActPack tls_ap;
     ActPack &            ap = cpu_repeatable_mode_enabled() ? fresh_ap : tls_ap;
-    hs_quantize_q8_256(x, xs, T, n_in, ap);
     const SprintIsa eff = resolve_sprint_isa(isa);
+    hs_quantize(act_format::q8_256, x, xs, T, n_in, eff, ap);
     rows_kernel_fn  fn  = gemm_q6_k_rows_scalar;
 #if Q4_HS_CAN_AVX512
     if (eff == SprintIsa::Avx512) {
@@ -4742,8 +4676,8 @@ void hybrid_gemm_iq256_impl(const char * label, size_t blk_bytes, rows_kernel_fn
     ActPack              fresh_ap;
     thread_local ActPack tls_ap;
     ActPack &            ap = cpu_repeatable_mode_enabled() ? fresh_ap : tls_ap;
-    hs_quantize_q8_256(x, xs, T, n_in, ap);
     const SprintIsa eff = resolve_sprint_isa(isa);
+    hs_quantize(act_format::q8_256, x, xs, T, n_in, eff, ap);
     rows_kernel_fn  fn  = fn_scalar;
 #if Q4_HS_CAN_AVX512
     if (eff == SprintIsa::Avx512 && fn_avx512 != nullptr) {
@@ -5050,11 +4984,8 @@ void hybrid_pack_activations(int32_t block, const float * x, int64_t xs, int64_t
     hs_check_span_bytes(Tu, nb, sizeof(float), "hybrid_pack_activations");
     hs_check_span_bytes(Tu, s_per, sizeof(int16_t), "hybrid_pack_activations");
     hs_check_span_bytes(Tu, static_cast<uint64_t>(xs), sizeof(float), "hybrid_pack_activations");
-    if (block == 32) {
-        hs_quantize_q8_32(x, xs, T, n_in, ap);
-    } else {
-        hs_quantize_q8_256(x, xs, T, n_in, ap);
-    }
+    hs_quantize(block == 32 ? act_format::q8_32 : act_format::q8_256, x, xs, T, n_in,
+                resolve_sprint_isa(SprintIsa::Auto), ap);
 }
 
 void hybrid_gemm_prepacked(const wmat_view & w, const HybridActPack & ap, float * y, int64_t ys, thread_pool * pool,
