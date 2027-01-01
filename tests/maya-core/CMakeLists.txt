@@ -2027,6 +2027,23 @@ if(TARGET q4_core)
   add_test(NAME q4_ds4_raw_profile COMMAND q4_ds4_raw_profile_test)
   set_tests_properties(q4_ds4_raw_profile PROPERTIES TIMEOUT 120)
 
+  # v2.0.3: Custom MTP draft vocab file + dynamic ring, asymmetric 4-GPU NVLink Gateway AllReduce,
+  # and Zero-Draft-Tax Tree Speculative Decoding unit tests.
+  add_executable(q4_v203_nvgw_tree_vocab_test "${CMAKE_CURRENT_LIST_DIR}/test_v203_nvgw_tree_vocab.cpp")
+  target_link_libraries(q4_v203_nvgw_tree_vocab_test PRIVATE q4_core)
+  target_include_directories(q4_v203_nvgw_tree_vocab_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(WIN32)
+    target_compile_definitions(q4_v203_nvgw_tree_vocab_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(NOT MSVC)
+    target_compile_options(q4_v203_nvgw_tree_vocab_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v203_nvgw_tree_vocab COMMAND q4_v203_nvgw_tree_vocab_test)
+  set_tests_properties(q4_v203_nvgw_tree_vocab PROPERTIES TIMEOUT 120)
+
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
     add_test(NAME q4_linux_elf_abi_floor_unit

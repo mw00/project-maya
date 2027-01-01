@@ -280,7 +280,11 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
     // the first n_free drafts come whatever their confidence: the head is then asked without a floor and the
     // floor is applied here, from its confidences
     const bool own_floor = q.n_free > 0;
-    q.be->draft_p(q.seq, last, q.n_max, own_floor ? 0.0f : q.p_min, out.tokens, p_);
+    if (q.want_top3) {
+        q.be->draft_p_tree(q.seq, last, q.n_max, own_floor ? 0.0f : q.p_min, out.tokens, p_, out.step_top3);
+    } else {
+        q.be->draft_p(q.seq, last, q.n_max, own_floor ? 0.0f : q.p_min, out.tokens, p_);
+    }
     if (out.tokens.size() > (size_t) q.n_max) {
         out.tokens.resize((size_t) q.n_max);
     }
@@ -295,8 +299,10 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
     }
     float c = 1.0f;
     for (size_t i = 0; i < out.tokens.size(); ++i) {
+        const float sp = told ? std::min(1.0f, std::max(0.0f, p_[i])) : 1.0f;
+        out.step_p.push_back(sp);
         if (told) {
-            c *= std::min(1.0f, std::max(0.0f, p_[i]));
+            c *= sp;
         }
         out.cum.push_back(c);
     }
@@ -871,6 +877,14 @@ const spec_decoder::plan & spec_decoder::prepare() {
             if (n_mtp > 0) {
                 flush_carry();  // the head reads the sequence's last hidden state
                 draft_query qm = q;
+                static const int tree_spec_want = [] {
+                    const char * e = std::getenv("MAYA_TREE_SPEC");
+                    return (e && *e) ? std::atoi(e) : 0;
+                }();
+                if (tree_spec_want > 0 && s_.be->info().tree_verify && s_.be->info().fast_greedy_argmax &&
+                    s_.smp->plain_greedy() && !s_.want_lp && !s_.shape) {
+                    qm.want_top3 = true;
+                }
                 qm.n_max       = n_mtp;
                 qm.n_free      = std::min(dp_.n_min, n_mtp);
                 const clk::time_point tm = clk::now();
@@ -939,6 +953,51 @@ const spec_decoder::plan & spec_decoder::prepare() {
         flush_carry();  // too many to ride along with this round
     }
     base_ = carry_.size();
+    plan_.tree    = {};
+    plan_.chain_k = static_cast<int32_t>(prop_.tokens.size());
+
+    static const int tree_spec_on = [] {
+        const char * e = std::getenv("MAYA_TREE_SPEC");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    static const float tree_min_p_cfg = [] {
+        const char * e = std::getenv("MAYA_TREE_MIN_P");
+        return (e && *e) ? static_cast<float>(std::atof(e)) : 0.115f;
+    }();
+    static const float tree_uncert_max = [] {
+        const char * e = std::getenv("MAYA_TREE_UNCERT_MAX");
+        return (e && *e) ? static_cast<float>(std::atof(e)) : 0.72f;
+    }();
+    static const int tree_sunk_on = [] {
+        const char * e = std::getenv("MAYA_TREE_SUNK");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+
+    if (tree_spec_on > 0 && base_ == 0 && s_.be->info().tree_verify && s_.be->info().fast_greedy_argmax &&
+        s_.smp->plain_greedy() && !s_.want_lp && !s_.shape && !prop_.step_top3.empty()) {
+        zero_tax_tree_cfg tcfg{};
+        tcfg.min_p       = tree_min_p_cfg;
+        tcfg.uncert_max  = tree_uncert_max;
+        tcfg.sunk_rescue = tree_sunk_on > 0;
+        tcfg.max_rows    = std::min<int>({static_cast<int>(s_.be->info().verify_window), 8, 7});
+        const int32_t lk_alt = (!lk_.tokens.empty()) ? lk_.tokens[0] : -1;
+        const float   lk_ev  = (lk_alt >= 0) ? 0.15f : 0.0f;
+        zero_tax_tree_plan tp = build_zero_tax_tree(pending_, n_vocab_, prop_.tokens, prop_.step_p,
+                                                    prop_.step_top3, tcfg, lk_alt, lk_ev);
+        if (tp.valid()) {
+            if (src_ == draft_source::none && tp.chain_k > 0) {
+                src_ = draft_source::mtp;
+            }
+            plan_.input         = std::move(tp.input);
+            plan_.tree          = tp.tree;
+            plan_.chain_k       = tp.chain_k;
+            plan_.logits        = logits_mode::all;
+            plan_.verify_window = true;
+            rp_drop();
+            return plan_;
+        }
+    }
+
     plan_.input = carry_;
     plan_.input.push_back(pending_);
     plan_.input.insert(plan_.input.end(), prop_.tokens.begin(), prop_.tokens.end());
@@ -1202,6 +1261,235 @@ void spec_decoder::finish_argmax(const std::vector<int32_t> & ids) {
     finish_known(ids.size(), "argmax ids", [&](size_t r, int64_t at) { return consume_argmax(ids[r], at); });
 }
 
+void spec_decoder::finish_argmax_tree(const std::vector<int32_t> & ids) {
+    const int T = static_cast<int>(plan_.input.size());
+    if (static_cast<int>(ids.size()) != T || !plan_.tree.active() || plan_.tree.n != T) {
+        throw error(strf("tree verify: backend gave %zu argmax ids for %d tree nodes", ids.size(), T));
+    }
+    const int64_t len0 = static_cast<int64_t>(s_.live->size());
+    ++st_.appends;
+
+    const int si = static_cast<int>(src_);
+    st_.offered[si] += static_cast<uint64_t>(T - 1);
+    ++st_.rounds[si];
+
+    int32_t kept_nodes[8];
+    int32_t n_kept_nodes = 0;
+    int     cur          = 0;
+    size_t  depth        = 0;
+    size_t  kept         = 0;
+
+    kept_nodes[n_kept_nodes++] = 0;
+    s_.live->push_back(plan_.input[0]);
+
+    for (;;) {
+        bool cur_has_child = false;
+        for (int c = cur + 1; c < T; ++c) {
+            if (static_cast<int>(plan_.tree.parent[c]) == cur) {
+                cur_has_child = true;
+                break;
+            }
+        }
+        if (cur_has_child && depth < static_cast<size_t>(SPEC_MAX)) {
+            ++st_.pos_offered[depth];
+        }
+        const int64_t at = len0 + 1 + static_cast<int64_t>(depth);
+        const bool    go = consume_argmax(ids[static_cast<size_t>(cur)], at);
+        int next_node = -1;
+        if (go && cur_has_child) {
+            for (int c = cur + 1; c < T; ++c) {
+                if (static_cast<int>(plan_.tree.parent[c]) == cur && plan_.input[static_cast<size_t>(c)] == last_tok_) {
+                    next_node = c;
+                    break;
+                }
+            }
+        }
+        if (next_node >= 0) {
+            ++kept;
+            ++st_.kept[si];
+            if (depth < static_cast<size_t>(SPEC_MAX)) {
+                ++st_.pos_kept[depth];
+            }
+            kept_nodes[n_kept_nodes++] = next_node;
+            s_.live->push_back(plan_.input[static_cast<size_t>(next_node)]);
+            cur = next_node;
+            ++depth;
+        } else {
+            break;
+        }
+    }
+
+    const size_t k_chain = static_cast<size_t>(std::max<int32_t>(1, plan_.chain_k));
+    observe_floor_outcome(src_, k_chain, std::min(kept, k_chain));
+
+    const int64_t new_len = len0 + static_cast<int64_t>(n_kept_nodes);
+    s_.be->window_keep_tree(s_.seq, kept_nodes, n_kept_nodes, new_len);
+    s_.live->resize(static_cast<size_t>(new_len));
+    carry_.clear();
+    if (n_kept_nodes < T) {
+        ++st_.rollbacks;
+    }
+    if (s_.held) {
+        s_.held(*s_.live);
+    }
+    n_cur_ = (kept >= k_chain) ? std::min<int32_t>(SPEC_MAX - 1, n_cur_ * 2)
+                               : std::max<int32_t>(1, static_cast<int32_t>(kept) + 1);
+}
+
+zero_tax_tree_plan build_zero_tax_tree(int32_t pending, uint32_t n_vocab,
+                                       const std::vector<int32_t> & primary_tokens,
+                                       const std::vector<float> & primary_step_p,
+                                       const std::vector<mtp_step_top3> & step_top3,
+                                       const zero_tax_tree_cfg & cfg,
+                                       int32_t lookup_alt_tok,
+                                       float lookup_alt_ev) {
+    zero_tax_tree_plan out{};
+    const int max_rows = std::min<int>(std::max<int>(cfg.max_rows, 0), 8);
+    if (max_rows < 3 || n_vocab == 0 || step_top3.empty()) {
+        return out;
+    }
+
+    std::vector<int32_t> prim = primary_tokens;
+    std::vector<float>   sp   = primary_step_p;
+
+    if (cfg.sunk_rescue && prim.empty()) {
+        const mtp_step_top3 & s0 = step_top3[0];
+        if (s0.id[0] >= 0 && static_cast<uint32_t>(s0.id[0]) < n_vocab && s0.p[0] >= cfg.min_p) {
+            prim.push_back(s0.id[0]);
+            sp.push_back(s0.p[0]);
+        }
+    }
+    if (prim.empty() || static_cast<int>(prim.size()) + 2 > max_rows) {
+        return out;
+    }
+
+    int n_d = static_cast<int>(prim.size());
+    if (cfg.sunk_rescue && n_d == 1 && step_top3.size() >= 2 && n_d + 2 < max_rows &&
+        step_top3[0].id[0] == prim[0]) {
+        const mtp_step_top3 & s1 = step_top3[1];
+        const float p0 = !sp.empty() ? sp[0] : step_top3[0].p[0];
+        if (s1.id[0] >= 0 && static_cast<uint32_t>(s1.id[0]) < n_vocab &&
+            (p0 * s1.p[0]) >= cfg.min_p * 1.15f) {
+            prim.push_back(s1.id[0]);
+            sp.push_back(s1.p[0]);
+            n_d = 2;
+        }
+    }
+
+    struct branch_cand {
+        int8_t  parent;
+        int32_t tok;
+        float   ev;
+    };
+    branch_cand cands[10];
+    int         n_cands = 0;
+
+    float reach_p = 1.0f;
+    for (int s = 0; s < n_d && s < static_cast<int>(step_top3.size()) && s < 3; ++s) {
+        const mtp_step_top3 & ts = step_top3[static_cast<size_t>(s)];
+        const int32_t prim_tok   = prim[static_cast<size_t>(s)];
+        const float   prim_p     = (static_cast<size_t>(s) < sp.size()) ? sp[static_cast<size_t>(s)] : ts.p[0];
+        if (s > 0 && step_top3[static_cast<size_t>(s - 1)].id[0] != prim[static_cast<size_t>(s - 1)]) {
+            break;
+        }
+        if (prim_p < cfg.uncert_max) {
+            for (int j = 0; j < 3; ++j) {
+                const int32_t cid = ts.id[j];
+                if (cid < 0 || static_cast<uint32_t>(cid) >= n_vocab || cid == prim_tok) {
+                    continue;
+                }
+                const float cev = reach_p * ts.p[j];
+                if (cev >= cfg.min_p && n_cands < 10) {
+                    cands[n_cands++] = {static_cast<int8_t>(s), cid, cev};
+                }
+            }
+            if (s == 0 && lookup_alt_tok >= 0 && static_cast<uint32_t>(lookup_alt_tok) < n_vocab &&
+                lookup_alt_tok != prim_tok && lookup_alt_ev > 0.0f) {
+                bool dup = false;
+                for (int q = 0; q < n_cands; ++q) {
+                    if (cands[q].parent == 0 && cands[q].tok == lookup_alt_tok) {
+                        cands[q].ev = std::min(0.95f, cands[q].ev + 0.12f);
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && lookup_alt_ev >= cfg.min_p && n_cands < 10) {
+                    cands[n_cands++] = {0, lookup_alt_tok, lookup_alt_ev};
+                }
+            }
+        }
+        reach_p *= prim_p;
+    }
+
+    if (n_cands == 0) {
+        return out;
+    }
+    for (int i = 0; i < n_cands; ++i) {
+        for (int j = i + 1; j < n_cands; ++j) {
+            if (cands[j].ev > cands[i].ev) {
+                std::swap(cands[i], cands[j]);
+            }
+        }
+    }
+
+    int32_t t_toks[8];
+    int8_t  t_par[8];
+    t_toks[0] = pending;
+    t_par[0]  = -1;
+    for (int i = 0; i < n_d; ++i) {
+        t_toks[1 + i] = prim[static_cast<size_t>(i)];
+        t_par[1 + i]  = static_cast<int8_t>(i);
+    }
+    int T_tree = 1 + n_d;
+    const int max_extra = std::min<int>(std::max<int>(cfg.max_extra, 0), max_rows - T_tree);
+    for (int i = 0; i < n_cands && (T_tree - (1 + n_d)) < max_extra; ++i) {
+        t_toks[T_tree] = cands[i].tok;
+        t_par[T_tree]  = cands[i].parent;
+        ++T_tree;
+    }
+    if (T_tree <= 1 + n_d) {
+        return out;
+    }
+
+    out.input.assign(t_toks, t_toks + T_tree);
+    out.tree    = make_tree_topo8(t_par, T_tree);
+    out.chain_k = n_d;
+    return out;
+}
+
+tree_verify_result verify_tree_greedy(const std::vector<int32_t> & tree_input,
+                                      const tree_topo8 & topo,
+                                      const std::vector<int32_t> & argmax_ids) {
+    tree_verify_result res{};
+    const int T = static_cast<int>(tree_input.size());
+    if (!topo.active() || topo.n != T || static_cast<int>(argmax_ids.size()) != T) {
+        return res;
+    }
+    int cur = 0;
+    res.kept_nodes.push_back(0);
+    for (;;) {
+        const int32_t tok = argmax_ids[static_cast<size_t>(cur)];
+        res.emitted_tokens.push_back(tok);
+        int next_node = -1;
+        for (int c = cur + 1; c < T; ++c) {
+            if (static_cast<int>(topo.parent[c]) == cur && tree_input[static_cast<size_t>(c)] == tok) {
+                next_node = c;
+                break;
+            }
+        }
+        if (next_node < 0) {
+            break;
+        }
+        if (next_node != cur + 1) {
+            res.on_primary = false;
+        }
+        res.kept_nodes.push_back(next_node);
+        ++res.kept_drafts;
+        cur = next_node;
+    }
+    return res;
+}
+
 void spec_decoder::finish_top(const std::vector<top_logit> & t) {
     const size_t K = (size_t) s_.smp->top_need();
     if (K == 0 || t.size() % K != 0) {
@@ -1320,6 +1608,7 @@ append_entry spec_decoder::prepare_batch() {
     ao.cvec          = s_.cvec;
     ao.ablate        = s_.ablate;
     ao.verify_window = p.verify_window;
+    ao.tree          = p.tree;
     rows_.clear();
     ao.logits_out = &rows_;
     return entry;
@@ -1344,7 +1633,11 @@ void spec_decoder::round() {
         const double ms = ms_since(t);
         st_.verify_ms += ms;
         note_append(plan_.input.size(), ms);
-        finish_argmax(argmax_rows_);
+        if (plan_.tree.active()) {
+            finish_argmax_tree(argmax_rows_);
+        } else {
+            finish_argmax(argmax_rows_);
+        }
         return;
     }
     // A plain draw that reads only the row's top_k best (sampler::top_need) may take each row's top list from the

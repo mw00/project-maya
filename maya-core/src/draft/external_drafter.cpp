@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -2085,47 +2086,171 @@ DSparkTrunkAutoYieldDecision evaluate_dspark_trunk_auto_yield(
 }
 
 // -----------------------------------------------------------------------------
-// MAYA_NC_MTP_DRAFT_VOCAB Short Draft Vocab Cap & Remapping
+// MAYA_NC_MTP_DRAFT_VOCAB / MAYA_NC_MTP_DRAFT_VOCAB_FILE / MAYA_NC_MTP_DRAFT_VOCAB_DYN
+// Short Draft Vocab Cap, Custom Vocabulary File Loading, and Dynamic Ring Extension
 // -----------------------------------------------------------------------------
+
+bool DraftVocabRemap::load_vocab_file(const char *path, uint32_t full_vocab,
+                                      uint32_t max_entries, std::vector<int32_t> &out_ids) {
+    out_ids.clear();
+    if (!path || !*path || full_vocab == 0) return false;
+    std::FILE *fp = std::fopen(path, "rb");
+    if (!fp) return false;
+    std::vector<uint8_t> seen(full_vocab, 0u);
+    int32_t buf[4096];
+    while (true) {
+        const size_t n = std::fread(buf, sizeof(int32_t), 4096, fp);
+        if (n == 0) break;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t id = buf[i];
+            if (id < 0 || static_cast<uint32_t>(id) >= full_vocab) continue;
+            if (seen[static_cast<size_t>(id)]) continue;
+            seen[static_cast<size_t>(id)] = 1u;
+            out_ids.push_back(id);
+            if (max_entries > 0 && out_ids.size() >= static_cast<size_t>(max_entries)) {
+                std::fclose(fp);
+                return !out_ids.empty();
+            }
+        }
+    }
+    std::fclose(fp);
+    return !out_ids.empty();
+}
 
 void DraftVocabRemap::reset() {
     active_ = false;
     full_vocab_ = 0;
+    base_vocab_ = 0;
+    dyn_slots_ = 0;
+    dyn_next_ = 0;
     draft_vocab_ = 0;
     remap_.clear();
+    present_.clear();
 }
 
-void DraftVocabRemap::configure_from_env(uint32_t full_vocab, const char *env_override) {
+void DraftVocabRemap::configure_from_env(uint32_t full_vocab,
+                                         const char *env_override,
+                                         const char *file_override,
+                                         const char *dyn_override) {
     reset();
     full_vocab_ = full_vocab;
     if (full_vocab == 0) return;
+
     const char *raw = env_override != nullptr ? env_override : std::getenv("MAYA_NC_MTP_DRAFT_VOCAB");
-    if (!raw || !*raw) return;
-    char *end = nullptr;
-    const long long parsed = std::strtoll(raw, &end, 10);
-    if (!end || end == raw || parsed <= 0) return;
-    if (static_cast<uint64_t>(parsed) >= static_cast<uint64_t>(full_vocab)) return;
-    configure(full_vocab, static_cast<uint32_t>(parsed), nullptr);
+    uint32_t base_k = 0;
+    if (raw && *raw) {
+        char *end = nullptr;
+        const long long parsed = std::strtoll(raw, &end, 10);
+        if (end && end != raw && parsed > 0 && static_cast<uint64_t>(parsed) < static_cast<uint64_t>(full_vocab)) {
+            base_k = static_cast<uint32_t>(parsed);
+        }
+    }
+
+    const char *dyn_raw = dyn_override != nullptr ? dyn_override : std::getenv("MAYA_NC_MTP_DRAFT_VOCAB_DYN");
+    uint32_t dyn_k = 0;
+    if (dyn_raw && *dyn_raw) {
+        char *end = nullptr;
+        const long long parsed = std::strtoll(dyn_raw, &end, 10);
+        if (end && end != dyn_raw && parsed > 0) {
+            dyn_k = static_cast<uint32_t>(std::min<long long>(parsed, static_cast<long long>(full_vocab)));
+        }
+    }
+
+    const char *file_path = file_override != nullptr ? file_override : std::getenv("MAYA_NC_MTP_DRAFT_VOCAB_FILE");
+    if (file_path && *file_path) {
+        std::vector<int32_t> file_ids;
+        const uint32_t want_total = (base_k > 0) ? (base_k + dyn_k) : 0u;
+        if (load_vocab_file(file_path, full_vocab, want_total, file_ids)) {
+            const uint32_t eff_base = (base_k > 0)
+                ? std::min<uint32_t>(base_k, static_cast<uint32_t>(file_ids.size()))
+                : static_cast<uint32_t>(file_ids.size());
+            if (eff_base > 0 && eff_base < full_vocab) {
+                const uint32_t max_dyn = full_vocab - eff_base;
+                const uint32_t eff_dyn = std::min<uint32_t>(dyn_k, max_dyn);
+                configure(full_vocab, eff_base, &file_ids, eff_dyn);
+                return;
+            }
+        }
+    }
+
+    if (base_k == 0) return;
+    const uint32_t eff_dyn = std::min<uint32_t>(dyn_k, full_vocab - base_k);
+    configure(full_vocab, base_k, nullptr, eff_dyn);
 }
 
 void DraftVocabRemap::configure(uint32_t full_vocab, uint32_t short_vocab,
-                                const std::vector<int32_t> *remap) {
+                                const std::vector<int32_t> *remap,
+                                uint32_t dynamic_slots) {
     reset();
     full_vocab_ = full_vocab;
     if (full_vocab == 0 || short_vocab == 0 || short_vocab >= full_vocab) return;
+
+    const uint32_t eff_dyn = std::min<uint32_t>(dynamic_slots, full_vocab - short_vocab);
+    const uint32_t total = short_vocab + eff_dyn;
+
     if (remap != nullptr) {
         if (remap->size() < static_cast<size_t>(short_vocab)) {
             throw q4::error("DraftVocabRemap: remap table smaller than short_vocab");
         }
-        remap_.assign(remap->begin(), remap->begin() + static_cast<ptrdiff_t>(short_vocab));
-        for (int32_t id : remap_) {
+        present_.assign(full_vocab, 0u);
+        remap_.reserve(total);
+        for (uint32_t i = 0; i < short_vocab; ++i) {
+            const int32_t id = (*remap)[static_cast<size_t>(i)];
             if (id < 0 || static_cast<uint32_t>(id) >= full_vocab) {
                 throw q4::error("DraftVocabRemap: remapped token id out of target vocabulary range");
             }
+            remap_.push_back(id);
+            present_[static_cast<size_t>(id)] = 1u;
+        }
+        // Pre-seed dynamic ring slots with subsequent entries from remap if provided, else unused IDs.
+        for (size_t i = short_vocab; i < remap->size() && remap_.size() < static_cast<size_t>(total); ++i) {
+            const int32_t id = (*remap)[i];
+            if (id >= 0 && static_cast<uint32_t>(id) < full_vocab && !present_[static_cast<size_t>(id)]) {
+                remap_.push_back(id);
+                present_[static_cast<size_t>(id)] = 1u;
+            }
+        }
+        for (uint32_t id = 0; id < full_vocab && remap_.size() < static_cast<size_t>(total); ++id) {
+            if (!present_[static_cast<size_t>(id)]) {
+                remap_.push_back(static_cast<int32_t>(id));
+                present_[static_cast<size_t>(id)] = 1u;
+            }
+        }
+    } else if (eff_dyn > 0) {
+        present_.assign(full_vocab, 0u);
+        remap_.resize(total);
+        for (uint32_t i = 0; i < total; ++i) {
+            remap_[i] = static_cast<int32_t>(i);
+            present_[i] = 1u;
         }
     }
-    draft_vocab_ = short_vocab;
+
+    base_vocab_ = short_vocab;
+    dyn_slots_ = eff_dyn;
+    dyn_next_ = 0;
+    draft_vocab_ = total;
     active_ = true;
+}
+
+int32_t DraftVocabRemap::note_token(int32_t full_id) {
+    if (!active_ || dyn_slots_ == 0 || full_id < 0 || static_cast<uint32_t>(full_id) >= full_vocab_) {
+        return -1;
+    }
+    if (present_.size() != full_vocab_ || remap_.size() < static_cast<size_t>(base_vocab_ + dyn_slots_)) {
+        return -1;
+    }
+    if (present_[static_cast<size_t>(full_id)]) {
+        return -1;
+    }
+    const uint32_t slot = base_vocab_ + (dyn_next_ % dyn_slots_);
+    ++dyn_next_;
+    const int32_t evicted = remap_[slot];
+    if (evicted >= 0 && static_cast<uint32_t>(evicted) < full_vocab_) {
+        present_[static_cast<size_t>(evicted)] = 0u;
+    }
+    remap_[slot] = full_id;
+    present_[static_cast<size_t>(full_id)] = 1u;
+    return static_cast<int32_t>(slot);
 }
 
 int32_t DraftVocabRemap::to_target_token(int32_t short_id) const {
