@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
+//
 // Project Maya - Maya-Core
 //
 // gpu/q4g_ctx.cu - the CUDA/HIP device contexts (q4g_ctx.h; docs/maya-core/GPU_DESIGN.md 3.2 and 3.8): per device the
@@ -496,6 +499,13 @@ struct q4g_ops_base::impl {
         bool                           last_failed       = false;
     };
 
+    // The pinned buffer that copies from and to heap memory go through (copy_heap_staged). buf is a tracked host_pinned
+    // allocation, so release_all frees or quarantines it with the others.
+    struct heap_stage {
+        std::mutex mu;
+        uint8_t *  buf  = nullptr;
+        bool       lost = false;  // a failed copy could not be drained: the device may still use buf
+    };
     struct dev_ctx {
         int                                         rt = 0;  // the runtime's id
         q4_dev_info                                 info;
@@ -513,6 +523,7 @@ struct q4g_ops_base::impl {
         std::shared_ptr<replay_record>              active_replay;           // current generation completion record
         std::vector<std::shared_ptr<replay_record>> pending_replays;         // older in-flight replay records retired once ready
         std::vector<idle_replay_ev>                 idle_replay_evs;         // pre-reserved reuse pool (C01 / R36 non-allocating rollback)
+        std::unique_ptr<heap_stage>                 stage;                   // copies from and to heap memory (HIP)
         q4g_event_t                                 join_ev            = nullptr;
         q4g_quarantined_resource *                  join_ev_qnode      = nullptr;
         q4g_event_t                                 stage_d2h_ev[2]    = {};
@@ -1500,6 +1511,7 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             impl::dev_ctx & d = p_->devs[i];
             d.rt              = ids[i];
             d.replay_mu       = std::make_unique<std::mutex>();
+            d.stage           = std::make_unique<impl::heap_stage>();
             d.drain_unsafe    = std::make_unique<std::atomic<bool>>(false);
             d.idle_replay_evs.reserve(16u);
             d.pending_replays.reserve(16u);
@@ -2120,6 +2132,114 @@ void * q4g_ops_base::mapped_host_base(void * mapping) const {
     return it->second.registered_base ? it->second.registered_base : mapping;
 }
 
+// Given a heap pointer, ROCm pins its pages for the time of one large copy and then unpins them. Under a strict IOMMU
+// the device has been seen to fault on such pages when copies from several threads overlap (#1877), so on Linux those
+// copies go through a pinned buffer instead.
+#if !defined(Q4_GPU_CUDA) && (defined(__linux__) || defined(Q4_GPU_EMU))
+#define Q4G_STAGE_HEAP_COPIES 1
+
+// An integrated GPU keeps the direct copy: it reads host memory in place, so a second copy costs it several times the
+// time. The emulation (one of those by its device facts) takes the staged path, so that the tests cover it.
+static bool q4g_stages_heap_copies(const q4_dev_info & info) {
+#if defined(Q4_GPU_EMU)
+    (void) info;
+    return true;
+#else
+    return !info.integrated;
+#endif
+}
+
+// p (not from alloc) is memory the runtime does not know: not a device, pinned or registered pointer made elsewhere,
+// which the CPU may not be able to read and which needs no staging.
+static bool q4g_is_heap_pointer(const void * p) {
+#if defined(Q4_GPU_EMU)
+    (void) p;
+    return true;
+#else
+    hipPointerAttribute_t a{};
+    if (hipPointerGetAttributes(&a, const_cast<void *>(p)) != hipSuccess) {
+        (void) hipGetLastError();
+        return true;
+    }
+    return a.hostPointer == nullptr && a.devicePointer == nullptr;
+#endif
+}
+
+void q4g_ops_base::copy_heap_staged(const q4_launch & l, void * dst, const void * src, size_t n, bool to_heap) {
+    constexpr int      k_slots = 4;  // so the CPU copies one slot while the device copies the others
+    constexpr size_t   k_slot  = (size_t) 1 << 20;
+    const q4g_stream_t s       = p_->native(l);
+    impl::heap_stage & st      = *p_->devs[(size_t) l.dev].stage;
+    const int          fail    = g_ctx_fail_stage_op.load(std::memory_order_acquire);  // tests: 8, 9
+    uint8_t *          d       = static_cast<uint8_t *>(dst);
+    const uint8_t *    h       = static_cast<const uint8_t *>(src);
+
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.lost) {
+        throw q4::error("q4g_ctx::copy: the staging buffer of device " + std::to_string(l.dev) +
+                        " was lost to a failed copy");
+    }
+    if (st.buf == nullptr) {
+        st.buf = static_cast<uint8_t *>(alloc(l.dev, k_slots * k_slot, q4_mem::host_pinned));
+        p_->use(l.dev);
+    }
+    struct part {
+        size_t off = 0;
+        size_t len = 0;
+        int    ev  = -1;  // recorded behind the device's half of the copy; -1: the slot is free or the queue drained
+    } parts[k_slots];
+    auto finish = [&](int k) {
+        part & p = parts[k];
+        if (p.ev >= 0) {
+            q4_dev_wait(*this, p.ev);
+            q4g_ops_base::event_free(std::exchange(p.ev, -1));
+        }
+        if (to_heap && p.len > 0) {
+            std::memcpy(d + p.off, st.buf + (size_t) k * k_slot, p.len);
+        }
+        p.len = 0;
+    };
+    try {
+        int k = 0;
+        for (size_t off = 0; off < n; off += k_slot, k = (k + 1) % k_slots) {
+            finish(k);
+            uint8_t *    slot = st.buf + (size_t) k * k_slot;
+            const size_t len  = std::min(n - off, k_slot);
+            if (!to_heap) {
+                std::memcpy(slot, h + off, len);
+            }
+            Q4G_CTX(Q4G(MemcpyAsync)(to_heap ? slot : d + off, to_heap ? h + off : slot, len, Q4G(MemcpyDefault), s));
+            if (fail == 8 || fail == 9) {
+                ctx_fail("copy_heap_staged", Q4G(ErrorInvalidValue));
+            }
+            parts[k].off = off;
+            parts[k].len = len;
+            if (n > k_slot) {
+                parts[k].ev = q4g_ops_base::event_record(l);
+            } else {
+                Q4G_CTX(Q4G(StreamSynchronize)(s));
+            }
+        }
+        for (int i = 0; i < k_slots; ++i) {  // the oldest first
+            finish((k + i) % k_slots);
+        }
+    } catch (...) {
+        st.lost = Q4G(SetDevice)(p_->devs[(size_t) l.dev].rt) != Q4G(Success) ||
+                  Q4G(StreamSynchronize)(s) != Q4G(Success) || fail == 9;
+        (void) Q4G(GetLastError)();
+        for (part & p : parts) {
+            if (p.ev >= 0) {
+                try {
+                    q4g_ops_base::event_free(p.ev);
+                } catch (...) {
+                }
+            }
+        }
+        throw;
+    }
+}
+#endif
+
 void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_t n) {
     if (n == 0) {
         return;
@@ -2192,7 +2312,17 @@ void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_
         }
     }
 
-    Q4G_CTX(Q4G(MemcpyAsync)(dst, src, n, Q4G(MemcpyDefault), s));
+    bool staged = false;
+#if defined(Q4G_STAGE_HEAP_COPIES)
+    if (!in_cap && dst_pageable != src_pageable && q4g_stages_heap_copies(p_->devs[(size_t) l.dev].info) &&
+        q4g_is_heap_pointer(dst_pageable ? dst : src)) {
+        copy_heap_staged(l, dst, src, n, dst_pageable);
+        staged = true;
+    }
+#endif
+    if (!staged) {
+        Q4G_CTX(Q4G(MemcpyAsync)(dst, src, n, Q4G(MemcpyDefault), s));
+    }
 
     // All host metadata updates below are strictly noexcept so HIP pageable sync always executes.
     {
@@ -2244,7 +2374,7 @@ void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_
     // pageable host memory on either side (q4_dev.h: synchronous). CUDA returns only once a pageable source is staged
     // or a pageable destination is written; HIP documents such a copy as synchronous, which the stream wait makes
     // certain whatever the release does (not yet seen on hardware). The emulation takes this path too.
-    if ((dst_pageable || src_pageable) && !in_cap) {
+    if ((dst_pageable || src_pageable) && !in_cap && !staged) {
         Q4G_CTX(Q4G(StreamSynchronize)(s));
     }
 #endif
