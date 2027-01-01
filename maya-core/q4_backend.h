@@ -108,7 +108,47 @@ struct backend_info {
     bool        mtp                = false;  // draft() works
     int32_t     verify_window        = 0;      // max inputs of one on-device verify-window append (0: none)
     bool        fast_greedy_argmax   = false;  // append() can return exact greedy argmax IDs without copying full logits
+    bool        tree_verify          = false;  // append() supports tree_topo8 causal masks + window_keep_tree()
     int32_t     parallel_draft_block = 0;      // parallel block drafter max drafts (e.g. DFly2.1=7; 0: autoregressive)
+};
+
+// Compact up-to-8-node tree topology for Zero-Draft-Tax speculative tree verification.
+// Node 0 is always the pending root token (parent[0] = -1, depth[0] = 0).
+struct tree_topo8 {
+    uint8_t  n          = 0;
+    int8_t   parent[8]  = {-1, -1, -1, -1, -1, -1, -1, -1};
+    uint8_t  depth[8]   = {};
+    uint8_t  anc_mask[8]= {};  // bit j set iff node j is an ancestor of (or equal to) node i
+    uint32_t par_packed = 0u;  // 4-bit parent index per node (root encoded as 0xf)
+
+    bool active() const { return n >= 3 && n <= 8; }
+};
+
+inline tree_topo8 make_tree_topo8(const int8_t * parent, int n) {
+    tree_topo8 t{};
+    if (parent == nullptr || n < 3 || n > 8) {
+        return t;
+    }
+    t.n = static_cast<uint8_t>(n);
+    for (int i = 0; i < n; ++i) {
+        const int p = (i == 0) ? -1 : static_cast<int>(parent[i]);
+        t.parent[i] = static_cast<int8_t>(p);
+        t.par_packed |= static_cast<uint32_t>(p < 0 ? 0xf : (p & 0xf)) << (i * 4);
+        if (i == 0 || p < 0 || p >= i) {
+            t.depth[i]    = 0;
+            t.anc_mask[i] = static_cast<uint8_t>(1u << i);
+        } else {
+            t.depth[i]    = static_cast<uint8_t>(t.depth[p] + 1);
+            t.anc_mask[i] = static_cast<uint8_t>(t.anc_mask[p] | (1u << i));
+        }
+    }
+    return t;
+}
+
+// Top-3 draft candidates and probabilities from a single MTP/DSpark draft step.
+struct mtp_step_top3 {
+    int32_t id[3] = {-1, -1, -1};
+    float   p[3]  = {0.0f, 0.0f, 0.0f};
 };
 
 // Memory in use, for the start lines and the STAT tier keys. Byte counts; 0 where it does not apply.
@@ -216,6 +256,7 @@ struct append_options {
     bool                 cvec          = false; // this call's inputs run with the loaded control vector
     bool                 ablate              = false; // ... with the refusal direction projected out of the writes
     bool                 verify_window       = false; // keep intermediate device state for window_keep()
+    tree_topo8           tree;                        // optional tree topology for Zero-Draft-Tax tree verification
     bool                 allow_prefix_attach = true;  // false for cold=1 / no_reuse requests (P2.4)
     // Sequence lengths at which a restore point is wanted, ascending, each above the sequence's length when the call
     // starts and at most its length after it. Steps end at each of them; a point that is not reached (a stop) is
@@ -358,6 +399,14 @@ class backend {
         throw error("this backend does not support a verify window");
     }
 
+    // Compacts the active verify window along the accepted tree path `kept_nodes[0..n_kept-1]`
+    // (root-to-leaf node indices) and sets the sequence length to `len`.
+    virtual void          window_keep_tree(int32_t seq, const int32_t * kept_nodes, int32_t n_kept, int64_t len) {
+        (void) kept_nodes;
+        (void) n_kept;
+        window_keep(seq, len);
+    }
+
     // --- steering (optional) ------------------------------------------------------------------------------------
     // True when this backend applies a steer_table of that kind (set_steer and append_options).
     virtual bool steering(steer_kind kind) const {
@@ -451,6 +500,21 @@ class backend {
                             std::vector<float> & p_out) {
         p_out.clear();
         return draft(seq, last, n_max, p_min, out);
+    }
+
+    // Like draft_p(), plus per-step top-3 candidates/probabilities for Zero-Draft-Tax tree
+    // speculative decoding without extra draft forward passes. Default falls back to draft_p().
+    virtual int32_t draft_p_tree(int32_t seq, int32_t last, int32_t n_max, float p_min,
+                                 std::vector<int32_t> & out, std::vector<float> & p_out,
+                                 std::vector<mtp_step_top3> & top3) {
+        top3.clear();
+        const int32_t n = draft_p(seq, last, n_max, p_min, out, p_out);
+        top3.resize(out.size());
+        for (size_t i = 0; i < out.size(); ++i) {
+            top3[i].id[0] = out[i];
+            top3[i].p[0]  = (i < p_out.size()) ? p_out[i] : 1.0f;
+        }
+        return n;
     }
 
     // The row a sampled drafter draws from, one head step at a time: the MTP block's logits for `last` (n_vocab

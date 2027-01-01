@@ -112,7 +112,8 @@ struct draft_query {
     size_t          n_hist = 0;        // pending token, which the drafts follow
     int32_t         n_max  = 0;        // drafts wanted at most
     int32_t         n_free = 0;        // the first n_free drafts are wanted whatever their confidence
-    float           p_min  = 0.0f;     // after them, the floor of one draft's confidence
+    float           p_min     = 0.0f;  // after them, the floor of one draft's confidence
+    bool            want_top3 = false; // request per-step top-3 probabilities for Zero-Draft-Tax tree building
     // A request with a sample (temperature above 0): the drafter draws each draft from the head's own row through
     // this sampler (a copy of the request's, so the same settings and history; its distribution is the draft's q)
     // instead of proposing the head's top token, and draws from this generator. Null: a point-mass draft.
@@ -124,12 +125,16 @@ struct draft_proposal {
     std::vector<int32_t> tokens;
     std::vector<float>   cum;  // the confidence that drafts 0..i are all right, non-increasing; one per token: the
                                // head's probability of each draft (the top token's without q, the drawn one's with)
-    std::vector<float>   q;    // when the tokens were drawn: their distributions, tokens.size() rows of n_vocab
-                               // (0 where the sampler gives no chance); empty for point-mass drafts
-    void                 clear() {
+    std::vector<float>         q;          // when the tokens were drawn: their distributions, tokens.size() rows of n_vocab
+                                           // (0 where the sampler gives no chance); empty for point-mass drafts
+    std::vector<float>         step_p;     // per-step top-1 confidence (parallel to tokens)
+    std::vector<mtp_step_top3> step_top3;  // per-step top-3 candidates for Zero-Draft-Tax tree branching
+    void                       clear() {
         tokens.clear();
         cum.clear();
         q.clear();
+        step_p.clear();
+        step_top3.clear();
     }
 };
 
@@ -381,6 +386,8 @@ class spec_decoder {
         std::vector<int32_t> input;
         logits_mode          logits        = logits_mode::last;
         bool                 verify_window = false;
+        tree_topo8           tree;         // active when Zero-Draft-Tax tree verification is planned
+        int32_t              chain_k       = 0;
     };
     const plan & prepare();
     void         finish(const std::vector<float> & rows);
@@ -406,6 +413,7 @@ class spec_decoder {
     bool   consume(const float * row, int64_t at);
     bool   consume_argmax(int32_t tok, int64_t at);
     void   finish_argmax(const std::vector<int32_t> & ids);
+    void   finish_argmax_tree(const std::vector<int32_t> & ids);
     // The verify step from each row's top list (sampler::sample_top): the backend copied top_need() entries a row
     // instead of the rows. Only for a request the plain draw serves (no LP row, no start mask, point-mass drafts).
     bool   consume_top(const top_logit * t, int64_t at);
@@ -509,5 +517,46 @@ int sampler_test(std::ostream & out, uint64_t seed = 1, int64_t draws = 200000);
 // chi-square of two count samples against "one distribution" (a 2 x K table, cells expecting under 5 draws pooled).
 double chi2_z(double chi2, double df);
 double chi2_homogeneity(const std::map<int32_t, int> & a, const std::map<int32_t, int> & b, double & df);
+
+// --- Zero-Draft-Tax Tree Speculative Decoding helpers ------------------------------------------------------------
+
+struct zero_tax_tree_cfg {
+    float min_p       = 0.115f;  // minimum expected value (reach_p * alt_p) to attach a branch node
+    float uncert_max  = 0.72f;   // only branch when primary confidence < uncert_max
+    bool  sunk_rescue = true;    // rescue 0-draft rounds when step_top3[0].p[0] >= min_p
+    int   max_rows    = 7;       // total verify rows cap (including root, <= 8)
+    int   max_extra   = 2;       // max branch nodes added beyond the primary chain
+};
+
+struct zero_tax_tree_plan {
+    std::vector<int32_t> input;
+    tree_topo8           tree;
+    int32_t              chain_k = 0;
+    bool                 valid() const { return tree.active(); }
+};
+
+// Builds a Zero-Draft-Tax verification tree (at most 8 nodes, 0 extra draft forward passes) from
+// the primary chain and per-step top-3 probabilities. Returns an inactive plan if no profitable
+// branch meets the EV threshold.
+zero_tax_tree_plan build_zero_tax_tree(int32_t pending, uint32_t n_vocab,
+                                       const std::vector<int32_t> & primary_tokens,
+                                       const std::vector<float> & primary_step_p,
+                                       const std::vector<mtp_step_top3> & step_top3,
+                                       const zero_tax_tree_cfg & cfg,
+                                       int32_t lookup_alt_tok = -1,
+                                       float lookup_alt_ev = 0.0f);
+
+struct tree_verify_result {
+    std::vector<int32_t> kept_nodes;      // root-to-leaf node indices accepted in the verify window
+    std::vector<int32_t> emitted_tokens;  // exact greedy output tokens along the accepted path
+    size_t               kept_drafts = 0; // number of draft tokens accepted (emitted_tokens.size() - 1)
+    bool                 on_primary  = true;
+};
+
+// Exact lossless greedy verification over a tree_topo8 verify pass: follows root -> matching child
+// greedily using argmax_ids[node], producing the exact same token sequence as sequential greedy decode.
+tree_verify_result verify_tree_greedy(const std::vector<int32_t> & tree_input,
+                                      const tree_topo8 & topo,
+                                      const std::vector<int32_t> & argmax_ids);
 
 }  // namespace q4
