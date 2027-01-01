@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
+//
 // Project Maya - Maya-Core
 //
 // gpu/q4g_ctx.h - the CUDA/HIP half of q4_dev_ops that is not a kernel family (docs/maya-core/GPU_DESIGN.md, 3.2 and
@@ -176,6 +179,9 @@ class q4g_ops_base : public q4_dev_ops {
     uint64_t graph_scratch_generation(int dev) const override { return fitq_scratch_generation(dev); }
 
   private:
+    // copy between heap memory and the device (or pinned memory) through the device's pinned buffer; done on return
+    void copy_heap_staged(const q4_launch & l, void * dst, const void * src, size_t n, bool to_heap);
+
     struct impl;
     std::unique_ptr<impl> p_;
 };
@@ -316,7 +322,8 @@ size_t                   q4g_ctx_reclaim_quarantined_resources();
 //   fail_stage_op: 0 = normal, 1 = fail staging D2H EventRecord, 2 = fail staging dst StreamWaitEvent,
 //                  3 = fail staging H2D EventRecord, 4 = fail direct post-copy EventRecord,
 //                  5 = fail direct post-copy StreamWaitEvent, 6 = fail staging drain (quarantine slab + endpoints),
-//                  7 = fail direct post-copy fence and direct drain (quarantine endpoints).
+//                  7 = fail direct post-copy fence and direct drain (quarantine endpoints,
+//                  8 = fail a staged heap copy, 9 = and its drain (the buffer is not used again).
 using q4g_ctx_test_hook_fn = void (*)(int dev, int queue, void * ud);
 void q4g_ctx_test_set_fail_event_op(int mode);
 void q4g_ctx_test_set_fail_stage_op(int mode);

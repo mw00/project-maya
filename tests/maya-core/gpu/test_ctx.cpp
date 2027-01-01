@@ -30,6 +30,7 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -207,6 +208,53 @@ void test_copies(ctx_ops & ops) {
         CHECK(back[2] == (uint8_t) (2 * 13 + 1) && back[3] == 0x5c && back[n - 4] == 0x5c &&
               back[n - 3] == (uint8_t) ((n - 3) * 13 + 1));
 #endif
+    }
+    // sizes around the staging buffer's (4 slots of 1 MiB), at odd addresses, from both queues at once
+    {
+        ctx_ops          own(std::vector<int>{});
+        constexpr size_t m  = ((size_t) 9 << 20) + 5;
+        void *           da = own.alloc(0, m + 3, q4_mem::device);
+        void *           db = own.alloc(0, m + 3, q4_mem::device);
+        auto             round_trip = [&](int queue, void * d, int mul) {
+            bool good = true;
+            for (size_t len : {(size_t) 1, ((size_t) 1 << 20) + 1, ((size_t) 4 << 20) - 1, (size_t) 4 << 20, ((size_t) 4 << 20) + 1, m}) {
+                std::vector<uint8_t> in(len + 1), out(len + 2, 0xa5);
+                for (size_t i = 0; i < len; ++i) {
+                    in[i + 1] = (uint8_t) (i * (size_t) mul + (i >> 12));
+                }
+                own.copy(on(0, queue), static_cast<uint8_t *>(d) + 3, in.data() + 1, len);
+                own.copy(on(0, queue), out.data() + 1, static_cast<uint8_t *>(d) + 3, len);
+                good = good && std::memcmp(out.data() + 1, in.data() + 1, len) == 0 && out[0] == 0xa5 &&
+                       out[len + 1] == 0xa5;
+            }
+            return good;
+        };
+        bool        ok_a = false;
+        std::thread other([&] { ok_a = round_trip(q4_queue_copy, da, 11); });
+        const bool  ok_b = round_trip(q4_queue_compute, db, 29);
+        other.join();
+        CHECK(ok_a && ok_b);
+        own.release(0, da, q4_mem::device);
+        own.release(0, db, q4_mem::device);
+        CHECK(own.live_events() == 0);
+    }
+    // a failed copy leaves the staging buffer usable when the queue drains, and retires it when it does not
+    {
+        ctx_ops              own(std::vector<int>{});
+        void *               d = own.alloc(0, n, q4_mem::device);
+        std::vector<uint8_t> a(n, 7), b(n, 0);
+        own.copy(on(0, 0), d, a.data(), n);
+        q4g_ctx_test_set_fail_stage_op(8);
+        CHECK(throws([&] { own.copy(on(0, 0), b.data(), d, n); }));
+        q4g_ctx_test_set_fail_stage_op(0);
+        CHECK(b[0] == 0);  // nothing of a failed copy reaches the heap
+        own.copy(on(0, 0), b.data(), d, n);
+        CHECK(a == b);
+        q4g_ctx_test_set_fail_stage_op(9);
+        CHECK(throws([&] { own.copy(on(0, 0), b.data(), d, n); }));
+        q4g_ctx_test_set_fail_stage_op(0);
+        CHECK(throws([&] { own.copy(on(0, 0), b.data(), d, n); }));
+        CHECK(own.live_events() == 0);
     }
     ops.copy(on(0, 0), d0, h, 0);  // empty copies and fills are no-ops
     ops.fill(on(0, 0), d0, 0, 0);
