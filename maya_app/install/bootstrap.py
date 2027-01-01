@@ -1978,13 +1978,13 @@ class BootstrapRunner:
                     core_build_mode=rres.core_build_mode,
                 )
 
-            # 3. Local model folder import only (A17 / M1: require a verified non-empty active generation,
-            #    enforce requested core version opts.version, validate BOTH exact external module pins and
-            #    required family against the verified version map on every attempt and under the writer lock,
-            #    and stop cleanly if the pointer vanishes or switches!)
-            if opts.model_dir is not None and imported is not None:
+            # 3. Local import or confirmed reuse (A17 / M1). Both must recheck the active
+            #    generation, core version, model family and module pins under the writer lock.
+            reuse_saved = opts.model_dir is None and opts.confirmed_saved_config is not None and has_existing_usable
+            if (opts.model_dir is not None and imported is not None) or reuse_saved:
                 from .manager import _ConcurrentActiveReleaseError
 
+                local_mode = "reuse" if reuse_saved else "import"
                 req_local_core_ver = (
                     str(opts.version).strip()
                     if opts.version is not None and str(opts.version).strip()
@@ -2014,7 +2014,7 @@ class BootstrapRunner:
                     active_version_snap = str(active_info_ver.get("version") or "").strip() or None
                     if req_local_core_ver is not None and active_version_snap != req_local_core_ver:
                         raise InstallError(
-                            f"local-only import cannot satisfy requested core version {req_local_core_ver!r}: "
+                            f"local-only {local_mode} cannot satisfy requested core version {req_local_core_ver!r}: "
                             f"active verified release is {active_version_snap!r}; "
                             "install the requested release via --from or --index first"
                         )
@@ -2041,7 +2041,7 @@ class BootstrapRunner:
                         missing_local_packs = sorted(set(str(p) for p in opts.packs) - set(active_packs_verified))
                         if missing_local_packs:
                             raise InstallError(
-                                f"local-only import cannot satisfy requested pack(s) {missing_local_packs!r}: "
+                                f"local-only {local_mode} cannot satisfy requested pack(s) {missing_local_packs!r}: "
                                 f"not present in verified active installed inventory {active_packs_verified!r}"
                             )
                     staged_commit = _build_staged_for_packs(active_packs_verified, enforce=True)
@@ -2064,20 +2064,19 @@ class BootstrapRunner:
                         if local_attempt == 0:
                             continue
                         raise InstallError(
-                            f"local-only import aborted after repeated concurrent active release switch: {exc}"
+                            f"local-only {local_mode} aborted after repeated concurrent active release switch: {exc}"
                         ) from exc
                     sel_mid_out, cfg_p_out, imported_out = _committed_selection_fields()
-                    _emit(
-                        progress,
-                        "done",
-                        1.0,
-                        f"Imported local model {imported['id']}.",
-                        key="bootstrap.imported",
-                        params={"model": str(imported["id"])},
-                    )
+                    if imported is None:
+                        _emit(progress, "done", 1.0, f"Reused saved model {sel_mid_out}.", key="phase.done")
+                    else:
+                        _emit(
+                            progress, "done", 1.0, f"Imported local model {imported['id']}.",
+                            key="bootstrap.imported", params={"model": str(imported["id"])},
+                        )
                     return BootstrapResult(
                         ok=True,
-                        mode="import",
+                        mode=local_mode,
                         data_dir=paths.data_dir,
                         active_version=active_version_snap,
                         core_binary=active_core_bin_snap,
