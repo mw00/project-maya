@@ -5243,6 +5243,10 @@ class q4g_ops final : public q4g_ops_base {
         a.tiles       = e.tiles;
         a.n_tiles     = e.n_tiles;
         a.max_experts = e.n_expert;
+        if (e.gate.type == e.up.type && e.gate.n_out == e.up.n_out && e.gate.n_in == e.up.n_in) {
+            q4g_pf_tc_gu(s, a, e.up, tb, false, e.k0, 0, e.n_expert);
+            return true;
+        }
         q4g_pf_tc(s, a, tb, false, e.k0, false, 0, 0.0f, false, nullptr, 0, e.n_expert);
         a.w = e.up;
         q4g_pf_tc(s, a, tb, true, e.k0, true, 0, 0.0f, false, nullptr, 0, e.n_expert);

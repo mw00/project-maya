@@ -106,6 +106,12 @@ template <int NT, uint32_t TYPE> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_pftc_w
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_pf_tc_wmma<NT, TYPE>(q4_item(), lds, a);
 }
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+template <int NT, uint32_t TYPE> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_pftc_wmma_gu_entry(const q4a_pf_tc_gu a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_pf_tc_wmma_gu<NT, TYPE>(q4_item(), lds, a);
+}
+#endif
 #endif
 
 template <int NT, int BM, uint32_t TYPE>
@@ -1069,6 +1075,76 @@ void q4g_pf_tc_reset_check_invocations() {
     }
 }
 
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+void q4g_pf_tc_gu(q4g_stream_t s, const q4a_mm & a, const q4_wdesc & w_up, const q4g_tc_bufs & b, bool reuse_x,
+                  int32_t x_div, int32_t x_rows, int32_t max_experts) {
+    const int32_t eff_max_experts = (max_experts > 0) ? max_experts : a.max_experts;
+    q4a_mm a_chk = a;
+    a_chk.max_experts = eff_max_experts;
+    q4a_check_pf_gemm(a_chk, "gemm_pf_tc_gu");
+    if (a.w.n_out <= 0) {
+        return;
+    }
+    const int32_t ldk  = q4k_tc_ldk(a.w.n_in);
+    const int32_t n_xr = (x_rows > 0) ? x_rows : ((x_div > 1) ? ((a.T + x_div - 1) / x_div) : a.T);
+    if (!reuse_x) {
+        q4a_tc_x xa{};
+        xa.x      = a.x;
+        xa.ldx    = a.ldx;
+        xa.n_in   = a.w.n_in;
+        xa.ldk    = ldk;
+        xa.T      = n_xr;
+        xa.x16    = b.x16;
+        xa.x16_lo = nullptr;
+        xa.inv_cs = b.inv_cs;
+        auto *   kx  = &q4k_pftc_x_entry<Q4_TC_NT>;
+        unsigned gx  = (unsigned) n_xr;
+        size_t   lds = 16 * sizeof(float);
+        if ((a.w.n_in & 7) == 0 && (ldk & 7) == 0) {
+            if (a.w.n_in <= 512) {
+                kx  = &q4k_pftc_x_512_entry<Q4_TC_NT>;
+                gx  = (unsigned) ((n_xr + 7) / 8);
+                lds = 0;
+            } else if (a.w.n_in <= 2048) {
+                kx = &q4k_pftc_x_2048_entry<Q4_TC_NT>;
+                gx = (unsigned) ((n_xr + 1) / 2);
+            } else if (a.w.n_in <= 8192) {
+                kx = &q4k_pftc_x_8192_entry<Q4_TC_NT>;
+                gx = (unsigned) n_xr;
+            }
+        }
+        Q4_LAUNCH(kx, dim3(gx, 1u, 1u), dim3((unsigned) Q4_TC_NT), lds, s, xa);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+    q4a_pf_tc_gu pa{};
+    pa.mm          = a_chk;
+    pa.w_up        = w_up;
+    pa.x16         = b.x16;
+    pa.inv_cs      = b.inv_cs;
+    pa.ldk         = ldk;
+    pa.is_f8_g     = (a.w.type == q4::T_F8_E4M3) ? 1 : 0;
+    pa.is_f8_u     = (w_up.type == q4::T_F8_E4M3) ? 1 : 0;
+    pa.x_div       = x_div > 1 ? x_div : 1;
+    pa.max_experts = eff_max_experts;
+
+    void (*k)(const q4a_pf_tc_gu) = nullptr;
+    switch (a.w.type) {
+#define Q4_CASE(T)                                               \
+    case q4::T_##T:                                              \
+        k = &q4k_pftc_wmma_gu_entry<Q4_PFTC_NT, q4::T_##T>;      \
+        break;
+        Q4_WTYPES(Q4_CASE)
+#undef Q4_CASE
+        default:
+            throw q4::error("q4g_pf_tc_gu: no decoder for type " + std::to_string(a.w.type));
+    }
+    const size_t lds = q4k_pf_tc_amd_gu_lds();
+    const dim3   grid((unsigned) ((a.w.n_out + 63) / 64), (unsigned) a.n_tiles, 1u);
+    Q4_LAUNCH(k, grid, dim3((unsigned) Q4_PFTC_NT), lds, s, pa);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+#endif
+
 void q4g_pf_tc_check() {
     // B06: Propagate failed device query instead of swallowing it.
     int dev = -1;
@@ -1142,6 +1218,9 @@ void q4g_pf_tc_check() {
         q4g_check_kernel(&q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_IQ1_S>, Q4_PFTC_NT, "q4k_pf_tc_wmma<256, IQ1_S>");
         q4g_check_kernel(&q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_IQ2_XXS>, Q4_PFTC_NT, "q4k_pf_tc_wmma<256, IQ2_XXS>");
         q4g_check_kernel(&q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_Q4_K>, Q4_PFTC_NT, "q4k_pf_tc_wmma<256, Q4_K>");
+        q4g_check_kernel(&q4k_pftc_wmma_gu_entry<Q4_PFTC_NT, q4::T_Q4_K>, Q4_PFTC_NT, "q4k_pf_tc_wmma_gu<256, Q4_K>");
+        q4g_check_kernel(&q4k_pftc_wmma_gu_entry<Q4_PFTC_NT, q4::T_Q5_K>, Q4_PFTC_NT, "q4k_pf_tc_wmma_gu<256, Q5_K>");
+        q4g_check_kernel(&q4k_pftc_wmma_gu_entry<Q4_PFTC_NT, q4::T_IQ4_NL>, Q4_PFTC_NT, "q4k_pf_tc_wmma_gu<256, IQ4_NL>");
         q4g_check_kernel(&q4k_pftc_wmma_bm128_bn16_entry<q4::T_NVFP4>, 256, "q4k_pf_tc_wmma_bm128_bn16<256, NVFP4>");
         q4g_check_kernel(&q4k_pftc_wmma_bm128_bn32_entry<q4::T_NVFP4>, 256, "q4k_pf_tc_wmma_bm128_bn32<256, NVFP4>");
         q4g_check_kernel(&q4k_pftc_wmma_bm128_bn64_entry<q4::T_NVFP4>, 256, "q4k_pf_tc_wmma_bm128_bn64<256, NVFP4>");
