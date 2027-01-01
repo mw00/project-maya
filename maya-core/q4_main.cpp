@@ -37,6 +37,7 @@
 #include "q4_kv_config.h"
 #include "q4_model.h"
 #include "q4_modes.h"
+#include "q4_prefix_sharing_policy.h"
 #include "q4_convo.h"
 #include "q4_serve.h"
 #include "cpu/cpu_schedule_policy.h"
@@ -315,7 +316,7 @@ struct args {
     uint64_t                 vram_reserve_mib_bytes = 0;
     bool                     ram_gb_given = false;
     uint64_t                 ram_gb_bytes = 0;
-    bool                     prefix_sharing = false;
+    maya::policy::PrefixSharingPolicy prefix_sharing;
     bool                     engram_ram = false;
     uint32_t                 prefix_block_tokens = 16;
     std::string              kv_cold_dir;
@@ -1132,12 +1133,8 @@ std::string parse_args(int argc, char ** argv, args & a) {
             }
             a.glm_only.push_back(f + " " + v);
         } else if (f == "--prefix-sharing") {
-            if (!vals.empty()) {
-                if (v == "on" || v == "1" || v == "true") a.prefix_sharing = true;
-                else if (v == "off" || v == "0" || v == "false") a.prefix_sharing = false;
-                else return "--prefix-sharing needs on or off";
-            } else {
-                a.prefix_sharing = true;
+            if (!a.prefix_sharing.set_cli(vals.empty() ? nullptr : v.c_str())) {
+                return "--prefix-sharing needs on or off";
             }
         } else if (f == "--prefix-block-tokens") {
             if (!to_int(v, 16, 256, n)) {
@@ -3065,12 +3062,7 @@ int run(int argc, char ** argv) {
                 mopt.kv_resident = static_cast<uint32_t>(a.kv_resident);
             }
             // Wire --prefix-sharing and --kv-cold-dir (with env fallbacks MAYA_PREFIX_SHARING / MAYA_KV_COLD_DIR).
-            bool want_prefix_sharing = a.prefix_sharing;
-            if (!want_prefix_sharing) {
-                const int ps_env = maya::policy::parse_tri_flag(std::getenv("MAYA_PREFIX_SHARING"));
-                if (ps_env == 1) want_prefix_sharing = true;
-            }
-            mopt.prefix_sharing      = want_prefix_sharing;
+            mopt.prefix_sharing      = a.prefix_sharing.resolve(std::getenv("MAYA_PREFIX_SHARING"));
             mopt.engram_ram          = a.engram_ram;
             mopt.prefix_block_tokens = a.prefix_block_tokens;
             mopt.kv_cold_dir         = a.kv_cold_dir;
