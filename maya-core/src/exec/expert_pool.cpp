@@ -8,6 +8,7 @@
 // compute->copy->compute swap event fences.
 #include "expert_pool.h"
 #include "cold_start_policy.h"
+#include "numa_cpuset_policy.h"
 #include "runtime_policy.h"
 
 #include "q4_dev_tiers.h"
@@ -23,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -171,12 +173,6 @@ int resolve_worker_threads(int requested) {
     return static_cast<int>(std::min<unsigned>(hw, 16u));
 }
 
-struct NumaCoreLayout {
-    int              numa_nodes = 1;
-    std::vector<int> physical_cpus;  // interleaved across NUMA nodes, 1 logical CPU per physical core
-    std::vector<int> physical_nodes; // parallel NUMA node ID for each entry in physical_cpus
-};
-
 inline void cpu_relax() noexcept {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #if defined(_MSC_VER)
@@ -198,62 +194,17 @@ uint32_t resolve_spin_us(bool numa_pin) noexcept {
     return numa_pin ? 5000u : 0u;
 }
 
-NumaCoreLayout discover_numa_physical_cores() {
-    NumaCoreLayout out{};
-#if defined(__linux__)
-    // Parse /sys/devices/system/cpu/cpu*/topology/{physical_package_id,core_id}
-    // to pick exactly one logical CPU per physical core, interleaved across NUMA nodes.
-    std::unordered_map<int, std::vector<int>> node_cpus;
-    std::unordered_map<uint64_t, bool> seen_core;
-    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    for (unsigned cpu = 0; cpu < hw && cpu < 512u; ++cpu) {
-        const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/";
-        std::ifstream f_pkg(base + "physical_package_id");
-        std::ifstream f_cid(base + "core_id");
-        int pkg = 0;
-        int cid = static_cast<int>(cpu);
-        if (f_pkg.good()) f_pkg >> pkg;
-        if (f_cid.good()) f_cid >> cid;
-        if (pkg < 0) pkg = 0;
-        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(pkg)) << 32) |
-                             static_cast<uint32_t>(cid);
-        if (seen_core.emplace(key, true).second) {
-            node_cpus[pkg].push_back(static_cast<int>(cpu));
-        }
-    }
-    if (!node_cpus.empty()) {
-        std::vector<int> nodes;
-        nodes.reserve(node_cpus.size());
-        for (const auto &kv : node_cpus) nodes.push_back(kv.first);
-        std::sort(nodes.begin(), nodes.end());
-        out.numa_nodes = static_cast<int>(nodes.size());
-        size_t max_len = 0;
-        for (int nd : nodes) {
-            std::sort(node_cpus[nd].begin(), node_cpus[nd].end());
-            max_len = std::max(max_len, node_cpus[nd].size());
-        }
-        out.physical_cpus.reserve(max_len * nodes.size());
-        out.physical_nodes.reserve(max_len * nodes.size());
-        for (size_t idx = 0; idx < max_len; ++idx) {
-            for (int nd : nodes) {
-                if (idx < node_cpus[nd].size()) {
-                    out.physical_cpus.push_back(node_cpus[nd][idx]);
-                    out.physical_nodes.push_back(nd);
-                }
-            }
-        }
-    }
-#endif
-    return out;
-}
-
 bool pin_thread_to_cpu(std::thread &th, int cpu_id) noexcept {
 #if defined(__linux__)
-    if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) return false;
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-    CPU_SET(cpu_id, &cpuset);
-    return ::pthread_setaffinity_np(th.native_handle(), sizeof(cpu_set_t), &cpuset) == 0;
+    if (cpu_id < 0) return false;
+    const size_t count = std::max<size_t>(CPU_SETSIZE, static_cast<size_t>(cpu_id) + 1u);
+    const size_t bytes = CPU_ALLOC_SIZE(count);
+    auto release = [](cpu_set_t *set) { CPU_FREE(set); };
+    std::unique_ptr<cpu_set_t, decltype(release)> mask(CPU_ALLOC(count), release);
+    if (!mask) return false;
+    CPU_ZERO_S(bytes, mask.get());
+    CPU_SET_S(cpu_id, bytes, mask.get());
+    return ::pthread_setaffinity_np(th.native_handle(), bytes, mask.get()) == 0;
 #else
     (void) th;
     (void) cpu_id;
@@ -265,40 +216,38 @@ bool pin_thread_to_cpu(std::thread &th, int cpu_id) noexcept {
 
 // ---- #2113 ExpertWorkerPool -------------------------------------------------
 
+NumaCoreLayout discover_numa_physical_cores() {
+#if defined(__linux__)
+    // thread_affinity grows the sched_getaffinity mask for sparse or high CPU IDs.
+    // If it fails, leave workers on their inherited mask instead of guessing.
+    q4::os::cpu_list allowed;
+    if (!q4::os::thread_affinity(allowed)) return {};
+    return select_numa_physical_cores(allowed, [](int cpu) {
+        const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/";
+        int pkg = 0, core = cpu;
+        if (!(std::ifstream(base + "physical_package_id") >> pkg)) pkg = 0;
+        if (!(std::ifstream(base + "core_id") >> core)) core = cpu;
+        return std::make_pair(std::max(0, pkg), core);
+    });
+#else
+    return {};
+#endif
+}
+
 ExpertWorkerPool::ExpertWorkerPool(int n_threads, bool numa_pin)
     : n_threads_(resolve_worker_threads(n_threads)),
       spin_us_(resolve_spin_us(numa_pin)) {
-    NumaCoreLayout layout;
-    size_t pin_base = 1u;
-    if (numa_pin) {
-        layout      = discover_numa_physical_cores();
-        numa_nodes_ = std::max(1, layout.numa_nodes);
-        if (!layout.physical_nodes.empty()) {
-            caller_numa_ = layout.physical_nodes[0];
-        }
-        // When n_threads == 0 (auto) on a NUMA-pinned pool, use all physical cores across
-        // all sockets (capped at 64) rather than the 16-thread unit-pool default.
-        // Caller (wid 0) owns physical core 0 on node 0; workers 1..N-1 pin to physical
-        // cores 1..N-1 interleaved across sockets (e.g., 22 + 22 = 44 physical cores on 2x Xeon 6152).
-        if (n_threads <= 0 && !layout.physical_cpus.empty()) {
-            n_threads_ = std::min<int>(static_cast<int>(layout.physical_cpus.size()), 64);
-        }
-        pin_base = 1u;
-    }
-    const int n_workers = std::max(0, n_threads_ - 1);
-    workers_.reserve(static_cast<size_t>(n_workers));
+    const auto layout = numa_pin ? discover_numa_physical_cores() : NumaCoreLayout{};
+    numa_nodes_  = layout.numa_nodes;
+    caller_numa_ = layout.slot(0).node;
+    if (n_threads <= 0) n_threads_ = layout.auto_threads(n_threads_);
+    workers_.reserve(static_cast<size_t>(n_threads_ - 1));
     worker_numa_.assign(static_cast<size_t>(n_threads_), caller_numa_);
-    for (int i = 0; i < n_workers; ++i) {
-        int w_numa = caller_numa_;
-        int cpu_id = -1;
-        if (numa_pin && !layout.physical_cpus.empty()) {
-            const size_t idx = (pin_base + static_cast<size_t>(i)) % layout.physical_cpus.size();
-            cpu_id = layout.physical_cpus[idx];
-            w_numa = layout.physical_nodes[idx];
-        }
-        worker_numa_[static_cast<size_t>(i + 1)] = w_numa;
-        workers_.emplace_back([this, wid = i + 1, w_numa]() { worker_loop(wid, w_numa); });
-        if (cpu_id >= 0 && pin_thread_to_cpu(workers_.back(), cpu_id)) {
+    for (int wid = 1; wid < n_threads_; ++wid) {
+        const auto target = layout.slot(static_cast<size_t>(wid));
+        worker_numa_[static_cast<size_t>(wid)] = target.node;
+        workers_.emplace_back([this, wid, node = target.node]() { worker_loop(wid, node); });
+        if (target.cpu_id >= 0 && pin_thread_to_cpu(workers_.back(), target.cpu_id)) {
             ++pinned_workers_;
         }
     }
