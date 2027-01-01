@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Spec: docs/maya-core/SPEC.md
+// Spec: docs/maya-core/spec/modules.md
 // Project Maya - Maya-Core
 //
 // What a start decides about drafting, and its measurement (q4_draft_cal.h).
@@ -1587,25 +1587,27 @@ double measure_drafting_checked(backend & be, const std::vector<std::vector<int3
                                 const draft_params & dp, int64_t max_new, double budget_s,
                                 std::vector<std::vector<int32_t>> * tokens, draft_stats * stats,
                                 const std::function<bool(size_t, const std::vector<int32_t> &)> & on_req_done,
-                                bool * aborted_early) {
+                                bool * aborted_early, drafter * extra_trained = nullptr) {
     if (aborted_early) *aborted_early = false;
     const uint32_t       V = be.info().n_vocab;
     std::vector<uint8_t> no_end(V, 0);  // runs to max_new: every choice writes as many tokens
     sampler              smp((int32_t) V);
     sampling_params      sp;
-    double               dec_s   = 0.0;
+    double               total_s = 0.0;
     int64_t              written = 0;
     if (tokens) {
         tokens->clear();
     }
     for (size_t ri = 0; ri < requests.size(); ++ri) {
         const std::vector<int32_t> & ids = requests[ri];
-        if (ids.empty() || dec_s >= budget_s) {
+        if (ids.empty() || total_s >= budget_s) {
             break;
         }
         const int32_t seq = be.seq_new();
         std::vector<int32_t> out;
         try {
+            // Measure end-to-end prefill + decode so drafter prefill overhead is accounted for alongside decode gain.
+            const clk::time_point t0 = clk::now();
             std::vector<float> row;
             append_options     ao;
             ao.logits     = logits_mode::last;
@@ -1627,20 +1629,22 @@ double measure_drafting_checked(backend & be, const std::vector<std::vector<int3
             ds.n_prompt   = ids.size();
             ds.max_new    = max_new;
             ds.draft      = dp;
+            if (extra_trained != nullptr) {
+                ds.more.push_back(extra_trained);
+            }
             ds.stat_every = 0;
             ds.emit       = [&](const std::string & s) {
                 if (s.size() > 2 && s[0] == 'T' && s[1] == ' ') {
                     out.push_back((int32_t) std::atoi(s.c_str() + 2));
                 }
             };
-            const clk::time_point t0 = clk::now();
             spec_decoder          dec(ds);
             dec.begin(row.data());
             while (!dec.done()) {
                 dec.round();
             }
             dec.settle();
-            dec_s += secs_since(t0);
+            total_s += secs_since(t0);
             written += dec.generated();
             if (stats) {
                 stats->add(dec.stats());
@@ -1659,7 +1663,7 @@ double measure_drafting_checked(backend & be, const std::vector<std::vector<int3
             break;
         }
     }
-    return dec_s > 0.0 ? (double) written / dec_s : 0.0;
+    return total_s > 0.0 ? (double) written / total_s : 0.0;
 }
 }  // namespace
 
@@ -1956,8 +1960,9 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
     const std::vector<std::vector<int32_t>> reqs =
         filter_eligible_draft_requests(rq.requests, rq.n_ctx, rq.max_new, &dropped_reqs);
 
+    const bool cal_identity_uncertain = !rq.cal_file.empty() && identity_uncertain;
     const bool prior_negative_or_uncertain =
-        had_mem_neg || identity_uncertain || !start_gen_ok || had_neg_at_start ||
+        had_mem_neg || cal_identity_uncertain || !start_gen_ok || had_neg_at_start ||
         disk_status == cal_lookup_status::verified_negative ||
         disk_status == cal_lookup_status::uncertain_corrupt;
 
@@ -2031,32 +2036,44 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
     }
 
     struct cand {
-        bool    mtp, lookup;
-        int32_t window = 4;
-        double  tok_s  = 0.0;
+        bool    trained = false;
+        bool    mtp     = false;
+        bool    lookup  = false;
+        int32_t window  = 4;
+        double  tok_s   = 0.0;
     };
+    const bool can_measure_trained =
+        rq.has_trained && rq.trained_measurable && static_cast<bool>(rq.make_trained_drafter);
     // R4-P1-02 + P1-05: Always measure plain baseline `off` first, constrain enabled candidates to
     // any explicit `--spec` window, and omit lookup-only candidates when `--require-mtp` is set!
-    std::vector<cand> cs = {{false, false, 1}};
+    std::vector<cand> cs = {{false, false, false, 1}};
     if (rq.explicit_window >= 2 && rq.explicit_window <= SPEC_MAX) {
         const int32_t w = rq.explicit_window;
         if (!rq.require_mtp) {
-            cs.push_back({false, true, w});
+            cs.push_back({false, false, true, w});
+        }
+        if (can_measure_trained && !rq.require_mtp) {
+            cs.push_back({true, false, false, w});
+            cs.push_back({true, false, true, w});
         }
         if (rq.has_mtp) {
-            cs.push_back({true, false, w});
-            cs.push_back({true, true, w});
+            cs.push_back({false, true, false, w});
+            cs.push_back({false, true, true, w});
         }
     } else {
         if (!rq.require_mtp) {
-            cs.push_back({false, true, 8});
+            cs.push_back({false, false, true, 8});
+        }
+        if (can_measure_trained && !rq.require_mtp) {
+            cs.push_back({true, false, false, 8});
+            cs.push_back({true, false, true, 8});
         }
         if (rq.has_mtp) {
-            cs.push_back({true, false, 2});
-            cs.push_back({true, false, 4});
-            cs.push_back({true, false, 8});
-            cs.push_back({true, true, 4});
-            cs.push_back({true, true, 8});
+            cs.push_back({false, true, false, 2});
+            cs.push_back({false, true, false, 4});
+            cs.push_back({false, true, false, 8});
+            cs.push_back({false, true, true, 4});
+            cs.push_back({false, true, true, 8});
         }
     }
 
@@ -2176,12 +2193,19 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
     std::string                       measured_plan_uncertain_why;
     try {
         std::unique_ptr<backend> be;
-        bool                     be_mtp = false;
+        std::unique_ptr<drafter> tr_drafter;
+        bool                     be_mtp     = false;
+        bool                     be_trained = false;
         for (size_t i = 0; i < cs.size(); ++i) {
-            if (!be || be_mtp != cs[i].mtp) {
+            if (!be || be_mtp != cs[i].mtp || be_trained != cs[i].trained) {
+                tr_drafter.reset();
                 be.reset();
-                be     = make(cs[i].mtp);
-                be_mtp = cs[i].mtp;
+                be         = (cs[i].trained && rq.make_trained_backend) ? rq.make_trained_backend() : make(cs[i].mtp);
+                be_mtp     = cs[i].mtp;
+                be_trained = cs[i].trained;
+                if (be && cs[i].trained && rq.make_trained_drafter) {
+                    tr_drafter = rq.make_trained_drafter(*be);
+                }
                 if (be && rq.reconcile_measured_backend) {
                     std::string rwhy;
                     if (!rq.reconcile_measured_backend(*be, rwhy)) {
@@ -2196,14 +2220,16 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
             dp.mtp    = cs[i].mtp;
             dp.lookup = cs[i].lookup;
             dp.min_p  = rq.min_p;
-            dp.window = (cs[i].mtp || cs[i].lookup) ? cs[i].window : 1;
+            dp.window = (cs[i].trained || cs[i].mtp || cs[i].lookup) ? cs[i].window : 1;
             std::vector<std::vector<int32_t>> toks;
             const double budget = i == 0 ? rq.budget_s / (double) cs.size() : std::numeric_limits<double>::infinity();
             if (i == 0) {
-                cs[i].tok_s = measure_drafting_checked(*be, reqs, dp, rq.max_new, budget, &toks, nullptr, {}, nullptr);
+                cs[i].tok_s = measure_drafting_checked(*be, reqs, dp, rq.max_new, budget, &toks, nullptr, {}, nullptr,
+                                                       nullptr);
                 ref_tokens  = toks;
                 // P1-05: Reject partial/budget-shortened workloads from certifying full-workload calibration!
                 if (ref_tokens.size() != reqs.size()) {
+                    c.trained = false;
                     c.mtp     = false;
                     c.lookup  = false;
                     c.blocked = true;
@@ -2224,8 +2250,9 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
                 };
                 bool aborted = false;
                 cs[i].tok_s = measure_drafting_checked(*be, reqs, dp, rq.max_new, budget, &toks, nullptr, check_each,
-                                                       &aborted);
+                                                       &aborted, cs[i].trained ? tr_drafter.get() : nullptr);
                 if (immediate_mismatch || aborted || toks.size() != ref_tokens.size()) {
+                    tr_drafter.reset();
                     be.reset();
                     return commit_mismatch();
                 }
@@ -2238,6 +2265,7 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
         }
     } catch (const std::exception & e) {
         log << "maya-core: WARNING - the drafting measurement failed: " << e.what() << '\n';
+        c.trained = false;
         c.mtp     = false;
         c.lookup  = false;
         c.blocked = true;
@@ -2259,18 +2287,21 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
     if (best != 0 && !draft_choice_meets_gain_threshold(cs[best].tok_s, cs[0].tok_s)) {
         best = 0;
     }
-    c.trained = false;  // Measured candidates cover plain/lookup/MTP only; never smuggle unmeasured DFlash2!
+    c.trained = cs[best].trained;
     c.mtp     = cs[best].mtp;
     c.lookup  = cs[best].lookup;
     c.used_cache_or_measurement = true;
-    if (c.mtp || c.lookup) {
+    if (c.trained || c.mtp || c.lookup) {
         c.window = cs[best].window;
     }
     std::string all;
     for (const cand & k : cs) {
-        const std::string tag = (k.mtp || k.lookup) ? (std::string(draft_choice_name(k.mtp, k.lookup)) + "(w" +
-                                                       std::to_string(k.window) + ")")
-                                                    : std::string(draft_choice_name(k.mtp, k.lookup));
+        const std::string base_name =
+            k.trained ? (k.lookup ? std::string("dflash2+lookup") : std::string("dflash2"))
+                      : std::string(draft_choice_name(k.mtp, k.lookup));
+        const std::string tag = (k.trained || k.mtp || k.lookup)
+                                    ? (base_name + "(w" + std::to_string(k.window) + ")")
+                                    : base_name;
         all += std::string(all.empty() ? "" : ", ") + tag + " " + fmt("%.2f", k.tok_s) + " tok/s";
     }
     c.why = "--drafting auto: measured " + all;

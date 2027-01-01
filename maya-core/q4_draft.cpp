@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/modules.md
 // Spec: docs/maya-core/spec/grammar.md
 // Project Maya - Maya-Core
 //
@@ -477,7 +478,7 @@ spec_decoder::spec_decoder(const decode_setup & s) : s_(s), dp_(s.draft) {
         throw error("decode: the backend, the sequence's inputs, the sampler and the end set are needed");
     }
     n_vocab_ = s_.be->info().n_vocab;
-    if (!s_.be->info().mtp) {
+    if (!(s_.be->info().mtp || s_.be->has_native_spec())) {
         dp_.mtp = false;
     }
     dp_.window = std::max<int32_t>(1, std::min<int32_t>(SPEC_MAX, dp_.window));

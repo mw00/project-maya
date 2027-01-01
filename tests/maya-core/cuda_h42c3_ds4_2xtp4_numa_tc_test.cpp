@@ -15,11 +15,13 @@
 #include "cpu/q4_cpu_exl3.h"
 #include "gpu/q4a_ds4.h"
 #include "gpu/q4g_exl3_fast.h"
+#include "gpu/q4g_tp_allreduce.h"
 #include "q4_exl3_load.h"
 #include "q4_gguf.h"
 #include "src/backend/backend_abi.h"
 #include "src/backend/client.h"
 #include "src/exec/cpu_ram_lane.h"
+#include "src/exec/expert_pool.h"
 #include "src/exec/gpu_kv_store.h"
 #include "src/exec/gpu_model.h"
 #include "src/exec/ik2_gpustore_box.h"
@@ -32,6 +34,7 @@
 #include "src/loader/modules.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -331,14 +334,14 @@ struct shard_builder {
     }
 };
 
-void build_synthetic_ds4_exl3_tp4_dir(const fs::path &dir, bool mixed_codebooks = false) {
+void build_synthetic_ds4_exl3_tp4_dir(const fs::path &dir, bool mixed_codebooks = false, uint32_t ne_override = 8u) {
     fs::create_directories(dir);
     xorshift32 rng{0x42c3beefu};
 
-    // Geometry cleanly divisible by TP=4 (H=8 -> 2/rank, OG=4 -> 1/rank, FF=512 -> 128/rank, NE=8).
+    // Geometry cleanly divisible by TP=4 (H=8 -> 2/rank, OG=4 -> 1/rank, FF=512 -> 128/rank, NE=ne_override).
     const uint32_t NL = 4u, E = 128u, V = 256u, H = 8u, HD = 128u, QR = 128u;
     const uint32_t OG = 4u, OL = 128u, OA_PER = (H / OG) * HD, OA_TOT = OG * OL;
-    const uint32_t IH = 2u, ID = 128u, NE = 8u, FF = 512u, HC = 4u;
+    const uint32_t IH = 2u, ID = 128u, NE = ne_override, FF = 512u, HC = 4u;
 
     {
         std::ofstream cf(dir / "config.json", std::ios::trunc);
@@ -808,7 +811,7 @@ void test_tc_prefill_attention_and_exl3(const maya_backend_ops_v1 *ops_tbl) {
             maya::exl3::h6_h2d(0, d_suh, suh.data(), K * sizeof(uint16_t));
             maya::exl3::h6_h2d(0, d_svh, svh.data(), N * sizeof(uint16_t));
 
-            for (uint32_t T : {1u, 7u, 8u, 16u, 24u, 32u, 64u}) {
+            for (uint32_t T : {1u, 4u, 5u, 6u, 7u, 8u, 16u, 24u, 32u, 64u}) {
                 std::vector<float> x(static_cast<size_t>(T) * K);
                 for (float &v : x) v = rng.uniform(-1.0f, 1.0f);
                 std::vector<float> y_cpu(static_cast<size_t>(T) * N, 0.0f);
@@ -850,6 +853,94 @@ void test_tc_prefill_attention_and_exl3(const maya_backend_ops_v1 *ops_tbl) {
             maya::exl3::h6_dev_free(0, d_tr);
             maya::exl3::h6_dev_free(0, d_suh);
             maya::exl3::h6_dev_free(0, d_svh);
+        }
+
+        // 4a2. RC5: Direct gpu_trellis_mm TC16 parity vs independent scalar FP64 reference for
+        //      T = 4, 5, 6, 7 (k2 = 6, 8, cb = 2) on a non-square DS4-like shape (K=256, N=640).
+        {
+            const uint32_t K2 = 256u, N2 = 640u;
+            const uint32_t K_tiles = K2 / 16u, N_tiles = N2 / 16u;
+            const uint8_t  cb = 2u;  // EXL3_CB_MUL1
+            double min_cos = 1.0;
+            for (uint32_t k2 : {6u, 8u}) {
+                const uint32_t W = k2 << 2;
+                const size_t n_u32 = static_cast<size_t>(K_tiles) * N_tiles * W;
+                std::vector<uint32_t> tr_u32(n_u32);
+                for (uint32_t &w : tr_u32) w = rng.next();
+
+                // Decode full [K2, N2] weight matrix in FP64 directly from trellis words.
+                std::vector<double> w_fp64(static_cast<size_t>(K2) * N2, 0.0);
+                for (uint32_t ks = 0u; ks < K_tiles; ++ks) {
+                    for (uint32_t tc = 0u; tc < N_tiles; ++tc) {
+                        const uint32_t *tile = tr_u32.data() + (static_cast<size_t>(ks) * N_tiles + tc) * W;
+                        for (uint32_t p = 0u; p < 256u; ++p) {
+                            const uint32_t lane = p >> 3;
+                            const uint32_t j    = p & 7u;
+                            const uint32_t r_in = ((lane & 3u) << 1) + (j & 1u) + (((j >> 1) & 1u) << 3);
+                            const uint32_t c_in = (lane >> 2) + ((j >> 2) << 3);
+                            const uint32_t b1   = (((p + 1u) * k2) >> 1) + (k2 << 7);
+                            const uint32_t raw1 = (b1 - 1u) >> 5;
+                            const uint32_t raw0 = (b1 - 16u) >> 5;
+                            const uint32_t i1   = (raw1 >= W) ? (raw1 - W) : raw1;
+                            const uint32_t i0   = (raw0 >= W) ? (raw0 - W) : raw0;
+                            const uint32_t sh   = ((raw1 + 1u) << 5) - b1;
+                            const uint64_t m    = (static_cast<uint64_t>(tile[i0]) << 32) | tile[i1];
+                            const uint32_t st   = static_cast<uint32_t>((m >> sh) & 0xffffu);
+                            const double   wv   = static_cast<double>(maya::exl3::trellis_decode_state(st, cb));
+                            w_fp64[static_cast<size_t>(ks * 16u + r_in) * N2 + (tc * 16u + c_in)] = wv;
+                        }
+                    }
+                }
+
+                const size_t tr_b = tr_u32.size() * sizeof(uint32_t);
+                void *d_tr = maya::exl3::h6_dev_alloc(0, tr_b);
+                maya::exl3::h6_h2d(0, d_tr, tr_u32.data(), tr_b);
+
+                for (uint32_t T : {4u, 5u, 6u, 7u}) {
+                    std::vector<float> x_rot(static_cast<size_t>(T) * K2);
+                    for (float &v : x_rot) v = rng.uniform(-1.0f, 1.0f);
+
+                    std::vector<float> y_ref(static_cast<size_t>(T) * N2, 0.0f);
+                    for (uint32_t t = 0u; t < T; ++t) {
+                        for (uint32_t n = 0u; n < N2; ++n) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0u; k < K2; ++k) {
+                                acc += static_cast<double>(x_rot[static_cast<size_t>(t) * K2 + k]) *
+                                       w_fp64[static_cast<size_t>(k) * N2 + n];
+                            }
+                            y_ref[static_cast<size_t>(t) * N2 + n] = static_cast<float>(acc);
+                        }
+                    }
+
+                    void *d_x = maya::exl3::h6_dev_alloc(0, x_rot.size() * sizeof(float));
+                    void *d_y = maya::exl3::h6_dev_alloc(0, y_ref.size() * sizeof(float));
+                    maya::exl3::h6_h2d(0, d_x, x_rot.data(), x_rot.size() * sizeof(float));
+
+                    maya::exl3::gpu_trellis_mm(0, nullptr, static_cast<const uint8_t *>(d_tr),
+                                               static_cast<const float *>(d_x), static_cast<float *>(d_y),
+                                               T, K2, N2, k2, cb);
+                    maya::exl3::h6_dev_sync(0);
+
+                    std::vector<float> y_gpu(y_ref.size(), 0.0f);
+                    maya::exl3::h6_d2h(0, y_gpu.data(), d_y, y_gpu.size() * sizeof(float));
+
+                    for (size_t i = 0u; i < y_gpu.size(); ++i) {
+                        require(std::isfinite(y_gpu[i]),
+                                "RC5 TC16 non-finite output k2=" + std::to_string(k2) + " T=" + std::to_string(T));
+                    }
+                    const double cos = cosine_sim(y_ref.data(), y_gpu.data(), y_ref.size());
+                    min_cos = std::min(min_cos, cos);
+                    require(std::isfinite(cos) && cos >= 0.99995,
+                            "RC5 TC16 gpu_trellis_mm FP64 parity failed k2=" + std::to_string(k2) +
+                                " T=" + std::to_string(T) + " cos=" + std::to_string(cos));
+
+                    maya::exl3::h6_dev_free(0, d_x);
+                    maya::exl3::h6_dev_free(0, d_y);
+                }
+                maya::exl3::h6_dev_free(0, d_tr);
+            }
+            std::cout << "[PASS] Test 4a2: RC5 TC16 gpu_trellis_mm T=4,5,6,7 (k2=6,8, cb=2, 256x640) vs FP64 ref "
+                         "(min_cos=" << min_cos << ")\n";
         }
     }
 
@@ -4817,6 +4908,1286 @@ void test_ds4_gguf_tp2_and_468k_recall_2334(const maya_backend_ops_v1 *ops_tbl, 
     require(maya::e2e::gpu_model::global_live_allocs() == 0u, "Test 8b leaked device memory");
 }
 
+// ---- Test 9: RC6 Fast Preallocated Double-Buffered Pinned Parallel FP64 AllReduce ----
+
+void test_all_reduce_fp64_pinned(const maya_backend_ops_v1 *ops_tbl, int visible_devs) {
+    require(visible_devs >= 2, "Test 9 requires >= 2 visible GPUs");
+
+    std::vector<size_t> widths = {2u};
+    if (visible_devs >= 4) widths.push_back(4u);
+
+    constexpr size_t kSmallNf = 5120u;           // T = 1 (DS4 E = 5120)
+    constexpr size_t kOddNf   = 5125u;           // unaligned SIMD tail check
+    constexpr size_t kBigNf   = 512u * 5120u;    // T = 512 (2,621,440 floats)
+
+    auto fill_rank_inputs = [](xorshift32 &rng, size_t W, size_t nf, std::vector<std::vector<float>> &h_in,
+                               std::vector<float> &h_ref) {
+        h_in.assign(W, std::vector<float>(nf, 0.0f));
+        for (size_t r = 0u; r < W; ++r) {
+            for (size_t i = 0u; i < nf; ++i) {
+                h_in[r][i] = rng.uniform(-10.0f, 10.0f);
+            }
+        }
+        // Inject IEEE-754 precision, cancellation, and signed-zero corner cases.
+        if (nf >= 8u && W >= 2u) {
+            h_in[0][0] = 257.0f;
+            h_in[1][0] = -256.0f;
+            for (size_t r = 2u; r < W; ++r) h_in[r][0] = 0.0f;
+
+            for (size_t r = 0u; r < W; ++r) h_in[r][1] = -0.0f;
+
+            h_in[0][2] = 16777216.0f;
+            h_in[1][2] = 0.5f;
+            if (W >= 4u) {
+                h_in[2][2] = -16777216.0f;
+                h_in[3][2] = 0.25f;
+            }
+            h_in[0][3] = 1e6f;
+            h_in[1][3] = 1e-4f;
+            if (W >= 4u) {
+                h_in[2][3] = -1e6f;
+                h_in[3][3] = 3e-4f;
+            }
+        }
+        h_ref.assign(nf, 0.0f);
+        for (size_t i = 0u; i < nf; ++i) {
+            double acc = 0.0;
+            for (size_t r = 0u; r < W; ++r) {
+                acc += static_cast<double>(h_in[r][i]);
+            }
+            h_ref[i] = static_cast<float>(acc);
+        }
+    };
+
+    for (size_t W : widths) {
+        std::vector<int> devs(W);
+        for (size_t r = 0u; r < W; ++r) devs[r] = static_cast<int>(r);
+
+        q4::gpu_backend_options gopt{};
+        gopt.devices    = devs;
+        gopt.repeatable = false;
+        auto ops = q4::open_backend(ops_tbl, gopt);
+
+        std::vector<float *> d_a(W, nullptr);
+        std::vector<float *> d_b(W, nullptr);
+        std::vector<float *> d_big_a(W, nullptr);
+        std::vector<float *> d_big_b(W, nullptr);
+        for (size_t r = 0u; r < W; ++r) {
+            d_a[r]     = static_cast<float *>(ops->alloc(devs[r], kOddNf * sizeof(float), q4_mem::device));
+            d_b[r]     = static_cast<float *>(ops->alloc(devs[r], kOddNf * sizeof(float), q4_mem::device));
+            d_big_a[r] = static_cast<float *>(ops->alloc(devs[r], kBigNf * sizeof(float), q4_mem::device));
+            d_big_b[r] = static_cast<float *>(ops->alloc(devs[r], kBigNf * sizeof(float), q4_mem::device));
+        }
+
+        auto upload_bufs = [&](const std::vector<float *> &dsts, const std::vector<std::vector<float>> &srcs,
+                               size_t nf) {
+            for (size_t r = 0u; r < W; ++r) {
+                ops->copy(q4_launch{devs[r], q4_queue_compute, {}}, dsts[r], srcs[r].data(), nf * sizeof(float));
+            }
+        };
+
+        auto verify_exact = [&](const std::vector<float *> &bufs, const std::vector<float> &ref, size_t nf,
+                                bool broadcast, const std::vector<std::vector<float>> *orig_nonroot,
+                                const std::string &tag) {
+            std::vector<float> got(nf, 0.0f);
+            for (size_t r = 0u; r < W; ++r) {
+                const q4_launch l{devs[r], q4_queue_compute, {}};
+                ops->copy(l, got.data(), bufs[r], nf * sizeof(float));
+                ops->sync(l);
+                const std::vector<float> &expect = (broadcast || r == 0u) ? ref : (*orig_nonroot)[r];
+                float max_abs = 0.0f;
+                for (size_t i = 0u; i < nf; ++i) {
+                    max_abs = std::max(max_abs, std::fabs(got[i] - expect[i]));
+                }
+                const bool bit_eq = (std::memcmp(got.data(), expect.data(), nf * sizeof(float)) == 0);
+                require(max_abs == 0.0f && bit_eq,
+                        "RC6 all_reduce_fp64_pinned mismatch (" + tag + ", W=" + std::to_string(W) +
+                            ", rank=" + std::to_string(r) + ", max_abs=" + std::to_string(max_abs) + ")");
+            }
+        };
+
+        {
+            maya::exec::MultiGpuAllReduce comm(*ops, devs, /*root_rank=*/0, /*repeatable=*/false);
+            maya::exec::ExpertWorkerPool  pool(4, /*numa_pin=*/false);
+            xorshift32 rng{0x64640000u + static_cast<uint32_t>(W)};
+
+            std::vector<std::vector<float>> in0, in1, in2;
+            std::vector<float> ref0, ref1, ref2;
+
+            // 1. Back-to-back T=1 (5120) burst exercising bank 0 -> bank 1 without host sync in between,
+            //    followed by bank 0 reuse waiting ev_h2d[0].
+            fill_rank_inputs(rng, W, kSmallNf, in0, ref0);
+            fill_rank_inputs(rng, W, kSmallNf, in1, ref1);
+            upload_bufs(d_a, in0, kSmallNf);
+            upload_bufs(d_b, in1, kSmallNf);
+            comm.all_reduce_fp64_pinned(d_a, kSmallNf, /*broadcast=*/true, nullptr);
+            comm.all_reduce_fp64_pinned(d_b, kSmallNf, /*broadcast=*/true, &pool);
+            verify_exact(d_a, ref0, kSmallNf, true, nullptr, "T=1_bank0_nopool");
+            verify_exact(d_b, ref1, kSmallNf, true, nullptr, "T=1_bank1_pool");
+
+            fill_rank_inputs(rng, W, kSmallNf, in2, ref2);
+            upload_bufs(d_a, in2, kSmallNf);
+            comm.all_reduce_fp64_pinned(d_a, kSmallNf, /*broadcast=*/true, nullptr);
+            verify_exact(d_a, ref2, kSmallNf, true, nullptr, "T=1_bank0_reuse");
+
+            // 2. Grow pinned double-buffered pool to T=512 (2,621,440 floats) and run 3 back-to-back
+            //    calls exercising both banks, ExpertWorkerPool parallel reduction, and built-in TpWorkerPool.
+            fill_rank_inputs(rng, W, kBigNf, in0, ref0);
+            fill_rank_inputs(rng, W, kBigNf, in1, ref1);
+            upload_bufs(d_big_a, in0, kBigNf);
+            upload_bufs(d_big_b, in1, kBigNf);
+            comm.all_reduce_fp64_pinned(d_big_a, kBigNf, /*broadcast=*/true, &pool);
+            comm.all_reduce_fp64_pinned(d_big_b, kBigNf, /*broadcast=*/true, nullptr);
+            verify_exact(d_big_a, ref0, kBigNf, true, nullptr, "T=512_bank1_pool");
+            verify_exact(d_big_b, ref1, kBigNf, true, nullptr, "T=512_bank0_internal_pool");
+
+            fill_rank_inputs(rng, W, kBigNf, in2, ref2);
+            upload_bufs(d_big_a, in2, kBigNf);
+            comm.all_reduce_fp64_pinned(d_big_a, kBigNf, /*broadcast=*/true, &pool);
+            verify_exact(d_big_a, ref2, kBigNf, true, nullptr, "T=512_bank1_reuse");
+
+            // 3. Odd tail size (5125) with broadcast=false (only root rank updated; peers untouched).
+            fill_rank_inputs(rng, W, kOddNf, in0, ref0);
+            upload_bufs(d_a, in0, kOddNf);
+            comm.all_reduce_fp64_pinned(d_a, kOddNf, /*broadcast=*/false, &pool);
+            verify_exact(d_a, ref0, kOddNf, false, &in0, "odd_5125_nobroadcast");
+
+            // 4. Verify ExactFp64 (--repeatable) all_reduce_sum routes through fast pinned FP64 bit-exactly.
+            maya::exec::MultiGpuAllReduce comm_rep(*ops, devs, /*root_rank=*/0, /*repeatable=*/true);
+            fill_rank_inputs(rng, W, kSmallNf, in1, ref1);
+            upload_bufs(d_b, in1, kSmallNf);
+            comm_rep.all_reduce_sum(d_b, kSmallNf, /*broadcast=*/true);
+            verify_exact(d_b, ref1, kSmallNf, true, nullptr, "repeatable_all_reduce_sum_5120");
+            fill_rank_inputs(rng, W, kBigNf, in2, ref2);
+            upload_bufs(d_big_b, in2, kBigNf);
+            comm_rep.all_reduce_sum(d_big_b, kBigNf, /*broadcast=*/true);
+            verify_exact(d_big_b, ref2, kBigNf, true, nullptr, "repeatable_all_reduce_sum_2621440");
+        }
+
+        for (size_t r = 0u; r < W; ++r) {
+            ops->release(devs[r], d_a[r], q4_mem::device);
+            ops->release(devs[r], d_b[r], q4_mem::device);
+            ops->release(devs[r], d_big_a[r], q4_mem::device);
+            ops->release(devs[r], d_big_b[r], q4_mem::device);
+        }
+        ops.reset();
+        require(maya::e2e::gpu_model::global_live_allocs() == 0u,
+                "RC6 Test 9 leaked device memory for W=" + std::to_string(W));
+        std::cout << "[PASS] Test 9: RC6 all_reduce_fp64_pinned (W=" << W
+                  << ", T=1 [5120], odd [5125], T=512 [2621440], double-buffered banks, pool/nopool, "
+                     "broadcast/root-only, ExactFp64 all_reduce_sum): BIT-EXACT (max_abs=0.0, 0 leaks)\n";
+    }
+}
+
+// ---- Test 11: Exact IEEE FP32 Wire Fast-1k + Cross-NUMA Zero-Copy Host-Mapped Fast-1k ----
+
+void test_all_reduce_fp32_fast_and_hostmap(const maya_backend_ops_v1 *ops_tbl, int visible_devs) {
+    require(visible_devs >= 2, "Test 11 requires >= 2 visible GPUs");
+    maya::tp::q4g_tp_allreduce_check();
+
+    std::vector<size_t> widths = {2u};
+    if (visible_devs >= 4) widths.push_back(4u);
+
+    constexpr size_t kSmallNf   = 5120u;  // DS4 E = 5120
+    constexpr size_t kOddNf     = 5125u;  // unaligned tail
+    constexpr size_t kMaxFp32Nf = 8192u;  // exact max FP32 fast-1k capacity
+    constexpr size_t kOverMaxNf = 8193u;  // forces seamless fallback to all_reduce_fp64_pinned
+
+    auto fill_precise_inputs = [](xorshift32 &rng, size_t W, size_t nf, uint32_t salt,
+                                  std::vector<std::vector<float>> &h_in, std::vector<float> &h_ref) {
+        h_in.assign(W, std::vector<float>(nf, 0.0f));
+        for (size_t r = 0u; r < W; ++r) {
+            for (size_t i = 0u; i < nf; ++i) {
+                // Fine mantissa values in [-6, +6] where FP32 ULP at W=4 sum (<= 24) is <= 1.9e-6
+                // (guaranteeing max_abs < 1e-5 vs FP64) while BF16 loses ~0.0156/rank (> 1e-2 total).
+                const float base = 1.000123f + 0.000371f * static_cast<float>(r + 1u) +
+                                   0.001739f * static_cast<float>((i + salt) & 31u);
+                const float sign = ((i + r + salt) & 1u) ? -1.0f : 1.0f;
+                const float mag  = ((i & 7u) == 0u) ? 4.015625f : 1.0f;
+                h_in[r][i]       = sign * (mag + base) + rng.uniform(-0.25f, 0.25f);
+            }
+        }
+        if (nf >= 5u && W >= 2u) {
+            for (size_t r = 0u; r < W; ++r) {
+                h_in[r][0] = 1.000123f + 0.000234f * static_cast<float>(r + salt);
+                h_in[r][1] = -3.1415926f + 0.000789f * static_cast<float>(r + salt);
+                h_in[r][2] = 5.015625f;  // exact half-ULP in BF16 (0.015625/rank -> >= 0.03125 error at W>=2)
+                h_in[r][3] = 0.00012345f * static_cast<float>(r + 1u + salt);
+                h_in[r][4] = 5.015625f + 0.000123f * static_cast<float>(r + 1u);
+            }
+        }
+        h_ref.assign(nf, 0.0f);
+        for (size_t i = 0u; i < nf; ++i) {
+            double acc = 0.0;
+            for (size_t r = 0u; r < W; ++r) {
+                acc += static_cast<double>(h_in[r][i]);
+            }
+            h_ref[i] = static_cast<float>(acc);
+        }
+    };
+
+    for (size_t W : widths) {
+        std::vector<int> devs(W);
+        for (size_t r = 0u; r < W; ++r) devs[r] = static_cast<int>(r);
+
+        double bf16_us[2] = {0.0, 0.0};
+        double fp32_us[2] = {0.0, 0.0};
+        bool   ran_bench[2] = {false, false};
+        bool   auto_hm = false;
+
+        // Verify hardware-calibrated HOSTMAP=auto gate (OFF for W=2 where direct P2P wins; ON for multi-NUMA W>=4).
+        {
+            ScopedEnvVar env_hm_auto("MAYA_TP_AR_FAST_HOSTMAP", "auto");
+            ScopedEnvVar env_1k("MAYA_TP_1K_P2P", "1");
+            maya::tp::TpA2aCommunicator auto_comm(devs, 16384u, maya::tp::AllReduceMode::Auto);
+            auto_hm = auto_comm.fast_1k_host_mapped();
+            if (W == 2u) {
+                require(!auto_hm, "Test 11: MAYA_TP_AR_FAST_HOSTMAP=auto must keep host_mapped OFF for W=2");
+            }
+        }
+
+        for (int hm = 0; hm <= 1; ++hm) {
+            ScopedEnvVar env_hm("MAYA_TP_AR_FAST_HOSTMAP", hm ? "1" : "0");
+            ScopedEnvVar env_1k("MAYA_TP_1K_P2P", "1");
+
+            // 11a. Full ABI stack via MultiGpuAllReduce::all_reduce_fp32_fast
+            {
+                q4::gpu_backend_options gopt{};
+                gopt.devices    = devs;
+                gopt.repeatable = false;
+                auto ops = q4::open_backend(ops_tbl, gopt);
+
+                std::vector<float *> d_a(W, nullptr);
+                std::vector<float *> d_b(W, nullptr);
+                for (size_t r = 0u; r < W; ++r) {
+                    d_a[r] = static_cast<float *>(ops->alloc(devs[r], kOverMaxNf * sizeof(float), q4_mem::device));
+                    d_b[r] = static_cast<float *>(ops->alloc(devs[r], kOverMaxNf * sizeof(float), q4_mem::device));
+                }
+
+                auto upload = [&](const std::vector<float *> &dsts, const std::vector<std::vector<float>> &srcs,
+                                  size_t nf) {
+                    for (size_t r = 0u; r < W; ++r) {
+                        ops->copy(q4_launch{devs[r], q4_queue_compute, {}}, dsts[r], srcs[r].data(),
+                                  nf * sizeof(float));
+                    }
+                };
+
+                auto check_fp32_result = [&](const std::vector<float *> &bufs, const std::vector<float> &ref,
+                                             size_t nf, const std::string &tag) -> float {
+                    std::vector<std::vector<float>> got(W, std::vector<float>(nf, 0.0f));
+                    for (size_t r = 0u; r < W; ++r) {
+                        const q4_launch l{devs[r], q4_queue_compute, {}};
+                        ops->copy(l, got[r].data(), bufs[r], nf * sizeof(float));
+                        ops->sync(l);
+                    }
+                    float max_abs = 0.0f;
+                    for (size_t i = 0u; i < nf; ++i) {
+                        require(std::isfinite(got[0][i]), tag + ": non-finite output");
+                        max_abs = std::max(max_abs, std::fabs(got[0][i] - ref[i]));
+                    }
+                    for (size_t r = 1u; r < W; ++r) {
+                        require(std::memcmp(got[r].data(), got[0].data(), nf * sizeof(float)) == 0,
+                                tag + ": output not bit-identical across rank 0 and rank " + std::to_string(r));
+                    }
+                    require(max_abs < 1e-5f,
+                            tag + ": FP32 fast AllReduce exceeded 1e-5 tolerance (max_abs=" +
+                                std::to_string(max_abs) + ")");
+                    return max_abs;
+                };
+
+                {
+                    maya::exec::MultiGpuAllReduce comm(*ops, devs, /*root_rank=*/0, /*repeatable=*/false, 16384u);
+                    xorshift32 rng{0x32320000u + static_cast<uint32_t>(W * 17u + static_cast<size_t>(hm))};
+
+                    // 4 back-to-back distinct payloads exercising bank 0 -> bank 1 -> bank 0 -> bank 1 reuse
+                    // (directly verifies L2-bypassing ld.global.cv freshness in HOSTMAP=1 mode!).
+                    std::vector<std::vector<float>> in_p[4];
+                    std::vector<float>              ref_p[4];
+                    for (int iter = 0; iter < 4; ++iter) {
+                        fill_precise_inputs(rng, W, kSmallNf, static_cast<uint32_t>(iter + 1), in_p[iter], ref_p[iter]);
+                        auto &dst = (iter & 1) ? d_b : d_a;
+                        upload(dst, in_p[iter], kSmallNf);
+                        comm.all_reduce_fp32_fast(dst, kSmallNf, /*broadcast=*/true, nullptr);
+                        if (iter >= 1) {
+                            auto &prev_dst = ((iter - 1) & 1) ? d_b : d_a;
+                            (void) check_fp32_result(prev_dst, ref_p[iter - 1], kSmallNf,
+                                                     "fp32_fast_5120_hm" + std::to_string(hm) + "_iter" +
+                                                         std::to_string(iter - 1));
+                        }
+                    }
+                    const float fp32_err = check_fp32_result(
+                        d_b, ref_p[3], kSmallNf, "fp32_fast_5120_hm" + std::to_string(hm) + "_iter3");
+
+                    // Compare against BF16 on the exact same input to prove FP32 wire avoids BF16 rounding.
+                    upload(d_a, in_p[3], kSmallNf);
+                    std::vector<const float *> c_a(W);
+                    for (size_t r = 0u; r < W; ++r) c_a[r] = d_a[r];
+                    comm.all_reduce_bf16(c_a, d_a, kSmallNf, {}, /*sync_after=*/true);
+                    std::vector<float> got_bf16(kSmallNf, 0.0f);
+                    ops->copy(q4_launch{devs[0], q4_queue_compute, {}}, got_bf16.data(), d_a[0],
+                              kSmallNf * sizeof(float));
+                    ops->sync(q4_launch{devs[0], q4_queue_compute, {}});
+                    float bf16_err = 0.0f;
+                    for (size_t i = 0u; i < kSmallNf; ++i) {
+                        bf16_err = std::max(bf16_err, std::fabs(got_bf16[i] - ref_p[3][i]));
+                    }
+                    require(bf16_err > 1e-2f && fp32_err < 1e-5f,
+                            "Test 11a: expected FP32 (<1e-5) to strictly beat BF16 (>1e-2), got fp32=" +
+                                std::to_string(fp32_err) + " bf16=" + std::to_string(bf16_err));
+
+                    // Odd tail (5125), max capacity (8192), and over-capacity fallback (8193 -> fp64_pinned).
+                    for (size_t nf : {kOddNf, kMaxFp32Nf, kOverMaxNf}) {
+                        std::vector<std::vector<float>> inp;
+                        std::vector<float>              ref;
+                        fill_precise_inputs(rng, W, nf, static_cast<uint32_t>(nf), inp, ref);
+                        upload(d_a, inp, nf);
+                        comm.all_reduce_fp32_fast(d_a, nf, /*broadcast=*/true, nullptr);
+                        (void) check_fp32_result(d_a, ref, nf,
+                                                 "fp32_fast_nf" + std::to_string(nf) + "_hm" + std::to_string(hm));
+                    }
+
+                    // Non-broadcast fallback (broadcast=false -> root updated, peers untouched).
+                    {
+                        std::vector<std::vector<float>> inp;
+                        std::vector<float>              ref;
+                        fill_precise_inputs(rng, W, kSmallNf, 99u, inp, ref);
+                        upload(d_a, inp, kSmallNf);
+                        comm.all_reduce_fp32_fast(d_a, kSmallNf, /*broadcast=*/false, nullptr);
+                        std::vector<float> got(kSmallNf, 0.0f);
+                        for (size_t r = 0u; r < W; ++r) {
+                            const q4_launch l{devs[r], q4_queue_compute, {}};
+                            ops->copy(l, got.data(), d_a[r], kSmallNf * sizeof(float));
+                            ops->sync(l);
+                            const auto &exp = (r == 0u) ? ref : inp[r];
+                            require(std::memcmp(got.data(), exp.data(), kSmallNf * sizeof(float)) == 0,
+                                    "Test 11a: broadcast=false fallback mismatch on rank " + std::to_string(r));
+                        }
+                    }
+                    require(comm.stats().all_reduce_calls >= 9u && comm.stats().wire_bytes > 0u,
+                            "Test 11a: expected MultiGpuAllReduce stats updated");
+                }
+
+                for (size_t r = 0u; r < W; ++r) {
+                    ops->release(devs[r], d_a[r], q4_mem::device);
+                    ops->release(devs[r], d_b[r], q4_mem::device);
+                }
+            }
+
+            // 11b. Direct TpA2aCommunicator::try_all_reduce_fast_1k_fp32 + residual + WireFormat::Fp32 + Microbench
+            {
+                maya::tp::TpA2aCommunicator raw_comm(devs, 16384u, maya::tp::AllReduceMode::Auto);
+                if (raw_comm.full_p2p_mesh()) {
+                    std::vector<void *>        streams(W, nullptr);
+                    std::vector<float *>       d_in(W, nullptr), d_out(W, nullptr), d_res(W, nullptr);
+                    std::vector<const float *> c_in(W, nullptr), c_res(W, nullptr);
+                    for (size_t r = 0u; r < W; ++r) {
+                        streams[r] = raw_comm.stream_handle(static_cast<int>(r));
+                        d_in[r]    = static_cast<float *>(maya::tp::tp_dev_alloc(devs[r], kOverMaxNf * sizeof(float)));
+                        d_out[r]   = static_cast<float *>(maya::tp::tp_dev_alloc(devs[r], kOverMaxNf * sizeof(float)));
+                        d_res[r]   = static_cast<float *>(maya::tp::tp_dev_alloc(devs[r], kOverMaxNf * sizeof(float)));
+                        c_in[r]    = d_in[r];
+                        c_res[r]   = d_res[r];
+                    }
+
+                    xorshift32 rng{0x1f320000u + static_cast<uint32_t>(W * 31u + static_cast<size_t>(hm))};
+                    std::vector<std::vector<float>> h_in;
+                    std::vector<float>              h_ref;
+                    std::vector<float>              h_res(kSmallNf, 0.0f);
+                    for (size_t i = 0u; i < kSmallNf; ++i) {
+                        h_res[i] = 0.500123f * static_cast<float>((i & 15u) + 1u);
+                    }
+                    for (size_t r = 0u; r < W; ++r) {
+                        maya::tp::tp_copy_h2d(devs[r], d_res[r], h_res.data(), kSmallNf * sizeof(float));
+                    }
+
+                    // Verify 4 consecutive calls with residual (bank reuse + exact IEEE FP32 + WireFormat::Fp32).
+                    bool used_fp32_fast = true;
+                    for (int iter = 0; iter < 4; ++iter) {
+                        fill_precise_inputs(rng, W, kSmallNf, static_cast<uint32_t>(100 + iter), h_in, h_ref);
+                        for (size_t r = 0u; r < W; ++r) {
+                            maya::tp::tp_copy_h2d(devs[r], d_in[r], h_in[r].data(), kSmallNf * sizeof(float));
+                        }
+                        const bool ok = raw_comm.try_all_reduce_fast_1k_fp32(
+                            streams.data(), c_in.data(), d_out.data(), kSmallNf, c_res.data());
+                        if (!ok) {
+                            used_fp32_fast = false;
+                            break;
+                        }
+                        raw_comm.sync_all();
+                        std::vector<std::vector<float>> got(W, std::vector<float>(kSmallNf, 0.0f));
+                        for (size_t r = 0u; r < W; ++r) {
+                            maya::tp::tp_copy_d2h(devs[r], got[r].data(), d_out[r], kSmallNf * sizeof(float));
+                        }
+                        float max_abs = 0.0f;
+                        for (size_t i = 0u; i < kSmallNf; ++i) {
+                            const float expect = h_ref[i] + h_res[i];
+                            max_abs = std::max(max_abs, std::fabs(got[0][i] - expect));
+                        }
+                        require(max_abs < 1e-5f,
+                                "Test 11b: try_all_reduce_fast_1k_fp32 residual max_abs=" + std::to_string(max_abs));
+                        for (size_t r = 1u; r < W; ++r) {
+                            require(std::memcmp(got[r].data(), got[0].data(), kSmallNf * sizeof(float)) == 0,
+                                    "Test 11b: residual output not bit-identical across ranks");
+                        }
+                    }
+
+                    if (used_fp32_fast) {
+                        require(raw_comm.fast_1k_host_mapped() == (hm == 1),
+                                "Test 11b: MAYA_TP_AR_FAST_HOSTMAP=" + std::to_string(hm) +
+                                    " did not match raw_comm.fast_1k_host_mapped()");
+                        const auto lc = raw_comm.last_call();
+                        require(lc.algo == maya::tp::ExecutedAlgo::P2pFast1k &&
+                                    lc.wire_fmt == maya::tp::WireFormat::Fp32 &&
+                                    lc.wire_bytes == static_cast<uint64_t>(W) * kSmallNf * sizeof(float) &&
+                                    lc.n_floats == kSmallNf && lc.has_residual,
+                                "Test 11b: unexpected LastCallInfo after try_all_reduce_fast_1k_fp32");
+                        require(raw_comm.stats().fast_1k_calls >= 4u,
+                                "Test 11b: expected stats.fast_1k_calls >= 4");
+                        // Over-capacity (> 8192) must decline cleanly without faulting.
+                        require(!raw_comm.try_all_reduce_fast_1k_fp32(
+                                    streams.data(), c_in.data(), d_out.data(), kOverMaxNf, nullptr),
+                                "Test 11b: n_floats=8193 must return false cleanly");
+
+                        // Verify fused BF16 uint4(0..5119) + uint2(5120..5123) + uint16_t(5124) odd tail + residual!
+                        {
+                            std::vector<std::vector<float>> bf_in(W, std::vector<float>(kOddNf, 0.0f));
+                            std::vector<float>              bf_res(kOddNf, 0.0f);
+                            std::vector<float>              bf_ref(kOddNf, 0.0f);
+                            for (size_t i = 0u; i < kOddNf; ++i) {
+                                bf_res[i] = 0.25f * static_cast<float>((i & 15u) + 1u);
+                                float acc = 0.0f;
+                                for (size_t r = 0u; r < W; ++r) {
+                                    // Exact BF16-representable values (multiples of 0.125) => 0.0f rounding error.
+                                    const float v = 0.125f * static_cast<float>(((i + r * 7u) & 31u) + 1u) *
+                                                    (((i + r) & 1u) ? -1.0f : 1.0f);
+                                    bf_in[r][i] = v;
+                                    acc += v;
+                                }
+                                bf_ref[i] = acc + bf_res[i];
+                            }
+                            for (size_t r = 0u; r < W; ++r) {
+                                maya::tp::tp_copy_h2d(devs[r], d_in[r], bf_in[r].data(), kOddNf * sizeof(float));
+                                maya::tp::tp_copy_h2d(devs[r], d_res[r], bf_res.data(), kOddNf * sizeof(float));
+                            }
+                            require(raw_comm.try_all_reduce_fast_1k(streams.data(), c_in.data(), d_out.data(),
+                                                                    kOddNf, c_res.data()),
+                                    "Test 11b: fused BF16 odd-tail (5125) failed");
+                            raw_comm.sync_all();
+                            std::vector<std::vector<float>> got(W, std::vector<float>(kOddNf, 0.0f));
+                            for (size_t r = 0u; r < W; ++r) {
+                                maya::tp::tp_copy_d2h(devs[r], got[r].data(), d_out[r], kOddNf * sizeof(float));
+                            }
+                            for (size_t i = 0u; i < kOddNf; ++i) {
+                                require(got[0][i] == bf_ref[i],
+                                        "Test 11b: fused BF16 odd-tail mismatch at idx=" + std::to_string(i));
+                            }
+                            for (size_t r = 1u; r < W; ++r) {
+                                require(std::memcmp(got[r].data(), got[0].data(), kOddNf * sizeof(float)) == 0,
+                                        "Test 11b: fused BF16 odd-tail not bit-identical across ranks");
+                            }
+                        }
+
+                        // Latency microbenchmark: 16 warmup + 256 timed calls on 5120 floats (BF16 & FP32).
+                        constexpr int kWarm = 16;
+                        constexpr int kIter = 256;
+                        for (int i = 0; i < kWarm; ++i) {
+                            require(raw_comm.try_all_reduce_fast_1k(streams.data(), c_in.data(), d_out.data(),
+                                                                    kSmallNf, nullptr),
+                                    "Test 11b: warmup BF16 fast_1k failed");
+                        }
+                        raw_comm.sync_all();
+                        const auto t0_bf = std::chrono::steady_clock::now();
+                        for (int i = 0; i < kIter; ++i) {
+                            require(raw_comm.try_all_reduce_fast_1k(streams.data(), c_in.data(), d_out.data(),
+                                                                    kSmallNf, nullptr),
+                                    "Test 11b: timed BF16 fast_1k failed");
+                        }
+                        raw_comm.sync_all();
+                        const auto t1_bf = std::chrono::steady_clock::now();
+                        bf16_us[hm] =
+                            std::chrono::duration<double, std::micro>(t1_bf - t0_bf).count() / static_cast<double>(kIter);
+
+                        for (int i = 0; i < kWarm; ++i) {
+                            require(raw_comm.try_all_reduce_fast_1k_fp32(streams.data(), c_in.data(), d_out.data(),
+                                                                         kSmallNf, nullptr),
+                                    "Test 11b: warmup FP32 fast_1k failed");
+                        }
+                        raw_comm.sync_all();
+                        const auto t0_fp = std::chrono::steady_clock::now();
+                        for (int i = 0; i < kIter; ++i) {
+                            require(raw_comm.try_all_reduce_fast_1k_fp32(streams.data(), c_in.data(), d_out.data(),
+                                                                         kSmallNf, nullptr),
+                                    "Test 11b: timed FP32 fast_1k failed");
+                        }
+                        raw_comm.sync_all();
+                        const auto t1_fp = std::chrono::steady_clock::now();
+                        fp32_us[hm] =
+                            std::chrono::duration<double, std::micro>(t1_fp - t0_fp).count() / static_cast<double>(kIter);
+                        ran_bench[hm] = true;
+                    }
+
+                    for (size_t r = 0u; r < W; ++r) {
+                        maya::tp::tp_dev_free(devs[r], d_in[r]);
+                        maya::tp::tp_dev_free(devs[r], d_out[r]);
+                        maya::tp::tp_dev_free(devs[r], d_res[r]);
+                    }
+                }
+            }
+        }
+
+        require(maya::e2e::gpu_model::global_live_allocs() == 0u,
+                "Test 11 leaked device memory for W=" + std::to_string(W));
+        std::cout << "[PASS] Test 11: Exact IEEE FP32 Fast-1k + Fused uint4 + HostMap (W=" << W
+                  << ", auto_hm=" << (auto_hm ? 1 : 0)
+                  << ", 5120/5125/8192/8193, HOSTMAP=0&1, max_abs<1e-5 vs BF16>1e-2, bit-identical across ranks";
+        if (ran_bench[0] && ran_bench[1]) {
+            std::cout << ", bench5120 BF16=" << bf16_us[0] << "us(hm0)->" << bf16_us[1]
+                      << "us(hm1), FP32=" << fp32_us[0] << "us(hm0)->" << fp32_us[1] << "us(hm1)";
+        }
+        std::cout << ", 0 leaks)\n";
+    }
+}
+
+// ---- Test 12: Single-Token (n=1) Cancel Replay (Zero Per-Token Fixed-State D2H Snapshot) ----
+
+namespace cancel_hook_detail {
+const maya_backend_ops_v1 *g_base_ops = nullptr;
+std::atomic<uint64_t>      g_sync_calls{0u};
+std::atomic<uint64_t>      g_copy_calls{0u};
+std::atomic<uint64_t>      g_ds4_calls{0u};
+std::atomic<uint64_t>      g_cancel_at_ds4{0u};
+std::atomic<bool>         *g_cancel_target = nullptr;
+
+maya_backend_error hook_sync(void *ctx, const struct q4_launch *l) {
+    g_sync_calls.fetch_add(1u, std::memory_order_relaxed);
+    return g_base_ops->sync(ctx, l);
+}
+maya_backend_error hook_copy(void *ctx, const struct q4_launch *l, void *dst, const void *src, size_t n) {
+    g_copy_calls.fetch_add(1u, std::memory_order_relaxed);
+    return g_base_ops->copy(ctx, l, dst, src, n);
+}
+maya_backend_error hook_ds4_ext(void *ctx, const struct q4_launch *l, const struct q4a_ds4 *a) {
+    const uint64_t idx = g_ds4_calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const uint64_t arm = g_cancel_at_ds4.load(std::memory_order_acquire);
+    if (arm != 0u && idx == arm && g_cancel_target != nullptr) {
+        g_cancel_target->store(true, std::memory_order_release);
+    }
+    return g_base_ops->ds4_ext(ctx, l, a);
+}
+}  // namespace cancel_hook_detail
+
+void test_single_token_cancel_replay_n1(const maya_backend_ops_v1 *ops_tbl) {
+    const fs::path tmp_dir = fs::temp_directory_path() / "maya_h42c3_n1_cancel_replay";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    build_synthetic_ds4_exl3_tp4_dir(tmp_dir);
+
+    struct HookResetGuard {
+        ~HookResetGuard() noexcept {
+            cancel_hook_detail::g_cancel_at_ds4.store(0u, std::memory_order_release);
+            cancel_hook_detail::g_cancel_target = nullptr;
+            cancel_hook_detail::g_base_ops      = nullptr;
+        }
+    } reset_guard;
+
+    maya_backend_ops_v1 wrapped = *ops_tbl;
+    cancel_hook_detail::g_base_ops = ops_tbl;
+    wrapped.sync                   = &cancel_hook_detail::hook_sync;
+    wrapped.copy                   = &cancel_hook_detail::hook_copy;
+    if (wrapped.ds4_ext != nullptr) {
+        wrapped.ds4_ext = &cancel_hook_detail::hook_ds4_ext;
+    }
+
+    {
+        maya::exec::module_backend_options opt{};
+        opt.model_path   = tmp_dir.string();
+        opt.backend_name =
+#ifdef Q4_WITH_HIP
+            "hip";
+#else
+            "cuda";
+#endif
+        opt.gpu_ops      = &wrapped;
+        opt.device_index = 0;
+        opt.repeatable   = true;
+        opt.n_seq_max    = 3;
+        auto be = maya::exec::make_module_backend(opt);
+
+        const std::vector<int32_t> prompt = {1, 5, 9};
+        const int32_t t_warm  = 17;
+        const int32_t t_step1 = 23;
+        const int32_t t_abort = 42;
+        const int32_t t_step2 = 31;
+
+        const int32_t s_ref  = be->seq_new();
+        const int32_t s_test = be->seq_new();
+
+        // Prefill + 1 warmup n=1 decode on both sequences so lazy scratch init is settled identically.
+        {
+            std::vector<float> dummy;
+            q4::append_options ao{};
+            ao.logits     = q4::logits_mode::last;
+            ao.logits_out = &dummy;
+            q4::seq_input in{static_cast<int64_t>(prompt.size()), prompt.data(), nullptr, nullptr};
+            be->append(s_ref, in, ao);
+            be->append(s_test, in, ao);
+            q4::seq_input win{1, &t_warm, nullptr, nullptr};
+            be->append(s_ref, win, ao);
+            be->append(s_test, win, ao);
+        }
+
+        // 12a. Compare n=1 decode WITHOUT opt.cancel vs WITH opt.cancel (no drafter):
+        //      MUST perform ZERO extra encode_fixed_state() sync/copy calls!
+        std::vector<float> ref_lg1, got_lg1;
+        cancel_hook_detail::g_sync_calls.store(0u, std::memory_order_relaxed);
+        cancel_hook_detail::g_copy_calls.store(0u, std::memory_order_relaxed);
+        {
+            q4::append_options ao{};
+            ao.logits     = q4::logits_mode::last;
+            ao.logits_out = &ref_lg1;
+            q4::seq_input in{1, &t_step1, nullptr, nullptr};
+            const auto r = be->append(s_ref, in, ao);
+            require(r.n_done == 1 && be->seq_len(s_ref) == 5, "Test 12a: ref step1 failed");
+        }
+        const uint64_t ref_syncs  = cancel_hook_detail::g_sync_calls.load(std::memory_order_relaxed);
+        const uint64_t ref_copies = cancel_hook_detail::g_copy_calls.load(std::memory_order_relaxed);
+
+        std::atomic<bool> cancel_off{false};
+        cancel_hook_detail::g_sync_calls.store(0u, std::memory_order_relaxed);
+        cancel_hook_detail::g_copy_calls.store(0u, std::memory_order_relaxed);
+        {
+            q4::append_options ao{};
+            ao.logits     = q4::logits_mode::last;
+            ao.logits_out = &got_lg1;
+            ao.cancel     = &cancel_off;
+            q4::seq_input in{1, &t_step1, nullptr, nullptr};
+            const auto r = be->append(s_test, in, ao);
+            require(r.n_done == 1 && be->seq_len(s_test) == 5, "Test 12a: test step1 failed");
+        }
+        const uint64_t can_syncs  = cancel_hook_detail::g_sync_calls.load(std::memory_order_relaxed);
+        const uint64_t can_copies = cancel_hook_detail::g_copy_calls.load(std::memory_order_relaxed);
+        require(can_syncs == ref_syncs && can_copies == ref_copies,
+                "Test 12a: n=1 decode with opt.cancel triggered unexpected encode_fixed_state (syncs " +
+                    std::to_string(can_syncs) + " vs " + std::to_string(ref_syncs) + ", copies " +
+                    std::to_string(can_copies) + " vs " + std::to_string(ref_copies) + ")");
+        require(ref_lg1.size() == got_lg1.size() &&
+                    std::memcmp(ref_lg1.data(), got_lg1.data(), ref_lg1.size() * sizeof(float)) == 0,
+                "Test 12a: n=1 decode with opt.cancel diverged from uncancelled ref");
+
+        // Reference step 2 logits on s_ref.
+        std::vector<float> ref_lg2;
+        {
+            q4::append_options ao{};
+            ao.logits     = q4::logits_mode::last;
+            ao.logits_out = &ref_lg2;
+            q4::seq_input in{1, &t_step2, nullptr, nullptr};
+            const auto r = be->append(s_ref, in, ao);
+            require(r.n_done == 1 && be->seq_len(s_ref) == 6, "Test 12a: ref step2 failed");
+        }
+
+        // 12b. Deterministic mid-layer n=1 cancel on s_test (no drafter, empty cancel_pre_state -> token replay!).
+        if (wrapped.ds4_ext != nullptr) {
+            std::atomic<bool> cancel_mid{false};
+            cancel_hook_detail::g_ds4_calls.store(0u, std::memory_order_relaxed);
+            cancel_hook_detail::g_cancel_target = &cancel_mid;
+            cancel_hook_detail::g_cancel_at_ds4.store(2u, std::memory_order_release);
+
+            std::vector<float> abort_lg;
+            q4::append_options ao_ab{};
+            ao_ab.logits     = q4::logits_mode::last;
+            ao_ab.logits_out = &abort_lg;
+            ao_ab.cancel     = &cancel_mid;
+            const auto rab = be->append(s_test, q4::seq_input{1, &t_abort, nullptr, nullptr}, ao_ab);
+            cancel_hook_detail::g_cancel_at_ds4.store(0u, std::memory_order_release);
+            cancel_hook_detail::g_cancel_target = nullptr;
+            require(cancel_mid.load(std::memory_order_acquire) && rab.n_done == 0 && be->seq_len(s_test) == 5,
+                    "Test 12b: mid-layer n=1 cancel did not roll back to pos=5 cleanly");
+
+            std::vector<float> got_lg2;
+            q4::append_options ao2{};
+            ao2.logits     = q4::logits_mode::last;
+            ao2.logits_out = &got_lg2;
+            const auto r2 = be->append(s_test, q4::seq_input{1, &t_step2, nullptr, nullptr}, ao2);
+            require(r2.n_done == 1 && be->seq_len(s_test) == 6, "Test 12b: post-cancel step2 failed");
+            const double cos2 = cosine_sim(ref_lg2.data(), got_lg2.data(), ref_lg2.size());
+            float max_diff2 = 0.0f;
+            for (size_t i = 0u; i < ref_lg2.size(); ++i) {
+                max_diff2 = std::max(max_diff2, std::fabs(ref_lg2[i] - got_lg2[i]));
+            }
+            require(cos2 > 0.99999 && max_diff2 < 1e-3f && argmax_vec(got_lg2) == argmax_vec(ref_lg2),
+                    "Test 12b: post-cancel token replay mismatch cos=" + std::to_string(cos2) +
+                        " max_diff=" + std::to_string(max_diff2));
+        }
+
+        // 12c. After seq_read (has_embd_history == true), n=1 with opt.cancel MUST fall back to encode_fixed_state
+        //      and still roll back mid-layer cancellation cleanly!
+        std::vector<uint8_t> saved_pos6;
+        be->seq_write(s_ref, saved_pos6);
+        const int32_t s_loaded = be->seq_new();
+        be->seq_read(s_loaded, saved_pos6.data(), saved_pos6.size());
+        require(be->seq_len(s_loaded) == 6, "Test 12c: seq_read pos mismatch");
+
+        // Non-cancelled n=1 decode on seq_read slot must take fixed-state snapshot (extra D2H copies > ref_copies).
+        {
+            std::vector<float> ld_lg;
+            cancel_hook_detail::g_copy_calls.store(0u, std::memory_order_relaxed);
+            q4::append_options ao_ld0{};
+            ao_ld0.logits     = q4::logits_mode::last;
+            ao_ld0.logits_out = &ld_lg;
+            ao_ld0.cancel     = &cancel_off;
+            const auto rld0 = be->append(s_loaded, q4::seq_input{1, &t_step1, nullptr, nullptr}, ao_ld0);
+            require(rld0.n_done == 1 && be->seq_len(s_loaded) == 7, "Test 12c: loaded step failed");
+            require(cancel_hook_detail::g_copy_calls.load(std::memory_order_relaxed) > ref_copies,
+                    "Test 12c: expected seq_read slot to fall back to encode_fixed_state snapshot");
+        }
+
+        if (wrapped.ds4_ext != nullptr) {
+            std::atomic<bool> cancel_ld{false};
+            cancel_hook_detail::g_ds4_calls.store(0u, std::memory_order_relaxed);
+            cancel_hook_detail::g_cancel_target = &cancel_ld;
+            cancel_hook_detail::g_cancel_at_ds4.store(2u, std::memory_order_release);
+
+            std::vector<float> ab_lg;
+            q4::append_options ao_ld{};
+            ao_ld.logits     = q4::logits_mode::last;
+            ao_ld.logits_out = &ab_lg;
+            ao_ld.cancel     = &cancel_ld;
+            const auto rld = be->append(s_loaded, q4::seq_input{1, &t_abort, nullptr, nullptr}, ao_ld);
+            cancel_hook_detail::g_cancel_at_ds4.store(0u, std::memory_order_release);
+            cancel_hook_detail::g_cancel_target = nullptr;
+            require(cancel_ld.load(std::memory_order_acquire) && rld.n_done == 0 && be->seq_len(s_loaded) == 7,
+                    "Test 12c: mid-layer cancel after seq_read failed rollback");
+        }
+
+        be->seq_free(s_loaded);
+        be->seq_free(s_test);
+        be->seq_free(s_ref);
+    }
+
+    require(maya::e2e::gpu_model::global_live_allocs() == 0u, "Test 12 leaked device memory");
+    fs::remove_all(tmp_dir, ec);
+    std::cout << "[PASS] Test 12: n=1 cancel replay skips encode_fixed_state (0 extra sync/D2H copies), "
+                 "rolls back mid-layer cancel via token replay, and preserves seq_read fallback (0 leaks)\n";
+}
+
+// ---- Test 10: RC4 DS4_MOE_LATE_PART + Zero-Sync T=1 + Spin-Wait + RC5 Multi-Slot Grouped Streamed Prefill ----
+
+void test_ds4_rc4_late_part_and_rc5_grouped_stream(const maya_backend_ops_v1 *ops_tbl, int visible_devs) {
+    require(visible_devs >= 2, "Test 10 requires >= 2 visible GPUs");
+
+    std::vector<size_t> widths = {2u};
+    if (visible_devs >= 4) widths.push_back(4u);
+
+    std::error_code ec;
+    const fs::path dir_late = fs::temp_directory_path() / "maya_h42c3_rc4_late_part";
+    const fs::path dir_rc5  = fs::temp_directory_path() / "maya_h42c3_rc5_grouped_stream";
+    fs::remove_all(dir_late, ec);
+    fs::remove_all(dir_rc5, ec);
+    build_synthetic_ds4_exl3_tp4_dir(dir_late, /*mixed_codebooks=*/false, /*ne_override=*/8u);
+    build_synthetic_ds4_exl3_tp4_dir(dir_rc5,  /*mixed_codebooks=*/false, /*ne_override=*/24u);
+
+    // ---- 10a. RC4: DS4_MOE_LATE_PART=1 vs DS4_MOE_LATE_PART=0 vs --repeatable + Zero-Sync + Unwind ----
+    {
+        auto src = maya::loader::gguf_source::open(dir_late.string());
+        const auto reg = maya::loader::builtin_registry({});
+        maya_file_view view{};
+        view.struct_size  = sizeof(view);
+        view.format       = "gguf";
+        view.architecture = src->architecture().c_str();
+        const auto mod = reg.select(view);
+        auto mfiles = maya::loader::make_model_files(*src);
+        auto inst   = maya::loader::create(mod, nullptr, &mfiles->files);
+        auto geom   = maya::loader::read_geometry(*src);
+        maya::loader::role_binder binder(*src, mfiles->files.n_layer);
+        require(binder.bind(mod, inst.get(), geom) == 0, "Test 10a binder failed: " + binder.error());
+
+        const std::vector<uint32_t> prompt_u32 = {
+            3, 11, 19, 27, 35, 44, 53, 62, 71, 80, 89, 98, 107, 116, 125, 134};
+        constexpr size_t kDecSteps = 6u;
+
+        struct LateRunOut {
+            std::vector<float>              pf_logits;
+            std::vector<uint32_t>           dec_toks;
+            std::vector<std::vector<float>> dec_logits;
+            uint64_t                        cpu_evals      = 0u;
+            uint64_t                        vram_hits      = 0u;
+            uint64_t                        completed_jobs = 0u;
+        };
+
+        for (size_t W : widths) {
+            std::vector<int> devs(W);
+            for (size_t r = 0u; r < W; ++r) devs[r] = static_cast<int>(r);
+
+            auto run_tp_mode = [&](bool repeatable, bool late_part_on) -> LateRunOut {
+                ScopedEnvVar env_late("MAYA_DS4_MOE_LATE_PART", late_part_on ? "1" : "0");
+                ScopedEnvVar env_spin("MAYA_DS4_CPU_ASYNC_SPIN_US", "2000");
+
+                q4::gpu_backend_options gopt{};
+                gopt.devices    = devs;
+                gopt.repeatable = repeatable;
+                auto ops = q4::open_backend(ops_tbl, gopt);
+
+                maya::exec::MultiGpuAllReduce comm(*ops, devs, /*root_rank=*/0, repeatable, 65536u);
+                std::vector<std::unique_ptr<maya::e2e::gpu_model>> models;
+                models.reserve(W);
+                std::vector<maya::e2e::gpu_model *> raw_ptrs(W, nullptr);
+                for (size_t r = 0u; r < W; ++r) {
+                    auto m = std::make_unique<maya::e2e::gpu_model>(
+                        mod, inst.get(), *src, binder, 4u, geom, *ops, devs[r], repeatable);
+                    // Tight VRAM cap = 4 -> 2 resident + 2 stream slots -> guarantees BOTH VRAM hits AND CPU cold evals!
+                    m->set_ds4_exl3_vram_slots_cap(4u);
+                    maya::e2e::gpu_model::tp_rank_config rcfg{};
+                    rcfg.tp_degree                = static_cast<uint32_t>(W);
+                    rcfg.tp_rank                  = static_cast<uint32_t>(r);
+                    rcfg.tp_devices               = devs;
+                    rcfg.homogeneous              = true;
+                    rcfg.replicate_shared_experts = true;
+                    rcfg.transport                = maya::exec::tp_allreduce_transport_name(comm.effective_transport());
+                    m->configure_tp(rcfg);
+                    m->set_stage_roles(0u, 4u, /*is_first=*/true, /*is_last=*/true, /*holds_head=*/(r == 0u));
+                    m->preload_weights();
+                    m->prepopulate_ds4_exl3_expert_cache();
+                    raw_ptrs[r] = m.get();
+                    models.push_back(std::move(m));
+                }
+
+                std::vector<maya::e2e::ds4_tp_stage_exec> stages(1);
+                stages[0].ranks       = raw_ptrs;
+                stages[0].devs        = devs;
+                stages[0].comm        = &comm;
+                stages[0].layer_begin = 0u;
+                stages[0].layer_end   = 4u;
+                stages[0].holds_head  = true;
+
+                LateRunOut out{};
+                maya::e2e::run_ds4_multigroup_tp_step(
+                    *ops, stages, prompt_u32.data(), static_cast<uint32_t>(prompt_u32.size()),
+                    false, false, true, nullptr, &out.pf_logits);
+                for (size_t r = 0u; r < W; ++r) {
+                    require(raw_ptrs[r]->ds4_cpu_async_idle(), "Test 10a: async CPU worker must be idle after prefill");
+                }
+
+                uint32_t tok = argmax_vec(out.pf_logits);
+                for (size_t s = 0u; s < kDecSteps; ++s) {
+                    std::vector<float> lg;
+                    maya::e2e::run_ds4_multigroup_tp_step(*ops, stages, &tok, 1u, false, false, true, nullptr, &lg);
+                    for (size_t r = 0u; r < W; ++r) {
+                        require(raw_ptrs[r]->ds4_cpu_async_idle(),
+                                "Test 10a: async CPU worker must be idle after decode step " + std::to_string(s));
+                    }
+                    tok = argmax_vec(lg);
+                    out.dec_toks.push_back(tok);
+                    out.dec_logits.push_back(std::move(lg));
+                }
+
+                const auto st0     = raw_ptrs[0]->stats();
+                out.cpu_evals      = st0.ds4_exl3_exp_cpu_evals;
+                out.vram_hits      = st0.ds4_exl3_exp_vram_hits;
+                out.completed_jobs = raw_ptrs[0]->ds4_cpu_async_completed_jobs();
+                return out;
+            };
+
+            const LateRunOut ref_rep = run_tp_mode(/*repeatable=*/true,  /*late_part_on=*/true);
+            const LateRunOut late0   = run_tp_mode(/*repeatable=*/false, /*late_part_on=*/false);
+            const LateRunOut late1   = run_tp_mode(/*repeatable=*/false, /*late_part_on=*/true);
+
+            require(late1.cpu_evals > 0u && late1.vram_hits > 0u && late1.completed_jobs > 0u,
+                    "Test 10a: DS4_MOE_LATE_PART=1 must exercise both VRAM hits and NUMA CPU cold evals");
+            double min_cos_ref   = 1.0;
+            double min_cos_late0 = 1.0;
+            for (size_t s = 0u; s < kDecSteps; ++s) {
+                const double c_ref = cosine_sim(ref_rep.dec_logits[s].data(), late1.dec_logits[s].data(),
+                                                late1.dec_logits[s].size());
+                const double c_l0  = cosine_sim(late0.dec_logits[s].data(), late1.dec_logits[s].data(),
+                                                late1.dec_logits[s].size());
+                min_cos_ref   = std::min(min_cos_ref, c_ref);
+                min_cos_late0 = std::min(min_cos_late0, c_l0);
+                require(std::isfinite(c_ref) && c_ref >= 0.9999 && late1.dec_toks[s] == ref_rep.dec_toks[s],
+                        "Test 10a (W=" + std::to_string(W) + "): LATE_PART=1 vs repeatable mismatch step=" +
+                            std::to_string(s) + " cos=" + std::to_string(c_ref));
+                require(std::isfinite(c_l0) && c_l0 >= 0.9999 && late1.dec_toks[s] == late0.dec_toks[s],
+                        "Test 10a (W=" + std::to_string(W) + "): LATE_PART=1 vs LATE_PART=0 mismatch step=" +
+                            std::to_string(s) + " cos=" + std::to_string(c_l0));
+            }
+            require(maya::e2e::gpu_model::global_live_allocs() == 0u,
+                    "Test 10a leaked device memory for W=" + std::to_string(W));
+            std::cout << "[PASS] Test 10a: RC4 DS4_MOE_LATE_PART=1 + Zero-Sync T=1 + Spin-Wait (W=" << W
+                      << ", 6/6 greedy exact, min_cos_vs_rep=" << min_cos_ref
+                      << ", min_cos_vs_late0=" << min_cos_late0
+                      << ", cpu_evals=" << late1.cpu_evals << ", vram_hits=" << late1.vram_hits
+                      << ", completed_jobs=" << late1.completed_jobs << ")\n";
+        }
+
+        // ---- 10b. RC4 Error Unwind & True In-Flight Deferral Proof (W=2) ----
+        {
+            ScopedEnvVar env_late("MAYA_DS4_MOE_LATE_PART", "1");
+            ScopedEnvVar env_spin("MAYA_DS4_CPU_ASYNC_SPIN_US", "1000");
+            const std::vector<int> devs = {0, 1};
+            q4::gpu_backend_options gopt{};
+            gopt.devices    = devs;
+            gopt.repeatable = false;
+            auto ops = q4::open_backend(ops_tbl, gopt);
+
+            maya::exec::MultiGpuAllReduce comm(*ops, devs, /*root_rank=*/0, /*repeatable=*/false, 65536u);
+            auto m0 = std::make_unique<maya::e2e::gpu_model>(mod, inst.get(), *src, binder, 4u, geom, *ops, 0, false);
+            auto m1 = std::make_unique<maya::e2e::gpu_model>(mod, inst.get(), *src, binder, 4u, geom, *ops, 1, false);
+            for (uint32_t r = 0u; r < 2u; ++r) {
+                maya::e2e::gpu_model *mr = (r == 0u) ? m0.get() : m1.get();
+                mr->set_ds4_exl3_vram_slots_cap(4u);
+                maya::e2e::gpu_model::tp_rank_config rcfg{};
+                rcfg.tp_degree                = 2u;
+                rcfg.tp_rank                  = r;
+                rcfg.tp_devices               = devs;
+                rcfg.homogeneous              = true;
+                rcfg.replicate_shared_experts = true;
+                rcfg.transport                = maya::exec::tp_allreduce_transport_name(comm.effective_transport());
+                mr->configure_tp(rcfg);
+                mr->set_stage_roles(0u, 4u, true, true, r == 0u);
+                mr->preload_weights();
+                mr->prepopulate_ds4_exl3_expert_cache();
+            }
+
+            std::vector<maya::e2e::ds4_tp_stage_exec> stages(1);
+            stages[0].ranks       = {m0.get(), m1.get()};
+            stages[0].devs        = devs;
+            stages[0].comm        = &comm;
+            stages[0].layer_begin = 0u;
+            stages[0].layer_end   = 4u;
+            stages[0].holds_head  = true;
+
+            // (i) Step-level fault unwind under DS4_MOE_LATE_PART=1 (head failure + rollback + recovery).
+            std::vector<float> lg_warm;
+            uint32_t tok0 = 7u;
+            maya::e2e::run_ds4_multigroup_tp_step(*ops, stages, &tok0, 1u, false, false, true, nullptr, &lg_warm);
+            const uint32_t tok1 = argmax_vec(lg_warm);
+
+            m0->set_test_ds4_cpu_async_delay_ms(10u);
+            m0->set_test_fail_ds4_tp_head_after(0);
+            bool head_threw = false;
+            try {
+                std::vector<float> lg_fail;
+                maya::e2e::run_ds4_multigroup_tp_step(*ops, stages, &tok1, 1u, false, false, true, nullptr, &lg_fail);
+            } catch (const std::exception &) {
+                head_threw = true;
+            }
+            require(head_threw, "Test 10b(i): injected head failure must throw");
+            require(m0->ds4_cpu_async_idle() && m1->ds4_cpu_async_idle(),
+                    "Test 10b(i): ds4_cpu_async_idle() must be true after step error unwind");
+            m0->set_test_ds4_cpu_async_delay_ms(0u);
+            m0->set_test_fail_ds4_tp_head_after(-1);
+            std::vector<float> lg_rec;
+            maya::e2e::run_ds4_multigroup_tp_step(*ops, stages, &tok1, 1u, false, false, true, nullptr, &lg_rec);
+            require(!lg_rec.empty() && m0->ds4_cpu_async_idle(),
+                    "Test 10b(i): recovery step after LATE_PART unwind must succeed cleanly");
+
+            // (ii) Mid-layer TRUE in-flight async deferral proof + ds4_tp_abort_late_cpu() unwind!
+            const uint32_t tok2 = argmax_vec(lg_rec);
+            const uint32_t pos2 = m0->position();
+            m0->ds4_tp_begin_step(&tok2, 1u);
+            m1->ds4_tp_begin_step(&tok2, 1u);
+            std::vector<float *> ar_ptrs(2, nullptr);
+            ar_ptrs[0] = m0->ds4_tp_layer_attn(0u, 1u, pos2);
+            ar_ptrs[1] = m1->ds4_tp_layer_attn(0u, 1u, pos2);
+            comm.all_reduce_fp64_pinned(ar_ptrs, 128u, /*broadcast=*/true, nullptr);
+            std::vector<uint8_t> cg0, cg1;
+            maya::e2e::Ds4TpSharedRouteT1 shared_rt{};
+            m0->ds4_tp_layer_ffn_prepare(0u, 1u, /*run_cpu_cold=*/true,  cg0, &shared_rt);
+            m1->ds4_tp_layer_ffn_prepare(0u, 1u, /*run_cpu_cold=*/false, cg1, &shared_rt);
+            std::vector<uint8_t> group_cg(std::max(cg0.size(), cg1.size()), 1u);
+            for (size_t ei = 0u; ei < group_cg.size(); ++ei) {
+                if (ei >= cg0.size() || ei >= cg1.size() || cg0[ei] == 0u || cg1[ei] == 0u) group_cg[ei] = 0u;
+            }
+            const uint64_t comp_before = m0->ds4_cpu_async_completed_jobs();
+            m0->set_test_ds4_cpu_async_delay_ms(50u);
+            (void) m0->ds4_tp_layer_ffn_execute(0u, 1u, group_cg, /*defer_cpu_wait=*/true, /*late_cpu_bank=*/0u);
+            const bool still_running_on_return = !m0->ds4_cpu_async_idle();
+            require(still_running_on_return,
+                    "Test 10b(ii): defer_cpu_wait=true must return BEFORE 50ms async CPU job finishes (true overlap!)");
+            m0->ds4_tp_abort_late_cpu();
+            require(m0->ds4_cpu_async_idle(),
+                    "Test 10b(ii): ds4_tp_abort_late_cpu() must join in-flight worker cleanly");
+            require(m0->ds4_cpu_async_completed_jobs() == comp_before + 1u,
+                    "Test 10b(ii): joined late CPU job must increment completed_jobs");
+            m0->set_test_ds4_cpu_async_delay_ms(0u);
+            m0->reset();
+            m1->reset();
+        }
+        require(maya::e2e::gpu_model::global_live_allocs() == 0u, "Test 10b leaked device memory");
+        std::cout << "[PASS] Test 10b: RC4 true in-flight deferral + error unwind & recovery "
+                     "(ds4_cpu_async_idle verified on normal exit & unwind, 0 leaks)\n";
+    }
+
+    // ---- 10c. RC5: Multi-Slot Streaming Ring (8 slots = 2x4 half-rings) + Grouped Streamed TC Prefill (T=128) ----
+    {
+        auto src = maya::loader::gguf_source::open(dir_rc5.string());
+        const auto reg = maya::loader::builtin_registry({});
+        maya_file_view view{};
+        view.struct_size  = sizeof(view);
+        view.format       = "gguf";
+        view.architecture = src->architecture().c_str();
+        const auto mod = reg.select(view);
+        auto mfiles = maya::loader::make_model_files(*src);
+        auto inst   = maya::loader::create(mod, nullptr, &mfiles->files);
+        auto geom   = maya::loader::read_geometry(*src);
+        maya::loader::role_binder binder(*src, mfiles->files.n_layer);
+        require(binder.bind(mod, inst.get(), geom) == 0, "Test 10c binder failed: " + binder.error());
+
+        constexpr uint32_t kTStream = 128u;
+        constexpr uint32_t kV       = 256u;
+        std::vector<uint32_t> p128(kTStream);
+        for (uint32_t i = 0u; i < kTStream; ++i) p128[i] = (i * 29u + 7u) % kV;
+
+        for (size_t W : widths) {
+            std::vector<int> devs(W);
+            for (size_t r = 0u; r < W; ++r) devs[r] = static_cast<int>(r);
+
+            struct Rc5RunOut {
+                std::vector<float> logits_all;
+                uint32_t           stream_slots       = 0u;
+                uint64_t           gpu_launches       = 0u;
+                uint64_t           grouped_launches   = 0u;
+                uint64_t           cold_streamed      = 0u;
+                uint64_t           resident_fallbacks = 0u;
+            };
+
+            auto run_rc5 = [&](bool grouped_pf) -> Rc5RunOut {
+                ScopedEnvVar env_gpf("MAYA_DS4_EXL3_GROUPED_PF", grouped_pf ? "1" : "0");
+                ScopedEnvVar env_sm("MAYA_DS4_EXL3_STREAM_MIN_M", "2");
+                ScopedEnvVar env_ms("MAYA_DS4_EXL3_MAX_STREAM_EXPS", "24");
+
+                q4::gpu_backend_options gopt{};
+                gopt.devices    = devs;
+                gopt.repeatable = false;
+                auto ops = q4::open_backend(ops_tbl, gopt);
+
+                maya::exec::MultiGpuAllReduce comm(*ops, devs, /*root_rank=*/0, /*repeatable=*/false, 65536u);
+                std::vector<std::unique_ptr<maya::e2e::gpu_model>> models;
+                models.reserve(W);
+                std::vector<maya::e2e::gpu_model *> raw_ptrs(W, nullptr);
+                for (size_t r = 0u; r < W; ++r) {
+                    auto m = std::make_unique<maya::e2e::gpu_model>(
+                        mod, inst.get(), *src, binder, 4u, geom, *ops, devs[r], /*repeatable=*/false);
+                    // cap = 68 >= 64 on 4L x 24E = 96 experts -> 8 stream slots (2x4 half-rings!) + 60 resident!
+                    m->set_ds4_exl3_vram_slots_cap(68u);
+                    maya::e2e::gpu_model::tp_rank_config rcfg{};
+                    rcfg.tp_degree                = static_cast<uint32_t>(W);
+                    rcfg.tp_rank                  = static_cast<uint32_t>(r);
+                    rcfg.tp_devices               = devs;
+                    rcfg.homogeneous              = true;
+                    rcfg.replicate_shared_experts = true;
+                    rcfg.transport                = maya::exec::tp_allreduce_transport_name(comm.effective_transport());
+                    m->configure_tp(rcfg);
+                    m->set_stage_roles(0u, 4u, true, true, r == 0u);
+                    m->preload_weights();
+                    m->prepopulate_ds4_exl3_expert_cache();
+                    raw_ptrs[r] = m.get();
+                    models.push_back(std::move(m));
+                }
+
+                std::vector<maya::e2e::ds4_tp_stage_exec> stages(1);
+                stages[0].ranks       = raw_ptrs;
+                stages[0].devs        = devs;
+                stages[0].comm        = &comm;
+                stages[0].layer_begin = 0u;
+                stages[0].layer_end   = 4u;
+                stages[0].holds_head  = true;
+
+                Rc5RunOut out{};
+                out.stream_slots = raw_ptrs[0]->ds4_exl3_stream_slot_count();
+                const auto d0    = maya::e2e::ds4_debug_counters_for_test(raw_ptrs[0]);
+                const uint64_t l0 = raw_ptrs[0]->stats().gpu_launches;
+                maya::e2e::run_ds4_multigroup_tp_step(
+                    *ops, stages, p128.data(), kTStream, /*all_logits=*/true, false, true, nullptr, &out.logits_all);
+                const auto d1    = maya::e2e::ds4_debug_counters_for_test(raw_ptrs[0]);
+                const uint64_t l1 = raw_ptrs[0]->stats().gpu_launches;
+                out.gpu_launches       = l1 - l0;
+                out.grouped_launches   = d1.grouped_pf_launches - d0.grouped_pf_launches;
+                out.cold_streamed      = d1.grouped_pf_streamed - d0.grouped_pf_streamed;
+                out.resident_fallbacks = d1.grouped_pf_resident_fallbacks - d0.grouped_pf_resident_fallbacks;
+                return out;
+            };
+
+            const Rc5RunOut ungrp = run_rc5(/*grouped_pf=*/false);
+            const Rc5RunOut grp   = run_rc5(/*grouped_pf=*/true);
+
+            require(grp.stream_slots == 8u,
+                    "Test 10c (W=" + std::to_string(W) + "): expected 8 stream slots (2x4 half-rings) for cap=68, got " +
+                        std::to_string(grp.stream_slots));
+            require(grp.cold_streamed > 0u && grp.grouped_launches > 4u && grp.resident_fallbacks == 0u,
+                    "Test 10c (W=" + std::to_string(W) + "): expected grouped streamed TC prefill launches (got grp_l=" +
+                        std::to_string(grp.grouped_launches) + ", streamed=" + std::to_string(grp.cold_streamed) +
+                        ", fallbacks=" + std::to_string(grp.resident_fallbacks) + ")");
+            require(grp.gpu_launches < ungrp.gpu_launches,
+                    "Test 10c (W=" + std::to_string(W) + "): grouped streamed prefill must reduce total GPU launches (" +
+                        std::to_string(grp.gpu_launches) + " vs " + std::to_string(ungrp.gpu_launches) + ")");
+            require(grp.logits_all.size() == static_cast<size_t>(kTStream) * kV &&
+                        ungrp.logits_all.size() == grp.logits_all.size(),
+                    "Test 10c: all_logits size mismatch");
+
+            double min_cos = 1.0;
+            for (uint32_t t = 0u; t < kTStream; ++t) {
+                const float *r_t = ungrp.logits_all.data() + static_cast<size_t>(t) * kV;
+                const float *g_t = grp.logits_all.data() + static_cast<size_t>(t) * kV;
+                const double c_t = cosine_sim(r_t, g_t, kV);
+                min_cos = std::min(min_cos, c_t);
+                uint32_t br = 0u, bg = 0u;
+                for (uint32_t v = 1u; v < kV; ++v) {
+                    if (r_t[v] > r_t[br]) br = v;
+                    if (g_t[v] > g_t[bg]) bg = v;
+                }
+                require(std::isfinite(c_t) && c_t >= 0.9999 && br == bg,
+                        "Test 10c (W=" + std::to_string(W) + "): grouped streamed prefill parity mismatch tok=" +
+                            std::to_string(t) + " cos=" + std::to_string(c_t));
+            }
+            require(maya::e2e::gpu_model::global_live_allocs() == 0u,
+                    "Test 10c leaked device memory for W=" + std::to_string(W));
+            std::cout << "[PASS] Test 10c: RC5 Multi-Slot Ring (" << grp.stream_slots
+                      << " slots = 2x4 half-rings) + Grouped Streamed TC Prefill (W=" << W
+                      << ", T=128, cold_streamed=" << grp.cold_streamed
+                      << ", grouped_launches=" << grp.grouped_launches
+                      << ", total_gpu_launches=" << grp.gpu_launches << " vs ungrouped=" << ungrp.gpu_launches
+                      << ", min_cos=" << min_cos << ", 128/128 greedy exact, 0 leaks)\n";
+        }
+
+        // ---- 10d. Live Multi-GPU 2-Stage Async DS4_RECENT Promotions + Drain + Zero Leaks ----
+        {
+            const std::vector<uint32_t> pf16 = {
+                1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 37, 40, 43, 46};
+            // Repeat tokens across 8 T=1 decode steps so cold experts reach >= 2 hits within 8 steps!
+            const std::vector<uint32_t> dec_seq = {5u, 17u, 5u, 17u, 5u, 17u, 5u, 17u};
+
+            for (size_t W : widths) {
+                std::vector<int> devs(W);
+                for (size_t r = 0u; r < W; ++r) devs[r] = static_cast<int>(r);
+
+                struct AsyncPromoOut {
+                    std::vector<std::vector<float>> dec_logits;
+                    std::vector<uint32_t>           dec_toks;
+                    uint64_t                        promotions   = 0u;
+                    uint32_t                        recent_slots = 0u;
+                };
+
+                auto run_promo_mode = [&](bool repeatable, bool async_promo) -> AsyncPromoOut {
+                    ScopedEnvVar env_ap("MAYA_DS4_ASYNC_PROMO", async_promo ? "1" : "0");
+                    ScopedEnvVar env_lp("MAYA_DS4_MOE_LATE_PART", "1");
+                    ScopedEnvVar env_rc1("MAYA_DS4_RECENT", nullptr);
+                    ScopedEnvVar env_rc2("DS4_RECENT", nullptr);
+                    ScopedEnvVar env_nd1("MAYA_DS4_RECENT_NEED", nullptr);
+                    ScopedEnvVar env_nd2("DS4_RECENT_NEED", nullptr);
+
+                    q4::gpu_backend_options gopt{};
+                    gopt.devices    = devs;
+                    gopt.repeatable = repeatable;
+                    auto ops = q4::open_backend(ops_tbl, gopt);
+
+                    maya::exec::MultiGpuAllReduce comm(*ops, devs, /*root_rank=*/0, repeatable, 65536u);
+                    std::vector<std::unique_ptr<maya::e2e::gpu_model>> models;
+                    models.reserve(W);
+                    std::vector<maya::e2e::gpu_model *> raw_ptrs(W, nullptr);
+                    for (size_t r = 0u; r < W; ++r) {
+                        auto m = std::make_unique<maya::e2e::gpu_model>(
+                            mod, inst.get(), *src, binder, 4u, geom, *ops, devs[r], repeatable);
+                        // cap=34 on 4L x 24E -> 32 resident (8/layer = 4 static + 4 recent!) + 2 stream slots.
+                        m->set_ds4_exl3_vram_slots_cap(34u);
+                        maya::e2e::gpu_model::tp_rank_config rcfg{};
+                        rcfg.tp_degree                = static_cast<uint32_t>(W);
+                        rcfg.tp_rank                  = static_cast<uint32_t>(r);
+                        rcfg.tp_devices               = devs;
+                        rcfg.homogeneous              = true;
+                        rcfg.replicate_shared_experts = true;
+                        rcfg.transport                = maya::exec::tp_allreduce_transport_name(comm.effective_transport());
+                        m->configure_tp(rcfg);
+                        m->set_stage_roles(0u, 4u, true, true, r == 0u);
+                        m->preload_weights();
+                        m->prepopulate_ds4_exl3_expert_cache();
+                        raw_ptrs[r] = m.get();
+                        models.push_back(std::move(m));
+                    }
+
+                    const auto statics_init = raw_ptrs[0]->ds4_exl3_static_resident_keys();
+                    std::vector<maya::e2e::ds4_tp_stage_exec> stages(1);
+                    stages[0].ranks       = raw_ptrs;
+                    stages[0].devs        = devs;
+                    stages[0].comm        = &comm;
+                    stages[0].layer_begin = 0u;
+                    stages[0].layer_end   = 4u;
+                    stages[0].holds_head  = true;
+
+                    std::vector<float> pf_lg;
+                    maya::e2e::run_ds4_multigroup_tp_step(
+                        *ops, stages, pf16.data(), static_cast<uint32_t>(pf16.size()),
+                        false, false, true, nullptr, &pf_lg);
+
+                    AsyncPromoOut out{};
+                    out.recent_slots = raw_ptrs[0]->ds4_exl3_layer_recent_slots(0u);
+                    for (uint32_t tok : dec_seq) {
+                        std::vector<float> lg;
+                        maya::e2e::run_ds4_multigroup_tp_step(*ops, stages, &tok, 1u, false, false, true, nullptr, &lg);
+                        out.dec_toks.push_back(argmax_vec(lg));
+                        out.dec_logits.push_back(std::move(lg));
+                    }
+                    out.promotions = raw_ptrs[0]->ds4_exl3_exp_promotions();
+
+                    // Verify statics untouched, resident_keys() drains & validates map/LRU invariants cleanly,
+                    // and borrow/reclaim + reset() drain cleanly on every rank!
+                    for (size_t r = 0u; r < W; ++r) {
+                        const auto all_keys = raw_ptrs[r]->ds4_exl3_resident_keys();
+                        require(all_keys.size() == 32u,
+                                "Test 10d: resident_keys() invariant failed after async promotions");
+                        require(raw_ptrs[r]->ds4_exl3_async_promo_in_flight() == 0u,
+                                "Test 10d: resident_keys() must drain in-flight async promotions");
+                    }
+                    require(raw_ptrs[0]->ds4_exl3_static_resident_keys() == statics_init,
+                            "Test 10d: static slots must never be evicted by async promotions");
+                    if (!repeatable) {
+                        const uint64_t lent = raw_ptrs[0]->ds4_tp_borrow_for_prompt(1ull << 20);
+                        if (lent > 0u) (void) raw_ptrs[0]->ds4_tp_reclaim_for_decode();
+                    }
+                    for (size_t r = 0u; r < W; ++r) {
+                        raw_ptrs[r]->reset();
+                        require(raw_ptrs[r]->ds4_exl3_async_promo_in_flight() == 0u,
+                                "Test 10d: reset() must drain all in-flight async promotions");
+                    }
+                    return out;
+                };
+
+                const AsyncPromoOut ref_rep = run_promo_mode(/*repeatable=*/true,  /*async_promo=*/true);
+                const AsyncPromoOut sync_p  = run_promo_mode(/*repeatable=*/false, /*async_promo=*/false);
+                const AsyncPromoOut async_p = run_promo_mode(/*repeatable=*/false, /*async_promo=*/true);
+
+                require(async_p.recent_slots >= 2u && async_p.promotions > 0u,
+                        "Test 10d (W=" + std::to_string(W) + "): expected live async DS4_RECENT promotions (recent=" +
+                            std::to_string(async_p.recent_slots) + ", promos=" + std::to_string(async_p.promotions) + ")");
+                double min_cos_rep  = 1.0;
+                double min_cos_sync = 1.0;
+                for (size_t s = 0u; s < dec_seq.size(); ++s) {
+                    const double cr = cosine_sim(ref_rep.dec_logits[s].data(), async_p.dec_logits[s].data(),
+                                                 async_p.dec_logits[s].size());
+                    const double cs = cosine_sim(sync_p.dec_logits[s].data(), async_p.dec_logits[s].data(),
+                                                 async_p.dec_logits[s].size());
+                    min_cos_rep  = std::min(min_cos_rep, cr);
+                    min_cos_sync = std::min(min_cos_sync, cs);
+                    require(std::isfinite(cr) && cr >= 0.9999 && async_p.dec_toks[s] == ref_rep.dec_toks[s],
+                            "Test 10d (W=" + std::to_string(W) + "): async promo vs repeatable mismatch step=" +
+                                std::to_string(s) + " cos=" + std::to_string(cr));
+                    require(std::isfinite(cs) && cs >= 0.9999 && async_p.dec_toks[s] == sync_p.dec_toks[s],
+                            "Test 10d (W=" + std::to_string(W) + "): async promo vs sync promo mismatch step=" +
+                                std::to_string(s) + " cos=" + std::to_string(cs));
+                }
+                require(maya::e2e::gpu_model::global_live_allocs() == 0u,
+                        "Test 10d leaked device/pinned memory for W=" + std::to_string(W));
+                std::cout << "[PASS] Test 10d: 2-Stage Async DS4_RECENT Promotions + Drain (W=" << W
+                          << ", 8/8 greedy exact, promos=" << async_p.promotions
+                          << ", min_cos_rep=" << min_cos_rep << ", min_cos_sync=" << min_cos_sync
+                          << ", 0 leaks)\n";
+            }
+        }
+    }
+
+    fs::remove_all(dir_late, ec);
+    fs::remove_all(dir_rc5, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -4839,7 +6210,11 @@ int main() {
         test_grouped_exl3_p512_prefill(ops_tbl);
         test_ds4_d576_tc_dp4a_and_radix_cand(ops_tbl);
         test_mla_fp4_pager_t_gt_1_and_auto_64k(ops_tbl, visible_devs);
+        test_single_token_cancel_replay_n1(ops_tbl);
         if (visible_devs >= 2) {
+            test_all_reduce_fp64_pinned(ops_tbl, visible_devs);
+            test_all_reduce_fp32_fast_and_hostmap(ops_tbl, visible_devs);
+            test_ds4_rc4_late_part_and_rc5_grouped_stream(ops_tbl, visible_devs);
             test_ds4_gguf_tp2_and_468k_recall_2334(ops_tbl, visible_devs);
         }
         if (visible_devs >= 4) {

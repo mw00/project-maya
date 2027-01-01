@@ -463,7 +463,8 @@ def _verify_file_detached_ed25519_with_key(
                         except InvalidSignature:
                             continue
             return "", ""
-        except ImportError:
+        except (ImportError, TypeError):
+            # Older cryptography releases require bytes instead of mmap.
             pass
 
     # Bounded fallback (already strictly capped at max_bytes before allocation!).

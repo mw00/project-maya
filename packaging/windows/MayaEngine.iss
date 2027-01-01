@@ -3,7 +3,7 @@
 ; Unified unique private staging, activation, ledger, checked uninstall, rollback, and 6-language UI (P0-D1 / R3-02 / 3A).
 
 #define MyAppName "MayaEngine"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.0.1"
 #define MyAppPublisher "MayaEngine Contributors"
 #define MyAppURL "https://github.com/mw00/MayaEngine"
 #define MyAppLauncher "launcher.pyw"
@@ -32,7 +32,7 @@ SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=yes
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
-VersionInfoVersion=2.0.0.0
+VersionInfoVersion=2.0.1.0
 VersionInfoProductName={#MyAppName}
 VersionInfoDescription=MayaEngine Zero-Terminal Installer
 
@@ -160,6 +160,8 @@ var
   StageDir: string;
   ScriptPath: string;
   Params: string;
+  ErrorLogPath, SavedLogPath, Summary, Failure: string;
+  LogBytes: AnsiString;
   ResultCode: Integer;
   Ok: Boolean;
 begin
@@ -167,10 +169,12 @@ begin
   begin
     StageDir := ExpandConstant('{tmp}\maya-stage');
     ScriptPath := StageDir + '\install-per-user.ps1';
+    ErrorLogPath := ExpandConstant('{tmp}\maya-install-error.log');
     Params := '-NoProfile -ExecutionPolicy Bypass -File ' + QuotePS(ScriptPath)
       + ' -PayloadDir ' + QuotePS(StageDir)
       + ' -InstallDir ' + QuotePS(ExpandConstant('{app}'))
       + ' -DataDir ' + QuotePS(ExpandConstant('{app}'))
+      + ' -ErrorLogPath ' + QuotePS(ErrorLogPath)
       + ' -RequireGuiDeps';
     if WizardIsTaskSelected('desktopicon') then
       Params := Params + ' -CreateDesktopShortcut';
@@ -180,7 +184,33 @@ begin
     Ok := Exec('powershell.exe', Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
     if (not Ok) or (ResultCode <> 0) then
     begin
-      RaiseException('MayaEngine unified staging/activation transaction failed (exit code ' + IntToStr(ResultCode) + '); previous installation state has been preserved.');
+      if not Ok then
+        Failure := 'Could not start PowerShell: ' + SysErrorMessage(ResultCode)
+      else
+        Failure := 'MayaEngine installation failed (exit code ' + IntToStr(ResultCode) + ').';
+      if FileExists(ErrorLogPath) then
+      begin
+        if LoadStringFromFile(ErrorLogPath, LogBytes) then
+        begin
+          Summary := Utf8Decode(LogBytes);
+          StringChangeEx(Summary, #13#10, ' ', True);
+          StringChangeEx(Summary, #13, ' ', True);
+          StringChangeEx(Summary, #10, ' ', True);
+          Summary := Trim(Summary);
+          if Length(Summary) > 400 then
+            Summary := Copy(Summary, 1, 397) + '...';
+          Failure := Failure + #13#10 + Summary;
+        end;
+        SavedLogPath := GetEnv('TEMP');
+        if SavedLogPath = '' then
+          SavedLogPath := ExpandConstant('{localappdata}\Temp');
+        SavedLogPath := AddBackslash(SavedLogPath) + 'MayaEngine-install-error.log';
+        if CopyFile(ErrorLogPath, SavedLogPath, False) then
+          Failure := Failure + #13#10 + 'Log: ' + SavedLogPath
+        else
+          Failure := Failure + #13#10 + 'Log (until Setup exits): ' + ErrorLogPath;
+      end;
+      RaiseException(Failure);
     end;
   end;
 end;

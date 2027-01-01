@@ -28,7 +28,6 @@
 #include <thread>
 
 #if defined(__linux__)
-#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -62,12 +61,14 @@ bool resolve_cpu_lane_numa_pin(int requested_threads, int env_threads, bool requ
         return std::atoi(v) != 0;
     }
     if (requested_pin) return true;
-    // Respect explicit thread counts and MAYA_CPU_RAM_LANE_THREADS / MAYA_CPU_THREADS BEFORE auto-pinning.
-    if (requested_threads > 0 || env_threads > 0) return false;
-    // When auto-sizing (requested_threads <= 0 and no env override) on multi-core / multi-socket hosts
-    // (>= 12 physical cores), automatically enable NUMA physical-core pinning + fast spin-wait so AVX-512
-    // cold-expert overlap sustains full multi-socket memory bandwidth instead of capping at 16 unpinned threads.
-    return q4::physical_core_count() >= 12;
+    // Respect explicit env overrides and explicit non-default thread counts BEFORE auto-pinning.
+    if (env_threads > 0) return false;
+    const int phys = q4::physical_core_count();
+    if (requested_threads > 0 && requested_threads != phys) return false;
+    // When auto-sizing (requested_threads <= 0 or default physical_core_count(), no env override)
+    // on multi-core / multi-socket hosts (>= 12 physical cores), automatically enable NUMA physical-core
+    // pinning + fast spin-wait so AVX-512 cold-expert overlap sustains full multi-socket memory bandwidth.
+    return phys >= 12;
 }
 
 int resolve_cpu_lane_threads(int requested, bool numa_pin) {
@@ -259,13 +260,14 @@ CpuRamExpertLane::CpuRamExpertLane(int n_threads, bool numa_pin)
     : lane_(q4::cpu::default_lane()),
       n_threads_(1),
       simd_lane_(q4::cpu::lane_name(lane_)) {
-    const int  env_threads  = resolve_env_cpu_lane_threads();
-    const bool eff_numa_pin = resolve_cpu_lane_numa_pin(n_threads, env_threads, numa_pin);
-    const int  req_threads  = (eff_numa_pin && n_threads <= 0 && env_threads <= 0)
-                                  ? 0
-                                  : resolve_cpu_lane_threads(n_threads, eff_numa_pin);
-    worker_pool_            = std::make_unique<ExpertWorkerPool>(req_threads, eff_numa_pin);
-    n_threads_              = worker_pool_ ? worker_pool_->size() : 1;
+    const int  env_threads    = resolve_env_cpu_lane_threads();
+    const bool eff_numa_pin   = resolve_cpu_lane_numa_pin(n_threads, env_threads, numa_pin);
+    const bool is_default_req = (n_threads <= 0 || n_threads == q4::physical_core_count());
+    const int  req_threads    = (eff_numa_pin && is_default_req && env_threads <= 0)
+                                    ? 0
+                                    : resolve_cpu_lane_threads(n_threads, eff_numa_pin);
+    worker_pool_              = std::make_unique<ExpertWorkerPool>(req_threads, eff_numa_pin);
+    n_threads_                = worker_pool_ ? worker_pool_->size() : 1;
 }
 
 CpuRamExpertLane::~CpuRamExpertLane() {
@@ -273,9 +275,10 @@ CpuRamExpertLane::~CpuRamExpertLane() {
     if (pending_ops_ && (has_pending_gpu_ || pending_dirty_)) {
         try {
             pending_ops_->sync(pending_launch_);
-            has_pending_gpu_ = false;
-            pending_dirty_   = false;
-            pending_ops_     = nullptr;
+            has_pending_gpu_    = false;
+            h_pinned_in_flight_ = false;
+            pending_dirty_      = false;
+            pending_ops_        = nullptr;
         } catch (...) {
             pending_dirty_ = true;
         }
@@ -338,9 +341,10 @@ void CpuRamExpertLane::release_device(q4_dev_ops &ops, int dev) noexcept {
     if (owns_pending) {
         try {
             pending_ops_->sync(pending_launch_);
-            has_pending_gpu_ = false;
-            pending_dirty_   = false;
-            pending_ops_     = nullptr;
+            has_pending_gpu_    = false;
+            h_pinned_in_flight_ = false;
+            pending_dirty_      = false;
+            pending_ops_        = nullptr;
         } catch (...) {
             pending_dirty_ = true;
             return;
@@ -508,6 +512,8 @@ static bool use_hybrid_sprint_matvec(const q4::cpu::wmat_view &w) noexcept {
         case q4::T_IQ2_XXS:
         case q4::T_IQ2_XS:
         case q4::T_IQ2_S:
+        case q4::T_IQ3_XXS:
+        case q4::T_IQ3_S:
         case q4::T_IQ1_S:
         case q4::T_IQ1_M:
             return true;
@@ -530,6 +536,21 @@ void CpuRamExpertLane::matvec_parallel(const q4::cpu::wmat_view &w, const float 
     };
     if (!allow_parallel || !worker_pool_ || worker_pool_->size() <= 1 || w.n_out < 64) {
         run_slice(w, y);
+        return;
+    }
+    const int blk = use_sprint ? q4::cpu::hybrid_act_block_elems(w.type) : 0;
+    if (blk > 0 && (w.n_in % blk) == 0) {
+        q4::cpu::HybridActPack ap;
+        q4::cpu::hybrid_pack_activations(blk, x, w.n_in, 1, w.n_in, ap);
+        worker_pool_->parallel_for(
+            static_cast<size_t>(w.n_out),
+            [&](size_t r0, size_t r1) {
+                q4::cpu::wmat_view sub = w;
+                sub.data               = static_cast<const uint8_t *>(w.data) + r0 * w.rb;
+                sub.n_out              = static_cast<int32_t>(r1 - r0);
+                q4::cpu::hybrid_gemm_prepacked(sub, ap, y + r0, sub.n_out, nullptr);
+            },
+            /*min_chunk=*/32u);
         return;
     }
     worker_pool_->parallel_for(
@@ -567,8 +588,11 @@ void CpuRamExpertLane::eval_cpu_expert_into(const ExpertPool &pool, const Hybrid
         const float inv_cap = 1.0f / cap;
         for (int32_t i = 0; i < NFF; ++i) {
             const float uv = scr.u[i] * su;
-            const float tv = cap * std::tanh(uv * inv_cap);
-            const float rv = tv > 0.0f ? tv : 0.0f;
+            if (uv <= 0.0f) {
+                scr.g[i] = 0.0f;
+                continue;
+            }
+            const float rv = cap * std::tanh(uv * inv_cap);
             scr.g[i]       = rv * rv;
         }
     } else if (args.merged_gu) {
@@ -645,10 +669,7 @@ void CpuRamExpertLane::eval_cpu_expert_batch_into(const ExpertPool &pool, const 
         if (use_hybrid_sprint_matvec(w)) {
             q4::cpu::hybrid_gemm(w, x_in, w.n_in, M, y_out, w.n_out, nullptr);
         } else {
-            for (int64_t m = 0; m < M; ++m) {
-                q4::cpu::matvec(lane_, nullptr, w, x_in + static_cast<size_t>(m) * static_cast<size_t>(w.n_in),
-                                y_out + static_cast<size_t>(m) * static_cast<size_t>(w.n_out));
-            }
+            q4::cpu::matmul(lane_, nullptr, w, x_in, w.n_in, M, y_out, w.n_out);
         }
     };
 
@@ -673,8 +694,11 @@ void CpuRamExpertLane::eval_cpu_expert_batch_into(const ExpertPool &pool, const 
         const float inv_cap = 1.0f / cap;
         for (size_t i = 0; i < mn; ++i) {
             const float uv = scr.g[i] * su;
-            const float tv = cap * std::tanh(uv * inv_cap);
-            const float rv = tv > 0.0f ? tv : 0.0f;
+            if (uv <= 0.0f) {
+                scr.g[i] = 0.0f;
+                continue;
+            }
+            const float rv = cap * std::tanh(uv * inv_cap);
             scr.g[i]       = rv * rv;
         }
     } else if (args.merged_gu) {
@@ -707,8 +731,17 @@ void CpuRamExpertLane::eval_cpu_expert_batch_into(const ExpertPool &pool, const 
         scr.u.resize(checked_mul_size(Msz, NFFsz, "split_gu"));
         const q4::cpu::wmat_view wg = make_view(args.gate_idx, E, NFF);
         const q4::cpu::wmat_view wu = make_view(args.up_idx, E, NFF);
-        run_gemm(wg, scr.dn.data(), scr.g.data());
-        run_gemm(wu, scr.dn.data(), scr.u.data());
+        const int g_blk = q4::cpu::hybrid_act_block_elems(wg.type);
+        const int u_blk = q4::cpu::hybrid_act_block_elems(wu.type);
+        if (g_blk > 0 && g_blk == u_blk && (E % g_blk) == 0) {
+            q4::cpu::HybridActPack ap;
+            q4::cpu::hybrid_pack_activations(g_blk, scr.dn.data(), E, M, E, ap);
+            q4::cpu::hybrid_gemm_prepacked(wg, ap, scr.g.data(), NFF, nullptr);
+            q4::cpu::hybrid_gemm_prepacked(wu, ap, scr.u.data(), NFF, nullptr);
+        } else {
+            run_gemm(wg, scr.dn.data(), scr.g.data());
+            run_gemm(wu, scr.dn.data(), scr.u.data());
+        }
         const size_t mn = checked_mul_size(Msz, NFFsz, "split_gu_act");
         if (args.act == MoEActKind::SwiGLU && sg == 1.0f && su == 1.0f) {
             apply_swiglu_vec(scr.g.data(), scr.u.data(), mn, args.swiglu_clamp);
@@ -938,9 +971,10 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
         if (pending_ops_ && has_pending_gpu_) {
             try {
                 pending_ops_->sync(pending_launch_);
-                pending_dirty_   = false;
-                has_pending_gpu_ = false;
-                pending_ops_     = nullptr;
+                pending_dirty_      = false;
+                has_pending_gpu_    = false;
+                h_pinned_in_flight_ = false;
+                pending_ops_        = nullptr;
             } catch (...) {
                 throw std::runtime_error("CpuRamExpertLane::execute: GPU scratch withheld after failed recovery drain");
             }
@@ -954,8 +988,9 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
         (pending_ops_ != &ops || pending_launch_.dev != launch.dev || pending_launch_.queue != launch.queue)) {
         try {
             pending_ops_->sync(pending_launch_);
-            has_pending_gpu_ = false;
-            pending_ops_     = nullptr;
+            has_pending_gpu_    = false;
+            h_pinned_in_flight_ = false;
+            pending_ops_        = nullptr;
         } catch (...) {
             pending_dirty_ = true;
             throw;
@@ -976,6 +1011,18 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
     cpu_slots.reserve(n_sel);
 
     const bool     use_cpu_lane = pool.discrete_device();
+    uint8_t        cpu_mask_stack[128];
+    std::vector<uint8_t> cpu_mask_heap;
+    uint8_t       *cpu_mask = cpu_mask_stack;
+    if (n_sel > sizeof(cpu_mask_stack)) {
+        cpu_mask_heap.resize(n_sel);
+        cpu_mask = cpu_mask_heap.data();
+    }
+    uint64_t       step_vram_hits = 0u;
+    uint64_t       step_ram_hits  = 0u;
+    uint64_t       step_disk_hits = 0u;
+    pool.classify_selection(args.group, args.h_sel, n_sel, cpu_mask,
+                            step_vram_hits, step_ram_hits, step_disk_hits);
     int32_t        cpu_t0       = T;
     int32_t        cpu_t1       = 0;
     for (int32_t t = 0; t < T; ++t) {
@@ -983,7 +1030,7 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
             const size_t   sidx = static_cast<size_t>(t) * static_cast<size_t>(k_used) + static_cast<size_t>(k);
             const uint32_t eid  = static_cast<uint32_t>(args.h_sel[sidx]);
             const float    wt   = args.h_wts[sidx];
-            if (use_cpu_lane && pool.is_ram_resident(args.group, eid)) {
+            if (use_cpu_lane && cpu_mask[sidx] != 0u) {
                 cpu_slots.push_back(SlotRef{t, eid, wt});
                 if (t < cpu_t0) cpu_t0 = t;
                 if (t + 1 > cpu_t1) cpu_t1 = t + 1;
@@ -1253,9 +1300,10 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
                 self->has_pending_gpu_ = true;
                 try {
                     ops->sync(launch);
-                    self->has_pending_gpu_ = false;
-                    self->pending_dirty_   = false;
-                    self->pending_ops_     = nullptr;
+                    self->has_pending_gpu_    = false;
+                    self->h_pinned_in_flight_ = false;
+                    self->pending_dirty_      = false;
+                    self->pending_ops_        = nullptr;
                 } catch (...) {
                     self->pending_dirty_ = true;
                 }
@@ -1270,8 +1318,9 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
             (buf_ops_ != &ops || buf_dev_ != launch.dev || T > cap_t_ || E > cap_e_ || NFF > cap_nff_)) {
             try {
                 pending_ops_->sync(pending_launch_);
-                has_pending_gpu_ = false;
-                pending_ops_     = nullptr;
+                has_pending_gpu_    = false;
+                h_pinned_in_flight_ = false;
+                pending_ops_        = nullptr;
             } catch (...) {
                 pending_dirty_ = true;
                 throw;
@@ -1299,6 +1348,8 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
             const uint32_t sw = pool.note_and_rebalance(ops, launch, args.group, args.h_sel, n_sel, args.max_swaps,
                                                         args.min_lead);
             promotions_.fetch_add(sw, std::memory_order_relaxed);
+        } else {
+            pool.record_lookup_summary(step_vram_hits, step_ram_hits, step_disk_hits);
         }
         // Normal async exit: record active queue ownership without disturbing buffer ownership.
         pending_ops_     = &ops;
@@ -1324,8 +1375,9 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
         if (has_pending_gpu_) {
             try {
                 pending_ops_->sync(pending_launch_);
-                has_pending_gpu_ = false;
-                pending_ops_     = nullptr;
+                has_pending_gpu_    = false;
+                h_pinned_in_flight_ = false;
+                pending_ops_        = nullptr;
             } catch (...) {
                 pending_dirty_ = true;
                 throw;
@@ -1333,6 +1385,7 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
         }
         if (buf_ops_ == &ops && buf_dev_ == launch.dev) {
             ops.sync(launch);
+            h_pinned_in_flight_ = false;
         }
     }
     ensure_gpu_scratch_locked(ops, launch.dev, span_t, E, NFF);
@@ -1356,9 +1409,26 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
     // during D2H, VRAM launch, CPU eval, or H2D upload drains `launch` before scratch reuse.
     gpu_work_armed = true;
 
-    // Single batched D2H of only the token rows [cpu_t0, cpu_t1) needed by RAM experts.
-    ops.copy(launch, h_x_ptr, args.d_x + static_cast<size_t>(cpu_t0) * Esz, span_b);
-    ops.sync(launch);
+    const float *h_x_in = nullptr;
+    if (args.h_x_pre != nullptr) {
+        // Caller already copied/synced host input [T, E]; only drain if persistent pinned buffers
+        // (h_acc_pinned_ / h_sel_pinned_) from a prior async exit could still be in flight.
+        if (h_pinned_in_flight_ && has_pending_gpu_ && pending_ops_ != nullptr) {
+            pending_ops_->sync(pending_launch_);
+            has_pending_gpu_    = false;
+            h_pinned_in_flight_ = false;
+            pending_ops_        = nullptr;
+        }
+        h_x_in = args.h_x_pre + static_cast<size_t>(cpu_t0) * Esz;
+    } else {
+        // Single batched D2H of only the token rows [cpu_t0, cpu_t1) needed by RAM experts.
+        ops.copy(launch, h_x_ptr, args.d_x + static_cast<size_t>(cpu_t0) * Esz, span_b);
+        ops.sync(launch);
+        has_pending_gpu_    = false;
+        h_pinned_in_flight_ = false;
+        pending_ops_        = nullptr;
+        h_x_in              = h_x_ptr;
+    }
 
     // Enqueue ALL GPU VRAM-resident experts asynchronously on `launch` (zero host syncs!).
     if (gpu_slots.empty()) {
@@ -1380,8 +1450,7 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
                 h_sel_ptr = h_sel_vec.data();
             }
             for (size_t i = 0; i < n_sel; ++i) {
-                const uint32_t eid = static_cast<uint32_t>(args.h_sel[i]);
-                h_sel_ptr[i]       = (use_cpu_lane && pool.is_ram_resident(args.group, eid)) ? -1 : args.h_sel[i];
+                h_sel_ptr[i] = (use_cpu_lane && cpu_mask[i] != 0u) ? -1 : args.h_sel[i];
             }
             ops.copy(launch, d_sel_vram_, h_sel_ptr, sel_bytes);
             if (h_sel_pinned_ == nullptr) {
@@ -1429,7 +1498,7 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
         for (size_t gi = 0; gi < n_groups; ++gi) {
             const auto &g = groups[gi];
             for (size_t m = 0; m < g.tok_wt.size(); ++m) {
-                const float *xr = h_x_ptr + static_cast<size_t>(g.tok_wt[m].first - cpu_t0) * Esz;
+                const float *xr = h_x_in + static_cast<size_t>(g.tok_wt[m].first - cpu_t0) * Esz;
                 std::memcpy(cpu_x_pack_.data() + (g.row_off + m) * Esz, xr, Esz * sizeof(float));
             }
         }
@@ -1449,20 +1518,65 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
             return make_ram_wmat_view(pool, args.group, tidx, eid, n_in, n_out);
         };
 
-        auto run_row_slice = [&](const q4::cpu::wmat_view &w, const float *x_in, int64_t M,
+        auto run_row_slice = [&](const q4::cpu::wmat_view &w, const float *x_in,
+                                 const q4::cpu::HybridActPack *ap_pre, int64_t M,
                                  int64_t r0, int64_t r1, float *y_base, int64_t y_stride) {
             q4::cpu::wmat_view sub = w;
             sub.data               = static_cast<const uint8_t *>(w.data) + static_cast<size_t>(r0) * w.rb;
             sub.n_out              = static_cast<int32_t>(r1 - r0);
-            if (use_hybrid_sprint_matvec(sub)) {
+            if (ap_pre != nullptr && ap_pre->block == q4::cpu::hybrid_act_block_elems(sub.type) &&
+                ap_pre->n == sub.n_in && ap_pre->T == M) {
+                q4::cpu::hybrid_gemm_prepacked(sub, *ap_pre, y_base + static_cast<size_t>(r0), y_stride, nullptr);
+            } else if (use_hybrid_sprint_matvec(sub)) {
                 q4::cpu::hybrid_gemm(sub, x_in, w.n_in, M, y_base + static_cast<size_t>(r0), y_stride, nullptr);
             } else {
-                for (int64_t m = 0; m < M; ++m) {
-                    q4::cpu::matvec(lane_, nullptr, sub, x_in + static_cast<size_t>(m) * static_cast<size_t>(w.n_in),
-                                    y_base + static_cast<size_t>(m) * static_cast<size_t>(y_stride) + static_cast<size_t>(r0));
-                }
+                q4::cpu::matmul(lane_, nullptr, sub, x_in, w.n_in, M, y_base + static_cast<size_t>(r0), y_stride);
             }
         };
+
+        // Pre-quantize Wave-1 input activations ONCE (shared read-only across all row slices & workers).
+        const uint32_t w1_idx0  = (args.act == MoEActKind::Relu2Clamped) ? args.up_idx : args.gate_idx;
+        const int      w1_blk0  = q4::cpu::hybrid_act_block_elems(pool.tensor_spec(args.group, w1_idx0).type);
+        const int      w1_blk1  = (!args.merged_gu && args.act != MoEActKind::Relu2Clamped)
+                                      ? q4::cpu::hybrid_act_block_elems(pool.tensor_spec(args.group, args.up_idx).type)
+                                      : 0;
+        const bool can_pack_w1_0 = (w1_blk0 > 0 && (E % w1_blk0) == 0);
+        const bool can_pack_w1_1 = (w1_blk1 > 0 && w1_blk1 != w1_blk0 && (E % w1_blk1) == 0);
+        bool shared_single_tok   = (span_t == 1);
+        if (shared_single_tok) {
+            for (size_t gi = 0; gi < n_groups; ++gi) {
+                if (groups[gi].tok_wt.size() != 1u) {
+                    shared_single_tok = false;
+                    break;
+                }
+            }
+        }
+        if (can_pack_w1_0) {
+            const size_t need_packs = shared_single_tok ? 1u : n_groups;
+            if (cpu_up_packs_.size() < need_packs) cpu_up_packs_.resize(need_packs);
+            if (shared_single_tok) {
+                q4::cpu::hybrid_pack_activations(w1_blk0, h_x_in, E, 1, E, cpu_up_packs_[0]);
+            } else {
+                for (size_t gi = 0; gi < n_groups; ++gi) {
+                    const auto &g = groups[gi];
+                    q4::cpu::hybrid_pack_activations(w1_blk0, cpu_x_pack_.data() + g.row_off * Esz, E,
+                                                     static_cast<int64_t>(g.tok_wt.size()), E, cpu_up_packs_[gi]);
+                }
+            }
+        }
+        if (can_pack_w1_1) {
+            const size_t need_packs = shared_single_tok ? 1u : n_groups;
+            if (cpu_up_packs_alt_.size() < need_packs) cpu_up_packs_alt_.resize(need_packs);
+            if (shared_single_tok) {
+                q4::cpu::hybrid_pack_activations(w1_blk1, h_x_in, E, 1, E, cpu_up_packs_alt_[0]);
+            } else {
+                for (size_t gi = 0; gi < n_groups; ++gi) {
+                    const auto &g = groups[gi];
+                    q4::cpu::hybrid_pack_activations(w1_blk1, cpu_x_pack_.data() + g.row_off * Esz, E,
+                                                     static_cast<int64_t>(g.tok_wt.size()), E, cpu_up_packs_alt_[gi]);
+                }
+            }
+        }
 
         struct RowTask {
             size_t  gi;
@@ -1505,21 +1619,25 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
             const size_t lim0 = up_tasks[0].size();
             const size_t lim1 = up_tasks[1].size();
             auto exec_up = [&](const RowTask &tk) {
-                const auto   &g   = groups[tk.gi];
-                const int64_t M   = static_cast<int64_t>(g.tok_wt.size());
-                const float  *xin = cpu_x_pack_.data() + g.row_off * Esz;
+                const auto   &g    = groups[tk.gi];
+                const int64_t M    = static_cast<int64_t>(g.tok_wt.size());
+                const float  *xin  = cpu_x_pack_.data() + g.row_off * Esz;
+                const size_t  pidx = shared_single_tok ? 0u : tk.gi;
+                const q4::cpu::HybridActPack *ap0 = can_pack_w1_0 ? &cpu_up_packs_[pidx] : nullptr;
+                const q4::cpu::HybridActPack *ap1 =
+                    can_pack_w1_1 ? &cpu_up_packs_alt_[pidx] : ((w1_blk1 == w1_blk0 && can_pack_w1_0) ? ap0 : nullptr);
                 if (args.act == MoEActKind::Relu2Clamped) {
                     const auto wu = make_view(args.up_idx, g.eid, E, NFF);
-                    run_row_slice(wu, xin, M, tk.r0, tk.r1, cpu_gate_buf_.data() + g.row_off * NFFsz, NFF);
+                    run_row_slice(wu, xin, ap0, M, tk.r0, tk.r1, cpu_gate_buf_.data() + g.row_off * NFFsz, NFF);
                 } else if (args.merged_gu) {
                     const auto wgu = make_view(args.gate_idx, g.eid, E, 2 * NFF);
-                    run_row_slice(wgu, xin, M, tk.r0, tk.r1, cpu_up_buf_.data() + g.row_off * 2u * NFFsz, 2LL * NFF);
+                    run_row_slice(wgu, xin, ap0, M, tk.r0, tk.r1, cpu_up_buf_.data() + g.row_off * 2u * NFFsz, 2LL * NFF);
                 } else if (tk.which == 0u) {
                     const auto wg = make_view(args.gate_idx, g.eid, E, NFF);
-                    run_row_slice(wg, xin, M, tk.r0, tk.r1, cpu_gate_buf_.data() + g.row_off * NFFsz, NFF);
+                    run_row_slice(wg, xin, ap0, M, tk.r0, tk.r1, cpu_gate_buf_.data() + g.row_off * NFFsz, NFF);
                 } else {
                     const auto wu = make_view(args.up_idx, g.eid, E, NFF);
-                    run_row_slice(wu, xin, M, tk.r0, tk.r1, cpu_up_buf_.data() + g.row_off * NFFsz, NFF);
+                    run_row_slice(wu, xin, ap1, M, tk.r0, tk.r1, cpu_up_buf_.data() + g.row_off * NFFsz, NFF);
                 }
             };
             worker_pool_->run_workers([&](int /*wid*/, int nd) {
@@ -1540,7 +1658,15 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
             });
         }
 
-        // Activation (AVX-512 vectorized SwiGLU, parallel across groups when n_groups >= 2).
+        // Pre-size Wave-2 activation pack storage so run_act() can quantize each activated hidden buffer
+        // once in parallel while it is hot in L1/L2 cache (zero per-slice re-quantization in Wave 2).
+        const int  dn_blk      = q4::cpu::hybrid_act_block_elems(pool.tensor_spec(args.group, args.down_idx).type);
+        const bool can_pack_dn = (dn_blk > 0 && (NFF % dn_blk) == 0);
+        if (can_pack_dn && cpu_dn_packs_.size() < n_groups) {
+            cpu_dn_packs_.resize(n_groups);
+        }
+
+        // Activation (AVX-512 vectorized SwiGLU, parallel across groups when n_groups >= 2) + Wave-2 pack.
         auto run_act = [&](size_t gi) {
             const auto  &g   = groups[gi];
             const size_t Msz = g.tok_wt.size();
@@ -1553,8 +1679,11 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
                 const size_t mn      = Msz * NFFsz;
                 for (size_t i = 0; i < mn; ++i) {
                     const float uv = gptr[i] * su;
-                    const float tv = cap * std::tanh(uv * inv_cap);
-                    const float rv = tv > 0.0f ? tv : 0.0f;
+                    if (uv <= 0.0f) {
+                        gptr[i] = 0.0f;
+                        continue;
+                    }
+                    const float rv = cap * std::tanh(uv * inv_cap);
                     gptr[i]        = rv * rv;
                 }
             } else if (args.merged_gu) {
@@ -1597,6 +1726,9 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
                     }
                 }
             }
+            if (can_pack_dn) {
+                q4::cpu::hybrid_pack_activations(dn_blk, gptr, NFF, static_cast<int64_t>(Msz), NFF, cpu_dn_packs_[gi]);
+            }
         };
         if (n_groups >= 2u) {
             std::atomic<size_t> next_act{0u};
@@ -1622,7 +1754,8 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
                 const auto   &g   = groups[tk.gi];
                 const int64_t M   = static_cast<int64_t>(g.tok_wt.size());
                 const auto    wd  = make_view(args.down_idx, g.eid, NFF, E);
-                run_row_slice(wd, cpu_gate_buf_.data() + g.row_off * NFFsz, M, tk.r0, tk.r1,
+                const q4::cpu::HybridActPack *ap_dn = can_pack_dn ? &cpu_dn_packs_[tk.gi] : nullptr;
+                run_row_slice(wd, cpu_gate_buf_.data() + g.row_off * NFFsz, ap_dn, M, tk.r0, tk.r1,
                               partials_ptr + g.row_off * Esz, E);
             };
             worker_pool_->run_workers([&](int /*wid*/, int nd) {
@@ -1659,7 +1792,7 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
         if (n_groups == 1u || nw <= 1u) {
             LocalScratch scr;
             for (size_t gi = 0; gi < n_groups; ++gi) {
-                eval_cpu_expert_batch_into(pool, args, groups[gi].eid, h_x_ptr, cpu_t0, groups[gi].tok_wt, scr,
+                eval_cpu_expert_batch_into(pool, args, groups[gi].eid, h_x_in, cpu_t0, groups[gi].tok_wt, scr,
                                            partials_ptr + groups[gi].row_off * Esz);
             }
         } else {
@@ -1668,7 +1801,7 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
                 [&](size_t g0, size_t g1) {
                     LocalScratch scr;
                     for (size_t gi = g0; gi < g1; ++gi) {
-                        eval_cpu_expert_batch_into(pool, args, groups[gi].eid, h_x_ptr, cpu_t0, groups[gi].tok_wt, scr,
+                        eval_cpu_expert_batch_into(pool, args, groups[gi].eid, h_x_in, cpu_t0, groups[gi].tok_wt, scr,
                                                    partials_ptr + groups[gi].row_off * Esz);
                     }
                 },
@@ -1701,10 +1834,20 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
     add.rows = span_t;
     add.n    = E;
     ops.elem(launch, add);
-    ops.sync(launch);
-    has_pending_gpu_ = false;
-    pending_ops_     = nullptr;
-    gpu_work_armed   = false;
+    const bool acc_is_pinned = (h_acc_pinned_ != nullptr && h_acc_ptr == static_cast<float *>(h_acc_pinned_));
+    if (!acc_is_pinned) {
+        // Stack-backed fallback buffer must finish H2D copy before returning.
+        ops.sync(launch);
+        has_pending_gpu_    = false;
+        h_pinned_in_flight_ = false;
+        pending_ops_        = nullptr;
+        gpu_work_armed      = false;
+    } else {
+        pending_ops_        = &ops;
+        pending_launch_     = launch;
+        has_pending_gpu_    = true;
+        h_pinned_in_flight_ = true;
+    }
 
     // Record routing picks & perform hysteresis-guarded RAM -> VRAM promotion behind #2166 fence.
     if (args.allow_rebalance) {
@@ -1715,335 +1858,491 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
         pending_ops_     = &ops;
         pending_launch_  = launch;
         has_pending_gpu_ = true;
-        gpu_work_armed   = false;
+    } else {
+        pool.record_lookup_summary(step_vram_hits, step_ram_hits, step_disk_hits);
     }
+    gpu_work_armed = false;
 }
+
+namespace {
+
+inline void exl3_cpu_relax() noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+// Column-run splitter (DS4_CPU_SPLIT_COLS): chooses a divisor `s` of `bands` so a small
+// cold-expert batch (1..4 experts) splits each K-piece across `s` equal column runs, keeping
+// all physical cores balanced with zero straggler tail skew and bit-identical outputs.
+constexpr int kExl3SplitJobs = 8;
+inline int exl3_split_runs(int jobs, int threads, int bands) noexcept {
+    if (jobs <= 0 || threads <= 1 || bands <= 1 || static_cast<long>(jobs) >= static_cast<long>(kExl3SplitJobs) * threads) {
+        return 1;
+    }
+    int  best   = 1;
+    long best_t = (static_cast<long>(jobs) + threads - 1L) / threads;
+    for (int s = 2; s <= bands && static_cast<long>(jobs) * s <= static_cast<long>(kExl3SplitJobs) * threads; ++s) {
+        if ((bands % s) != 0) continue;
+        const long t = (static_cast<long>(jobs) * s + threads - 1L) / threads;
+        if (t * best < best_t * s) {
+            best   = s;
+            best_t = t;
+        }
+    }
+    return best;
+}
+
+inline bool exl3_split_cols_enabled() noexcept {
+    static const bool on = []() {
+        const char *v = std::getenv("MAYA_DS4_CPU_SPLIT_COLS");
+        if (!v || !v[0]) v = std::getenv("DS4_CPU_SPLIT_COLS");
+        return !v || !v[0] || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+inline void eval_piece_kslice_bands(const Exl3TrellisPieceRef &pc,
+                                    const float *x_rot, uint32_t x_ld,
+                                    float *y_dst, uint32_t y_ld, uint32_t M,
+                                    uint32_t ks_begin, uint32_t ks_end,
+                                    uint32_t gb0, uint32_t gb1,
+                                    bool raw_mul1, bool x_kslice_local) {
+    const uint32_t req_tc0 = gb0 * 8u;
+    const uint32_t req_tc1 = gb1 * 8u;
+    if (req_tc0 >= req_tc1) return;
+    if (pc.numa_parts >= 1u && pc.numa_parts <= 2u) {
+        for (uint8_t p = 0u; p < pc.numa_parts; ++p) {
+            const uint32_t p0  = pc.numa_tc0[p];
+            const uint32_t p1  = p0 + pc.numa_tcn[p];
+            const uint32_t ov0 = std::max(req_tc0, p0);
+            const uint32_t ov1 = std::min(req_tc1, p1);
+            if (ov0 >= ov1 || pc.numa_part[p] == nullptr) continue;
+            maya::exl3::trellis_mm_rows_kslice(
+                pc.numa_part[p], pc.n_in, pc.numa_tcn[p] * 16u, pc.k2, pc.codebook,
+                x_rot, x_ld,
+                y_dst + static_cast<size_t>(ov0 - req_tc0) * 16u, y_ld, M,
+                ks_begin, ks_end, ov0 - p0, ov1 - p0, raw_mul1, x_kslice_local);
+        }
+        return;
+    }
+    maya::exl3::trellis_mm_rows_kslice(
+        pc.trellis, pc.n_in, pc.n_out, pc.k2, pc.codebook,
+        x_rot, x_ld, y_dst, y_ld, M,
+        ks_begin, ks_end, req_tc0, req_tc1, raw_mul1, x_kslice_local);
+}
+
+}  // namespace
 
 uint64_t CpuRamExpertLane::eval_exl3_trellis_experts(const std::vector<Exl3CpuExpertTask> &tasks,
                                                      const float *h_x, uint32_t T, uint32_t E, uint32_t NFF,
                                                      float swiglu_limit, float *h_out) {
     if (tasks.empty() || T == 0u || E == 0u || NFF == 0u || !h_x || !h_out) return 0ull;
+    if ((E & 127u) != 0u || (NFF & 127u) != 0u) {
+        throw std::invalid_argument("eval_exl3_trellis_experts: E and NFF must be multiples of 128");
+    }
     std::lock_guard<std::mutex> lock(exl3_exec_mtx_);
 
-    const size_t n_tasks = tasks.size();
-    const int    nw      = worker_pool_ ? worker_pool_->size() : 1;
-    const int    n_numa  = (worker_pool_ && worker_pool_->numa_nodes() > 1) ? worker_pool_->numa_nodes() : 1;
+    // Split tasks into bounded <= 8-token entries (matching AVX-512 TM<=8 tiling & capping split-K scratch).
+    struct LaneEntry {
+        size_t   orig_ti = 0u;
+        uint32_t m_begin = 0u;
+        uint32_t n       = 0u;
+        uint32_t slot0   = 0u;
+    };
+    constexpr uint32_t kMaxTokPerEnt = 8u;
+    constexpr uint32_t kMaxWindowM   = 64u;
 
-    // Order tasks by descending M (LPTF) for T > 1 so large prompt experts finish with <1% tail skew!
-    // Output accumulation still iterates in original task order (0..n_tasks-1) for 100% deterministic sum.
-    std::vector<size_t> order(n_tasks);
-    for (size_t i = 0; i < n_tasks; ++i) order[i] = i;
-    if (T > 1u && n_tasks > 1u) {
-        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return tasks[a].token_weights.size() > tasks[b].token_weights.size();
-        });
-    }
-
-    // Compute prefix offsets across all tasks' M-token slices so all scratch lives in flat grow-only vectors!
-    std::vector<size_t> m_off(n_tasks + 1u, 0u);
-    for (size_t i = 0; i < n_tasks; ++i) {
-        m_off[i + 1u] = m_off[i] + tasks[i].token_weights.size();
-    }
-    const size_t total_m = m_off[n_tasks];
-    if (total_m == 0u) return 0ull;
-
-    const size_t need_e   = checked_mul_size(total_m, static_cast<size_t>(E), "exl3_need_e");
-    const size_t need_nff = checked_mul_size(total_m, static_cast<size_t>(NFF), "exl3_need_nff");
-    if (exl3_mx_.size() < need_e) exl3_mx_.resize(need_e);
-    if (exl3_xrot1_.size() < need_e) exl3_xrot1_.resize(need_e);
-    if (exl3_xrot3_.size() < need_e) exl3_xrot3_.resize(need_e);
-    if (exl3_mg_.size() < need_nff) exl3_mg_.resize(need_nff);
-    if (exl3_mu_.size() < need_nff) exl3_mu_.resize(need_nff);
-    if (exl3_xrot2_.size() < need_nff) exl3_xrot2_.resize(need_nff);
-    if (exl3_out_.size() < need_e) exl3_out_.resize(need_e);
-
-    // Resolve cached NUMA node for each task's trellis pages (1 syscall ONCE per cold expert).
-    std::vector<int> task_node(n_tasks, 0);
-    if (n_numa >= 2) {
-        for (size_t i = 0; i < n_tasks; ++i) {
-            const void *p = tasks[i].w1.trellis;
-            auto it = exl3_numa_cache_.find(p);
-            if (it != exl3_numa_cache_.end()) {
-                task_node[i] = it->second;
-            } else {
-                const int nd = query_ptr_numa_node(p);
-                const int clamped = (nd >= 0 && nd < n_numa) ? nd : 0;
-                exl3_numa_cache_.emplace(p, clamped);
-                task_node[i] = clamped;
-            }
+    std::vector<LaneEntry> all_ents;
+    all_ents.reserve(tasks.size());
+    uint64_t total_m = 0ull;
+    for (size_t i = 0u; i < tasks.size(); ++i) {
+        const uint32_t M = static_cast<uint32_t>(tasks[i].token_weights.size());
+        total_m += M;
+        for (uint32_t mb = 0u; mb < M; mb += kMaxTokPerEnt) {
+            const uint32_t cnt = std::min<uint32_t>(kMaxTokPerEnt, M - mb);
+            all_ents.push_back(LaneEntry{i, mb, cnt, 0u});
         }
     }
+    if (all_ents.empty() || total_m == 0ull) return 0ull;
 
-    auto prep_w13 = [&](size_t i) {
-        const auto &tk = tasks[i];
-        const uint32_t M = static_cast<uint32_t>(tk.token_weights.size());
-        if (M == 0u) return;
-        float *mx = exl3_mx_.data() + m_off[i] * static_cast<size_t>(E);
-        for (uint32_t m = 0; m < M; ++m) {
-            std::memcpy(mx + static_cast<size_t>(m) * E,
-                        h_x + static_cast<size_t>(tk.token_weights[m].first) * E,
-                        static_cast<size_t>(E) * sizeof(float));
-        }
-        maya::exl3::trellis_pre_had128(mx, E, tk.w1.suh, exl3_xrot1_.data() + m_off[i] * static_cast<size_t>(E), E, M);
-        maya::exl3::trellis_pre_had128(mx, E, tk.w3.suh, exl3_xrot3_.data() + m_off[i] * static_cast<size_t>(E), E, M);
-    };
+    const int nw  = worker_pool_ ? worker_pool_->size() : 1;
+    const int nw0 = worker_pool_ ? worker_pool_->node_threads(0) : 1;
+    const int nw1 = (worker_pool_ && worker_pool_->numa_nodes() >= 2) ? worker_pool_->node_threads(1) : 0;
+    const int NH  = (nw > 1 && nw0 >= 1 && nw1 >= 1) ? 2 : 1;
+    const int part_threads[2] = {(NH == 2) ? nw0 : nw, (NH == 2) ? nw1 : 0};
 
-    auto mid_swiglu = [&](size_t i) {
-        const auto &tk = tasks[i];
-        const uint32_t M = static_cast<uint32_t>(tk.token_weights.size());
-        if (M == 0u) return;
-        float *mg = exl3_mg_.data() + m_off[i] * static_cast<size_t>(NFF);
-        float *mu = exl3_mu_.data() + m_off[i] * static_cast<size_t>(NFF);
-        maya::exl3::trellis_post_had128(mg, tk.w1.svh, mg, NFF, NFF, M, false, nullptr);
-        maya::exl3::trellis_post_had128(mu, tk.w3.svh, mu, NFF, NFF, M, false, nullptr);
-        const size_t mn = static_cast<size_t>(M) * NFF;
-        apply_swiglu_vec(mg, mu, mn, swiglu_limit);
-        maya::exl3::trellis_pre_had128(mg, NFF, tk.w2.suh,
-                                       exl3_xrot2_.data() + m_off[i] * static_cast<size_t>(NFF), NFF, M);
-    };
+    const uint32_t EB       = E / 128u;
+    const uint32_t FB       = NFF / 128u;
+    const uint32_t g_blocks = (EB >= 2u && (EB % 2u) == 0u) ? 2u : 1u;
+    const uint32_t g_kt     = g_blocks * 8u;  // 16 K-tiles (256 inputs) for DS4, 8 K-tiles for E=128
+    const uint32_t GQ       = EB / g_blocks;
+    const uint32_t DQ       = FB;             // 8 K-tiles (128 inputs) per down piece
 
-    auto post_w2 = [&](size_t i) {
-        const auto &tk = tasks[i];
-        const uint32_t M = static_cast<uint32_t>(tk.token_weights.size());
-        if (M == 0u) return;
-        float *yr = exl3_out_.data() + m_off[i] * static_cast<size_t>(E);
-        maya::exl3::trellis_post_had128(yr, tk.w2.svh, yr, E, E, M, false, nullptr);
-    };
-
-    // Build NUMA-partitioned work item lists for w1+w3 and w2 (4-tile blocks align with 4-tc AVX-512 kernel!).
-    const uint32_t nff_tiles = NFF / 16u;
-    const uint32_t blk_up    = (n_tasks <= 16u) ? 4u : 8u;
-    const uint32_t nblk_up   = static_cast<uint32_t>((static_cast<uint64_t>(nff_tiles) + blk_up - 1u) / blk_up);
-    const uint32_t e_tiles   = E / 16u;
-    const uint32_t blk_dn    = (n_tasks <= 16u) ? 4u : 8u;
-    const uint32_t nblk_dn   = static_cast<uint32_t>((static_cast<uint64_t>(e_tiles) + blk_dn - 1u) / blk_dn);
-
-    struct SliceItem {
-        size_t   ti;
-        uint32_t tc0;
-        uint32_t tc1;
-        uint8_t  is_w3;
-        int8_t   part_idx;  // -1 = direct trellis, 0/1 = NUMA column-split part
-    };
-
-    std::vector<SliceItem> up_node[2];
-    std::vector<SliceItem> dn_node[2];
-    up_node[0].reserve(n_tasks * 2u * nblk_up);
-    dn_node[0].reserve(n_tasks * nblk_dn);
-    auto push_piece_slices = [&](size_t ti, const Exl3TrellisPieceRef &pc, uint32_t full_tiles, uint32_t blk,
-                                 uint8_t is_w3, int fallback_nd, std::vector<SliceItem> (&dst)[2]) {
-        if (pc.numa_parts >= 1u && pc.numa_parts <= 2u) {
-            for (uint8_t p = 0u; p < pc.numa_parts; ++p) {
-                const uint32_t p_tiles = pc.numa_tcn[p];
-                if (p_tiles == 0u || pc.numa_part[p] == nullptr) continue;
-                const int nd = (n_numa >= 2 && p == 1u) ? 1 : 0;
-                const uint32_t nb = static_cast<uint32_t>((static_cast<uint64_t>(p_tiles) + blk - 1u) / blk);
-                for (uint32_t b = 0; b < nb; ++b) {
-                    const uint64_t tc0 = static_cast<uint64_t>(b) * blk;
-                    const uint64_t tc1 = std::min<uint64_t>(tc0 + blk, p_tiles);
-                    dst[nd].push_back(SliceItem{ti, static_cast<uint32_t>(tc0), static_cast<uint32_t>(tc1),
-                                                is_w3, static_cast<int8_t>(p)});
-                }
-            }
-            return;
-        }
-        const uint32_t nb = static_cast<uint32_t>((static_cast<uint64_t>(full_tiles) + blk - 1u) / blk);
-        for (uint32_t b = 0; b < nb; ++b) {
-            const uint64_t tc0 = static_cast<uint64_t>(b) * blk;
-            const uint64_t tc1 = std::min<uint64_t>(tc0 + blk, full_tiles);
-            dst[fallback_nd].push_back(SliceItem{ti, static_cast<uint32_t>(tc0), static_cast<uint32_t>(tc1),
-                                                 is_w3, static_cast<int8_t>(-1)});
-        }
-    };
-    for (size_t oi = 0; oi < n_tasks; ++oi) {
-        const size_t ti = order[oi];
-        if (tasks[ti].token_weights.empty()) continue;
-        const int nd = (n_numa >= 2 && task_node[ti] == 1) ? 1 : 0;
-        push_piece_slices(ti, tasks[ti].w1, nff_tiles, blk_up, 0u, nd, up_node);
-        push_piece_slices(ti, tasks[ti].w3, nff_tiles, blk_up, 1u, nd, up_node);
-        push_piece_slices(ti, tasks[ti].w2, e_tiles, blk_dn, 0u, nd, dn_node);
-    }
-
-    auto run_up = [&](const SliceItem &it) {
-        const auto &tk   = tasks[it.ti];
-        const uint32_t M = static_cast<uint32_t>(tk.token_weights.size());
-        const auto &pc   = it.is_w3 ? tk.w3 : tk.w1;
-        const float *xr  = (it.is_w3 ? exl3_xrot3_.data() : exl3_xrot1_.data()) + m_off[it.ti] * static_cast<size_t>(E);
-        float       *yr  = (it.is_w3 ? exl3_mu_.data() : exl3_mg_.data()) + m_off[it.ti] * static_cast<size_t>(NFF);
-        if (it.part_idx >= 0) {
-            const uint8_t p = static_cast<uint8_t>(it.part_idx);
-            maya::exl3::trellis_mm_nslice(pc.numa_part[p], pc.n_in, pc.numa_tcn[p] * 16u, pc.k2, pc.codebook,
-                                          xr, yr + static_cast<size_t>(pc.numa_tc0[p]) * 16u, M,
-                                          it.tc0, it.tc1, pc.n_out);
+    uint32_t gb_off[2] = {0u, 0u}, gb_cnt[2] = {0u, 0u};
+    uint32_t db_off[2] = {0u, 0u}, db_cnt[2] = {0u, 0u};
+    if (NH == 2) {
+        if (FB >= 2u) {
+            gb_off[0] = 0u;
+            gb_cnt[0] = FB / 2u;
+            gb_off[1] = FB / 2u;
+            gb_cnt[1] = FB - FB / 2u;
         } else {
-            maya::exl3::trellis_mm_nslice(pc.trellis, pc.n_in, pc.n_out, pc.k2, pc.codebook, xr, yr, M, it.tc0, it.tc1);
+            gb_off[0] = 0u;
+            gb_cnt[0] = FB;
+            gb_off[1] = FB;
+            gb_cnt[1] = 0u;
         }
-    };
-    auto run_dn = [&](const SliceItem &it) {
-        const auto &tk   = tasks[it.ti];
-        const uint32_t M = static_cast<uint32_t>(tk.token_weights.size());
-        const auto &pc   = tk.w2;
-        const float *xr  = exl3_xrot2_.data() + m_off[it.ti] * static_cast<size_t>(NFF);
-        float       *yr  = exl3_out_.data() + m_off[it.ti] * static_cast<size_t>(E);
-        if (it.part_idx >= 0) {
-            const uint8_t p = static_cast<uint8_t>(it.part_idx);
-            maya::exl3::trellis_mm_nslice(pc.numa_part[p], pc.n_in, pc.numa_tcn[p] * 16u, pc.k2, pc.codebook,
-                                          xr, yr + static_cast<size_t>(pc.numa_tc0[p]) * 16u, M,
-                                          it.tc0, it.tc1, pc.n_out);
+        if (EB >= 2u) {
+            db_off[0] = 0u;
+            db_cnt[0] = EB / 2u;
+            db_off[1] = EB / 2u;
+            db_cnt[1] = EB - EB / 2u;
         } else {
-            maya::exl3::trellis_mm_nslice(pc.trellis, pc.n_in, pc.n_out, pc.k2, pc.codebook,
-                                          xr, yr, M, it.tc0, it.tc1);
+            db_off[0] = 0u;
+            db_cnt[0] = EB;
+            db_off[1] = EB;
+            db_cnt[1] = 0u;
         }
-    };
-
-    if (!worker_pool_ || nw <= 1) {
-        for (size_t i = 0; i < n_tasks; ++i) prep_w13(i);
-        for (int nd = 0; nd < 2; ++nd) {
-            for (const auto &it : up_node[nd]) run_up(it);
-        }
-        for (size_t i = 0; i < n_tasks; ++i) mid_swiglu(i);
-        for (int nd = 0; nd < 2; ++nd) {
-            for (const auto &it : dn_node[nd]) run_dn(it);
-        }
-        for (size_t i = 0; i < n_tasks; ++i) post_w2(i);
     } else {
-        // Step 1: Parallel pre-Had128 across tasks (fast spin-barrier).
-        if (n_tasks >= 2u) {
-            std::atomic<size_t> prep_next{0u};
-            worker_pool_->run_workers([&](int /*wid*/, int /*nd*/) {
-                for (;;) {
-                    const size_t i = prep_next.fetch_add(1u, std::memory_order_relaxed);
-                    if (i >= n_tasks) break;
-                    prep_w13(i);
-                }
-            });
-        } else {
-            prep_w13(0u);
-        }
-
-        // Step 2: NUMA-local work-stealing w1+w3 across all physical cores (local node first, then help peer!).
-        {
-            std::atomic<size_t> next_up[2];
-            next_up[0].store(0u, std::memory_order_relaxed);
-            next_up[1].store(0u, std::memory_order_relaxed);
-            const size_t lim0 = up_node[0].size();
-            const size_t lim1 = up_node[1].size();
-            worker_pool_->run_workers([&](int /*wid*/, int nd) {
-                const int pref  = (n_numa >= 2 && nd == 1) ? 1 : 0;
-                const int other = 1 - pref;
-                const size_t lp = (pref == 0) ? lim0 : lim1;
-                const size_t lo = (other == 0) ? lim0 : lim1;
-                for (;;) {
-                    const size_t idx = next_up[pref].fetch_add(1u, std::memory_order_relaxed);
-                    if (idx >= lp) break;
-                    run_up(up_node[pref][idx]);
-                }
-                for (;;) {
-                    const size_t idx = next_up[other].fetch_add(1u, std::memory_order_relaxed);
-                    if (idx >= lo) break;
-                    run_up(up_node[other][idx]);
-                }
-            });
-        }
-
-        // Step 3: Parallel post-Had128(w1/w3) + SwiGLU + pre-Had128(w2).
-        if (n_tasks >= 2u) {
-            std::atomic<size_t> mid_next{0u};
-            worker_pool_->run_workers([&](int /*wid*/, int /*nd*/) {
-                for (;;) {
-                    const size_t i = mid_next.fetch_add(1u, std::memory_order_relaxed);
-                    if (i >= n_tasks) break;
-                    mid_swiglu(i);
-                }
-            });
-        } else {
-            mid_swiglu(0u);
-        }
-
-        // Step 4: NUMA-local work-stealing w2 across all physical cores.
-        {
-            std::atomic<size_t> next_dn[2];
-            next_dn[0].store(0u, std::memory_order_relaxed);
-            next_dn[1].store(0u, std::memory_order_relaxed);
-            const size_t lim0 = dn_node[0].size();
-            const size_t lim1 = dn_node[1].size();
-            worker_pool_->run_workers([&](int /*wid*/, int nd) {
-                const int pref  = (n_numa >= 2 && nd == 1) ? 1 : 0;
-                const int other = 1 - pref;
-                const size_t lp = (pref == 0) ? lim0 : lim1;
-                const size_t lo = (other == 0) ? lim0 : lim1;
-                for (;;) {
-                    const size_t idx = next_dn[pref].fetch_add(1u, std::memory_order_relaxed);
-                    if (idx >= lp) break;
-                    run_dn(dn_node[pref][idx]);
-                }
-                for (;;) {
-                    const size_t idx = next_dn[other].fetch_add(1u, std::memory_order_relaxed);
-                    if (idx >= lo) break;
-                    run_dn(dn_node[other][idx]);
-                }
-            });
-        }
-
-        // Step 5: Parallel post-Had128(w2).
-        if (n_tasks >= 2u) {
-            std::atomic<size_t> post_next{0u};
-            worker_pool_->run_workers([&](int /*wid*/, int /*nd*/) {
-                for (;;) {
-                    const size_t i = post_next.fetch_add(1u, std::memory_order_relaxed);
-                    if (i >= n_tasks) break;
-                    post_w2(i);
-                }
-            });
-        } else {
-            post_w2(0u);
-        }
+        gb_off[0] = 0u;
+        gb_cnt[0] = FB;
+        db_off[0] = 0u;
+        db_cnt[0] = EB;
     }
 
-    // Step 6: Deterministic original-task-order weighted accumulation into h_out[T, E].
-    // Parallelize across disjoint token ranges for T >= 8 (zero atomics, identical accumulation order!).
-    if (worker_pool_ && nw > 1 && T >= 8u && total_m >= 16u) {
-        std::vector<std::vector<std::pair<const float *, float>>> tok_contribs(T);
-        for (size_t i = 0; i < n_tasks; ++i) {
-            const auto &tk   = tasks[i];
-            const uint32_t M = static_cast<uint32_t>(tk.token_weights.size());
-            const float *rows = exl3_out_.data() + m_off[i] * static_cast<size_t>(E);
-            for (uint32_t m = 0; m < M; ++m) {
-                const uint32_t tok = tk.token_weights[m].first;
-                if (tok < T) {
-                    tok_contribs[tok].emplace_back(rows + static_cast<size_t>(m) * E, tk.token_weights[m].second);
+    const uint32_t ff_part_max = std::max(gb_cnt[0], gb_cnt[1]) * 128u;
+    const uint32_t e_part_max  = std::max(db_cnt[0], db_cnt[1]) * 128u;
+    const uint32_t eb_stride   = (EB + 15u) & ~15u;
+    const uint32_t fb_stride   = (FB + 15u) & ~15u;
+    const bool     split_on    = exl3_split_cols_enabled();
+
+    // Process entries in bounded windows (<= 64 rows: single window for all T=1..4 decode calls!).
+    size_t ent_cursor = 0u;
+    std::vector<LaneEntry> win_ents;
+    std::vector<uint32_t>  exec_ord;
+    win_ents.reserve(std::min<size_t>(all_ents.size(), kMaxWindowM));
+    exec_ord.reserve(std::min<size_t>(all_ents.size(), kMaxWindowM));
+
+    while (ent_cursor < all_ents.size()) {
+        win_ents.clear();
+        uint32_t S = 0u;
+        while (ent_cursor < all_ents.size()) {
+            const LaneEntry &cand = all_ents[ent_cursor];
+            if (!win_ents.empty() && S + cand.n > kMaxWindowM) break;
+            LaneEntry copy = cand;
+            copy.slot0     = S;
+            S += copy.n;
+            win_ents.push_back(copy);
+            ++ent_cursor;
+        }
+        const uint32_t ne_win = static_cast<uint32_t>(win_ents.size());
+
+        // Order execution by descending token multiplicity (LPTF) for T > 1;
+        // final accumulation into h_out still iterates win_ents in original task order!
+        exec_ord.resize(ne_win);
+        for (uint32_t i = 0u; i < ne_win; ++i) exec_ord[i] = i;
+        if (T > 1u && ne_win > 1u) {
+            std::stable_sort(exec_ord.begin(), exec_ord.end(), [&](uint32_t a, uint32_t b) {
+                return win_ents[a].n > win_ents[b].n;
+            });
+        }
+
+        // Grow reusable flat buffers (zero alloc after warmup).
+        const size_t need_xsb  = checked_mul_size(static_cast<size_t>(NH) * S * 2u, eb_stride, "exl3_xsb");
+        const size_t need_acc  = checked_mul_size(static_cast<size_t>(NH) * 2u * GQ * S, ff_part_max, "exl3_acc");
+        const size_t need_xhd  = checked_mul_size(static_cast<size_t>(S), NFF, "exl3_xhd");
+        const size_t need_xsd  = checked_mul_size(static_cast<size_t>(S), fb_stride, "exl3_xsd");
+        const size_t need_accd = checked_mul_size(static_cast<size_t>(NH) * DQ * S, e_part_max, "exl3_accd");
+        const size_t need_out  = checked_mul_size(static_cast<size_t>(S), E, "exl3_out");
+        if (exl3_xsb_.size() < need_xsb)   exl3_xsb_.resize(need_xsb);
+        if (exl3_acc_.size() < need_acc)   exl3_acc_.resize(need_acc);
+        if (exl3_xhd_.size() < need_xhd)   exl3_xhd_.resize(need_xhd);
+        if (exl3_xsd_.size() < need_xsd)   exl3_xsd_.resize(need_xsd);
+        if (exl3_accd_.size() < need_accd) exl3_accd_.resize(need_accd);
+        if (exl3_out_.size() < need_out)   exl3_out_.resize(need_out);
+
+        auto xsb = [&](int X, uint32_t sl, uint32_t r) -> float * {
+            return exl3_xsb_.data() + ((static_cast<size_t>(X) * S + sl) * 2u + r) * eb_stride;
+        };
+        auto acc = [&](int X, uint32_t r, uint32_t q, uint32_t sl) -> float * {
+            return exl3_acc_.data() + (((static_cast<size_t>(X) * 2u + r) * GQ + q) * S + sl) * ff_part_max;
+        };
+        auto xhd = [&](uint32_t sl) -> float * {
+            return exl3_xhd_.data() + static_cast<size_t>(sl) * NFF;
+        };
+        auto xsd = [&](uint32_t sl) -> float * {
+            return exl3_xsd_.data() + static_cast<size_t>(sl) * fb_stride;
+        };
+        auto accd = [&](int X, uint32_t q, uint32_t sl) -> float * {
+            return exl3_accd_.data() + ((static_cast<size_t>(X) * DQ + q) * S + sl) * e_part_max;
+        };
+
+        const size_t acc_q_stride  = static_cast<size_t>(S) * ff_part_max;
+        const size_t accd_q_stride = static_cast<size_t>(S) * e_part_max;
+
+        const uint32_t R0[2] = {
+            (split_on && gb_cnt[0] > 1u)
+                ? static_cast<uint32_t>(exl3_split_runs(static_cast<int>(ne_win * 2u * GQ), part_threads[0], static_cast<int>(gb_cnt[0])))
+                : 1u,
+            (split_on && NH == 2 && gb_cnt[1] > 1u)
+                ? static_cast<uint32_t>(exl3_split_runs(static_cast<int>(ne_win * 2u * GQ), part_threads[1], static_cast<int>(gb_cnt[1])))
+                : 1u,
+        };
+        const uint32_t R2[2] = {
+            (split_on && db_cnt[0] > 1u)
+                ? static_cast<uint32_t>(exl3_split_runs(static_cast<int>(ne_win * DQ), part_threads[0], static_cast<int>(db_cnt[0])))
+                : 1u,
+            (split_on && NH == 2 && db_cnt[1] > 1u)
+                ? static_cast<uint32_t>(exl3_split_runs(static_cast<int>(ne_win * DQ), part_threads[1], static_cast<int>(db_cnt[1])))
+                : 1u,
+        };
+
+        // Step 0: gate/up split-K piece + column-run matmul with stack-local input preparation.
+        auto run_step0 = [&](int X, uint32_t j) {
+            const uint32_t r0x    = R0[X];
+            const uint32_t u      = j % r0x;
+            j /= r0x;
+            const uint32_t oe     = j / (2u * GQ);
+            const uint32_t rem    = j % (2u * GQ);
+            const uint32_t r      = rem / GQ;
+            const uint32_t q      = rem % GQ;
+            const LaneEntry &en   = win_ents[exec_ord[oe]];
+            const auto      &tk   = tasks[en.orig_ti];
+            const auto      &pc   = (r == 0u) ? tk.w1 : tk.w3;
+            const uint32_t run_b  = gb_cnt[X] / r0x;
+            const uint32_t lb0    = u * run_b;
+            const uint32_t gb0    = gb_off[X] + lb0;
+            const uint32_t gb1    = gb0 + run_b;
+            alignas(64) float xl[kMaxTokPerEnt][256];
+            for (uint32_t i = 0u; i < en.n; ++i) {
+                const uint32_t sl  = en.slot0 + i;
+                const uint32_t tok = tk.token_weights[en.m_begin + i].first;
+                const float   *xt  = h_x + static_cast<size_t>(tok) * E;
+                for (uint32_t b = 0u; b < g_blocks; ++b) {
+                    const uint32_t g = q * g_blocks + b;
+                    const float    s = maya::exl3::trellis_pre_had128_block(
+                        xt + static_cast<size_t>(g) * 128u,
+                        pc.suh ? (pc.suh + static_cast<size_t>(g) * 128u) : nullptr,
+                        xl[i] + static_cast<size_t>(b) * 128u);
+                    if (u == 0u) xsb(X, sl, r)[g] = s;
                 }
             }
-        }
-        std::atomic<uint32_t> next_t{0u};
-        worker_pool_->run_workers([&](int /*wid*/, int /*nd*/) {
-            for (;;) {
-                const uint32_t tok = next_t.fetch_add(1u, std::memory_order_relaxed);
-                if (tok >= T) break;
-                const auto &cs = tok_contribs[tok];
-                if (cs.empty()) continue;
-                float *dst = h_out + static_cast<size_t>(tok) * E;
-                for (const auto &pr : cs) {
-                    const float *src = pr.first;
-                    const float  wt  = pr.second;
-                    for (uint32_t e = 0; e < E; ++e) {
-                        dst[e] += src[e] * wt;
+            float *dst = acc(X, r, q, en.slot0) + static_cast<size_t>(lb0) * 128u;
+            eval_piece_kslice_bands(pc, &xl[0][0], 256u, dst, ff_part_max, en.n,
+                                    q * g_kt, (q + 1u) * g_kt, gb0, gb1,
+                                    /*raw_mul1=*/(pc.codebook == 2u), /*x_kslice_local=*/true);
+        };
+
+        // Step 1: reduce gate/up split-K pieces for one 128-col band -> post-Had128 -> SwiGLU -> pre-Had128(w2).
+        auto run_step1 = [&](int X, uint32_t j) {
+            const uint32_t oe   = j / gb_cnt[X];
+            const uint32_t lb   = j % gb_cnt[X];
+            const uint32_t gb   = gb_off[X] + lb;
+            const LaneEntry &en = win_ents[exec_ord[oe]];
+            const auto      &tk = tasks[en.orig_ti];
+            for (uint32_t i = 0u; i < en.n; ++i) {
+                const uint32_t sl = en.slot0 + i;
+                alignas(64) float a[128], y0[128], y1[128];
+                maya::exl3::trellis_reduce_sum128(acc(X, 0u, 0u, sl) + static_cast<size_t>(lb) * 128u,
+                                                  acc_q_stride, GQ, a);
+                if (tk.w1.codebook == 2u) {
+                    double xs = 0.0;
+                    const float *xb = xsb(X, sl, 0u);
+                    for (uint32_t k = 0u; k < EB; ++k) xs += xb[k];
+                    maya::exl3::trellis_post_had128_band_mul1(
+                        a, static_cast<float>(xs),
+                        tk.w1.svh ? (tk.w1.svh + static_cast<size_t>(gb) * 128u) : nullptr, y0);
+                } else {
+                    maya::exl3::trellis_post_had128_band(
+                        a, tk.w1.svh ? (tk.w1.svh + static_cast<size_t>(gb) * 128u) : nullptr, y0);
+                }
+                maya::exl3::trellis_reduce_sum128(acc(X, 1u, 0u, sl) + static_cast<size_t>(lb) * 128u,
+                                                  acc_q_stride, GQ, a);
+                if (tk.w3.codebook == 2u) {
+                    double xs = 0.0;
+                    const float *xb = xsb(X, sl, 1u);
+                    for (uint32_t k = 0u; k < EB; ++k) xs += xb[k];
+                    maya::exl3::trellis_post_had128_band_mul1(
+                        a, static_cast<float>(xs),
+                        tk.w3.svh ? (tk.w3.svh + static_cast<size_t>(gb) * 128u) : nullptr, y1);
+                } else {
+                    maya::exl3::trellis_post_had128_band(
+                        a, tk.w3.svh ? (tk.w3.svh + static_cast<size_t>(gb) * 128u) : nullptr, y1);
+                }
+                apply_swiglu_vec(y0, y1, 128u, swiglu_limit);
+                xsd(sl)[gb] = maya::exl3::trellis_pre_had128_block(
+                    y0, tk.w2.suh ? (tk.w2.suh + static_cast<size_t>(gb) * 128u) : nullptr,
+                    xhd(sl) + static_cast<size_t>(gb) * 128u);
+            }
+        };
+
+        // Step 2: down projection split-K piece + column-run matmul.
+        auto run_step2 = [&](int X, uint32_t j) {
+            const uint32_t r2x   = R2[X];
+            const uint32_t u     = j % r2x;
+            j /= r2x;
+            const uint32_t oe    = j / DQ;
+            const uint32_t q     = j % DQ;
+            const LaneEntry &en  = win_ents[exec_ord[oe]];
+            const auto      &tk  = tasks[en.orig_ti];
+            const uint32_t run_b = db_cnt[X] / r2x;
+            const uint32_t lb0   = u * run_b;
+            const uint32_t gb0   = db_off[X] + lb0;
+            const uint32_t gb1   = gb0 + run_b;
+            float *dst           = accd(X, q, en.slot0) + static_cast<size_t>(lb0) * 128u;
+            eval_piece_kslice_bands(tk.w2, xhd(en.slot0), NFF, dst, e_part_max, en.n,
+                                    q * 8u, (q + 1u) * 8u, gb0, gb1,
+                                    /*raw_mul1=*/(tk.w2.codebook == 2u), /*x_kslice_local=*/false);
+        };
+
+        // Step 3: reduce down split-K pieces for one 128-col band -> post-Had128 -> exl3_out_.
+        auto run_step3 = [&](int X, uint32_t j) {
+            const uint32_t oe   = j / db_cnt[X];
+            const uint32_t lb   = j % db_cnt[X];
+            const uint32_t gb   = db_off[X] + lb;
+            const LaneEntry &en = win_ents[exec_ord[oe]];
+            const auto      &tk = tasks[en.orig_ti];
+            for (uint32_t i = 0u; i < en.n; ++i) {
+                const uint32_t sl = en.slot0 + i;
+                alignas(64) float a[128];
+                maya::exl3::trellis_reduce_sum128(accd(X, 0u, sl) + static_cast<size_t>(lb) * 128u,
+                                                  accd_q_stride, DQ, a);
+                float *out_band = exl3_out_.data() + static_cast<size_t>(sl) * E + static_cast<size_t>(gb) * 128u;
+                if (tk.w2.codebook == 2u) {
+                    double xs = 0.0;
+                    const float *xd = xsd(sl);
+                    for (uint32_t k = 0u; k < FB; ++k) xs += xd[k];
+                    maya::exl3::trellis_post_had128_band_mul1(
+                        a, static_cast<float>(xs),
+                        tk.w2.svh ? (tk.w2.svh + static_cast<size_t>(gb) * 128u) : nullptr, out_band);
+                } else {
+                    maya::exl3::trellis_post_had128_band(
+                        a, tk.w2.svh ? (tk.w2.svh + static_cast<size_t>(gb) * 128u) : nullptr, out_band);
+                }
+            }
+        };
+
+        const uint32_t J0[2] = {
+            (gb_cnt[0] > 0u) ? (ne_win * 2u * GQ * R0[0]) : 0u,
+            (NH == 2 && gb_cnt[1] > 0u) ? (ne_win * 2u * GQ * R0[1]) : 0u,
+        };
+        const uint32_t J1[2] = {
+            ne_win * gb_cnt[0],
+            (NH == 2) ? (ne_win * gb_cnt[1]) : 0u,
+        };
+        const uint32_t J2[2] = {
+            (db_cnt[0] > 0u) ? (ne_win * DQ * R2[0]) : 0u,
+            (NH == 2 && db_cnt[1] > 0u) ? (ne_win * DQ * R2[1]) : 0u,
+        };
+        const uint32_t J3[2] = {
+            ne_win * db_cnt[0],
+            (NH == 2) ? (ne_win * db_cnt[1]) : 0u,
+        };
+
+        if (!worker_pool_ || nw <= 1) {
+            for (uint32_t j = 0u; j < J0[0]; ++j) run_step0(0, j);
+            for (uint32_t j = 0u; j < J1[0]; ++j) run_step1(0, j);
+            for (uint32_t j = 0u; j < J2[0]; ++j) run_step2(0, j);
+            for (uint32_t j = 0u; j < J3[0]; ++j) run_step3(0, j);
+        } else {
+            // Single-batch lock-free Flow DAG across all physical cores (0 inter-phase barriers!).
+            // Each NUMA partition has its own cache-line-padded atomic ticket and per-entry
+            // padded completion counters. Step ordering guarantees zero deadlocks on NH=1 or NH=2.
+            const size_t need_cnts = static_cast<size_t>(ne_win) * 5u;
+            if (exl3_flow_cnt_cap_ < need_cnts) {
+                exl3_flow_cnt_     = std::make_unique<PaddedAtomicInt[]>(need_cnts);
+                exl3_flow_cnt_cap_ = need_cnts;
+            }
+            for (size_t k = 0u; k < need_cnts; ++k) {
+                exl3_flow_cnt_[k].v.store(0, std::memory_order_relaxed);
+            }
+            auto c0 = [&](int X, uint32_t oe) -> std::atomic<int> & {
+                return exl3_flow_cnt_[static_cast<size_t>(X) * ne_win + oe].v;
+            };
+            auto c1 = [&](uint32_t oe) -> std::atomic<int> & {
+                return exl3_flow_cnt_[static_cast<size_t>(2u) * ne_win + oe].v;
+            };
+            auto c2 = [&](int X, uint32_t oe) -> std::atomic<int> & {
+                return exl3_flow_cnt_[static_cast<size_t>(3u + static_cast<uint32_t>(X)) * ne_win + oe].v;
+            };
+            auto wait_ge = [](const std::atomic<int> &a, int target) {
+                while (a.load(std::memory_order_acquire) < target) {
+                    exl3_cpu_relax();
+                }
+            };
+
+            struct alignas(64) PaddedTicket {
+                std::atomic<uint32_t> next{0u};
+            };
+            PaddedTicket   tickets[2];
+            const uint32_t tot_jobs[2] = {
+                J0[0] + J1[0] + J2[0] + J3[0],
+                (NH == 2) ? (J0[1] + J1[1] + J2[1] + J3[1]) : 0u,
+            };
+            const int need_c0[2] = {
+                static_cast<int>(2u * GQ * R0[0]),
+                static_cast<int>(2u * GQ * R0[1]),
+            };
+            const int need_c1    = static_cast<int>(FB);
+            const int need_c2[2] = {
+                static_cast<int>(DQ * R2[0]),
+                static_cast<int>(DQ * R2[1]),
+            };
+
+            worker_pool_->run_workers([&](int /*wid*/, int nd) {
+                const int      X   = (NH == 2 && nd == 1) ? 1 : 0;
+                const uint32_t lim = tot_jobs[X];
+                const uint32_t j0  = J0[X], j1 = J1[X], j2 = J2[X];
+                const uint32_t step0_per_ent = 2u * GQ * R0[X];
+                const uint32_t step2_per_ent = DQ * R2[X];
+                for (;;) {
+                    const uint32_t raw_j = tickets[X].next.fetch_add(1u, std::memory_order_relaxed);
+                    if (raw_j >= lim) break;
+                    uint32_t j = raw_j;
+                    if (j < j0) {
+                        run_step0(X, j);
+                        c0(X, j / step0_per_ent).fetch_add(1, std::memory_order_release);
+                        continue;
                     }
+                    j -= j0;
+                    if (j < j1) {
+                        const uint32_t oe = j / gb_cnt[X];
+                        wait_ge(c0(X, oe), need_c0[X]);
+                        run_step1(X, j);
+                        c1(oe).fetch_add(1, std::memory_order_release);
+                        continue;
+                    }
+                    j -= j1;
+                    if (j < j2) {
+                        const uint32_t oe = j / step2_per_ent;
+                        wait_ge(c1(oe), need_c1);
+                        run_step2(X, j);
+                        c2(X, oe).fetch_add(1, std::memory_order_release);
+                        continue;
+                    }
+                    j -= j2;
+                    const uint32_t oe = j / db_cnt[X];
+                    wait_ge(c2(X, oe), need_c2[X]);
+                    run_step3(X, j);
                 }
-            }
-        });
-    } else {
-        for (size_t i = 0; i < n_tasks; ++i) {
-            const auto &tk   = tasks[i];
-            const uint32_t M = static_cast<uint32_t>(tk.token_weights.size());
-            const float *rows = exl3_out_.data() + m_off[i] * static_cast<size_t>(E);
-            for (uint32_t m = 0; m < M; ++m) {
-                const uint32_t tok = tk.token_weights[m].first;
-                const float    wt  = tk.token_weights[m].second;
-                float       *dst   = h_out + static_cast<size_t>(tok) * E;
-                const float *src   = rows + static_cast<size_t>(m) * E;
-                for (uint32_t e = 0; e < E; ++e) {
-                    dst[e] += src[e] * wt;
+            });
+        }
+
+        // Deterministic original-task-order weighted accumulation into h_out[T, E] using non-FMA AVX-512.
+        for (const LaneEntry &en : win_ents) {
+            const auto  &tk   = tasks[en.orig_ti];
+            const float *rows = exl3_out_.data() + static_cast<size_t>(en.slot0) * E;
+            for (uint32_t i = 0u; i < en.n; ++i) {
+                const uint32_t tok = tk.token_weights[en.m_begin + i].first;
+                const float    wt  = tk.token_weights[en.m_begin + i].second;
+                if (tok < T) {
+                    add_weighted_f32_vec(h_out + static_cast<size_t>(tok) * E,
+                                         rows + static_cast<size_t>(i) * E, E, wt);
                 }
             }
         }
@@ -2054,24 +2353,6 @@ uint64_t CpuRamExpertLane::eval_exl3_trellis_experts(const std::vector<Exl3CpuEx
 }
 
 namespace {
-
-inline void advise_dontneed_interior(const void *ptr, size_t nbytes) noexcept {
-#if defined(__linux__)
-    if (!ptr || nbytes < 8192u) return;
-    const size_t pg = q4::os::page_size();
-    if (pg == 0u) return;
-    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
-    const uintptr_t end   = start + nbytes;
-    const uintptr_t p0    = (start + pg - 1u) & ~(pg - 1u);
-    const uintptr_t p1    = end & ~(pg - 1u);
-    if (p1 > p0) {
-        (void) ::madvise(reinterpret_cast<void *>(p0), static_cast<size_t>(p1 - p0), MADV_DONTNEED);
-    }
-#else
-    (void) ptr;
-    (void) nbytes;
-#endif
-}
 
 inline void split_exl3_cols(uint32_t n_out, int n_parts, uint32_t (&tc0)[2], uint32_t (&tcn)[2],
                             uint8_t &actual_parts) noexcept {
@@ -2108,15 +2389,30 @@ Exl3NumaColdStore::Exl3NumaColdStore(uint32_t n_layers, uint32_t n_experts, int 
         }
         claimed_.assign(total, 0u);
     }
-    const uint64_t half_b = budget_bytes_ / 2ull;
+    const uint64_t half_b = (n_parts_ >= 2) ? (budget_bytes_ / 2ull) : budget_bytes_;
     if (half_b > 0ull && half_b < (64ull << 20)) {
-        chunk_bytes_ = static_cast<size_t>(std::max<uint64_t>(4ull << 20, half_b));
+        chunk_bytes_ = static_cast<size_t>(std::max<uint64_t>(4096ull, (half_b / 4096ull) * 4096ull));
     } else {
         chunk_bytes_ = 64ull << 20;
     }
 }
 
 Exl3NumaColdStore::~Exl3NumaColdStore() = default;
+
+uint64_t Exl3NumaColdStore::remaining_capacity_bytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mtx_);
+    const uint64_t cur_used = used_bytes_.load(std::memory_order_relaxed);
+    uint64_t rem            = (budget_bytes_ > cur_used) ? (budget_bytes_ - cur_used) : 0ull;
+    for (int nd = 0; nd < n_parts_; ++nd) {
+        for (size_t ci = arena_cursor_[nd]; ci < arenas_[nd].size(); ++ci) {
+            const auto &ck = arenas_[nd][ci];
+            if (ck.buf.size() > ck.used) {
+                rem += static_cast<uint64_t>(ck.buf.size() - ck.used);
+            }
+        }
+    }
+    return rem;
+}
 
 uint8_t *Exl3NumaColdStore::alloc_from_arena_locked(int node, size_t nbytes, size_t align) {
     if (nbytes == 0u) return nullptr;
@@ -2125,13 +2421,14 @@ uint8_t *Exl3NumaColdStore::alloc_from_arena_locked(int node, size_t nbytes, siz
         return (a <= 1u) ? v : ((v + a - 1u) & ~(a - 1u));
     };
     auto &chunks = arenas_[nd];
-    if (!chunks.empty()) {
-        auto &bk = chunks.back();
-        const size_t off = align_up(bk.used, align);
-        if (off <= bk.buf.size() && nbytes <= bk.buf.size() - off) {
-            bk.used = off + nbytes;
-            return static_cast<uint8_t *>(bk.buf.data()) + off;
+    while (arena_cursor_[nd] < chunks.size()) {
+        auto &ck = chunks[arena_cursor_[nd]];
+        const size_t off = align_up(ck.used, align);
+        if (off <= ck.buf.size() && nbytes <= ck.buf.size() - off) {
+            ck.used = off + nbytes;
+            return static_cast<uint8_t *>(ck.buf.data()) + off;
         }
+        ++arena_cursor_[nd];
     }
     const uint64_t cur_used = used_bytes_.load(std::memory_order_relaxed);
     if (budget_bytes_ == 0ull || cur_used >= budget_bytes_) return nullptr;
@@ -2152,9 +2449,139 @@ uint8_t *Exl3NumaColdStore::alloc_from_arena_locked(int node, size_t nbytes, siz
         if (!hb.data() || hb.size() < nbytes) return nullptr;
         used_bytes_.fetch_add(static_cast<uint64_t>(hb.size()), std::memory_order_relaxed);
         chunks.push_back(ArenaChunk{std::move(hb), nbytes});
+        arena_cursor_[nd] = chunks.size() - 1u;
         return static_cast<uint8_t *>(chunks.back().buf.data());
     } catch (...) {
         return nullptr;
+    }
+}
+
+void Exl3NumaColdStore::prepare_numa_arenas(uint64_t node0_bytes, uint64_t node1_bytes, ExpertWorkerPool *pool) {
+    if (budget_bytes_ == 0ull) return;
+    const bool copy_room_on = []() {
+        const char *v = std::getenv("MAYA_DS4_COPY_ROOM");
+        if (!v || !v[0]) v = std::getenv("DS4_COPY_ROOM");
+        return !v || !v[0] || std::atoi(v) != 0;
+    }();
+    uint64_t req[2] = {node0_bytes, (n_parts_ >= 2) ? node1_bytes : 0ull};
+    if (n_parts_ < 2) {
+        req[0] = (node0_bytes <= UINT64_MAX - node1_bytes) ? (node0_bytes + node1_bytes) : UINT64_MAX;
+        req[1] = 0ull;
+    }
+
+    // Account for already-available arena space on each node and clamp to remaining budget.
+    std::vector<std::pair<void *, size_t>> to_touch[2];
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        uint64_t cur_free[2] = {0ull, 0ull};
+        for (int nd = 0; nd < n_parts_; ++nd) {
+            for (size_t ci = arena_cursor_[nd]; ci < arenas_[nd].size(); ++ci) {
+                const auto &ck = arenas_[nd][ci];
+                if (ck.buf.size() > ck.used) cur_free[nd] += (ck.buf.size() - ck.used);
+            }
+            req[nd] = (req[nd] > cur_free[nd]) ? (req[nd] - cur_free[nd]) : 0ull;
+        }
+        const uint64_t cur_used = used_bytes_.load(std::memory_order_relaxed);
+        if (cur_used >= budget_bytes_) return;
+        const uint64_t rem = budget_bytes_ - cur_used;
+        const uint64_t sum = (req[0] <= UINT64_MAX - req[1]) ? (req[0] + req[1]) : UINT64_MAX;
+        if (sum == 0ull) return;
+        if (sum > rem) {
+            if (n_parts_ >= 2 && req[0] > 0ull && req[1] > 0ull) {
+                req[0] = static_cast<uint64_t>((static_cast<double>(req[0]) / static_cast<double>(sum)) * static_cast<double>(rem));
+                req[0] = (req[0] / 4096ull) * 4096ull;
+                req[1] = (rem > req[0]) ? ((rem - req[0]) / 4096ull) * 4096ull : 0ull;
+            } else if (req[0] > 0ull) {
+                req[0] = (rem / 4096ull) * 4096ull;
+                req[1] = 0ull;
+            } else {
+                req[1] = (rem / 4096ull) * 4096ull;
+            }
+        }
+
+        // Proactively release clean file cache on each NUMA node before allocating THP arenas.
+        if (n_parts_ >= 2 && copy_room_on) {
+            for (int nd = 0; nd < n_parts_; ++nd) {
+                if (req[nd] >= (256ull << 20)) {
+                    (void) q4::os::make_numa_room(nd, req[nd]);
+                }
+            }
+        }
+
+        // Scale arena chunk size up to 1 GiB for multi-tens-of-GiB bulk pre-allocations to keep
+        // per-chunk tail slack low (~0.25 GiB across 222 GiB) while preserving ~4-5 chunks/worker.
+        const uint64_t max_req   = std::max(req[0], req[1]);
+        const size_t   min_chunk = std::max<size_t>(chunk_bytes_, 256ull << 20);
+        const size_t   max_chunk = std::max<size_t>(min_chunk, 1024ull << 20);
+        const size_t   pre_chunk = static_cast<size_t>(
+            std::clamp<uint64_t>(max_req / 32ull, static_cast<uint64_t>(min_chunk), static_cast<uint64_t>(max_chunk)));
+        for (int nd = 0; nd < n_parts_; ++nd) {
+            uint64_t left = req[nd];
+            while (left > 0ull) {
+                const uint64_t u_now = used_bytes_.load(std::memory_order_relaxed);
+                if (u_now >= budget_bytes_) break;
+                const uint64_t avail_b = budget_bytes_ - u_now;
+                const uint64_t want_sz = std::min<uint64_t>(left, static_cast<uint64_t>(pre_chunk));
+                const uint64_t aligned = (want_sz + 4095ull) & ~4095ull;
+                const size_t   sz      = static_cast<size_t>(std::min<uint64_t>(aligned, avail_b));
+                if (sz < 4096u) break;
+                q4::os::host_alloc_options opt{};
+                opt.lock         = false;
+                opt.numa_node    = (n_parts_ >= 2) ? nd : -1;
+                opt.huge_pages   = (sz >= (4ull << 20));
+                opt.populate     = false;
+                opt.check_commit = true;
+                try {
+                    q4::os::host_buffer hb(sz, opt);
+                    if (!hb.data() || hb.size() == 0u) break;
+                    used_bytes_.fetch_add(static_cast<uint64_t>(hb.size()), std::memory_order_relaxed);
+                    to_touch[nd].emplace_back(hb.data(), hb.size());
+                    arenas_[nd].push_back(ArenaChunk{std::move(hb), 0u});
+                    left = (left > sz) ? (left - sz) : 0ull;
+                } catch (...) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (to_touch[0].empty() && to_touch[1].empty()) return;
+
+    // First-touch fresh arenas strictly on local-socket workers while per-node room is clean
+    // so 2 MB THP pages land 100% on their home socket without cross-NUMA spills.
+    const bool strict_numa_touch = (n_parts_ >= 2 && pool && pool->numa_nodes() >= 2 && pool->node_threads(1) > 0);
+    if (pool && pool->size() > 1) {
+        std::lock_guard<std::mutex> clk(copy_mtx_);
+        std::atomic<size_t> next_t[2];
+        next_t[0].store(0u, std::memory_order_relaxed);
+        next_t[1].store(0u, std::memory_order_relaxed);
+        const size_t lim0 = to_touch[0].size();
+        const size_t lim1 = to_touch[1].size();
+        const int    np   = n_parts_;
+        pool->run_workers([&](int /*wid*/, int nd) {
+            const int    pref  = (np >= 2 && nd == 1) ? 1 : 0;
+            const size_t lp    = (pref == 0) ? lim0 : lim1;
+            for (;;) {
+                const size_t idx = next_t[pref].fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= lp) break;
+                q4::os::populate_fresh_pages(to_touch[pref][idx].first, to_touch[pref][idx].second);
+            }
+            if (np >= 2 && !strict_numa_touch) {
+                const int    other = 1 - pref;
+                const size_t lo    = (other == 0) ? lim0 : lim1;
+                for (;;) {
+                    const size_t idx = next_t[other].fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= lo) break;
+                    q4::os::populate_fresh_pages(to_touch[other][idx].first, to_touch[other][idx].second);
+                }
+            }
+        });
+    } else {
+        for (int nd = 0; nd < 2; ++nd) {
+            for (const auto &seg : to_touch[nd]) {
+                q4::os::populate_fresh_pages(seg.first, seg.second);
+            }
+        }
     }
 }
 
@@ -2282,8 +2709,9 @@ size_t Exl3NumaColdStore::ensure_layer_experts(uint32_t il, const std::vector<Ex
     if (pool && pool->size() > 1 && (jobs.size() >= 2u || n_parts_ >= 2)) {
         // Serialize pool->run_workers across concurrent stage/rank callers (single-caller barrier).
         std::lock_guard<std::mutex> clk(copy_mtx_);
-        // First-touch each NUMA part from workers pinned to that NUMA node so physical pages
-        // land strictly on the matching socket!
+        // First-touch each NUMA part strictly from workers pinned to that NUMA node (NO cross-node
+        // work-stealing when both sockets have workers!) so physical pages land strictly on the matching socket!
+        const bool strict_numa_copy = (n_parts_ >= 2 && pool->numa_nodes() >= 2 && pool->node_threads(1) > 0);
         std::atomic<size_t> next_p[2];
         next_p[0].store(0u, std::memory_order_relaxed);
         next_p[1].store(0u, std::memory_order_relaxed);
@@ -2297,7 +2725,7 @@ size_t Exl3NumaColdStore::ensure_layer_experts(uint32_t il, const std::vector<Ex
                 if (idx >= n_j) break;
                 copy_part_job(jobs[idx], pref);
             }
-            if (np >= 2) {
+            if (np >= 2 && !strict_numa_copy) {
                 for (;;) {
                     const size_t idx = next_p[other].fetch_add(1u, std::memory_order_relaxed);
                     if (idx >= n_j) break;
@@ -2318,7 +2746,7 @@ size_t Exl3NumaColdStore::ensure_layer_experts(uint32_t il, const std::vector<Ex
                 const auto &src = jb.src[m];
                 const size_t tr_b = static_cast<size_t>(src.n_in / 16u) * static_cast<size_t>(src.n_out / 16u) *
                                     static_cast<size_t>(4u * src.k2) * sizeof(uint32_t);
-                advise_dontneed_interior(src.trellis, tr_b);
+                q4::os::advise_dontneed_mapping(src.trellis, tr_b);
             }
         }
     }

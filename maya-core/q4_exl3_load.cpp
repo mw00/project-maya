@@ -211,6 +211,9 @@ public:
     const uint8_t * data() const { return data_; }
     uint64_t        size() const { return size_; }
     const std::string & path() const { return path_; }
+#if !defined(_WIN32)
+    int             fd() const noexcept { return fd_; }
+#endif
 
 private:
     shard_mapping() = default;
@@ -616,6 +619,55 @@ void parse_safetensors_header(const shard_mapping & shard, uint32_t part_idx,
 struct exl3_view_backing final : exl3_backing {
     std::vector<std::unique_ptr<shard_mapping>> shards;
     std::deque<exl3_tensor_desc>                descs;
+
+    void release_shard_range_cache(uint32_t part, uint64_t off, uint64_t len) noexcept override {
+        if (part >= shards.size() || !shards[part] || len == 0u) return;
+        const shard_mapping & sm = *shards[part];
+        if (!sm.data() || off > UINT64_MAX - len || off >= sm.size()) return;
+        const uint64_t clamped_len = std::min<uint64_t>(len, sm.size() - off);
+#if defined(__linux__)
+        const long pg_l = ::sysconf(_SC_PAGESIZE);
+        const uint64_t pg = (pg_l > 0) ? static_cast<uint64_t>(pg_l) : 4096ull;
+        const uint64_t rem = off % pg;
+        const uint64_t skip = (rem == 0u) ? 0ull : (pg - rem);
+        if (skip >= clamped_len) return;
+        const uint64_t begin = off + skip;
+        const uint64_t end   = ((off + clamped_len) / pg) * pg;
+        if (end <= begin || end > sm.size()) return;
+        const uint64_t span = end - begin;
+        (void) ::madvise(const_cast<uint8_t *>(sm.data() + begin), static_cast<size_t>(span), MADV_DONTNEED);
+        if (sm.fd() >= 0 && end <= static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+            (void) ::posix_fadvise(sm.fd(), static_cast<off_t>(begin), static_cast<off_t>(span), POSIX_FADV_DONTNEED);
+        }
+#elif defined(_WIN32)
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        const uint64_t pg = si.dwPageSize ? static_cast<uint64_t>(si.dwPageSize) : 4096ull;
+        const uint64_t rem = off % pg;
+        const uint64_t skip = (rem == 0u) ? 0ull : (pg - rem);
+        if (skip >= clamped_len) return;
+        const uint64_t begin = off + skip;
+        const uint64_t end   = ((off + clamped_len) / pg) * pg;
+        if (end <= begin || end > sm.size()) return;
+        (void) ::VirtualUnlock(const_cast<uint8_t *>(sm.data() + begin), static_cast<SIZE_T>(end - begin));
+#else
+        (void) clamped_len;
+#endif
+    }
+
+    void release_all_shard_caches() noexcept override {
+        for (const auto & sp : shards) {
+            if (!sp || !sp->data() || sp->size() == 0u) continue;
+#if defined(__linux__)
+            (void) ::madvise(const_cast<uint8_t *>(sp->data()), static_cast<size_t>(sp->size()), MADV_DONTNEED);
+            if (sp->fd() >= 0) {
+                (void) ::posix_fadvise(sp->fd(), 0, 0, POSIX_FADV_DONTNEED);
+            }
+#elif defined(_WIN32)
+            (void) ::VirtualUnlock(const_cast<uint8_t *>(sp->data()), static_cast<SIZE_T>(sp->size()));
+#endif
+        }
+    }
 };
 
 uint32_t j_u32(const jval & obj, const char * key, uint32_t def = 0u) {

@@ -42,15 +42,24 @@ export function Button({
   `;
 }
 
-export function Badge({ tone = "default", dot = "", children }) {
+export function Badge({ tone = "default", dot = "", title, children }) {
   const cls = ["me-badge", tone !== "default" ? "me-badge-" + tone : ""].filter(Boolean).join(" ");
   const dotCls = dot ? "me-dot me-dot-" + dot : "";
   return html`
-    <span class=${cls}>
+    <span class=${cls} title=${title}>
       ${dot ? html`<span class=${dotCls}></span>` : null}
       ${children}
     </span>
   `;
+}
+
+export function ModelStatus({ health }) {
+  const key = !health ? "connecting" : health.loading ? "loading" : health.running ? "ready"
+    : health.lazy_load ? "standby" : "offline";
+  const tone = key === "ready" ? "accent" : key === "offline" ? "warn" : "sky";
+  return html`<span role="status"><${Badge} tone=${tone} dot=${tone === "accent" ? "live" : tone}>
+    ${t("status." + key)}
+  </${Badge}></span>`;
 }
 
 export function Card({ title, subtitle = "", actions = null, className = "", children }) {
@@ -117,7 +126,7 @@ export function EmptyState({ icon = "info", title, detail = "", action = null })
   `;
 }
 
-export function Modal({ open, title, onClose, footer = null, children }) {
+export function Modal({ open, title, onClose, footer = null, className = "", children }) {
   const ref = useRef(null);
   const prevFocusRef = useRef(null);
   useLayoutEffect(() => {
@@ -148,7 +157,7 @@ export function Modal({ open, title, onClose, footer = null, children }) {
     if (typeof onClose === "function") onClose(ev);
   };
   return html`
-    <dialog ref=${ref} class="me-modal" aria-label=${title} onCancel=${handleCancel}
+    <dialog ref=${ref} class=${"me-modal " + className} aria-label=${title} onCancel=${handleCancel}
       onClick=${(ev) => {
         if (ev.target !== ev.currentTarget) return;
         const box = ev.currentTarget.getBoundingClientRect();
@@ -167,8 +176,9 @@ export function Modal({ open, title, onClose, footer = null, children }) {
 }
 
 export function FamilyLogo({ model, className = "me-model-logo" }) {
+  if (!model) return null;
   const prof = familyProfile(model);
-  return html`<img class=${className} src=${prof.logo} alt="" loading="lazy" />`;
+  return html`<img class=${className} src=${prof.logo} alt="" />`;
 }
 
 export function ToastStack() {

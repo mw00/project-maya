@@ -1,5 +1,6 @@
 # Spec: docs/maya-core/spec/grammar.md
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/web-ui.md
 """Clean-room engine process manager and stdio line-protocol client.
 
 Manages ``maya-core --serve`` and legacy ``maya-*`` engine subprocesses over
@@ -659,7 +660,8 @@ class EngineProcess:
         env: Mapping[str, str] | None = None,
         parallel: int = 1,
         auto_serve_flag: bool = True,
-        ready_timeout: float = 30.0,
+        ready_timeout: float = 600.0,
+        ready_max_timeout: float | None = None,
         quit_timeout: float = 5.0,
         auto_restart: bool = False,
         max_restarts: int = 3,
@@ -680,6 +682,7 @@ class EngineProcess:
         self._requested_parallel = max(1, int(parallel))
         self._auto_serve_flag = auto_serve_flag
         self._ready_timeout = float(ready_timeout)
+        self._ready_max_timeout = float(ready_max_timeout) if ready_max_timeout is not None else None
         self._quit_timeout = float(quit_timeout)
         self._auto_restart = bool(auto_restart)
         self._max_restarts = max(0, int(max_restarts))
@@ -700,6 +703,8 @@ class EngineProcess:
         self._write_lock = threading.Lock()
         self._slot_lock = threading.Lock()
         self._slot_cond = threading.Condition(self._slot_lock)
+        self._startup_activity_lock = threading.Lock()
+        self._last_startup_activity: float = 0.0
 
         self._closing = False
         self._started = False
@@ -850,10 +855,24 @@ class EngineProcess:
             self._stdout_thread.start()
             return handshake
 
+    def _mark_startup_activity(self, ts: float | None = None) -> None:
+        now = time.monotonic() if ts is None else float(ts)
+        with self._startup_activity_lock:
+            if now > self._last_startup_activity:
+                self._last_startup_activity = now
+
+    def _get_startup_activity(self) -> float:
+        with self._startup_activity_lock:
+            return self._last_startup_activity
+
     def _await_ready(self, proc: subprocess.Popen[str]) -> ReadyHandshake:
-        """Read startup stdout lines until ``READY`` with bounded timeout."""
+        """Read startup stdout lines until ``READY`` with progress-aware stall timeout."""
         assert proc.stdout is not None
         result_box: list[ReadyHandshake | BaseException] = []
+        done_evt = threading.Event()
+        start_ts = time.monotonic()
+        with self._startup_activity_lock:
+            self._last_startup_activity = start_ts
 
         def _reader() -> None:
             try:
@@ -868,6 +887,7 @@ class EngineProcess:
                     stripped = line.rstrip("\r\n")
                     if not stripped:
                         continue
+                    self._mark_startup_activity()
                     if stripped.startswith("INFO ") or stripped == "INFO":
                         self.info.update(parse_info_line(stripped))
                     elif stripped.startswith("STAT "):
@@ -893,16 +913,40 @@ class EngineProcess:
                         return
             except BaseException as exc:  # noqa: BLE001
                 result_box.append(exc)
+            finally:
+                done_evt.set()
 
         t = threading.Thread(target=_reader, name="maya-engine-ready", daemon=True)
         t.start()
-        t.join(timeout=self._ready_timeout)
-        if t.is_alive():
+        stall_timeout = max(0.01, float(self._ready_timeout))
+        max_timeout = (
+            max(stall_timeout, float(self._ready_max_timeout))
+            if self._ready_max_timeout is not None
+            else max(stall_timeout, stall_timeout * 6.0)
+        )
+        hard_deadline = start_ts + max_timeout
+        hit_hard_cap = False
+        while not done_evt.is_set():
+            now = time.monotonic()
+            last_act = self._get_startup_activity()
+            stall_deadline = min(last_act + stall_timeout, hard_deadline)
+            remaining = stall_deadline - now
+            if remaining <= 0.0:
+                hit_hard_cap = now >= hard_deadline
+                break
+            done_evt.wait(timeout=min(remaining, 0.25))
+        if not done_evt.is_set() and t.is_alive():
+            elapsed = max(0.0, time.monotonic() - start_ts)
             self._cleanup_process_locked()
             t.join(timeout=1.0)
+            if hit_hard_cap:
+                raise EngineStartupError(
+                    f"timed out after {elapsed:.1f}s waiting for READY (max startup cap {max_timeout:.1f}s reached)"
+                )
             raise EngineStartupError(
                 f"timed out after {self._ready_timeout:.1f}s waiting for READY"
             )
+        t.join(timeout=1.0)
         if not result_box:
             self._cleanup_process_locked()
             raise EngineStartupError("engine startup aborted without READY")
@@ -1293,6 +1337,8 @@ class EngineProcess:
         try:
             for raw in stream:
                 cleaned_line = raw.rstrip("\r\n")
+                if cleaned_line:
+                    self._mark_startup_activity()
                 self._stderr_lines.append(cleaned_line)
                 if self._on_stderr_line is not None:
                     try:

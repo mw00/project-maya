@@ -34,6 +34,8 @@ from maya_app.install import bootstrap, crypto, downloader, manager as inst_mgr,
 from maya_app.serve import engine_process, http_server, models_control, supervisor, web_api
 from tools import check_legacy_retirement, check_version_consistency, maya_core_cutover, maya_core_release_pack
 
+VERSION = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+
 
 def _make_minimal_gguf(path: Path, *, arch: str = "qwen3moe", name: str = "qwen4-test") -> Path:
     """Write a minimal valid GGUF v3 header with general.architecture & general.name."""
@@ -99,12 +101,10 @@ def _make_script_binary(path: Path, *, version: str = "2.0.0", packs: Sequence[s
 
 
 def _make_valid_wheel(out_path: Path, *, version: str = "2.0.0", extra_dist_info: Optional[str] = None) -> Path:
-    """Build a COMPLETE real importable wheel containing ALL 35 Python modules, 6 manifests, web assets & dist-info (A28)."""
+    """Build a COMPLETE real importable wheel containing all required Python modules, 6 manifests, web assets & dist-info (A28)."""
     from maya_app.resources import (
-        REQUIRED_APP_PYTHON_MODULES,
-        REQUIRED_LOCALE_FILES,
-        REQUIRED_MODEL_MANIFESTS,
-        REQUIRED_WEB_RESOURCES,
+        REQUIRED_APP_PYTHON_MODULES, REQUIRED_LOCALE_FILES,
+        REQUIRED_MODEL_MANIFESTS, REQUIRED_WEB_RESOURCES,
     )
 
     import base64 as _b64
@@ -121,8 +121,8 @@ def _make_valid_wheel(out_path: Path, *, version: str = "2.0.0", extra_dist_info
         for rp in REQUIRED_APP_PYTHON_MODULES:
             rel = f"maya_app/{rp}"
             raw = (REPO_ROOT / rel).read_bytes()
-            if rp == "__init__.py" and version != "2.0.0":
-                raw = raw.decode("utf-8").replace('__version__ = "2.0.0"', f'__version__ = "{version}"').encode("utf-8")
+            if rp == "__init__.py" and version != VERSION:
+                raw = raw.decode("utf-8").replace(f'__version__ = "{VERSION}"', f'__version__ = "{version}"').encode("utf-8")
             _add(rel, raw)
         for mid in REQUIRED_MODEL_MANIFESTS:
             rel = f"maya_app/resources/models/{mid}/manifest.json"
@@ -130,8 +130,8 @@ def _make_valid_wheel(out_path: Path, *, version: str = "2.0.0", extra_dist_info
         for wrel in REQUIRED_WEB_RESOURCES:
             rel = f"maya_app/web/{wrel}"
             wraw = (REPO_ROOT / rel).read_bytes()
-            if wrel == "settings.js" and version != "2.0.0":
-                wraw = wraw.decode("utf-8").replace("v2.0.0", f"v{version}").encode("utf-8")
+            if wrel == "settings.js" and version != VERSION:
+                wraw = wraw.decode("utf-8").replace(f"v{VERSION}", f"v{version}").encode("utf-8")
             _add(rel, wraw)
         for lf in REQUIRED_LOCALE_FILES:
             rel = f"maya_app/locales/{lf}"
@@ -1472,7 +1472,7 @@ class TestPhase5AppHardeningR5(unittest.TestCase):
                 vc_contra = check_version_consistency.check_version_consistency(
                     REPO_ROOT,
                     core_bin=cb_mismatch,
-                    binary_version="2.0.0",
+                    binary_version=VERSION,
                     release_gate=False,
                 )
                 self.assertFalse(vc_contra["passed"])
@@ -1483,15 +1483,15 @@ class TestPhase5AppHardeningR5(unittest.TestCase):
             # A28 + L1 P1-04: Unsupported package suffix MUST fail closed; split .dist-info MUST fail closed!
             bad_pkg = root / "artifact.tar.gz"
             bad_pkg.write_bytes(b"not a wheel or zip")
-            f_bad = check_legacy_retirement._inspect_built_package(REPO_ROOT, bad_pkg, "2.0.0")
+            f_bad = check_legacy_retirement._inspect_built_package(REPO_ROOT, bad_pkg, VERSION)
             self.assertTrue(any(f["kind"] == "unsupported_package_format" for f in f_bad))
 
-            split_whl = _make_valid_wheel(root / "split.whl", version="2.0.0", extra_dist_info="other-1.0.dist-info")
-            f_split = check_legacy_retirement._inspect_built_package(REPO_ROOT, split_whl, "2.0.0")
+            split_whl = _make_valid_wheel(root / "split.whl", version=VERSION, extra_dist_info="other-1.0.dist-info")
+            f_split = check_legacy_retirement._inspect_built_package(REPO_ROOT, split_whl, VERSION)
             self.assertTrue(any("exactly one .dist-info" in f["text"] for f in f_split))
 
             # A16: release_mode=True without signed_index/binary MUST fail (always enforces full version gate!)
-            good_whl = _make_valid_wheel(root / "good.whl", version="2.0.0")
+            good_whl = _make_valid_wheel(root / "good.whl", version=VERSION)
             f_no_idx = check_legacy_retirement.check_hygiene(REPO_ROOT, release_mode=True, built_package=good_whl)
             self.assertTrue(any(f["kind"] == "version_mismatch" for f in f_no_idx))
 
@@ -1503,11 +1503,11 @@ class TestPhase5AppHardeningR5(unittest.TestCase):
                         dst = inst_tree / "app" / info.filename
                         dst.parent.mkdir(parents=True, exist_ok=True)
                         dst.write_bytes(zf.read(info.filename))
-            it_ok, it_cnt = check_legacy_retirement.inspect_installed_tree(inst_tree, REPO_ROOT, canonical_version="2.0.0")
+            it_ok, it_cnt = check_legacy_retirement.inspect_installed_tree(inst_tree, REPO_ROOT, canonical_version=VERSION)
             self.assertEqual(it_ok, [])
             self.assertGreater(it_cnt, 10)
             (inst_tree / "maya-hy4.exe").write_bytes(b"legacy")
-            it_bad, _ = check_legacy_retirement.inspect_installed_tree(inst_tree, REPO_ROOT, canonical_version="2.0.0")
+            it_bad, _ = check_legacy_retirement.inspect_installed_tree(inst_tree, REPO_ROOT, canonical_version=VERSION)
             self.assertTrue(any(f["kind"] == "installed_tree_legacy_binary" for f in it_bad))
 
             # L1 P1-03: Leading SPDX HTML comment BEFORE # heading enforced on BOTH markdown validators!

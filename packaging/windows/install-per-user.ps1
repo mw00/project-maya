@@ -13,10 +13,13 @@ param(
     [switch]$RequireGuiDeps,
     [switch]$SkipNativeProbe,
     [string]$PythonExe = "",
-    [string]$PriorDistributionHashesPath = ""
+    [string]$PriorDistributionHashesPath = "",
+    [string]$ErrorLogPath = ""
 )
 
 $ErrorActionPreference = "Stop"
+$RollbackStatus = "not started"
+try {
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
@@ -1263,7 +1266,7 @@ if info:
                 $scObj.TargetPath = $ResolvedPyW
                 $scObj.Arguments = "-B -I -X utf8 `"$NormLauncherArg`" --data-dir `"$NormDataArg`""
                 $scObj.WorkingDirectory = $NormInstArg
-                $scObj.Description = "Launch MayaEngine v2.0.0"
+                $scObj.Description = "Launch MayaEngine v2.0.1"
                 $scObj.Save()
                 if (-not (Test-Path -LiteralPath $tmpScPath)) {
                     throw "Failed to save temporary shortcut '$tmpScPath'."
@@ -1427,7 +1430,7 @@ if info:
     }
     $ManifestObj = [ordered]@{
         schema = 4
-        version = "2.0.0"
+        version = "2.0.1"
         platform = "windows"
         install_dir = (Resolve-Path -LiteralPath $InstallDir).Path
         data_dir = $(if (Test-Path -LiteralPath $DataDir) { (Resolve-Path -LiteralPath $DataDir).Path } else { [System.IO.Path]::GetFullPath($DataDir) })
@@ -1528,6 +1531,7 @@ if info:
     $BackupCleanupAllowed = $true
 } catch {
     $OrigErr = $_
+    $RollbackStatus = "incomplete"
     # A04: Disable backup cleanup IMMEDIATELY before ANY undo reads; mark activation rollback pending upfront;
     # guard EVERY single read individually so an unreadable backup NEVER skips pointer rollback or deletes recovery!
     $BackupCleanupAllowed = $false
@@ -1859,6 +1863,7 @@ if info:
     }
     # A04: Permit backup deletion ONLY after explicit verified completion of ALL rollback phases!
     $BackupCleanupAllowed = $true
+    $RollbackStatus = "complete"
     throw $OrigErr
 } finally {
     if (Test-Path -LiteralPath $TxnStage) {
@@ -1869,9 +1874,26 @@ if info:
     }
 }
 
-Write-Output "MayaEngine 2.0.0 installed cleanly to $InstallDir (probes_executed=$ProbesExecuted; ed25519_backend=$InnerEd25519Backend)"
+Write-Output "MayaEngine 2.0.1 installed cleanly to $InstallDir (probes_executed=$ProbesExecuted; ed25519_backend=$InnerEd25519Backend)"
 exit 0
 
 } finally {
     Release-SharedByteLock -LockStream $PrefixLockStream
+}
+} catch {
+    # Include preflight failures and the final transaction error (including any rollback errors).
+    try {
+        if (-not $ErrorLogPath) {
+            $ErrorLogPath = Join-Path $env:TEMP "MayaEngine-install-error.log"
+        }
+        $Diagnostic = @(
+            [DateTime]::UtcNow.ToString("o")
+            $_.Exception.Message
+            "Rollback: $RollbackStatus"
+        ) -join "`r`n"
+        [System.IO.File]::WriteAllText($ErrorLogPath, $Diagnostic, (New-Object System.Text.UTF8Encoding($false)))
+    } catch {
+        # A logging failure must never replace the installation error.
+    }
+    throw
 }

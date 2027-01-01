@@ -198,6 +198,12 @@ void test_dspark_auto_yield_and_hip_floor_and_1328_guards() {
     CHECK(!maya::policy::route_persist_ctx_safe(131072, false), "refuse >=128K route persistence");
     CHECK(!maya::policy::route_persist_ctx_safe(32768, true), "refuse KV-streaming route persistence");
     CHECK(maya::policy::route_persist_ctx_safe(32768, false), "allow normal 32K route persistence");
+    // Drafting calibration persistence works at full native context (128K-1M), gated only by KV streaming.
+    CHECK(maya::policy::draft_cal_persist_ctx_safe(131072, false), "allow 128K drafting cal persistence");
+    CHECK(maya::policy::draft_cal_persist_ctx_safe(262144, false), "allow 256K drafting cal persistence");
+    CHECK(maya::policy::draft_cal_persist_ctx_safe(1048576, false), "allow 1M drafting cal persistence");
+    CHECK(!maya::policy::draft_cal_persist_ctx_safe(1048576, true), "refuse drafting cal persistence with KV streaming");
+    CHECK(!maya::policy::draft_cal_persist_ctx_safe(0, false), "refuse drafting cal persistence at 0 ctx");
     CHECK(!maya::policy::prompt_route_rates_sane(std::nan(""), {10.0}, {4}, {20.0}), "reject NaN lane_us");
     CHECK(maya::policy::prompt_route_rates_sane(25.0, {60.0}, {4}, {20.0}, 20.0), "accept sane route rates");
     CHECK(!maya::policy::fetch_memo_sane(2, 4, 10.0, 20.0, 15.0), "reject partial-RAM fetch memo");

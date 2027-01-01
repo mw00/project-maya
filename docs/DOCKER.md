@@ -9,7 +9,7 @@ FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends cmake g++ ninja-build
 WORKDIR /src
 COPY . .
-RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build --target maya-core
+RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAYA_MONOLITH=ON && cmake --build build --target maya-core
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 libgomp1 && rm -rf /var/lib/apt/lists/*

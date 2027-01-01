@@ -203,7 +203,7 @@ jobs:
           command -v ninja >/dev/null 2>&1 && GEN=(-G Ninja)
           cmake -S . -B "$RUNNER_TEMP/build-emu" "${GEN[@]}" -DCMAKE_BUILD_TYPE=Release \
             -DMAYA_BUILD_TESTS=ON -DQ4_BUILD_CPU_TESTS=OFF \
-            -DQ4_EMU_WIDTHS=${{ matrix.width }} -DQ4_VERSION=2.0.0 -DQ4_BUILD_CONTRACT_TESTS=ON \
+            -DQ4_EMU_WIDTHS=${{ matrix.width }} -DQ4_VERSION="$(tr -d '\r\n' < VERSION)" -DQ4_BUILD_CONTRACT_TESTS=ON \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build "$RUNNER_TEMP/build-emu" --parallel 4
           ccache --show-stats || true

@@ -183,7 +183,7 @@
   "defaults": {
     "temperature": 1.0,
     "top_p": 0.95,
-    "ctx_max": 262144
+    "ctx_max": 1048576
   },
   "chat": {
     "template": "from_model"

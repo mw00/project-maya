@@ -53,6 +53,9 @@ def _load_linux_install_module() -> Any:
 linux_install = _load_linux_install_module()
 
 
+VERSION = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+
+
 def _make_gguf(path: Path, *, arch: str = "qwen3moe", name: str = "qwen4-test", extra_kv: Optional[Mapping[str, Any]] = None) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -160,13 +163,13 @@ def _make_strict_native_stub(
 def _make_full_importable_wheel(
     out_path: Path,
     *,
-    version: str = "2.0.0",
+    version: str = VERSION,
     dist_name: str = "maya-engine",
     dist_dir_prefix: Optional[str] = None,
     duplicate_member: bool = False,
     omit_module: Optional[str] = None,
 ) -> Path:
-    """Build a COMPLETE importable wheel containing all 35 Python modules, 6 manifests, web assets, METADATA, WHEEL, RECORD & entry_points (A18 / A28)."""
+    """Build a COMPLETE importable wheel containing all required Python modules, 6 manifests, web assets, METADATA, WHEEL, RECORD & entry_points (A18 / A28)."""
     import base64 as _b64
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -186,8 +189,8 @@ def _make_full_importable_wheel(
                     continue
                 rel = f"maya_app/{rp}"
                 raw = (REPO_ROOT / rel).read_bytes()
-                if rp == "__init__.py" and version != "2.0.0":
-                    raw = raw.decode("utf-8").replace('__version__ = "2.0.0"', f'__version__ = "{version}"').encode("utf-8")
+                if rp == "__init__.py" and version != VERSION:
+                    raw = raw.decode("utf-8").replace(f'__version__ = "{VERSION}"', f'__version__ = "{version}"').encode("utf-8")
                 _add(rel, raw)
                 if duplicate_member and rp == "__init__.py":
                     zf.writestr(rel, raw)
@@ -197,8 +200,8 @@ def _make_full_importable_wheel(
             for wrel in REQUIRED_WEB_RESOURCES:
                 rel = f"maya_app/web/{wrel}"
                 wraw = (REPO_ROOT / rel).read_bytes()
-                if wrel == "settings.js" and version != "2.0.0":
-                    wraw = wraw.decode("utf-8").replace("v2.0.0", f"v{version}").encode("utf-8")
+                if wrel == "settings.js" and version != VERSION:
+                    wraw = wraw.decode("utf-8").replace(f"v{VERSION}", f"v{version}").encode("utf-8")
                 _add(rel, wraw)
             for lf in REQUIRED_LOCALE_FILES:
                 rel = f"maya_app/locales/{lf}"
@@ -355,11 +358,11 @@ def _make_signed_v2_bundle_r6(
             # Canonical source tree via release packager's _collect_app_entries (A18)
             app_src = art_dir / "src_maya_app"
             shutil.copytree(REPO_ROOT / "maya_app", app_src / "maya_app", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            if version != "2.0.0":
+            if version != VERSION:
                 init_p = app_src / "maya_app" / "__init__.py"
-                init_p.write_text(init_p.read_text(encoding="utf-8").replace('__version__ = "2.0.0"', f'__version__ = "{version}"'), encoding="utf-8")
+                init_p.write_text(init_p.read_text(encoding="utf-8").replace(f'__version__ = "{VERSION}"', f'__version__ = "{version}"'), encoding="utf-8")
                 sjs_p = app_src / "maya_app" / "web" / "settings.js"
-                sjs_p.write_text(sjs_p.read_text(encoding="utf-8").replace("v2.0.0", f"v{version}"), encoding="utf-8")
+                sjs_p.write_text(sjs_p.read_text(encoding="utf-8").replace(f"v{VERSION}", f"v{version}"), encoding="utf-8")
             entries = maya_core_release_pack._collect_app_entries(app_src / "maya_app", expected_version=version)
             maya_core_release_pack.build_deterministic_zip(azip, entries)
         app_entries = {
@@ -1019,17 +1022,17 @@ class TestPhase5AppHardeningR6(unittest.TestCase):
             seed, pub = crypto.generate_ed25519_keypair(force_pure_python=True)
 
             # 1. Default producer input (repo/maya_app) MUST emit canonical app/maya_app/__init__.py (NEVER app/__init__.py)!
-            entries_default = maya_core_release_pack._collect_app_entries(REPO_ROOT / "maya_app", expected_version="2.0.0")
+            entries_default = maya_core_release_pack._collect_app_entries(REPO_ROOT / "maya_app", expected_version=VERSION)
             arcnames = {e.arcname for e in entries_default}
             self.assertIn("app/maya_app/__init__.py", arcnames)
             self.assertNotIn("app/__init__.py", arcnames)
 
             # Reject ambiguous multi-wheel and mixed wheel+source inputs!
             mix_dir = root / "mix_app"
-            _make_full_importable_wheel(mix_dir / "maya_engine-2.0.0-py3-none-any.whl")
+            _make_full_importable_wheel(mix_dir / f"maya_engine-{VERSION}-py3-none-any.whl")
             (mix_dir / "extra.py").write_text("x = 1\n", encoding="utf-8")
             with self.assertRaises(maya_core_release_pack.ReleasePackError):
-                maya_core_release_pack._collect_app_entries(mix_dir, expected_version="2.0.0")
+                maya_core_release_pack._collect_app_entries(mix_dir, expected_version=VERSION)
 
             # 2. Install v2.0.0 (source tree) & v2.0.1 (wheel) via Linux installer shim;
             #    verify 2 consecutive launches create ZERO .pyc files inside signed release dir!
@@ -1653,7 +1656,7 @@ class TestPhase5AppHardeningR6(unittest.TestCase):
                 json.dumps({
                     "schema": 1,
                     "id": "cuda13",
-                    "version": "2.0.0",
+                    "version": VERSION,
                     "platform": plat,
                     "vendor": "cuda",
                     "backend_abi_major": 1,
@@ -1673,7 +1676,7 @@ class TestPhase5AppHardeningR6(unittest.TestCase):
                     "formats": list(cspec["formats"]),
                     "gguf_architecture": list(cspec["gguf_architecture"]),
                     "hf_model_types": list(cspec["hf_model_types"]),
-                    "build_id": f"2.0.0-r6-{mid}",
+                    "build_id": f"{VERSION}-r6-{mid}",
                 })
                 (mdir / "manifest.json").write_text(json.dumps(mdoc), encoding="utf-8")
                 mlib = mdir / f"maya-model-{mid}.so"
@@ -1687,9 +1690,9 @@ class TestPhase5AppHardeningR6(unittest.TestCase):
                     maya_core_release_pack.stage_production_release(
                         out_dir=root / "fail_5mods",
                         engine_bin=eng_bin,
-                        version="2.0.0",
+                        version=VERSION,
                         platform_id=plat,
-                        base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                        base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                         signing_seed=seed,
                         packs={"cuda13": pack_dir},
                         modules=partial_mods,
@@ -1702,9 +1705,9 @@ class TestPhase5AppHardeningR6(unittest.TestCase):
                 staged_vc_off = maya_core_release_pack.stage_production_release(
                     out_dir=root / "vc_off_fixture",
                     engine_bin=eng_bin,
-                    version="2.0.0",
+                    version=VERSION,
                     platform_id=plat,
-                    base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                    base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                     signing_seed=seed,
                     packs={"cuda13": pack_dir},
                     modules=all_mods,
@@ -1716,14 +1719,14 @@ class TestPhase5AppHardeningR6(unittest.TestCase):
                 self.assertTrue(staged_vc_off.index["dry_run"])
 
                 # Full 6-model production staging with version consistency ENFORCED records EXACT declared pack library "packs/cuda13/zz_real.so"!
-                fake_ver_proc = subprocess.CompletedProcess([str(eng_bin), "--version"], 0, "maya-core 2.0.0\n", "")
+                fake_ver_proc = subprocess.CompletedProcess([str(eng_bin), "--version"], 0, f"maya-core {VERSION}\n", "")
                 with mock.patch("tools.check_version_consistency.subprocess.run", return_value=fake_ver_proc):
                     staged = maya_core_release_pack.stage_production_release(
                         out_dir=root / "prod_6mods",
                         engine_bin=eng_bin,
-                        version="2.0.0",
+                        version=VERSION,
                         platform_id=plat,
-                        base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                        base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                         signing_seed=seed,
                         packs={"cuda13": pack_dir},
                         modules=all_mods,
@@ -1734,7 +1737,7 @@ class TestPhase5AppHardeningR6(unittest.TestCase):
                 self.assertEqual(staged.index["channel"], ri.PRODUCTION_CHANNEL)
                 self.assertFalse(staged.index["dry_run"])
                 self.assertFalse(staged.index["ephemeral_key"])
-                self.assertEqual(staged.index["packs"]["cuda13"]["2.0.0"]["library"], "packs/cuda13/zz_real.so")
+                self.assertEqual(staged.index["packs"]["cuda13"][VERSION]["library"], "packs/cuda13/zz_real.so")
 
                 # L1 P0-04: verify_staging_dir WITHOUT production=True STILL auto-enforces production policy on production index!
                 # Without --core-bin (and default enforce_version_consistency=True), it MUST FAIL closed (never substituting index version)!
@@ -1772,9 +1775,9 @@ class TestPhase5AppHardeningR6(unittest.TestCase):
                     "--allow-partial-modules",
                     "--out-dir", str(root / "cli_text_out"),
                     "--engine-bin", str(eng_bin),
-                    "--version", "2.0.0",
+                    "--version", VERSION,
                     "--platform", plat,
-                    "--base-url", "https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                    "--base-url", f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                     "--signing-key-hex", seed.hex(),
                     "--pack", f"cuda13={pack_dir}",
                     "--module", f"qwen4moe={all_mods['qwen4moe']}",
@@ -1969,7 +1972,7 @@ class TestPhase5AppHardeningR6(unittest.TestCase):
             self.assertTrue(any(f["kind"] == "empty_scan_scope" for f in check_legacy_retirement.check_retired(empty_dir, ["hy4"])))
 
             # L1 P1-04: Invalid --root in installed-tree-only mode MUST fail passed=False!
-            whl = _make_full_importable_wheel(root / "maya_engine-2.0.0-py3-none-any.whl")
+            whl = _make_full_importable_wheel(root / f"maya_engine-{VERSION}-py3-none-any.whl")
             inst_t = root / "inst_tree"
             with zipfile.ZipFile(whl, "r") as zf:
                 for info in zf.infolist():
@@ -1983,36 +1986,36 @@ class TestPhase5AppHardeningR6(unittest.TestCase):
             self.assertEqual(rc_badroot, 1)
             self.assertFalse(json.loads(out_buf.getvalue())["passed"])
 
-            # A28: Wrong wheel Name, duplicate ZIP member, and missing 1 of 35 Python modules ALL fail!
+            # A28: Wrong wheel Name, duplicate ZIP member, and missing a required Python module ALL fail!
             bad_name_whl = _make_full_importable_wheel(root / "bad_name.whl", dist_name="evil-pkg")
-            self.assertTrue(any(f["kind"] == "invalid_distribution_name" for f in check_legacy_retirement._inspect_built_package(REPO_ROOT, bad_name_whl, "2.0.0")))
+            self.assertTrue(any(f["kind"] == "invalid_distribution_name" for f in check_legacy_retirement._inspect_built_package(REPO_ROOT, bad_name_whl, VERSION)))
             dup_whl = _make_full_importable_wheel(root / "dup.whl", duplicate_member=True)
-            self.assertTrue(any(f["kind"] == "duplicate_zip_member" for f in check_legacy_retirement._inspect_built_package(REPO_ROOT, dup_whl, "2.0.0")))
+            self.assertTrue(any(f["kind"] == "duplicate_zip_member" for f in check_legacy_retirement._inspect_built_package(REPO_ROOT, dup_whl, VERSION)))
             omit_whl = _make_full_importable_wheel(root / "omit.whl", omit_module="paths.py")
-            self.assertTrue(any(f["kind"] == "incomplete_built_package" for f in check_legacy_retirement._inspect_built_package(REPO_ROOT, omit_whl, "2.0.0")))
+            self.assertTrue(any(f["kind"] == "incomplete_built_package" for f in check_legacy_retirement._inspect_built_package(REPO_ROOT, omit_whl, VERSION)))
 
             # L1 P1-05: Nested retired dir inside wrapper caught; single tampered file caught by digest comparison against built package!
-            _f_bp, bp_hashes = check_legacy_retirement._inspect_built_package_with_hashes(REPO_ROOT, whl, "2.0.0")
-            it_clean, it_n = check_legacy_retirement.inspect_installed_tree(inst_t, REPO_ROOT, canonical_version="2.0.0", expected_package_hashes=bp_hashes)
+            _f_bp, bp_hashes = check_legacy_retirement._inspect_built_package_with_hashes(REPO_ROOT, whl, VERSION)
+            it_clean, it_n = check_legacy_retirement.inspect_installed_tree(inst_t, REPO_ROOT, canonical_version=VERSION, expected_package_hashes=bp_hashes)
             self.assertEqual(it_clean, [])
             self.assertGreater(it_n, 40)
 
             nested_src = inst_t / "app" / "src" / "legacy.cu"
             nested_src.parent.mkdir(parents=True)
             nested_src.write_text("// legacy", encoding="utf-8")
-            it_nested, _ = check_legacy_retirement.inspect_installed_tree(inst_t, REPO_ROOT, canonical_version="2.0.0", expected_package_hashes=bp_hashes)
+            it_nested, _ = check_legacy_retirement.inspect_installed_tree(inst_t, REPO_ROOT, canonical_version=VERSION, expected_package_hashes=bp_hashes)
             self.assertTrue(any(f["kind"] == "installed_tree_retired_path" for f in it_nested))
             shutil.rmtree(inst_t / "app" / "src")
 
             # Tamper 1 file in installed_tree -> caught by installed_tree_digest_mismatch!
             cli_copy = inst_t / "app" / "maya_app" / "cli.py"
             cli_copy.write_text(cli_copy.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
-            it_tamp, _ = check_legacy_retirement.inspect_installed_tree(inst_t, REPO_ROOT, canonical_version="2.0.0", expected_package_hashes=bp_hashes)
+            it_tamp, _ = check_legacy_retirement.inspect_installed_tree(inst_t, REPO_ROOT, canonical_version=VERSION, expected_package_hashes=bp_hashes)
             self.assertTrue(any(f["kind"] == "installed_tree_digest_mismatch" for f in it_tamp))
 
             # A16 + L1 P2-01: release_gate=True REJECTS caller binary_version without real core_bin AND rejects missing staged_release_dir!
             vc_nobin = check_version_consistency.check_version_consistency(
-                REPO_ROOT, binary_version="2.0.0", release_gate=True
+                REPO_ROOT, binary_version=VERSION, release_gate=True
             )
             self.assertFalse(vc_nobin["passed"])
             self.assertFalse(vc_nobin["release_approved"])

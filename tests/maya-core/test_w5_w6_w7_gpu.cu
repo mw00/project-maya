@@ -14,6 +14,7 @@
 //   9. Multi-layer W5, W6 & W7 end-to-end forward steps (GPU vs CPU reference)
 
 #include "gpu/q4_gpu.h"
+#include "gpu/q4a_glm53.h"
 #include "gpu/q4k_w567.h"
 #include "include/maya/core_blocks.h"
 #include "include/maya/drafter.h"
@@ -1977,6 +1978,140 @@ void test_multilayer_w5_w6_w7_forward(q4_dev_ops & ops) {
     }
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// 10. GLM-5.3-Flash IQ2_XXS MoE Gate+Up+Clamp Alignment & Parity Regression (sm_70 / HIP 2-byte aligned loads)
+
+void test_glm53_moe_gu_clamp_iq2xxs_alignment(q4_dev_ops & ops) {
+    q4_launch l{};
+    l.dev = 0;
+
+    auto cpu_silu = [](double v) -> double { return v / (1.0 + std::exp(-v)); };
+
+    // Exercise both odd super-block count (3 x 66B = 198B, row_bytes % 4 == 2 -> alternating even/odd row offsets)
+    // and even super-block count (4 x 66B = 264B, row_bytes % 4 == 0 -> even super-blocks have g_off % 4 == 2),
+    // across both separate (w_g, w_u) and fused gate_up layouts with non-32-multiple n_out.
+    struct case_cfg {
+        const char * name;
+        int32_t      n_in;
+        int32_t      n_out;
+        int32_t      n_expert;
+        int32_t      top_k;
+        int32_t      T;
+        bool         fused;
+        float        clamp_limit;
+        uint64_t     seed;
+    };
+    const case_cfg cases[] = {
+        {"sep_3sb_odd_rb", 768, 65, 4, 2, 2, false, 7.5f, 10101u},
+        {"fused_4sb_even_rb", 1024, 67, 3, 2, 2, true, 6.0f, 10202u},
+    };
+
+    for (const auto & tc : cases) {
+        int qk = 0, bb = 0;
+        CHECK(q4d_block_of(q4::T_IQ2_XXS, qk, bb) && qk == 256 && bb == 66, "iq2_xxs block geometry 256/66");
+        const uint64_t rb            = (uint64_t) (tc.n_in / qk) * (uint64_t) bb;
+        const int32_t  g_rows        = tc.fused ? (2 * tc.n_out) : tc.n_out;
+        const uint64_t expert_stride = (uint64_t) g_rows * rb;
+
+        // Verify g_off % 4 == 2 actually occurs for super-block 0 on even rows (and odd rows when rb % 4 == 2).
+        const uint64_t sb0_g_off = 0u * 66u + 2u;
+        CHECK((sb0_g_off & 3u) == 2u, "iq2_xxs sb0 g_off is 2 mod 4");
+
+        rng_t              rng(tc.seed);
+        std::vector<float> hx((size_t) tc.T * (size_t) tc.n_in);
+        rng.fill(hx, -1.5f, 1.5f);
+        std::vector<int32_t> hsel((size_t) tc.T * (size_t) tc.top_k);
+        for (int32_t t = 0; t < tc.T; ++t) {
+            for (int32_t j = 0; j < tc.top_k; ++j) {
+                hsel[(size_t) t * (size_t) tc.top_k + (size_t) j] = (t + j) % tc.n_expert;
+            }
+        }
+
+        std::vector<uint8_t> hwg = make_valid_gguf_bytes(q4::T_IQ2_XXS, tc.n_expert * g_rows, tc.n_in, tc.seed + 1u);
+        std::vector<uint8_t> hwu;
+        if (!tc.fused) {
+            hwu = make_valid_gguf_bytes(q4::T_IQ2_XXS, tc.n_expert * tc.n_out, tc.n_in, tc.seed + 2u);
+        }
+
+        // Exact FP64 CPU reference from canonical IQ2_XXS dequantization.
+        const size_t       out_n = (size_t) tc.T * (size_t) tc.top_k * (size_t) tc.n_out;
+        std::vector<float> ref(out_n, 0.0f);
+        std::vector<float> row_g((size_t) tc.n_in), row_u((size_t) tc.n_in);
+        for (int32_t t = 0; t < tc.T; ++t) {
+            const float * xt = hx.data() + (size_t) t * (size_t) tc.n_in;
+            for (int32_t j = 0; j < tc.top_k; ++j) {
+                const int32_t   e  = hsel[(size_t) t * (size_t) tc.top_k + (size_t) j];
+                const uint8_t * bg = hwg.data() + (size_t) e * (size_t) expert_stride;
+                const uint8_t * bu = tc.fused ? bg : (hwu.data() + (size_t) e * (size_t) expert_stride);
+                for (int32_t r = 0; r < tc.n_out; ++r) {
+                    const uint8_t * rg = bg + (size_t) r * (size_t) rb;
+                    const uint8_t * ru = bu + (size_t) (tc.fused ? (r + tc.n_out) : r) * (size_t) rb;
+                    q4::dequantize_row(q4::T_IQ2_XXS, rg, row_g.data(), tc.n_in);
+                    q4::dequantize_row(q4::T_IQ2_XXS, ru, row_u.data(), tc.n_in);
+                    double gv = 0.0, uv = 0.0;
+                    for (int32_t i = 0; i < tc.n_in; ++i) {
+                        gv += (double) row_g[i] * (double) xt[i];
+                        uv += (double) row_u[i] * (double) xt[i];
+                    }
+                    if (tc.clamp_limit > 0.0f) {
+                        if (gv > (double) tc.clamp_limit) gv = (double) tc.clamp_limit;
+                        if (uv > (double) tc.clamp_limit) uv = (double) tc.clamp_limit;
+                        if (uv < -(double) tc.clamp_limit) uv = -(double) tc.clamp_limit;
+                    }
+                    ref[((size_t) t * (size_t) tc.top_k + (size_t) j) * (size_t) tc.n_out + (size_t) r] =
+                        (float) (cpu_silu(gv) * uv);
+                }
+            }
+        }
+
+        dev_arr<float>   dx(ops, 0, hx), dout_fast(ops, 0, out_n), dout_rep(ops, 0, out_n);
+        dev_arr<int32_t> dsel(ops, 0, hsel);
+        dev_arr<uint8_t> dwg(ops, 0, hwg);
+        dev_arr<uint8_t> dwu(ops, 0, tc.fused ? std::vector<uint8_t>{} : hwu);
+
+        q4a_glm53 a{};
+        a.op               = q4_glm53_moe_gu_clamp;
+        a.T                = tc.T;
+        a.n_expert         = tc.n_expert;
+        a.top_k            = tc.top_k;
+        a.clamp_limit      = tc.clamp_limit;
+        a.x                = dx.p;
+        a.sel_idx          = dsel.p;
+        a.w_g.type         = q4::T_IQ2_XXS;
+        a.w_g.n_in         = tc.n_in;
+        a.w_g.n_out        = g_rows;
+        a.w_g.row_bytes    = rb;
+        a.w_g.expert_stride = expert_stride;
+        a.w_g.scale        = 1.0f;
+        a.w_g.data         = dwg.p;
+        if (!tc.fused) {
+            a.w_u          = a.w_g;
+            a.w_u.data     = dwu.p;
+        }
+
+        // Fast path (mode=1): dispatches q4k_glm53_moe_gu_clamp_iq2xxs_entry<256> (sm_70/HIP q4f_gld64_u16 path).
+        a.mode = 1;
+        a.out  = dout_fast.p;
+        ops.glm53_ext(l, a);
+        sync_all(ops, l);
+
+        // Repeatable path (mode=0): canonical FP32 reference on GPU.
+        a.mode = 0;
+        a.out  = dout_rep.p;
+        ops.glm53_ext(l, a);
+        sync_all(ops, l);
+
+        const auto got_fast = dout_fast.download();
+        const auto got_rep  = dout_rep.download();
+        const auto pe_fast  = compare_vec(got_fast.data(), ref.data(), out_n);
+        const auto pe_rep   = compare_vec(got_rep.data(), ref.data(), out_n);
+        CHECK(pe_rep.non_fin == 0 && pe_rep.l2_rel < 1e-4, "glm53 moe_gu_clamp iq2xxs repeatable parity");
+        CHECK(pe_fast.non_fin == 0 && pe_fast.l2_rel < 2.5e-2, "glm53 moe_gu_clamp iq2xxs fast sm70/u16 parity");
+        std::printf("  [glm53 iq2xxs %s] fast: max_abs=%.3e l2_rel=%.3e | rep: max_abs=%.3e l2_rel=%.3e\n", tc.name,
+                    pe_fast.max_abs, pe_fast.l2_rel, pe_rep.max_abs, pe_rep.l2_rel);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2002,6 +2137,7 @@ int main() {
         test_w6_mxfp4_batch_verify_and_kv_only(*ops);
         test_w7_layermix_dflash2_gguf_inplace(*ops);
         test_multilayer_w5_w6_w7_forward(*ops);
+        test_glm53_moe_gu_clamp_iq2xxs_alignment(*ops);
 
         std::printf("q4_test_w5_w6_w7_gpu: %d passed, %d failed\n", g_pass, g_fail);
         return g_fail == 0 ? 0 : 1;

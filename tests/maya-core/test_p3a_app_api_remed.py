@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Spec: docs/maya-core/spec/web-ui.md
 """Comprehensive Phase 3A unit tests covering EVERY app/API/UI/supervisor/CLI/tokenizer/allowlist fix.
 
 Covers:
@@ -35,6 +36,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from maya_app import cli, config_store, registry, runtime_parity
+from maya_app.serve.web_api import PullManager
 from maya_app.chat.dialects import (
     ChatDialect,
     NemoChonkDialect,
@@ -419,7 +421,7 @@ class TestPhase3AWebSupervisorAndAPIs(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertEqual(tb_g["budget"], 2048)
 
-                # 2A: /api/turbo is completely removed in v2.0.0 (404 on both GET and POST); Update / Pull stay 501
+                # The retired route stays absent. Update is unavailable on this test server.
                 st, _ = _http_json(port, "POST", "/api/turbo", {"enabled": True})
                 self.assertEqual(st, 404)
                 st, _ = _http_json(port, "GET", "/api/turbo")
@@ -435,15 +437,23 @@ class TestPhase3AWebSupervisorAndAPIs(unittest.TestCase):
                 st, pull_bad = _http_json(port, "POST", "/api/pull", {"model": "mm3"})
                 self.assertEqual(st, 400)
                 self.assertIn("v1.2.48", pull_bad["error"]["message"])
-                st, pull_unimpl = _http_json(port, "POST", "/api/pull", {"model": "qwen4moe"})
-                self.assertEqual(st, 501)
-                st, pull_st = _http_json(port, "GET", "/api/pull/status")
+                # Keep the transfer pending while checking both URL families, without fetching weights.
+                def wait_for_cancel(model, variant, cancelled):
+                    cancelled.wait(5)
+                    return {}
+
+                srv.pull_manager = PullManager(starter=wait_for_cancel, data_dir=td_path)
+                st, job = _http_json(port, "POST", "/api/pull", {"model": "qwen4moe"})
                 self.assertEqual(st, 200)
-                self.assertFalse(pull_st["supported"])
-                self.assertFalse(pull_st["active"])
+                self.assertEqual(job["model"], "qwen4moe")
+                self.assertGreater(job["bytes_total"], 0)
+                st, pull_st = _http_json(port, "GET", "/api/models/download/status")
+                self.assertEqual(st, 200)
+                self.assertTrue(pull_st["supported"])
+                self.assertTrue(pull_st["active"])
                 st, pull_c = _http_json(port, "POST", "/api/pull/cancel", None)
                 self.assertEqual(st, 200)
-                self.assertFalse(pull_c["cancelled"])
+                self.assertTrue(pull_c["cancelled"])
 
                 st, sav = _http_json(port, "GET", "/api/savings")
                 self.assertEqual(st, 200)

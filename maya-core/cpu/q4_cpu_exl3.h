@@ -64,6 +64,18 @@ float trellis_decode_state(uint32_t state16, uint8_t codebook);
 void  trellis_had128(float *v, size_t n);
 void  trellis_pre_had128(const float *x, uint32_t ldx, const uint16_t *suh,
                          float *x_rot, uint32_t K, uint32_t T);
+// Prepare one 128-element input block: x_rot_128 = f16_round(Had128(x_128 * suh_128)),
+// returning exact sum(x_rot_128) for mul1 affine bias accumulation.
+float trellis_pre_had128_block(const float *x_128, const uint16_t *suh_128, float *x_rot_128);
+// Reduce `count` strided 128-float partial accumulators into `out_128`.
+void  trellis_reduce_sum128(const float *base, size_t stride, uint32_t count, float *out_128);
+// Post-process one 128-element band of raw mul1 byte-sum accumulator:
+// y_128 = Had128(acc_128 * k_inv + k_zero * x_sum) * svh_128.
+void  trellis_post_had128_band_mul1(const float *acc_128, float x_sum,
+                                    const uint16_t *svh_128, float *y_128);
+// Post-process one 128-element band of already-scaled y_rot accumulator:
+// y_128 = Had128(acc_128) * svh_128.
+void  trellis_post_had128_band(const float *acc_128, const uint16_t *svh_128, float *y_128);
 void  trellis_post_had128(float *y_rot, const uint16_t *svh,
                           float *y, uint32_t ldy, uint32_t N, uint32_t T,
                           bool accumulate = false, const float *row_weights = nullptr);
@@ -73,6 +85,19 @@ void  trellis_mm_kslice_accum(const uint8_t *trellis, uint32_t K, uint32_t N,
                               uint32_t k2, uint8_t codebook,
                               const float *x_rot, float *y_rot, uint32_t T,
                               uint32_t ks_begin, uint32_t ks_end);
+// Split-K sequential row-major streaming EXL3 trellis matmul over K-tiles [ks_begin, ks_end)
+// and N-tiles [tc_begin, tc_end). Uses specialized zero-LUT AVX-512 unpackers for k2=6/8
+// (and k2=5/7) with exact r=0..15 FMA order and sequential DRAM row streaming (ks outer, tc inner).
+// Writes columns [tc_begin*16 .. tc_end*16) starting at y_acc[t * y_ld + 0 .. (tc_end-tc_begin)*16).
+// When raw_mul1_accum == true (codebook == 2), writes unscaled mul1 byte-sum accumulators.
+void  trellis_mm_rows_kslice(const uint8_t *trellis, uint32_t K, uint32_t N,
+                             uint32_t k2, uint8_t codebook,
+                             const float *x_rot, uint32_t x_ld,
+                             float *y_acc, uint32_t y_ld, uint32_t T,
+                             uint32_t ks_begin, uint32_t ks_end,
+                             uint32_t tc_begin, uint32_t tc_end,
+                             bool raw_mul1_accum = false,
+                             bool x_kslice_local = false);
 // Computes output-stationary N-tile slice Y_rot[T, tc_begin*16 .. tc_end*16) directly
 // using in-register AVX-512/AVX2 trellis decode (zero LUT, zero reduction scratch).
 // Optional `y_ld` overrides output row stride in floats (0 => N); enables direct writes

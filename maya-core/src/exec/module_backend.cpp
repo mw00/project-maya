@@ -2190,7 +2190,8 @@ public:
         uint32_t last_taken_rp_pos = 0u;
         bool device_mutated = false;
         const bool cancel_uses_replay =
-            (info_.mtp || has_native_spec() || bundle_.info.dfly2_active) && !seqs_[slot].has_embd_history;
+            ((info_.mtp || has_native_spec() || bundle_.info.dfly2_active) || (in.n == 1 && !opt.verify_window)) &&
+            !seqs_[slot].has_embd_history;
         auto arm_cancel_snapshot = [&]() {
             cancel_pre_pos   = static_cast<uint32_t>(seqs_[slot].len);
             cancel_pre_rp_id = -1;
@@ -3126,7 +3127,8 @@ public:
         require_seq(seq);
         out.clear();
         p_out.clear();
-        if (!info_.mtp || n_max <= 0 || last_token < 0 || static_cast<uint32_t>(last_token) >= info_.n_vocab) {
+        if (!(info_.mtp || has_native_spec()) || n_max <= 0 || last_token < 0 ||
+            static_cast<uint32_t>(last_token) >= info_.n_vocab) {
             return 0;
         }
         const uint32_t slot = static_cast<uint32_t>(seq);
@@ -3137,7 +3139,12 @@ public:
         select_model_slot(slot);
         try {
             if (gpu_) {
-                return gpu_->draft_mtp(static_cast<uint32_t>(last_token), n_max, p_min, out, p_out);
+                if (gpu_->has_mtp()) {
+                    return gpu_->draft_mtp(static_cast<uint32_t>(last_token), n_max, p_min, out, p_out);
+                }
+                if (gpu_->has_dspark()) {
+                    return gpu_->draft_dspark(static_cast<uint32_t>(last_token), n_max, out, p_out);
+                }
             }
             if (auto *hs = head_stage()) {
                 return hs->draft_mtp(static_cast<uint32_t>(last_token), n_max, p_min, out, p_out);
@@ -3592,14 +3599,25 @@ private:
                 seqs_[slot].committed_tokens.clear();
                 seqs_[slot].has_embd_history = (pre_pos > 0u);
             }
-            if (has_drafter && !seqs_[slot].has_embd_history &&
+            if ((has_drafter || pre_state.empty()) && !seqs_[slot].has_embd_history &&
                 seqs_[slot].committed_tokens.size() == static_cast<size_t>(pre_pos)) {
-                // P1-09: rebuild full KV + recurrent + MTP/XS2/DFly2 drafter state across the
-                // committed token prefix so post-cancel drafting matches a clean uncancelled run.
+                // P1-09: rebuild full KV + recurrent + optional drafter state across the
+                // committed token prefix so post-cancel state matches a clean uncancelled run.
                 reset_model();
-                const uint32_t replay_chunk = (bundle_.info.module_id == "glm53")
-                                                  ? (glm53_tp_active_ ? 64u : 128u)
-                                                  : 512u;
+                uint32_t replay_chunk = (bundle_.info.module_id == "glm53")
+                                            ? (glm53_tp_active_ ? 64u : 128u)
+                                            : 512u;
+                if (gpu_ && gpu_->ds4_has_exl3_experts()) {
+                    const uint32_t cap = gpu_->ds4_exl3_effective_prefill_chunk();
+                    if (cap >= 1u && replay_chunk > cap) replay_chunk = cap;
+                } else if (!stages_.empty()) {
+                    for (const auto &st : stages_) {
+                        if (st && st->ds4_has_exl3_experts()) {
+                            const uint32_t cap = st->ds4_exl3_effective_prefill_chunk();
+                            if (cap >= 1u && replay_chunk > cap) replay_chunk = cap;
+                        }
+                    }
+                }
                 const auto &toks = seqs_[slot].committed_tokens;
                 uint32_t off = 0u;
                 while (off < pre_pos) {
@@ -3716,16 +3734,23 @@ private:
             }
             const char *par_env = std::getenv("MAYA_PARALLEL_GPU_UPLOAD");
             const bool par_ok   = !(par_env && std::strcmp(par_env, "0") == 0);
-            const bool nc_pipeline_mtp =
-                stages_.size() > 1u && !nc_tp_active_ &&
-                bundle_.info.module_id == "nemochonk" && stages_.back()->has_mtp();
-            if (nc_pipeline_mtp) {
-                // Preload stage 0 first so portable host-mapped tok_embd can be shared with the
-                // tail MTP stage before source unmap (no late full table upload on first draft).
+            const bool nc_share_host_embd =
+                stages_.size() > 1u && bundle_.info.module_id == "nemochonk" &&
+                (nc_tp_active_ || stages_.back()->has_mtp());
+            if (nc_share_host_embd) {
+                // Preload stage/rank 0 first so portable host-mapped tok_embd can be shared with
+                // sibling TP ranks (or tail MTP pipeline stage) before source unmap (zero extra VRAM/RAM).
                 stages_.front()->preload_weights();
                 if (void *hptr = stages_.front()->mapped_tok_embd_host_ptr();
                     hptr != nullptr && stages_.front()->mapped_tok_embd_bytes() > 0u) {
-                    stages_.back()->set_shared_host_tok_embd(hptr, stages_.front()->mapped_tok_embd_bytes());
+                    const size_t hbytes = stages_.front()->mapped_tok_embd_bytes();
+                    if (nc_tp_active_) {
+                        for (size_t s = 1u; s < stages_.size(); ++s) {
+                            stages_[s]->set_shared_host_tok_embd(hptr, hbytes);
+                        }
+                    } else {
+                        stages_.back()->set_shared_host_tok_embd(hptr, hbytes);
+                    }
                 }
                 if (distinct_devs && par_ok && stages_.size() > 2u) {
                     maya::exec::parallel_gpu_cold_upload(

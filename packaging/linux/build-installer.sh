@@ -14,7 +14,7 @@ RUNTIME_DIR=""
 ALLOW_DEV_UNSIGNED=0
 REQUIRE_RUNTIME=0
 TEST_PUBKEY_HEX=""
-VERSION="2.0.0"
+VERSION="2.0.1"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -29,7 +29,7 @@ while [ $# -gt 0 ]; do
     --test-pubkey-hex) TEST_PUBKEY_HEX="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     -h|--help)
-      echo "usage: $0 --out <installer.sh> --signed-bundle <bundle.zip> --signing-key-file <seed> [--runtime-dir <dir>] [--require-runtime] [--version 2.0.0]"
+      echo "usage: $0 --out <installer.sh> --signed-bundle <bundle.zip> --signing-key-file <seed> [--runtime-dir <dir>] [--require-runtime] [--version 2.0.1]"
       exit 0
       ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -444,22 +444,21 @@ def _verify_pure(pub: bytes, msg: bytes, sig: bytes) -> bool:
     return ((lhs[0] * rhs[2] - rhs[0] * lhs[2]) % P == 0) and ((lhs[1] * rhs[2] - rhs[1] * lhs[2]) % P == 0)
 
 def _verify_one(pub: bytes, msg: bytes, sig: bytes):
-    if force_pure:
+    if not force_pure:
         try:
-            return (_verify_pure(pub, msg, sig), "pure")
-        except Exception:
-            return (False, "pure")
+            from cryptography.exceptions import InvalidSignature
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+            Ed25519PublicKey.from_public_bytes(pub).verify(sig, msg)
+            return (True, "cryptography")
+        except (ImportError, TypeError):
+            # Older cryptography releases require bytes instead of memoryview/mmap.
+            pass
+        except (InvalidSignature, ValueError):
+            return (False, "cryptography")
     try:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-        Ed25519PublicKey.from_public_bytes(pub).verify(sig, msg)
-        return (True, "cryptography")
-    except ImportError:
-        try:
-            return (_verify_pure(pub, msg, sig), "pure")
-        except Exception:
-            return (False, "pure")
+        return (_verify_pure(pub, msg, sig), "pure")
     except Exception:
-        return (False, "cryptography")
+        return (False, "pure")
 
 # A fixed end marker followed by exactly 64 raw bytes. A detached signature, if
 # supplied, authenticates the complete download including this trailer.

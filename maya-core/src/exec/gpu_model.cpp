@@ -282,6 +282,20 @@ std::shared_ptr<maya::exec::Exl3NumaColdStore> shared_ds4_exl3_numa_cold_store(c
     return sp;
 }
 
+std::shared_ptr<std::atomic<bool>> shared_ds4_cold_store_headroom_flag(const maya::exec::Exl3NumaColdStore *store) {
+    if (!store) return nullptr;
+    static std::mutex mtx;
+    static std::unordered_map<const maya::exec::Exl3NumaColdStore *, std::weak_ptr<std::atomic<bool>>> flags;
+    std::lock_guard<std::mutex> lk(mtx);
+    auto it = flags.find(store);
+    if (it != flags.end()) {
+        if (auto sp = it->second.lock()) return sp;
+    }
+    auto sp      = std::make_shared<std::atomic<bool>>(false);
+    flags[store] = sp;
+    return sp;
+}
+
 std::atomic<uint64_t> g_live_device_allocs{0};
 
 // Real Hy4-Flash role IDs (must match models/hy4/src/tensor_map.h).
@@ -2087,6 +2101,10 @@ public:
                             const float *const *res, bool sync_after) override {
         raw_.tp_comm_all_reduce(id, in, out, n, res, sync_after);
     }
+    bool tp_comm_all_reduce_fp32(int32_t id, const float *const *in, float *const *out, size_t n,
+                                 const float *const *res, bool sync_after) override {
+        return raw_.tp_comm_all_reduce_fp32(id, in, out, n, res, sync_after);
+    }
     int32_t tp_comm_capture(int32_t id, const float *const *in, float *const *out, size_t n,
                             const float *const *res) override {
         return raw_.tp_comm_capture(id, in, out, n, res);
@@ -2679,6 +2697,9 @@ struct gpu_model::impl {
     // Built-in / external MTP & verify-window rollback state (shared across NemoChonk / Hy4 / GLM-5.3).
     bool mtp_enabled_ = false;
     int32_t nc_mtp_pool_group_ = -1;
+    bool nc_mtp_vram_direct_ = false;
+    dev_buf nc_mtp_vram_w1_buf_, nc_mtp_vram_w2_buf_;
+    q4_wdesc nc_mtp_vram_w1_desc_{}, nc_mtp_vram_w2_desc_{};
     struct hy4_mtp_tensors {
         bool valid = false;
         uint32_t H = 32;
@@ -3076,22 +3097,115 @@ struct gpu_model::impl {
         exl3_dev_piece w2;
         uint64_t       key            = UINT64_MAX;
         uint64_t       reserved_epoch = 0;
+        uint32_t       owner_layer    = UINT32_MAX;
+        size_t         slot_bytes     = 0;
+        size_t         w1_cap_b       = 0;
+        size_t         w3_cap_b       = 0;
+        size_t         w2_cap_b       = 0;
+        bool           is_static      = false;
+        bool           borrowed       = false;
         bool           valid          = false;
+        // RC3/RC4 2-stage async recent-slot promotion state (rank thread owned).
+        bool                          filling        = false;
+        uint64_t                      fill_key       = UINT64_MAX;
+        int                           fill_ev        = -1;  // q4_queue_copy completion event
+        int                           fill_pre_ev    = -1;  // launch_ compute-done guard before copy_l write
+        int                           fill_stage_idx = -1;  // [0..kDs4PromoStages-1]
+        bool                          fill_has_lru   = false;
+        std::list<uint32_t>::iterator fill_lru_it{};
+    };
+    struct Ds4Exl3MapEntry {
+        uint32_t                      sid     = 0;
+        bool                          has_lru = false;  // false for static slots, true for recent slots
+        std::list<uint32_t>::iterator lru_it{};
+    };
+    struct Ds4Exl3LayerCache {
+        static constexpr uint32_t kMaxHistWin  = 64u;
+        static constexpr uint32_t kMaxStepCold = 16u;
+        struct DecodeColdStep {
+            uint32_t eids[kMaxStepCold]{};
+            uint8_t  count = 0;
+        };
+
+        uint32_t            layer          = 0;
+        uint32_t            exp_cap        = 0;   // eligible experts on this rank in this layer
+        size_t              slot_bytes     = 0;   // exact per-layer aligned slot byte size on this rank
+        size_t              ref_slot_bytes = 0;   // rank-0 reference slot byte size for TP alignment
+        size_t              w1_tr_b        = 0;
+        size_t              w3_tr_b        = 0;
+        size_t              w2_tr_b        = 0;
+        uint32_t            slot_begin     = 0;   // starting index in ds4_exl3_exp_slots_
+        uint32_t            n_slots        = 0;   // total resident cache slots allocated to this layer
+        uint32_t            n_static       = 0;   // [slot_begin .. slot_begin + n_static)
+        uint32_t            n_recent       = 0;   // [slot_begin + n_static .. slot_begin + n_static + n_recent)
+        std::list<uint32_t> recent_lru;           // MRU front, LRU back; active (non-borrowed) recent sids
+        DecodeColdStep      decode_hist[kMaxHistWin]{};
+        uint32_t            decode_hist_head = 0;
+        uint32_t            decode_hist_size = 0;
+
+        void clear_decode_hist() noexcept {
+            decode_hist_head = 0u;
+            decode_hist_size = 0u;
+        }
+        void record_decode_cold(const uint32_t *eids, uint32_t n, uint32_t max_win) noexcept {
+            const uint32_t cap = std::clamp<uint32_t>(max_win, 1u, kMaxHistWin);
+            DecodeColdStep st{};
+            const uint32_t take = std::min<uint32_t>(n, kMaxStepCold);
+            for (uint32_t i = 0u; i < take; ++i) st.eids[i] = eids[i];
+            st.count = static_cast<uint8_t>(take);
+            decode_hist[decode_hist_head] = st;
+            decode_hist_head = (decode_hist_head + 1u) % kMaxHistWin;
+            if (decode_hist_size < kMaxHistWin) ++decode_hist_size;
+            if (decode_hist_size > cap) decode_hist_size = cap;
+        }
+        uint32_t count_decode_cold_hits(uint32_t eid, uint32_t win) const noexcept {
+            const uint32_t span = std::min<uint32_t>(decode_hist_size, std::clamp<uint32_t>(win, 1u, kMaxHistWin));
+            uint32_t hits = 0u;
+            for (uint32_t k = 0u; k < span; ++k) {
+                const uint32_t idx = (decode_hist_head + kMaxHistWin - 1u - k) % kMaxHistWin;
+                const auto &st     = decode_hist[idx];
+                for (uint8_t j = 0u; j < st.count; ++j) {
+                    if (st.eids[j] == eid) {
+                        ++hits;
+                        break;
+                    }
+                }
+            }
+            return hits;
+        }
+        void erase_decode_cold_eid(uint32_t eid) noexcept {
+            for (uint32_t k = 0u; k < decode_hist_size; ++k) {
+                const uint32_t idx = (decode_hist_head + kMaxHistWin - 1u - k) % kMaxHistWin;
+                auto &st           = decode_hist[idx];
+                uint8_t w          = 0u;
+                for (uint8_t j = 0u; j < st.count; ++j) {
+                    if (st.eids[j] != eid) st.eids[w++] = st.eids[j];
+                }
+                st.count = w;
+            }
+        }
     };
     bool ds4_exl3_active_ = false;
     std::unordered_map<const gguf_tensor *, std::vector<exl3_dev_piece>> exl3_mat_cache_;
     std::unordered_map<const gguf_tensor *, dev_f32> ds4_f32_slice_cache_;
     dev_buf d_ds4_exl3_exp_pool_;
     std::vector<ds4_exl3_exp_slot> ds4_exl3_exp_slots_;
-    ds4_exl3_exp_slot ds4_exl3_stream_slots_[2]{};
-    std::list<uint32_t> ds4_exl3_lru_;
-    std::unordered_map<uint64_t, std::pair<uint32_t, std::list<uint32_t>::iterator>> ds4_exl3_exp_map_;
-    std::unordered_map<uint64_t, uint64_t> ds4_exl3_exp_picks_;
+    std::vector<Ds4Exl3LayerCache> ds4_exl3_layers_;
+    std::vector<ds4_exl3_exp_slot> ds4_exl3_stream_slots_;
+    std::unordered_map<uint64_t, Ds4Exl3MapEntry> ds4_exl3_exp_map_;
     size_t   ds4_exl3_slot_bytes_      = 0;
+    size_t   ds4_exl3_max_w1_tr_b_     = 0;
+    size_t   ds4_exl3_max_w3_tr_b_     = 0;
+    size_t   ds4_exl3_max_w2_tr_b_     = 0;
+    size_t   ds4_exl3_suh_up_b_        = 0;
+    size_t   ds4_exl3_svh_up_b_        = 0;
+    size_t   ds4_exl3_suh_dn_b_        = 0;
+    size_t   ds4_exl3_svh_dn_b_        = 0;
     uint32_t ds4_exl3_active_slots_    = 0;
     uint32_t ds4_exl3_vram_slots_cap_  = 0;  // auto from free VRAM unless ds4_exl3_vram_slots_cap_set_ is true
     bool     ds4_exl3_vram_slots_cap_set_ = false;
     uint32_t ds4_exl3_borrowed_slots_  = 0;
+    uint32_t ds4_exl3_max_lend_slots_  = 0;
     uint64_t ds4_exl3_residency_gen_   = 0;
     uint64_t ds4_exl3_dispatch_epoch_  = 0;
     uint32_t ds4_exl3_max_exec_chunk_  = 0;
@@ -3105,6 +3219,8 @@ struct gpu_model::impl {
     uint64_t ds4_exl3_exp_hits_        = 0;
     uint64_t ds4_exl3_exp_misses_     = 0;
     uint64_t ds4_exl3_exp_promos_     = 0;
+    uint32_t ds4_recent_step_promos_     = 0;
+    uint64_t ds4_recent_promo_step_idx_  = 0;
     uint64_t ds4_exl3_exp_cpu_evals_  = 0;
     bool     ds4_exl3_prepopulated_      = false;
     bool     ds4_exl3_cold_prepopulated_ = false;
@@ -3112,16 +3228,19 @@ struct gpu_model::impl {
     uint32_t planned_max_context_        = 0;
     uint32_t planned_prefill_chunk_      = 512;
     struct BorrowedExl3Slot {
-        uint32_t                                                                                    sid     = 0;
-        uint64_t                                                                                    key     = UINT64_MAX;
-        bool                                                                                        has_lru = false;
-        bool                                                                                        has_map = false;
-        std::list<uint32_t>::iterator                                                               lru_it{};
-        std::unordered_map<uint64_t, std::pair<uint32_t, std::list<uint32_t>::iterator>>::node_type map_node{};
+        uint32_t                                                 sid         = 0;
+        uint32_t                                                 owner_layer = UINT32_MAX;
+        uint64_t                                                 key         = UINT64_MAX;
+        bool                                                     was_static  = false;
+        bool                                                     has_lru     = false;
+        bool                                                     has_map     = false;
+        std::list<uint32_t>::iterator                            lru_it{};
+        std::unordered_map<uint64_t, Ds4Exl3MapEntry>::node_type map_node{};
     };
     std::vector<BorrowedExl3Slot> ds4_exl3_borrowed_saved_;
     std::list<uint32_t>           ds4_exl3_borrowed_lru_;
     std::shared_ptr<maya::exec::Exl3NumaColdStore> ds4_exl3_cold_store_;
+    std::shared_ptr<std::atomic<bool>>             ds4_exl3_cold_headroom_capped_;
     bool ds4_exl3_cold_store_init_done_ = false;
     dev_buf  d_exl3_xrot_, d_exl3_yrot_, d_exl3_moe_x_, d_exl3_moe_g_, d_exl3_moe_u_, d_exl3_moe_h_, d_exl3_moe_y_;
     dev_buf  d_exl3_moe_xrot_gu_, d_exl3_moe_yrot_gu_, d_exl3_moe_xrot_dn_, d_exl3_moe_yrot_dn_;
@@ -3133,7 +3252,16 @@ struct gpu_model::impl {
     dev_buf  h_exl3_stage_[6];
     PinnedEv h_exl3_stage_ev_[6]{};
     uint32_t h_exl3_stage_ring_  = 0;
-    dev_buf  h_ds4_sel_pinned_, h_ds4_wts_pinned_, h_ds4_x_pinned_, h_ds4_cpu_out_pinned_;
+    dev_buf  h_ds4_sel_pinned_, h_ds4_wts_pinned_, h_ds4_x_pinned_;
+    dev_buf  h_ds4_cpu_out_pinned_[2];
+    PinnedEv h_ds4_late_cpu_ev_[2]{};
+    PinnedEv ds4_stream_copy_ev_[2]{};
+    PinnedEv ds4_stream_comp_ev_[2]{};
+    bool     ds4_stream_dirty_on_launch_ = false;
+    std::vector<maya::exec::Exl3CpuExpertTask> ds4_late_cpu_tasks_;
+    bool     ds4_late_cpu_pending_       = false;
+    uint32_t ds4_late_cpu_bank_          = 0u;
+    size_t   ds4_late_cpu_te_n_          = 0u;
     dev_buf  d_ds4_tp_pos_, h_ds4_tp_pos_;
     dev_buf  d_ds4_cpu_part_;
     dev_buf  d_exl3_moe_pf_meta_;
@@ -3231,29 +3359,69 @@ struct gpu_model::impl {
     } ds4_exl3_prepared_;
 
     // Persistent 1-thread async launcher for overlapping NUMA CPU lane with GPU VRAM experts (zero pthread_create).
+    // Uses a bounded spin-wait (default 4000 us, env MAYA_DS4_CPU_ASYNC_SPIN_US, 0 disables) on atomic
+    // ready/done flags before falling back to mutex + condition_variable sleep to avoid futex wakeup jitter.
     struct Ds4CpuAsyncLauncher {
         mutable std::mutex      mtx;
         std::condition_variable cv_go;
         std::condition_variable cv_done;
         std::thread             thr;
         std::function<uint64_t()> job;
-        uint64_t                result         = 0;
-        uint64_t                completed_jobs = 0;
+        uint64_t                result          = 0;
+        uint64_t                completed_jobs  = 0;
         std::exception_ptr      error;
-        bool                    has_job = false;
-        bool                    done    = true;
-        bool                    stop    = false;
+        bool                    has_job         = false;
+        bool                    done            = true;
+        bool                    stop            = false;
+        bool                    worker_sleeping = false;
+        bool                    waiter_sleeping = false;
+        std::atomic<bool>       go_flag{false};
+        std::atomic<bool>       done_flag{true};
+        std::atomic<bool>       stop_flag{false};
+
+        static uint64_t resolve_spin_us() noexcept {
+            const char *e = std::getenv("MAYA_DS4_CPU_ASYNC_SPIN_US");
+            if (!e || !e[0]) return 4000ull;
+            char *end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end == e || v < 0L) return 4000ull;
+            const uint64_t uv = static_cast<uint64_t>(v);
+            return (uv > 1000000ull) ? 1000000ull : uv;
+        }
 
         void start_if_needed() {
             if (thr.joinable()) return;
             thr = std::thread([this]() {
-                std::unique_lock<std::mutex> lk(mtx);
+                using steady_clock_t = std::chrono::steady_clock;
                 while (true) {
-                    cv_go.wait(lk, [&]() { return stop || has_job; });
-                    if (stop) break;
-                    auto fn = std::move(job);
-                    has_job = false;
-                    lk.unlock();
+                    if (!go_flag.load(std::memory_order_acquire) &&
+                        !stop_flag.load(std::memory_order_acquire)) {
+                        const uint64_t spin_us = resolve_spin_us();
+                        if (spin_us > 0ull) {
+                            const auto deadline =
+                                steady_clock_t::now() + std::chrono::microseconds(static_cast<int64_t>(spin_us));
+                            while (!go_flag.load(std::memory_order_acquire) &&
+                                   !stop_flag.load(std::memory_order_acquire)) {
+                                for (int k = 0; k < 32; ++k) {
+                                    maya::exec::tp_pool_cpu_pause();
+                                }
+                                if (steady_clock_t::now() >= deadline) break;
+                            }
+                        }
+                    }
+                    std::function<uint64_t()> fn;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        if (!stop && !has_job) {
+                            worker_sleeping = true;
+                            cv_go.wait(lk, [&]() { return stop || has_job; });
+                            worker_sleeping = false;
+                        }
+                        if (stop) break;
+                        fn      = std::move(job);
+                        has_job = false;
+                        go_flag.store(false, std::memory_order_relaxed);
+                    }
                     uint64_t res = 0u;
                     std::exception_ptr ep;
                     try {
@@ -3261,28 +3429,61 @@ struct gpu_model::impl {
                     } catch (...) {
                         ep = std::current_exception();
                     }
-                    lk.lock();
-                    result = res;
-                    error  = ep;
-                    ++completed_jobs;
-                    done   = true;
-                    cv_done.notify_one();
+                    bool notify_waiter = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        result        = res;
+                        error         = ep;
+                        ++completed_jobs;
+                        done          = true;
+                        done_flag.store(true, std::memory_order_release);
+                        notify_waiter = waiter_sleeping;
+                    }
+                    if (notify_waiter) cv_done.notify_one();
                 }
             });
         }
         void submit(std::function<uint64_t()> fn) {
             start_if_needed();
-            std::unique_lock<std::mutex> lk(mtx);
-            cv_done.wait(lk, [&]() { return done; });
-            job     = std::move(fn);
-            error   = nullptr;
-            has_job = true;
-            done    = false;
-            cv_go.notify_one();
+            bool notify_worker = false;
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                if (!done) {
+                    waiter_sleeping = true;
+                    cv_done.wait(lk, [&]() { return done; });
+                    waiter_sleeping = false;
+                }
+                job     = std::move(fn);
+                error   = nullptr;
+                has_job = true;
+                done    = false;
+                done_flag.store(false, std::memory_order_relaxed);
+                go_flag.store(true, std::memory_order_release);
+                notify_worker = worker_sleeping;
+            }
+            if (notify_worker) cv_go.notify_one();
         }
         uint64_t wait() {
+            if (!done_flag.load(std::memory_order_acquire)) {
+                const uint64_t spin_us = resolve_spin_us();
+                if (spin_us > 0ull) {
+                    using steady_clock_t = std::chrono::steady_clock;
+                    const auto deadline =
+                        steady_clock_t::now() + std::chrono::microseconds(static_cast<int64_t>(spin_us));
+                    while (!done_flag.load(std::memory_order_acquire)) {
+                        for (int k = 0; k < 32; ++k) {
+                            maya::exec::tp_pool_cpu_pause();
+                        }
+                        if (steady_clock_t::now() >= deadline) break;
+                    }
+                }
+            }
             std::unique_lock<std::mutex> lk(mtx);
-            cv_done.wait(lk, [&]() { return done; });
+            if (!done) {
+                waiter_sleeping = true;
+                cv_done.wait(lk, [&]() { return done; });
+                waiter_sleeping = false;
+            }
             std::exception_ptr ep = error;
             error                 = nullptr;
             const uint64_t res    = result;
@@ -3303,12 +3504,189 @@ struct gpu_model::impl {
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 stop = true;
-                cv_go.notify_one();
+                stop_flag.store(true, std::memory_order_release);
             }
+            cv_go.notify_one();
             thr.join();
         }
         ~Ds4CpuAsyncLauncher() { shutdown(); }
     } ds4_cpu_async_;
+
+    // 2-stage async DS4_RECENT promotion pool (zero dev_ops_ / CUDA calls from background thread!):
+    //   Stage A (Ds4PromoHostWorker): read-only host memcpy (Exl3NumaColdStore/mmap -> pinned stage)
+    //   Stage B (rank thread): non-blocking q4_queue_copy H2D (deferred to end-of-token on TP so
+    //           PCIe H2D NEVER collides with intra-layer TP AllReduce collectives!).
+    static constexpr int kDs4PromoStages = 16;
+    struct Ds4PromoStage {
+        dev_buf                              buf;
+        bool                                 in_use      = false;  // rank thread only
+        std::atomic<bool>                    ready{false};         // Stage A release -> Stage B acquire
+        std::atomic<bool>                    failed{false};        // Stage A relaxed (published via ready)
+        uint32_t                             il          = 0u;
+        uint32_t                             eid         = 0u;
+        uint32_t                             sid         = UINT32_MAX;
+        uint32_t                             full_k_up   = 0u;
+        uint32_t                             full_n_up   = 0u;
+        uint32_t                             full_k_dn   = 0u;
+        uint32_t                             full_n_dn   = 0u;
+        uint32_t                             ff_off      = 0u;
+        uint32_t                             ff_len      = 0u;
+        const q4::exl3_piece                *src_w1      = nullptr;
+        const q4::exl3_piece                *src_w3      = nullptr;
+        const q4::exl3_piece                *src_w2      = nullptr;
+        const maya::exec::Exl3NumaColdStore *cold_store  = nullptr;
+        uint8_t                             *packed_ptr  = nullptr;
+        size_t                               off_w1_tr   = 0u, w1_tr_b  = 0u;
+        size_t                               off_w1_suh  = 0u, w1_suh_b = 0u;
+        size_t                               off_w1_svh  = 0u, w1_svh_b = 0u;
+        size_t                               off_w3_tr   = 0u, w3_tr_b  = 0u;
+        size_t                               off_w3_suh  = 0u, w3_suh_b = 0u;
+        size_t                               off_w3_svh  = 0u, w3_svh_b = 0u;
+        size_t                               off_w2_tr   = 0u, w2_tr_b  = 0u;
+        size_t                               off_w2_suh  = 0u, w2_suh_b = 0u;
+        size_t                               off_w2_svh  = 0u, w2_svh_b = 0u;
+        uint32_t                             k2_1 = 0u, k2_3 = 0u, k2_2 = 0u;
+        uint8_t                              cb_1 = q4::EXL3_CB_MUL1;
+        uint8_t                              cb_3 = q4::EXL3_CB_MUL1;
+        uint8_t                              cb_2 = q4::EXL3_CB_MUL1;
+    };
+
+    static void pack_exl3_piece_slice_host(const q4::exl3_piece &src, uint32_t full_k, uint32_t full_n,
+                                           uint32_t k_off, uint32_t k_len, uint32_t n_off, uint32_t n_len,
+                                           const maya::exec::Exl3NumaColdStore *cold_store,
+                                           uint32_t cold_il, uint32_t cold_eid, uint32_t cold_mat,
+                                           uint8_t *dst_tr, uint16_t *dst_suh, uint16_t *dst_svh) noexcept {
+        (void) full_k;
+        if (cold_store != nullptr &&
+            cold_store->copy_piece_slice(cold_il, cold_eid, cold_mat, k_off, k_len, n_off, n_len,
+                                         dst_tr, dst_suh, dst_svh)) {
+            return;
+        }
+        const uint32_t k_tiles_l = k_len / 16u;
+        const uint32_t n_tiles_l = n_len / 16u;
+        const uint32_t n_tiles_f = full_n / 16u;
+        const size_t   tile_b    = static_cast<size_t>(4u * src.k2) * sizeof(uint32_t);
+        const size_t   tr_b      = static_cast<size_t>(k_tiles_l) * n_tiles_l * tile_b;
+        const size_t   suh_b     = static_cast<size_t>(k_len) * sizeof(uint16_t);
+        const size_t   svh_b     = static_cast<size_t>(n_len) * sizeof(uint16_t);
+        if (n_off == 0u && n_len == full_n) {
+            const size_t src_off = static_cast<size_t>(k_off / 16u) * n_tiles_f * tile_b;
+            std::memcpy(dst_tr, src.trellis + src_off, tr_b);
+        } else {
+            const size_t row_dst_b = static_cast<size_t>(n_tiles_l) * tile_b;
+            const size_t row_src_b = static_cast<size_t>(n_tiles_f) * tile_b;
+            const size_t col_src_b = static_cast<size_t>(n_off / 16u) * tile_b;
+            const uint32_t ks0     = k_off / 16u;
+            for (uint32_t ks = 0u; ks < k_tiles_l; ++ks) {
+                std::memcpy(dst_tr + static_cast<size_t>(ks) * row_dst_b,
+                            src.trellis + static_cast<size_t>(ks0 + ks) * row_src_b + col_src_b,
+                            row_dst_b);
+            }
+        }
+        std::memcpy(dst_suh, src.suh + k_off, suh_b);
+        std::memcpy(dst_svh, src.svh + n_off, svh_b);
+    }
+
+    // Declare ds4_promo_stages_ STRICTLY BEFORE ds4_promo_worker_ so reverse-order destruction joins
+    // the background memcpy thread BEFORE promo stage structs are destroyed!
+    Ds4PromoStage         ds4_promo_stages_[kDs4PromoStages]{};
+    std::vector<uint32_t> ds4_async_filling_sids_;
+    struct Ds4PromoHostWorker {
+        std::mutex              mtx;
+        std::condition_variable cv_go;
+        std::condition_variable cv_idle;
+        std::thread             thr;
+        Ds4PromoStage          *stages  = nullptr;
+        int                     ring[kDs4PromoStages]{};
+        int                     head    = 0;
+        int                     tail    = 0;
+        int                     queued  = 0;
+        int                     running = 0;
+        bool                    stop    = false;
+
+        void start_if_needed(Ds4PromoStage *st_arr) {
+            stages = st_arr;
+            if (thr.joinable()) return;
+            thr = std::thread([this]() {
+                while (true) {
+                    int idx = -1;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv_go.wait(lk, [&]() { return stop || queued > 0; });
+                        if (stop) break;
+                        idx  = ring[head];
+                        head = (head + 1) % kDs4PromoStages;
+                        --queued;
+                        ++running;
+                    }
+                    Ds4PromoStage &st = stages[idx];
+                    bool ok           = true;
+                    try {
+                        if (!st.packed_ptr || !st.src_w1 || !st.src_w3 || !st.src_w2) {
+                            ok = false;
+                        } else {
+                            pack_exl3_piece_slice_host(
+                                *st.src_w1, st.full_k_up, st.full_n_up, 0u, st.full_k_up, st.ff_off, st.ff_len,
+                                st.cold_store, st.il, st.eid, 0u,
+                                st.packed_ptr + st.off_w1_tr,
+                                reinterpret_cast<uint16_t *>(st.packed_ptr + st.off_w1_suh),
+                                reinterpret_cast<uint16_t *>(st.packed_ptr + st.off_w1_svh));
+                            pack_exl3_piece_slice_host(
+                                *st.src_w3, st.full_k_up, st.full_n_up, 0u, st.full_k_up, st.ff_off, st.ff_len,
+                                st.cold_store, st.il, st.eid, 1u,
+                                st.packed_ptr + st.off_w3_tr,
+                                reinterpret_cast<uint16_t *>(st.packed_ptr + st.off_w3_suh),
+                                reinterpret_cast<uint16_t *>(st.packed_ptr + st.off_w3_svh));
+                            pack_exl3_piece_slice_host(
+                                *st.src_w2, st.full_k_dn, st.full_n_dn, st.ff_off, st.ff_len, 0u, st.full_n_dn,
+                                st.cold_store, st.il, st.eid, 2u,
+                                st.packed_ptr + st.off_w2_tr,
+                                reinterpret_cast<uint16_t *>(st.packed_ptr + st.off_w2_suh),
+                                reinterpret_cast<uint16_t *>(st.packed_ptr + st.off_w2_svh));
+                        }
+                    } catch (...) {
+                        ok = false;
+                    }
+                    st.failed.store(!ok, std::memory_order_relaxed);
+                    st.ready.store(true, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        --running;
+                        if (queued == 0 && running == 0) {
+                            cv_idle.notify_all();
+                        }
+                    }
+                }
+            });
+        }
+        void enqueue(Ds4PromoStage *st_arr, int stage_idx) {
+            start_if_needed(st_arr);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                ring[tail] = stage_idx;
+                tail       = (tail + 1) % kDs4PromoStages;
+                ++queued;
+            }
+            cv_go.notify_one();
+        }
+        void wait_idle() {
+            if (!thr.joinable()) return;
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_idle.wait(lk, [&]() { return queued == 0 && running == 0; });
+        }
+        void shutdown() {
+            if (!thr.joinable()) return;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                stop = true;
+            }
+            cv_go.notify_one();
+            thr.join();
+            stop = false;
+            head = tail = queued = running = 0;
+        }
+        ~Ds4PromoHostWorker() { shutdown(); }
+    } ds4_promo_worker_;
     float   *ds4_tp_cur_h_   = nullptr;
     float   *ds4_tp_alt_h_   = nullptr;
     float   *ds4_tp_cur_pre_ = nullptr;
@@ -3392,6 +3770,7 @@ struct gpu_model::impl {
     std::unique_ptr<maya::exec::CpuRamExpertLane> cpu_ram_lane_;
     dev_buf                h_ram_lane_sel_;
     dev_buf                h_ram_lane_wts_;
+    dev_buf                h_ram_lane_x_;
     bool                   cpu_ram_lane_enabled_ = true;
     int                    cpu_ram_lane_threads_ = 0;
     maya::exec::StepGraph  step_graph_;
@@ -3494,7 +3873,7 @@ struct gpu_model::impl {
         }
     }
 
-    void record_pinned_ev(PinnedEv &ev) {
+    void record_pinned_ev_on(PinnedEv &ev, const q4_launch &l) {
         if (dev_ops_ == nullptr) return;
         if (ev.valid) {
             const int old_h = ev.handle;
@@ -3502,9 +3881,13 @@ struct gpu_model::impl {
             ev.handle = -1;
             dev_ops_->event_free(old_h);
         }
-        const int h = dev_ops_->event_record(launch_);
+        const int h = dev_ops_->event_record(l);
         ev.handle   = h;
         ev.valid    = true;
+    }
+
+    void record_pinned_ev(PinnedEv &ev) {
+        record_pinned_ev_on(ev, launch_);
     }
 
     void wait_pinned_ev(int &ev) {
@@ -3872,6 +4255,12 @@ struct gpu_model::impl {
         uint64_t dspark_h_owner_lifetime = 0u;
         uint64_t dspark_h_prefix_ver = 0u;
         uint32_t dspark_h_pos = 0u;
+        std::vector<dev_buf> dspark_kc;
+        std::vector<dev_buf> dspark_vc;
+        std::vector<uint32_t> dspark_cap;
+        dev_buf dspark_f_rnn;
+        dev_buf dspark_conv_rec_table;
+        int32_t dspark_conv_rec_count = 0;
         dev_buf dfly2_d_snap_h;
         int64_t dfly2_snap_p0 = -1;
         uint32_t dfly2_snap_T = 0u;
@@ -3971,6 +4360,8 @@ struct gpu_model::impl {
     std::vector<std::vector<uint8_t>> gen_win_snaps_;
     std::vector<uint64_t> history_hashes_{maya::exec::kPrefixHistoryInit};
     bool active_slot_poisoned_ = false;
+    bool ik2_win_conv_recorded_ = false;
+    uint32_t ik2_win_conv_slot_ = 0u;
 
     // Batched multi-slot decode + batched CUDA/HIP StepGraph + #2199/#2241 state:
     maya::exec::StepGraph batch_step_graph_;
@@ -4063,6 +4454,11 @@ struct gpu_model::impl {
         ik2_pool_fused_gu_.clear();
         nc_pool_group_.clear();
         nc_mtp_pool_group_ = -1;
+        nc_mtp_vram_direct_ = false;
+        free_buf(nc_mtp_vram_w1_buf_);
+        free_buf(nc_mtp_vram_w2_buf_);
+        nc_mtp_vram_w1_desc_ = q4_wdesc{};
+        nc_mtp_vram_w2_desc_ = q4_wdesc{};
         glm53_pool_group_.clear();
         glm53_pool_fused_gu_.clear();
         ds4_pool_group_.clear();
@@ -5713,6 +6109,7 @@ struct gpu_model::impl {
         ds4_tp_step_win_gen_        = 0u;
         ds4_tp_step_ablate_         = false;
         ds4_tp_step_steer_digest_   = 0u;
+        ds4_tp_abort_late_cpu();
         ds4_exl3_prepared_.reset();
         if (ds4_tp_work_owner_slot_ == active_slot_) {
             invalidate_ds4_tp_work_owner();
@@ -5883,6 +6280,7 @@ struct gpu_model::impl {
         gen_win_prefix_ver_     = 0u;
         gen_win_pre_snap_.clear();
         gen_win_snaps_.clear();
+        ik2_win_conv_recorded_ = false;
         for (auto &st : layers) {
             for (uint32_t wi = 0; wi < layer_gpu_state::kMaxWinSnap; ++wi) st.nc_win_snap_gen[wi] = 0u;
             st.nc_pre_win_valid        = false;
@@ -7939,21 +8337,34 @@ struct gpu_model::impl {
                 ensure_buf(h_ram_lane_sel_, n_sel * sizeof(int32_t), q4_mem::host_pinned));
             float *h_wts = static_cast<float *>(
                 ensure_buf(h_ram_lane_wts_, n_sel * sizeof(float), q4_mem::host_pinned));
+            float *h_x = nullptr;
+            if (args.T <= 8 && args.E > 0 && args.d_x != nullptr) {
+                const size_t x_bytes = static_cast<size_t>(args.T) * static_cast<size_t>(args.E) * sizeof(float);
+                h_x = static_cast<float *>(ensure_buf(h_ram_lane_x_, x_bytes, q4_mem::host_pinned));
+                dev_ops_->copy(launch_, h_x, args.d_x, x_bytes);
+            }
             dev_ops_->copy(launch_, h_sel, d_sel, n_sel * sizeof(int32_t));
             dev_ops_->copy(launch_, h_wts, d_wts, n_sel * sizeof(float));
             dev_ops_->sync(launch_);
-            args.h_sel = h_sel;
-            args.h_wts = h_wts;
+            args.h_sel   = h_sel;
+            args.h_wts   = h_wts;
+            args.h_x_pre = h_x;
         }
         args.group = gid;
-        static const bool live_swaps_env = []() {
-            const char *v = std::getenv("MAYA_Q4_LIVE_EXPERT_SWAPS");
-            return v != nullptr && std::atoi(v) != 0;
-        }();
-        if (!live_swaps_env) {
+        const char *live_swaps_v = std::getenv("MAYA_Q4_LIVE_EXPERT_SWAPS");
+        const bool live_swaps_on = !repeatable_ && (maya::policy::parse_tri_flag(live_swaps_v) != 0);
+        if (!live_swaps_on) {
             args.allow_rebalance = false;
+        } else if (args.allow_rebalance) {
+            // Record every routing pick, but amortize the #2166 PCIe swap fence over 16-token
+            // intervals (after initial warm-up) so decode steps don't stall 1 ms/layer on swaps.
+            const bool warm    = (steps >= 32u);
+            const bool do_swap = (steps <= 1u) || ((steps & 15u) == 0u);
+            args.max_swaps     = do_swap ? (warm ? 2u : 4u) : 0u;
+            args.min_lead      = warm ? 4u : 2u;
         }
-        const uint64_t gen_before = expert_pool_.residency_generation();
+        const uint64_t gen_before        = expert_pool_.residency_generation();
+        const uint64_t struct_gen_before = expert_pool_.structural_residency_generation();
         try {
             cpu_ram_lane_->execute(*dev_ops_, launch_, expert_pool_, args);
         } catch (...) {
@@ -7965,7 +8376,13 @@ struct gpu_model::impl {
             throw;
         }
         if (expert_pool_.residency_generation() != gen_before) {
-            step_graph_.invalidate();
+            // Partial non-RAM segment graphs exclude hybrid RAM layers, so in-place VRAM<->RAM
+            // swaps within an already-hybrid group keep partial segments valid; only invalidate
+            // on full-graph capture or structural tier/demotion changes.
+            if (!can_capture_partial_step_graph() ||
+                expert_pool_.structural_residency_generation() != struct_gen_before) {
+                step_graph_.invalidate();
+            }
             free_ik2_graphs();
             free_all_ds4_tp_graphs();
             ++ds4_store_gen_;
@@ -8002,6 +8419,7 @@ struct gpu_model::impl {
             }
         }
         expert_pool_.prepare_disk_experts(*dev_ops_, launch_, gid, sel_h.data(), sel_h.size());
+        expert_pool_.note_selection_lookups(gid, sel_h.data(), sel_h.size());
     }
 
     void free_ds4_tp_graphs_cache(ds4_tp_graph_cache &gc) noexcept {
@@ -8693,6 +9111,14 @@ struct gpu_model::impl {
         sc.dspark_h_owner_lifetime = 0u;
         sc.dspark_h_prefix_ver = 0u;
         sc.dspark_h_pos = 0u;
+        for (auto &b : sc.dspark_kc) free_buf(b);
+        for (auto &b : sc.dspark_vc) free_buf(b);
+        sc.dspark_kc.clear();
+        sc.dspark_vc.clear();
+        sc.dspark_cap.clear();
+        free_buf(sc.dspark_f_rnn);
+        free_buf(sc.dspark_conv_rec_table);
+        sc.dspark_conv_rec_count = 0;
         free_buf(sc.dfly2_d_snap_h);
         sc.dfly2_snap_p0 = -1;
         sc.dfly2_snap_T = 0u;
@@ -8911,18 +9337,36 @@ struct gpu_model::impl {
             }
         }
         ds4_cpu_async_.shutdown();
+        drain_ds4_recent_async_promos(/*commit_ready=*/false, /*shutdown_worker=*/true);
+        ds4_late_cpu_pending_ = false;
+        ds4_late_cpu_tasks_.clear();
+        ds4_late_cpu_te_n_    = 0u;
         ds4_exl3_prepared_.reset();
         exl3_mat_cache_.clear();
+        for (int b = 0; b < 2; ++b) {
+            wait_pinned_ev_noexcept(h_ds4_late_cpu_ev_[b]);
+            wait_pinned_ev_noexcept(ds4_stream_copy_ev_[b]);
+            wait_pinned_ev_noexcept(ds4_stream_comp_ev_[b]);
+        }
+        ds4_stream_dirty_on_launch_ = false;
+        ds4_exl3_stream_slots_.clear();
         ds4_exl3_exp_slots_.clear();
+        ds4_exl3_layers_.clear();
         free_buf(d_ds4_exl3_exp_pool_);
-        ds4_exl3_lru_.clear();
         ds4_exl3_exp_map_.clear();
-        ds4_exl3_exp_picks_.clear();
         ds4_exl3_borrowed_saved_.clear();
         ds4_exl3_borrowed_lru_.clear();
         ds4_exl3_slot_bytes_       = 0;
+        ds4_exl3_max_w1_tr_b_      = 0;
+        ds4_exl3_max_w3_tr_b_      = 0;
+        ds4_exl3_max_w2_tr_b_      = 0;
+        ds4_exl3_suh_up_b_         = 0;
+        ds4_exl3_svh_up_b_         = 0;
+        ds4_exl3_suh_dn_b_         = 0;
+        ds4_exl3_svh_dn_b_         = 0;
         ds4_exl3_active_slots_     = 0;
         ds4_exl3_borrowed_slots_   = 0;
+        ds4_exl3_max_lend_slots_   = 0;
         ds4_exl3_residency_gen_    = 0;
         ds4_exl3_dispatch_epoch_   = 0;
         ds4_exl3_max_exec_chunk_   = 0;
@@ -8950,7 +9394,8 @@ struct gpu_model::impl {
         free_buf(h_ds4_sel_pinned_, q4_mem::host_pinned);
         free_buf(h_ds4_wts_pinned_, q4_mem::host_pinned);
         free_buf(h_ds4_x_pinned_, q4_mem::host_pinned);
-        free_buf(h_ds4_cpu_out_pinned_, q4_mem::host_pinned);
+        free_buf(h_ds4_cpu_out_pinned_[0], q4_mem::host_pinned);
+        free_buf(h_ds4_cpu_out_pinned_[1], q4_mem::host_pinned);
         free_buf(d_ds4_tp_pos_);
         free_buf(h_ds4_tp_pos_, q4_mem::host_pinned);
         free_buf(d_ds4_cpu_part_);
@@ -9033,6 +9478,7 @@ struct gpu_model::impl {
         free_buf(h_glm53_dflash_tap_);
         free_buf(h_ram_lane_sel_);
         free_buf(h_ram_lane_wts_);
+        free_buf(h_ram_lane_x_);
         free_buf(d_glm53_lm_in_);
         for (auto &ss : ds4_srcs_) {
             release_ds4_src_state(ss);
@@ -9209,6 +9655,11 @@ struct gpu_model::impl {
         free_buf(d_nc_h2_);
         free_buf(d_nc_sh_);
         free_buf(d_nc_sh_out_);
+        free_buf(nc_mtp_vram_w1_buf_);
+        free_buf(nc_mtp_vram_w2_buf_);
+        nc_mtp_vram_direct_  = false;
+        nc_mtp_vram_w1_desc_ = q4_wdesc{};
+        nc_mtp_vram_w2_desc_ = q4_wdesc{};
         free_buf(d_nc_mtp_emb_);
         free_buf(d_nc_mtp_en_);
         free_buf(d_nc_mtp_hn_);
@@ -9891,6 +10342,58 @@ struct gpu_model::impl {
     // Tile d_nc_scores_ rows to bound peak VRAM on long contexts (cap 8 MiB / 16 rows per tile).
     static constexpr uint32_t kNcScoreMaxTileRows  = 16u;
     static constexpr size_t   kNcScoreMaxTileBytes = 8ull << 20;
+    // Tile NemoChonk d_nc_h1_ MoE/dense intermediate buffer to 512 tokens on tight <= 8 GiB VRAM
+    // or constrained ledgers, and allow 2048 tokens on >= 10 GiB GPUs so TP=2/4 avoid 4x weight
+    // re-reads and multi-bank DMA prefill stays single-tile (enabling reuse_x across banks).
+    static constexpr uint32_t kNcH1MaxTileTokens   = 512u;
+    uint32_t nc_h1_max_tile_tokens() const noexcept {
+        const uint64_t lrem = ledger_remaining_bytes();
+        if (dev_info_.mem_total >= (10ull << 30) && lrem >= (2ull << 30)) {
+            return 2048u;
+        }
+        return kNcH1MaxTileTokens;
+    }
+
+    void run_nc_moe_w1w2_tiled(uint32_t total_t, uint32_t NE_c, uint32_t K, uint32_t EL, uint32_t EFF,
+                               const float *d_x, const int32_t *d_sel, const float *d_wts, float *d_out,
+                               const q4_wdesc &w1_d, const q4_wdesc &w2_d, bool reuse_x = false) {
+        if (total_t == 0u) return;
+        const uint32_t tile_t  = std::min<uint32_t>(total_t, nc_h1_max_tile_tokens());
+        const bool single_tile = (tile_t >= total_t);
+        float *d_h1            = ensure_f32(d_nc_h1_, static_cast<size_t>(tile_t) * K * EFF);
+        for (uint32_t t0 = 0u; t0 < total_t; t0 += tile_t) {
+            const uint32_t bt = std::min<uint32_t>(tile_t, total_t - t0);
+            {
+                q4a_nc a{};
+                a.op          = q4_nc_moe_w1_sqrelu;
+                a.mode        = repeatable_ ? 2 : 0;
+                a.slot        = (reuse_x && single_tile) ? 1 : 0;
+                a.T           = static_cast<int32_t>(bt);
+                a.n_expert    = static_cast<int32_t>(NE_c);
+                a.top_k       = static_cast<int32_t>(K);
+                a.clamp_scale = nc_cfg_.sq_relu_clamp_scale;
+                a.x           = d_x + static_cast<size_t>(t0) * EL;
+                a.sel_idx     = const_cast<int32_t *>(d_sel + static_cast<size_t>(t0) * K);
+                a.out         = d_h1;
+                a.w_d         = w1_d;
+                gpu_nc(a);
+            }
+            {
+                q4a_nc a{};
+                a.op       = q4_nc_moe_w2_accum;
+                a.mode     = repeatable_ ? 2 : 0;
+                a.T        = static_cast<int32_t>(bt);
+                a.n_expert = static_cast<int32_t>(NE_c);
+                a.top_k    = static_cast<int32_t>(K);
+                a.x        = d_h1;
+                a.sel_idx  = const_cast<int32_t *>(d_sel + static_cast<size_t>(t0) * K);
+                a.scores   = const_cast<float *>(d_wts + static_cast<size_t>(t0) * K);
+                a.out      = d_out + static_cast<size_t>(t0) * EL;
+                a.w_d      = w2_d;
+                gpu_nc(a);
+            }
+        }
+    }
 
     static uint32_t nc_score_tile_rows(uint32_t total_t, uint32_t kv_cap) {
         if (total_t <= 1u || kv_cap == 0u) return std::max<uint32_t>(1u, total_t);
@@ -10145,7 +10648,7 @@ struct gpu_model::impl {
             di.integrated, is_tp, is_tied, native_ok, tok_embd->nbytes, total_model_bytes,
             usable_vram, host_pin_budget, has_ram_cap_, ram_cap_bytes_, env_ov);
         if (!dec.use_mapped_host && nc_real_ && (!env_ov || !env_ov[0]) &&
-            !di.integrated && !is_tp && !is_tied && native_ok &&
+            !di.integrated && !is_tied && native_ok &&
             (!has_ram_cap_ || ram_cap_bytes_ > 0u) && tok_embd->nbytes <= host_pin_budget) {
             dec.use_mapped_host = true;
         }
@@ -10386,7 +10889,8 @@ struct gpu_model::impl {
                                       exl3_dev_piece &dst, bool count_stats, bool preallocated = false,
                                       bool async_stage = false,
                                       const maya::exec::Exl3NumaColdStore *cold_store = nullptr,
-                                      uint32_t cold_il = 0u, uint32_t cold_eid = 0u, uint32_t cold_mat = 0u) {
+                                      uint32_t cold_il = 0u, uint32_t cold_eid = 0u, uint32_t cold_mat = 0u,
+                                      const q4_launch *copy_launch = nullptr) {
         if (!src.trellis || !src.suh || !src.svh || src.trellis_bytes == 0u) {
             throw std::runtime_error("gpu_model(exl3): null EXL3 piece");
         }
@@ -10409,6 +10913,7 @@ struct gpu_model::impl {
         dst.p_suh     = pu;
         dst.p_svh     = pv;
 
+        const q4_launch &ql = (copy_launch != nullptr) ? *copy_launch : launch_;
         auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
         const bool pack_all_pinned = async_stage || (n_off != 0u || n_len != full_n);
         if (pack_all_pinned) {
@@ -10443,16 +10948,16 @@ struct gpu_model::impl {
                 std::memcpy(p_suh, src.suh + k_off, suh_b);
                 std::memcpy(p_svh, src.svh + n_off, svh_b);
             }
-            dev_ops_->copy(launch_, pt, packed, tr_b);
-            dev_ops_->copy(launch_, pu, p_suh, suh_b);
-            dev_ops_->copy(launch_, pv, p_svh, svh_b);
-            record_pinned_ev(h_exl3_stage_ev_[st]);
+            dev_ops_->copy(ql, pt, packed, tr_b);
+            dev_ops_->copy(ql, pu, p_suh, suh_b);
+            dev_ops_->copy(ql, pv, p_svh, svh_b);
+            record_pinned_ev_on(h_exl3_stage_ev_[st], ql);
         } else {
             // Non-async full-width upload (dense weights during preload).
             const size_t src_off = static_cast<size_t>(k_off / 16u) * n_tiles_f * tile_b;
-            dev_ops_->copy(launch_, pt, src.trellis + src_off, tr_b);
-            dev_ops_->copy(launch_, pu, src.suh + k_off, suh_b);
-            dev_ops_->copy(launch_, pv, src.svh + n_off, svh_b);
+            dev_ops_->copy(ql, pt, src.trellis + src_off, tr_b);
+            dev_ops_->copy(ql, pu, src.suh + k_off, suh_b);
+            dev_ops_->copy(ql, pv, src.svh + n_off, svh_b);
         }
         dst.n_in     = k_len;
         dst.n_out    = n_len;
@@ -10726,6 +11231,7 @@ struct gpu_model::impl {
         const int n_numa = ds4_numa_cpu_lane_ ? ds4_numa_cpu_lane_->numa_nodes() : 1;
         ds4_exl3_cold_store_ = shared_ds4_exl3_numa_cold_store(
             &source.file(), n_layer, ds4_cfg_.n_expert, n_numa, ram_budget);
+        ds4_exl3_cold_headroom_capped_ = shared_ds4_cold_store_headroom_flag(ds4_exl3_cold_store_.get());
     }
 
     bool ds4_has_exl3_experts() const {
@@ -10806,60 +11312,135 @@ struct gpu_model::impl {
 
     void init_ds4_exl3_exp_cache(uint32_t lo, uint32_t hi, uint32_t NE_c) {
         if (!ds4_exl3_exp_slots_.empty()) return;
-        const bool tp_on    = ds4_tp_active();
-        const uint32_t tp_n = tp_on ? tp_cfg_.tp_degree : 1u;
-        const uint32_t tp_r = tp_on ? tp_cfg_.tp_rank : 0u;
-        const auto ffs      = ds4_compute_ff_shard(ds4_cfg_.n_ff, tp_n, tp_r);
+        if (lo >= hi || n_layer == 0u || NE_c == 0u) return;
+        const uint32_t n_stage = hi - lo;
+        const bool tp_on       = ds4_tp_active();
+        const uint32_t tp_n    = tp_on ? tp_cfg_.tp_degree : 1u;
+        const uint32_t tp_r    = tp_on ? tp_cfg_.tp_rank : 0u;
+        const auto ffs         = ds4_compute_ff_shard(ds4_cfg_.n_ff, tp_n, tp_r);
+        const auto ffs0        = (tp_on && ffs.tp_sliced) ? ds4_compute_ff_shard(ds4_cfg_.n_ff, tp_n, 0u) : ffs;
 
-        size_t max_w1_b = 0, max_w3_b = 0, max_w2_b = 0;
+        auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
+
+        std::vector<size_t>   lay_w1_tr_b(n_stage, 0u);
+        std::vector<size_t>   lay_w3_tr_b(n_stage, 0u);
+        std::vector<size_t>   lay_w2_tr_b(n_stage, 0u);
+        std::vector<size_t>   lay_slot_bytes(n_stage, 0u);
+        std::vector<uint64_t> ref_layer_slot_bytes(n_stage, 0ull);
+        std::vector<uint32_t> lay_exp_cap(n_stage, 0u);
+
+        size_t max_w1_tr_b = 0, max_w3_tr_b = 0, max_w2_tr_b = 0;
+        size_t max_slot_bytes = 0;
+        uint64_t ref_max_slot_bytes = 0ull;
+        uint64_t min_ref_slot_bytes = UINT64_MAX;
+        uint32_t first_active_idx   = n_stage;
         uint32_t k_up = 0, n_up = 0, k_dn = 0, n_dn = 0;
         uint32_t total_stage_exps = 0;
         uint64_t stage_host_bytes = 0u;
+
         for (uint32_t il = lo; il < hi; ++il) {
+            const uint32_t idx     = il - lo;
             const gguf_tensor *g_t = role(il, ds4_ffn_gate_exps);
             const gguf_tensor *u_t = role(il, ds4_ffn_up_exps);
             const gguf_tensor *d_t = role(il, ds4_ffn_down_exps);
             if (!g_t || !u_t || !d_t || g_t->type != q4::T_EXL3 || !g_t->exl3 || !u_t->exl3 || !d_t->exl3) continue;
-            k_up = g_t->exl3->n_in;
-            n_up = ffs.tp_sliced ? ffs.len : g_t->exl3->n_out;
-            k_dn = ffs.tp_sliced ? ffs.len : d_t->exl3->n_in;
-            n_dn = d_t->exl3->n_out;
+            const uint32_t lk_up  = g_t->exl3->n_in;
+            const uint32_t ln_up  = ffs.tp_sliced ? ffs.len : g_t->exl3->n_out;
+            const uint32_t lk_dn  = ffs.tp_sliced ? ffs.len : d_t->exl3->n_in;
+            const uint32_t ln_dn  = d_t->exl3->n_out;
+            const uint32_t ln_up0 = ffs.tp_sliced ? ffs0.len : g_t->exl3->n_out;
+            const uint32_t lk_dn0 = ffs.tp_sliced ? ffs0.len : d_t->exl3->n_in;
+            k_up = lk_up;
+            n_up = ln_up;
+            k_dn = lk_dn;
+            n_dn = ln_dn;
+
             const uint64_t host_aux_b =
                 static_cast<uint64_t>(g_t->exl3->n_in + g_t->exl3->n_out) * sizeof(uint16_t) * 2ull +
                 static_cast<uint64_t>(d_t->exl3->n_in + d_t->exl3->n_out) * sizeof(uint16_t);
+            size_t lw1 = 0, lw3 = 0, lw2 = 0;
+            size_t lw1_ref = 0, lw3_ref = 0, lw2_ref = 0;
+            uint32_t lcap = 0u;
             for (uint32_t e = 0; e < NE_c && e < g_t->exl3->pieces.size(); ++e) {
                 if (tp_on && !ffs.tp_sliced && (e % tp_n) != tp_r) continue;
-                const size_t w1_b = static_cast<size_t>(k_up / 16u) * (n_up / 16u) *
-                                    (4u * g_t->exl3->pieces[e].k2) * sizeof(uint32_t);
-                const size_t w3_b = static_cast<size_t>(k_up / 16u) * (n_up / 16u) *
-                                    (4u * u_t->exl3->pieces[e].k2) * sizeof(uint32_t);
-                const size_t w2_b = static_cast<size_t>(k_dn / 16u) * (n_dn / 16u) *
-                                    (4u * d_t->exl3->pieces[e].k2) * sizeof(uint32_t);
-                max_w1_b = std::max(max_w1_b, w1_b);
-                max_w3_b = std::max(max_w3_b, w3_b);
-                max_w2_b = std::max(max_w2_b, w2_b);
+                const uint32_t k2_1 = g_t->exl3->pieces[e].k2;
+                const uint32_t k2_3 = u_t->exl3->pieces[e].k2;
+                const uint32_t k2_2 = d_t->exl3->pieces[e].k2;
+                const size_t w1_b = static_cast<size_t>(lk_up / 16u) * (ln_up / 16u) * (4u * k2_1) * sizeof(uint32_t);
+                const size_t w3_b = static_cast<size_t>(lk_up / 16u) * (ln_up / 16u) * (4u * k2_3) * sizeof(uint32_t);
+                const size_t w2_b = static_cast<size_t>(lk_dn / 16u) * (ln_dn / 16u) * (4u * k2_2) * sizeof(uint32_t);
+                lw1 = std::max(lw1, w1_b);
+                lw3 = std::max(lw3, w3_b);
+                lw2 = std::max(lw2, w2_b);
+
+                const size_t w1_b0 = static_cast<size_t>(lk_up / 16u) * (ln_up0 / 16u) * (4u * k2_1) * sizeof(uint32_t);
+                const size_t w3_b0 = static_cast<size_t>(lk_up / 16u) * (ln_up0 / 16u) * (4u * k2_3) * sizeof(uint32_t);
+                const size_t w2_b0 = static_cast<size_t>(lk_dn0 / 16u) * (ln_dn / 16u) * (4u * k2_2) * sizeof(uint32_t);
+                lw1_ref = std::max(lw1_ref, w1_b0);
+                lw3_ref = std::max(lw3_ref, w3_b0);
+                lw2_ref = std::max(lw2_ref, w2_b0);
+
                 stage_host_bytes += static_cast<uint64_t>(g_t->exl3->pieces[e].trellis_bytes) +
                                     static_cast<uint64_t>(u_t->exl3->pieces[e].trellis_bytes) +
                                     static_cast<uint64_t>(d_t->exl3->pieces[e].trellis_bytes) +
                                     host_aux_b;
                 ++total_stage_exps;
+                ++lcap;
             }
+            if (lcap == 0u || lw1 == 0u) continue;
+            const size_t l_suh_up = align256(static_cast<size_t>(lk_up) * sizeof(uint16_t));
+            const size_t l_svh_up = align256(static_cast<size_t>(ln_up) * sizeof(uint16_t));
+            const size_t l_suh_dn = align256(static_cast<size_t>(lk_dn) * sizeof(uint16_t));
+            const size_t l_svh_dn = align256(static_cast<size_t>(ln_dn) * sizeof(uint16_t));
+            const size_t w1_a     = align256(lw1);
+            const size_t w3_a     = align256(lw3);
+            const size_t w2_a     = align256(lw2);
+            const size_t lslot_b  = w1_a + l_suh_up + l_svh_up +
+                                    w3_a + l_suh_up + l_svh_up +
+                                    w2_a + l_suh_dn + l_svh_dn;
+
+            const size_t l_svh_up0 = align256(static_cast<size_t>(ln_up0) * sizeof(uint16_t));
+            const size_t l_suh_dn0 = align256(static_cast<size_t>(lk_dn0) * sizeof(uint16_t));
+            const uint64_t rslot_b =
+                static_cast<uint64_t>(align256(lw1_ref) + l_suh_up + l_svh_up0 +
+                                      align256(lw3_ref) + l_suh_up + l_svh_up0 +
+                                      align256(lw2_ref) + l_suh_dn0 + l_svh_dn);
+
+            lay_w1_tr_b[idx]          = w1_a;
+            lay_w3_tr_b[idx]          = w3_a;
+            lay_w2_tr_b[idx]          = w2_a;
+            lay_slot_bytes[idx]       = lslot_b;
+            ref_layer_slot_bytes[idx] = std::max<uint64_t>(rslot_b, static_cast<uint64_t>(lslot_b));
+            lay_exp_cap[idx]          = lcap;
+            max_w1_tr_b               = std::max(max_w1_tr_b, w1_a);
+            max_w3_tr_b               = std::max(max_w3_tr_b, w3_a);
+            max_w2_tr_b               = std::max(max_w2_tr_b, w2_a);
+            max_slot_bytes            = std::max(max_slot_bytes, lslot_b);
+            ref_max_slot_bytes        = std::max(ref_max_slot_bytes, ref_layer_slot_bytes[idx]);
+            min_ref_slot_bytes        = std::min(min_ref_slot_bytes, ref_layer_slot_bytes[idx]);
+            if (first_active_idx == n_stage) first_active_idx = idx;
         }
         ds4_exl3_stage_exps_       = total_stage_exps;
         ds4_exl3_stage_host_bytes_ = stage_host_bytes;
-        if (total_stage_exps == 0u || max_w1_b == 0u) return;
+        if (total_stage_exps == 0u || max_slot_bytes == 0u || first_active_idx == n_stage) return;
 
-        auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
         const size_t suh_up_b   = align256(static_cast<size_t>(k_up) * sizeof(uint16_t));
         const size_t svh_up_b   = align256(static_cast<size_t>(n_up) * sizeof(uint16_t));
         const size_t suh_dn_b   = align256(static_cast<size_t>(k_dn) * sizeof(uint16_t));
         const size_t svh_dn_b   = align256(static_cast<size_t>(n_dn) * sizeof(uint16_t));
-        const size_t w1_tr_b    = align256(max_w1_b);
-        const size_t w3_tr_b    = align256(max_w3_b);
-        const size_t w2_tr_b    = align256(max_w2_b);
-        const size_t slot_bytes = w1_tr_b + suh_up_b + svh_up_b +
-                                  w3_tr_b + suh_up_b + svh_up_b +
-                                  w2_tr_b + suh_dn_b + svh_dn_b;
+        const size_t stream_sb  = max_w1_tr_b + suh_up_b + svh_up_b +
+                                  max_w3_tr_b + suh_up_b + svh_up_b +
+                                  max_w2_tr_b + suh_dn_b + svh_dn_b;
+        max_slot_bytes          = std::max(max_slot_bytes, stream_sb);
+        ref_max_slot_bytes      = std::max<uint64_t>(ref_max_slot_bytes, static_cast<uint64_t>(max_slot_bytes));
+
+        ds4_exl3_max_w1_tr_b_ = max_w1_tr_b;
+        ds4_exl3_max_w3_tr_b_ = max_w3_tr_b;
+        ds4_exl3_max_w2_tr_b_ = max_w2_tr_b;
+        ds4_exl3_suh_up_b_    = suh_up_b;
+        ds4_exl3_svh_up_b_    = svh_up_b;
+        ds4_exl3_suh_dn_b_    = suh_dn_b;
+        ds4_exl3_svh_dn_b_    = svh_dn_b;
 
         const q4_dev_info di = dev_ops_->info(dev_);
         uint64_t min_res_b   = stage_holds_head_ ? (1152ull << 20) : (640ull << 20);
@@ -10867,18 +11448,16 @@ struct gpu_model::impl {
             const long mib = std::strtol(mrv, nullptr, 10);
             if (mib >= 128L && mib <= 8192L) min_res_b = static_cast<uint64_t>(mib) << 20;
         }
-        const auto hr_in = build_ds4_exl3_headroom_inputs(lo, hi, tp_n, ffs.len);
+        const auto hr_in   = build_ds4_exl3_headroom_inputs(lo, hi, tp_n, ffs.len);
         const auto hr_vram = maya::policy::compute_ds4_exl3_ledger_headroom(hr_in, UINT64_MAX);
-        // Reserve BOTH user/driver VRAM reserve AND planned KV + prefill-chunk scratch + TP comm
-        // headroom so large --max-context and --prefill-chunk never trip R3 ledger exhaustion.
         const uint64_t dynamic_runtime_hr =
             hr_vram.kv_headroom_bytes + hr_vram.chunk_scratch_bytes + hr_vram.tp_comm_headroom_bytes;
         const uint64_t reserve_floor = std::max<uint64_t>(vram_reserve_, min_res_b);
         const uint64_t total_vram_hold =
             (dynamic_runtime_hr > UINT64_MAX - reserve_floor) ? UINT64_MAX : (reserve_floor + dynamic_runtime_hr);
-        uint64_t budget              = (di.mem_free > total_vram_hold) ? (di.mem_free - total_vram_hold) : 0ull;
-        uint64_t ledger_avail        = UINT64_MAX;
-        bool     ledger_constrained  = false;
+        uint64_t budget             = (di.mem_free > total_vram_hold) ? (di.mem_free - total_vram_hold) : 0ull;
+        uint64_t ledger_avail       = UINT64_MAX;
+        bool     ledger_constrained = false;
         if (ledger_budget_active()) {
             const uint64_t lrem        = ledger_remaining_bytes();
             const uint64_t cur_pool    = d_ds4_exl3_exp_pool_.bytes;
@@ -10886,119 +11465,292 @@ struct gpu_model::impl {
                                              ? UINT64_MAX
                                              : ((cur_pool <= UINT64_MAX - lrem) ? (lrem + cur_pool) : UINT64_MAX);
             if (avail_total != UINT64_MAX) {
-                ledger_constrained = true;
-                // Reserve full KV + prefill-chunk scratch + TP comm + StepGraph/base headroom
-                // inside DeviceMemoryLedger so --max-context 480000 and --prefill-chunk 1024/2048
-                // never trip R3 device memory budget exceeded in tp_comm_create or late allocations.
+                ledger_constrained             = true;
                 const auto hr_led              = maya::policy::compute_ds4_exl3_ledger_headroom(hr_in, avail_total);
                 const uint64_t ledger_headroom = hr_led.total_headroom_bytes;
                 ledger_avail = (avail_total > ledger_headroom) ? (avail_total - ledger_headroom) : 0ull;
                 budget       = std::min<uint64_t>(budget, ledger_avail);
             }
         }
-        // Size n_slots conservatively against the largest TP rank slice (rank 0) so all ranks in a
-        // homogeneous TP4 group converge to the same slot count without over-allocating on smaller ranks.
-        size_t ref_slot_bytes = slot_bytes;
-        if (tp_on && ffs.tp_sliced && ffs.len > 0u) {
-            const auto ffs0 = ds4_compute_ff_shard(ds4_cfg_.n_ff, tp_n, 0u);
-            if (ffs0.len > ffs.len) {
-                ref_slot_bytes = static_cast<size_t>(
-                    (static_cast<uint64_t>(slot_bytes) * static_cast<uint64_t>(ffs0.len) + ffs.len - 1u) / ffs.len);
-            }
-        }
-        uint32_t n_slots = (ref_slot_bytes > 0u) ? static_cast<uint32_t>(budget / ref_slot_bytes) : 0u;
-        if (n_slots > total_stage_exps) n_slots = total_stage_exps;
-        if (ds4_exl3_vram_slots_cap_set_ && n_slots > ds4_exl3_vram_slots_cap_) {
-            n_slots = ds4_exl3_vram_slots_cap_;
-        }
+
         const bool effective_cpu_ram_lane = cpu_ram_lane_enabled_ && (force_cpu_ram_lane_env_ != 0);
         const bool explicit_zero_cap      = (ds4_exl3_vram_slots_cap_set_ && ds4_exl3_vram_slots_cap_ == 0u);
+        uint32_t slot_cap = total_stage_exps;
+        if (ds4_exl3_vram_slots_cap_set_ && slot_cap > ds4_exl3_vram_slots_cap_) {
+            slot_cap = ds4_exl3_vram_slots_cap_;
+        }
+
+        // Load expert profile (supporting 43-layer raw profiles & <model>/maya-ds4/expert-profile.bin)
+        // so per-layer slot counts are allocated greedily by marginal `share / ref_layer_slot_bytes`.
+        maya::policy::Ds4ExpertProfile prof{};
+        const std::string prof_path =
+            maya::policy::find_ds4_expert_profile(source.file().path(), expert_profile_path_);
+        const bool has_prof =
+            !prof_path.empty() && maya::policy::load_ds4_expert_profile_file(prof_path, n_layer, NE_c, prof);
+        const uint32_t ep_mod = (tp_on && !ffs.tp_sliced) ? tp_n : 1u;
+        const uint32_t ep_rem = (tp_on && !ffs.tp_sliced) ? tp_r : 0u;
+
+        auto sum_vec_u32 = [](const std::vector<uint32_t> &v) -> uint32_t {
+            uint32_t s = 0u;
+            for (uint32_t x : v) s += x;
+            return s;
+        };
+
+        std::vector<uint32_t> layer_slots(n_stage, 0u);
+        uint32_t n_stream_slots = 0u;
+        uint32_t cache_slots    = 0u;
+
+        // Multi-slot streaming ring tiers (RC5): 16 slots (2x8 half-rings) when >= 256 total slots,
+        // 8 slots (2x4 half-rings) when >= 64, 2 slots when >= 4, 1 slot when >= 2, 0 otherwise.
+        struct StreamTier {
+            uint32_t min_tot;
+            uint32_t stream_slots;
+        };
+        static constexpr StreamTier kStreamTiers[] = {
+            {256u, 16u},
+            {64u,  8u},
+            {4u,   2u},
+            {2u,   1u},
+        };
+        if (!explicit_zero_cap && slot_cap > 0u) {
+            bool planned_ok = false;
+            for (const auto &tier : kStreamTiers) {
+                const uint32_t want_s    = tier.stream_slots;
+                const uint64_t stream_b  = static_cast<uint64_t>(want_s) * ref_max_slot_bytes;
+                const uint32_t min_cache = tier.min_tot - want_s;
+                if (slot_cap >= tier.min_tot && budget >= stream_b &&
+                    (budget - stream_b) >= static_cast<uint64_t>(min_cache) * min_ref_slot_bytes) {
+                    auto cand = maya::policy::plan_ds4_exl3_layer_slots(
+                        has_prof ? &prof : nullptr, lo, hi, NE_c, ref_layer_slot_bytes,
+                        budget - stream_b, slot_cap - want_s, ep_mod, ep_rem);
+                    const uint32_t c_tot = sum_vec_u32(cand);
+                    if (c_tot >= min_cache) {
+                        layer_slots    = std::move(cand);
+                        cache_slots    = c_tot;
+                        n_stream_slots = want_s;
+                        planned_ok     = true;
+                        break;
+                    }
+                }
+            }
+            if (!planned_ok && budget >= min_ref_slot_bytes) {
+                auto cand = maya::policy::plan_ds4_exl3_layer_slots(
+                    has_prof ? &prof : nullptr, lo, hi, NE_c, ref_layer_slot_bytes,
+                    budget, slot_cap, ep_mod, ep_rem);
+                cache_slots    = sum_vec_u32(cand);
+                layer_slots    = std::move(cand);
+                n_stream_slots = 0u;
+                planned_ok     = (cache_slots > 0u);
+            }
+            if (!planned_ok && !ledger_constrained) {
+                layer_slots[first_active_idx] = 1u;
+                cache_slots                   = 1u;
+                n_stream_slots                = 0u;
+            }
+        }
+
+        auto compute_actual_pool_bytes = [&](const std::vector<uint32_t> &ls, uint32_t n_str,
+                                             uint32_t tot_cache) -> uint64_t {
+            uint64_t cb = 0ull;
+            if (tot_cache == 1u) {
+                // Single-slot safety: size to global max_slot_bytes so CPU-off overflow across any layer fits.
+                cb = static_cast<uint64_t>(max_slot_bytes);
+            } else {
+                for (uint32_t i = 0; i < n_stage; ++i) {
+                    cb += static_cast<uint64_t>(ls[i]) * static_cast<uint64_t>(lay_slot_bytes[i]);
+                }
+            }
+            return cb + static_cast<uint64_t>(n_str) * static_cast<uint64_t>(max_slot_bytes);
+        };
+
         if (ledger_constrained) {
-            while (n_slots > 0u) {
+            auto target_stream_for_total = [](uint32_t tot) -> uint32_t {
+                if (tot >= 256u) return 16u;
+                if (tot >= 64u)  return 8u;
+                if (tot >= 4u)   return 2u;
+                if (tot >= 2u)   return 1u;
+                return 0u;
+            };
+            while (cache_slots + n_stream_slots > 0u) {
                 const uint64_t aligned_req =
-                    LedgerTracker::align_up_u64(static_cast<uint64_t>(n_slots) * static_cast<uint64_t>(slot_bytes));
+                    LedgerTracker::align_up_u64(compute_actual_pool_bytes(layer_slots, n_stream_slots, cache_slots));
                 if (aligned_req <= ledger_avail &&
                     (aligned_req <= d_ds4_exl3_exp_pool_.bytes ||
                      ledger_can_allocate(aligned_req - d_ds4_exl3_exp_pool_.bytes))) {
                     break;
                 }
-                --n_slots;
-            }
-            if (n_slots == 0u && !explicit_zero_cap && !effective_cpu_ram_lane) {
-                const uint64_t one_req = LedgerTracker::align_up_u64(static_cast<uint64_t>(slot_bytes));
-                if (one_req <= ledger_avail &&
-                    (one_req <= d_ds4_exl3_exp_pool_.bytes ||
-                     ledger_can_allocate(one_req - d_ds4_exl3_exp_pool_.bytes))) {
-                    n_slots = 1u;
+                const uint32_t want_s = target_stream_for_total(cache_slots + n_stream_slots - 1u);
+                if (n_stream_slots > want_s) {
+                    --n_stream_slots;
+                } else if (cache_slots > 0u) {
+                    for (uint32_t i = n_stage; i-- > 0u;) {
+                        if (layer_slots[i] > 0u) {
+                            --layer_slots[i];
+                            --cache_slots;
+                            break;
+                        }
+                    }
+                } else {
+                    --n_stream_slots;
                 }
             }
-        } else if (n_slots < 1u && !explicit_zero_cap) {
-            n_slots = 1u;
+            if (cache_slots == 0u) {
+                n_stream_slots = 0u;
+                if (!explicit_zero_cap && !effective_cpu_ram_lane) {
+                    const uint64_t one_req = LedgerTracker::align_up_u64(static_cast<uint64_t>(max_slot_bytes));
+                    if (one_req <= ledger_avail &&
+                        (one_req <= d_ds4_exl3_exp_pool_.bytes ||
+                         ledger_can_allocate(one_req - d_ds4_exl3_exp_pool_.bytes))) {
+                        layer_slots[first_active_idx] = 1u;
+                        cache_slots                   = 1u;
+                    }
+                }
+            }
         }
-        if (n_slots == 0u) {
-            ds4_exl3_slot_bytes_     = slot_bytes;
+
+        ds4_exl3_layers_.assign(n_layer, Ds4Exl3LayerCache{});
+        for (uint32_t il = lo; il < hi; ++il) {
+            const uint32_t idx = il - lo;
+            auto &lc           = ds4_exl3_layers_[il];
+            lc.layer           = il;
+            lc.exp_cap         = lay_exp_cap[idx];
+            lc.slot_bytes      = lay_slot_bytes[idx];
+            lc.ref_slot_bytes  = static_cast<size_t>(ref_layer_slot_bytes[idx]);
+            lc.w1_tr_b         = lay_w1_tr_b[idx];
+            lc.w3_tr_b         = lay_w3_tr_b[idx];
+            lc.w2_tr_b         = lay_w2_tr_b[idx];
+        }
+
+        for (int b = 0; b < 2; ++b) {
+            wait_pinned_ev(ds4_stream_comp_ev_[b]);
+            wait_pinned_ev(ds4_stream_copy_ev_[b]);
+        }
+        drain_ds4_recent_async_promos(/*commit_ready=*/false, /*shutdown_worker=*/false);
+        ds4_stream_dirty_on_launch_ = false;
+
+        if (cache_slots == 0u) {
+            ds4_exl3_slot_bytes_     = max_slot_bytes;
             ds4_exl3_active_slots_   = 0u;
             ds4_exl3_borrowed_slots_ = 0u;
+            ds4_exl3_max_lend_slots_ = 0u;
             ds4_exl3_exp_slots_.clear();
-            ds4_exl3_lru_.clear();
             ds4_exl3_exp_map_.clear();
-            ds4_exl3_exp_picks_.clear();
             ds4_exl3_borrowed_saved_.clear();
             ds4_exl3_borrowed_lru_.clear();
-            ds4_exl3_stream_slots_[0] = ds4_exl3_exp_slot{};
-            ds4_exl3_stream_slots_[1] = ds4_exl3_exp_slot{};
+            ds4_exl3_stream_slots_.clear();
             ds4_tp_borrow_lender_.configure(0ull, false);
             ++ds4_exl3_residency_gen_;
             return;
         }
 
-        uint8_t *pool_base = static_cast<uint8_t *>(ensure_buf(d_ds4_exl3_exp_pool_, static_cast<size_t>(n_slots) * slot_bytes));
-        const uint32_t n_stream_slots = (n_slots >= 4u) ? 2u : ((n_slots >= 2u) ? 1u : 0u);
-        const uint32_t cache_slots    = n_slots - n_stream_slots;
-        ds4_exl3_slot_bytes_     = slot_bytes;
+        const uint64_t pool_bytes = compute_actual_pool_bytes(layer_slots, n_stream_slots, cache_slots);
+        uint8_t *pool_base = static_cast<uint8_t *>(ensure_buf(d_ds4_exl3_exp_pool_, static_cast<size_t>(pool_bytes)));
+        ds4_exl3_slot_bytes_     = max_slot_bytes;
         ds4_exl3_active_slots_   = cache_slots;
         ds4_exl3_borrowed_slots_ = 0u;
         ++ds4_exl3_residency_gen_;
-        ds4_exl3_exp_slots_.resize(cache_slots);
-        ds4_exl3_lru_.clear();
+        ds4_exl3_exp_slots_.assign(cache_slots, ds4_exl3_exp_slot{});
         ds4_exl3_exp_map_.clear();
-        ds4_exl3_exp_picks_.clear();
         ds4_exl3_borrowed_saved_.clear();
         ds4_exl3_borrowed_lru_.clear();
         ds4_exl3_borrowed_saved_.reserve(cache_slots);
         ds4_exl3_exp_map_.reserve(cache_slots * 2u);
-        auto init_slot_ptrs = [&](ds4_exl3_exp_slot &sl, uint8_t *p) {
-            sl.w1.p_trellis = p; p += w1_tr_b;
-            sl.w1.p_suh     = p; p += suh_up_b;
-            sl.w1.p_svh     = p; p += svh_up_b;
-            sl.w3.p_trellis = p; p += w3_tr_b;
-            sl.w3.p_suh     = p; p += suh_up_b;
-            sl.w3.p_svh     = p; p += svh_up_b;
-            sl.w2.p_trellis = p; p += w2_tr_b;
-            sl.w2.p_suh     = p; p += suh_dn_b;
-            sl.w2.p_svh     = p; p += svh_dn_b;
+
+        auto init_slot_ptrs = [&](ds4_exl3_exp_slot &sl, uint8_t *p, size_t w1_b, size_t w3_b, size_t w2_b,
+                                  size_t sb, uint32_t owner_il, bool is_stat) {
+            sl.w1.p_trellis   = p; p += w1_b;
+            sl.w1.p_suh       = p; p += suh_up_b;
+            sl.w1.p_svh       = p; p += svh_up_b;
+            sl.w3.p_trellis   = p; p += w3_b;
+            sl.w3.p_suh       = p; p += suh_up_b;
+            sl.w3.p_svh       = p; p += svh_up_b;
+            sl.w2.p_trellis   = p; p += w2_b;
+            sl.w2.p_suh       = p; p += suh_dn_b;
+            sl.w2.p_svh       = p; p += svh_dn_b;
             sl.key            = UINT64_MAX;
             sl.reserved_epoch = 0u;
+            sl.owner_layer    = owner_il;
+            sl.slot_bytes     = sb;
+            sl.w1_cap_b       = w1_b;
+            sl.w3_cap_b       = w3_b;
+            sl.w2_cap_b       = w2_b;
+            sl.is_static      = is_stat;
+            sl.borrowed       = false;
             sl.valid          = false;
         };
-        for (uint32_t s = 0; s < cache_slots; ++s) {
-            init_slot_ptrs(ds4_exl3_exp_slots_[s], pool_base + static_cast<size_t>(s) * slot_bytes);
-            ds4_exl3_lru_.push_back(s);
+
+        const uint32_t recent_target = maya::policy::resolve_ds4_recent_target();
+        uint8_t *cursor              = pool_base;
+        uint32_t cur_sid             = 0u;
+        for (uint32_t il = lo; il < hi; ++il) {
+            const uint32_t idx = il - lo;
+            auto &lc           = ds4_exl3_layers_[il];
+            const uint32_t ns  = layer_slots[idx];
+            lc.slot_begin      = cur_sid;
+            lc.n_slots         = ns;
+            lc.recent_lru.clear();
+            lc.clear_decode_hist();
+            if (ns == 0u) {
+                lc.n_static = 0u;
+                lc.n_recent = 0u;
+                continue;
+            }
+            const auto sp = maya::policy::compute_ds4_layer_pool_split(ns, lc.exp_cap, repeatable_, recent_target);
+            lc.n_static   = sp.statics;
+            lc.n_recent   = sp.recent;
+            const bool single_max = (cache_slots == 1u && ns == 1u);
+            const size_t use_w1   = single_max ? max_w1_tr_b : lc.w1_tr_b;
+            const size_t use_w3   = single_max ? max_w3_tr_b : lc.w3_tr_b;
+            const size_t use_w2   = single_max ? max_w2_tr_b : lc.w2_tr_b;
+            const size_t use_sb   = single_max ? max_slot_bytes : lc.slot_bytes;
+            for (uint32_t j = 0u; j < ns; ++j) {
+                const uint32_t sid  = cur_sid++;
+                const bool is_stat  = (j < lc.n_static);
+                init_slot_ptrs(ds4_exl3_exp_slots_[sid], cursor, use_w1, use_w3, use_w2, use_sb, il, is_stat);
+                cursor += use_sb;
+                if (!is_stat) {
+                    lc.recent_lru.push_back(sid);
+                }
+            }
         }
-        ds4_exl3_stream_slots_[0] = ds4_exl3_exp_slot{};
-        ds4_exl3_stream_slots_[1] = ds4_exl3_exp_slot{};
+        ds4_exl3_stream_slots_.assign(n_stream_slots, ds4_exl3_exp_slot{});
         for (uint32_t ss = 0; ss < n_stream_slots; ++ss) {
-            init_slot_ptrs(ds4_exl3_stream_slots_[ss],
-                           pool_base + static_cast<size_t>(cache_slots + ss) * slot_bytes);
+            init_slot_ptrs(ds4_exl3_stream_slots_[ss], cursor, max_w1_tr_b, max_w3_tr_b, max_w2_tr_b,
+                           max_slot_bytes, UINT32_MAX, false);
+            cursor += max_slot_bytes;
         }
 
-        // Configure reversible DS4_TP_BORROW lender (borrows up to half of expert cache slots during large T>1 prompts).
-        // Disabled in --repeatable mode so VRAM expert residency remains fixed across steps and requests.
+        // Configure reversible DS4_TP_BORROW lender (borrows from tail recent slots first, falling back
+        // to tail slots for small test caches; disabled in --repeatable mode).
         configure_ds4_tp_borrow_lender(cache_slots);
     }
 
+    // Collects up to `max_count` currently-active (non-borrowed) slot IDs in deterministic borrow order:
+    //   Pass 1: evictable `recent` slots from the tail of the pool backwards (never touching statics on real models).
+    //   Pass 2: tail `static` slots ONLY if `max_count` exceeds available recent slots (small unit-test caches).
+    // Always leaves at least 1 active slot unborrowed (`limit <= ds4_exl3_active_slots_ - 1`).
+    std::vector<uint32_t> collect_ds4_exl3_borrow_sids(uint32_t max_count) const {
+        std::vector<uint32_t> sids;
+        if (max_count == 0u || ds4_exl3_active_slots_ < 2u || ds4_exl3_exp_slots_.empty()) return sids;
+        const uint32_t limit = std::min<uint32_t>(max_count, ds4_exl3_active_slots_ - 1u);
+        sids.reserve(limit);
+        for (size_t i = ds4_exl3_exp_slots_.size(); i-- > 0u && sids.size() < limit;) {
+            const auto &sl = ds4_exl3_exp_slots_[i];
+            if (!sl.borrowed && !sl.is_static) {
+                sids.push_back(static_cast<uint32_t>(i));
+            }
+        }
+        for (size_t i = ds4_exl3_exp_slots_.size(); i-- > 0u && sids.size() < limit;) {
+            const auto &sl = ds4_exl3_exp_slots_[i];
+            if (!sl.borrowed && sl.is_static) {
+                sids.push_back(static_cast<uint32_t>(i));
+            }
+        }
+        return sids;
+    }
+
     void configure_ds4_tp_borrow_lender(uint32_t res_slots) {
-        bool borrow_en = (res_slots >= 2u) && (ds4_exl3_slot_bytes_ > 0u);
+        bool borrow_en = (res_slots >= 2u) && !ds4_exl3_exp_slots_.empty();
         if (const char *bv = std::getenv("MAYA_DS4_TP_BORROW"); bv && bv[0]) {
             borrow_en = borrow_en && (std::strcmp(bv, "0") != 0 && std::strcmp(bv, "off") != 0);
         } else if (const char *bv2 = std::getenv("DS4_TP_BORROW"); bv2 && bv2[0]) {
@@ -11006,14 +11758,25 @@ struct gpu_model::impl {
         }
         if (repeatable_) borrow_en = false;
         const uint32_t max_lend_slots = borrow_en ? std::max<uint32_t>(1u, res_slots / 2u) : 0u;
-        ds4_tp_borrow_lender_.configure(
-            static_cast<uint64_t>(max_lend_slots) * ds4_exl3_slot_bytes_, borrow_en);
+        ds4_exl3_max_lend_slots_      = max_lend_slots;
+        uint64_t max_lend_bytes       = 0ull;
+        if (borrow_en && max_lend_slots > 0u) {
+            const auto cand = collect_ds4_exl3_borrow_sids(max_lend_slots);
+            for (uint32_t sid : cand) {
+                max_lend_bytes += static_cast<uint64_t>(ds4_exl3_exp_slots_[sid].slot_bytes);
+            }
+        }
+        ds4_tp_borrow_lender_.configure(max_lend_bytes, borrow_en && max_lend_bytes > 0ull);
+    }
+
+    bool has_ds4_exl3_stream_slot() const noexcept {
+        return !ds4_exl3_stream_slots_.empty() && ds4_exl3_stream_slots_[0].w1.p_trellis != nullptr;
     }
 
     uint32_t ds4_exl3_stream_slot_count() const noexcept {
         uint32_t cnt = 0u;
-        for (uint32_t s = 0u; s < 2u; ++s) {
-            if (ds4_exl3_stream_slots_[s].w1.p_trellis != nullptr) ++cnt;
+        for (const auto &ss : ds4_exl3_stream_slots_) {
+            if (ss.w1.p_trellis != nullptr) ++cnt;
         }
         return cnt;
     }
@@ -11021,29 +11784,55 @@ struct gpu_model::impl {
     // Plan how many idle tail expert-cache slots this rank can lend for a prompt request (0 if ineligible).
     uint32_t ds4_tp_borrow_plan_slots(uint64_t requested_bytes) const noexcept {
         if (!ds4_exl3_active_ || repeatable_ || !ds4_tp_borrow_lender_.enabled() ||
-            ds4_exl3_slot_bytes_ == 0u || ds4_exl3_active_slots_ < 2u ||
-            ds4_exl3_exp_slots_.size() < 2u || requested_bytes == 0u) {
+            ds4_exl3_active_slots_ < 2u || ds4_exl3_exp_slots_.size() < 2u || requested_bytes == 0u) {
             return 0u;
         }
         const uint64_t avail = ds4_tp_borrow_lender_.available_to_lend();
-        if (avail < ds4_exl3_slot_bytes_) return 0u;
-        const uint64_t req_slots = (requested_bytes - 1u) / ds4_exl3_slot_bytes_ + 1u;
-        const uint64_t max_add   = avail / ds4_exl3_slot_bytes_;
-        const uint64_t take      = std::min<uint64_t>(req_slots, max_add);
-        const uint64_t capped    = std::min<uint64_t>(take, static_cast<uint64_t>(ds4_exl3_active_slots_ - 1u));
-        return static_cast<uint32_t>(capped);
+        const uint32_t rem_lend_slots =
+            (ds4_exl3_max_lend_slots_ > ds4_exl3_borrowed_slots_)
+                ? (ds4_exl3_max_lend_slots_ - ds4_exl3_borrowed_slots_)
+                : 0u;
+        const uint32_t max_take = std::min<uint32_t>(rem_lend_slots, ds4_exl3_active_slots_ - 1u);
+        if (avail == 0ull || max_take == 0u) return 0u;
+
+        uint64_t sum_b = 0ull;
+        uint32_t take  = 0u;
+        // Walk exact borrow priority order without heap allocation: Pass 1 (tail recent), Pass 2 (tail static).
+        for (int pass = 0; pass < 2 && take < max_take && sum_b < requested_bytes; ++pass) {
+            const bool want_static = (pass == 1);
+            for (size_t i = ds4_exl3_exp_slots_.size(); i-- > 0u && take < max_take && sum_b < requested_bytes;) {
+                const auto &sl = ds4_exl3_exp_slots_[i];
+                if (sl.borrowed || sl.is_static != want_static) continue;
+                const uint64_t sb = static_cast<uint64_t>(sl.slot_bytes);
+                if (sb == 0ull || sb > avail - sum_b) return take;
+                sum_b += sb;
+                ++take;
+            }
+        }
+        return take;
     }
 
-    // Reversible DS4_TP_BORROW: borrow an exact slot count from tail expert-cache slots during T>1 prompt chunks.
+    // Reversible DS4_TP_BORROW: borrow an exact slot count (preferring tail recent slots first) during T>1 prompts.
     uint64_t ds4_tp_borrow_slots_for_prompt(uint32_t take) {
         if (!ds4_exl3_active_ || repeatable_ || !ds4_tp_borrow_lender_.enabled() ||
-            ds4_exl3_slot_bytes_ == 0u || ds4_exl3_exp_slots_.size() < 2u ||
-            take == 0u || take >= ds4_exl3_active_slots_) {
+            ds4_exl3_exp_slots_.size() < 2u || take == 0u || take >= ds4_exl3_active_slots_) {
             return 0ull;
         }
-        const uint64_t avail  = ds4_tp_borrow_lender_.available_to_lend();
-        const uint64_t need_b = static_cast<uint64_t>(take) * ds4_exl3_slot_bytes_;
-        if (avail < need_b) return 0ull;
+        drain_ds4_recent_async_promos(/*commit_ready=*/true, /*shutdown_worker=*/false);
+        const uint32_t rem_lend_slots =
+            (ds4_exl3_max_lend_slots_ > ds4_exl3_borrowed_slots_)
+                ? (ds4_exl3_max_lend_slots_ - ds4_exl3_borrowed_slots_)
+                : 0u;
+        if (take > rem_lend_slots) return 0ull;
+
+        const auto borrow_sids = collect_ds4_exl3_borrow_sids(take);
+        if (borrow_sids.size() < take) return 0ull;
+        uint64_t need_b = 0ull;
+        for (uint32_t sid : borrow_sids) {
+            need_b += static_cast<uint64_t>(ds4_exl3_exp_slots_[sid].slot_bytes);
+        }
+        const uint64_t avail = ds4_tp_borrow_lender_.available_to_lend();
+        if (need_b == 0ull || avail < need_b) return 0ull;
 
         // Reserve all bookkeeping BEFORE mutating lender or cache state so an allocation failure
         // leaves this rank completely untouched (strong exception safety).
@@ -11060,45 +11849,52 @@ struct gpu_model::impl {
         const uint64_t lent = ds4_tp_borrow_lender_.lend_for_decode(need_b);
         if (lent < need_b) return 0ull;
 
-        const uint32_t new_active = ds4_exl3_active_slots_ - take;
-        // Temporarily withdraw borrowed tail slots [new_active .. ds4_exl3_active_slots_) from LRU & map
-        // while preserving their (sid, key, LRU node, map node) so reclaim restores untouched hot
-        // residents with zero H2D copies and zero heap allocations.
-        for (uint32_t sid = new_active; sid < ds4_exl3_active_slots_; ++sid) {
+        // Temporarily withdraw selected slots from per-layer LRU & map while preserving their
+        // (sid, owner_layer, key, was_static, LRU node, map node) so reclaim restores untouched
+        // hot residents with zero H2D copies and zero heap allocations.
+        for (uint32_t sid : borrow_sids) {
             auto &sl = ds4_exl3_exp_slots_[sid];
             BorrowedExl3Slot bs{};
-            bs.sid = sid;
+            bs.sid         = sid;
+            bs.owner_layer = sl.owner_layer;
+            bs.was_static  = sl.is_static;
             if (sl.valid) {
-                bs.key = sl.key;
+                bs.key   = sl.key;
                 auto mit = ds4_exl3_exp_map_.find(sl.key);
                 if (mit != ds4_exl3_exp_map_.end()) {
-                    bs.lru_it  = mit->second.second;
-                    bs.has_lru = true;
-                    ds4_exl3_borrowed_lru_.splice(ds4_exl3_borrowed_lru_.end(), ds4_exl3_lru_, bs.lru_it);
+                    if (mit->second.has_lru && sl.owner_layer < ds4_exl3_layers_.size()) {
+                        bs.lru_it  = mit->second.lru_it;
+                        bs.has_lru = true;
+                        ds4_exl3_borrowed_lru_.splice(ds4_exl3_borrowed_lru_.end(),
+                                                      ds4_exl3_layers_[sl.owner_layer].recent_lru, bs.lru_it);
+                    }
                     bs.map_node = ds4_exl3_exp_map_.extract(mit);
                     bs.has_map  = !bs.map_node.empty();
-                } else {
-                    auto lit = std::find(ds4_exl3_lru_.begin(), ds4_exl3_lru_.end(), sid);
-                    if (lit != ds4_exl3_lru_.end()) {
+                } else if (!sl.is_static && sl.owner_layer < ds4_exl3_layers_.size()) {
+                    auto &lru = ds4_exl3_layers_[sl.owner_layer].recent_lru;
+                    auto lit  = std::find(lru.begin(), lru.end(), sid);
+                    if (lit != lru.end()) {
                         bs.lru_it  = lit;
                         bs.has_lru = true;
-                        ds4_exl3_borrowed_lru_.splice(ds4_exl3_borrowed_lru_.end(), ds4_exl3_lru_, lit);
+                        ds4_exl3_borrowed_lru_.splice(ds4_exl3_borrowed_lru_.end(), lru, lit);
                     }
                 }
                 sl.valid = false;
                 sl.key   = UINT64_MAX;
-            } else {
-                auto lit = std::find(ds4_exl3_lru_.begin(), ds4_exl3_lru_.end(), sid);
-                if (lit != ds4_exl3_lru_.end()) {
+            } else if (!sl.is_static && sl.owner_layer < ds4_exl3_layers_.size()) {
+                auto &lru = ds4_exl3_layers_[sl.owner_layer].recent_lru;
+                auto lit  = std::find(lru.begin(), lru.end(), sid);
+                if (lit != lru.end()) {
                     bs.lru_it  = lit;
                     bs.has_lru = true;
-                    ds4_exl3_borrowed_lru_.splice(ds4_exl3_borrowed_lru_.end(), ds4_exl3_lru_, lit);
+                    ds4_exl3_borrowed_lru_.splice(ds4_exl3_borrowed_lru_.end(), lru, lit);
                 }
             }
+            sl.borrowed       = true;
             sl.reserved_epoch = 0u;
             ds4_exl3_borrowed_saved_.push_back(std::move(bs));
         }
-        ds4_exl3_active_slots_   = new_active;
+        ds4_exl3_active_slots_   -= take;
         ds4_exl3_borrowed_slots_ += take;
         ++ds4_exl3_residency_gen_;
         return lent;
@@ -11109,7 +11905,7 @@ struct gpu_model::impl {
         return ds4_tp_borrow_slots_for_prompt(ds4_tp_borrow_plan_slots(requested_bytes));
     }
 
-    // Atomically reclaim 100% of DS4_TP_BORROW slots before T==1 decode.
+    // Atomically reclaim 100% of DS4_TP_BORROW slots before T==1 decode (0 H2D copies).
     uint64_t ds4_tp_reclaim_for_decode() {
         if (ds4_exl3_borrowed_slots_ == 0u && ds4_tp_borrow_lender_.lent_bytes() == 0u) {
             return 0ull;
@@ -11123,59 +11919,86 @@ struct gpu_model::impl {
                 --test_fail_ds4_tp_reclaim_after_;
             }
             if (ds4_exl3_borrowed_slots_ > 0u) {
-                const uint32_t orig_active = ds4_exl3_active_slots_;
-                const uint32_t restore_end = std::min<uint32_t>(
-                    ds4_exl3_active_slots_ + ds4_exl3_borrowed_slots_,
-                    static_cast<uint32_t>(ds4_exl3_exp_slots_.size()));
+                uint32_t restored = 0u;
                 for (auto &bs : ds4_exl3_borrowed_saved_) {
-                    if (bs.sid < orig_active || bs.sid >= restore_end) continue;
+                    if (bs.sid >= ds4_exl3_exp_slots_.size()) continue;
                     auto &sl = ds4_exl3_exp_slots_[bs.sid];
+                    if (!sl.borrowed) continue;
+                    sl.borrowed       = false;
                     sl.reserved_epoch = 0u;
+                    ++restored;
                     const bool can_restore_key =
                         (bs.key != UINT64_MAX) &&
                         (ds4_exl3_exp_map_.find(bs.key) == ds4_exl3_exp_map_.end());
-                    if (can_restore_key) {
-                        if (bs.has_lru) {
-                            ds4_exl3_lru_.splice(ds4_exl3_lru_.begin(), ds4_exl3_borrowed_lru_, bs.lru_it);
-                            bs.has_lru = false;
-                        } else {
-                            ds4_exl3_lru_.push_front(bs.sid);
-                        }
-                        auto lru_begin = ds4_exl3_lru_.begin();
-                        if (bs.has_map && !bs.map_node.empty()) {
-                            bs.map_node.mapped() = std::make_pair(bs.sid, lru_begin);
-                            auto ins = ds4_exl3_exp_map_.insert(std::move(bs.map_node));
-                            bs.has_map = false;
-                            if (ins.inserted) {
+                    if (bs.was_static) {
+                        if (can_restore_key) {
+                            if (bs.has_map && !bs.map_node.empty()) {
+                                bs.map_node.mapped() = Ds4Exl3MapEntry{bs.sid, /*has_lru=*/false, {}};
+                                auto ins             = ds4_exl3_exp_map_.insert(std::move(bs.map_node));
+                                bs.has_map           = false;
+                                if (ins.inserted) {
+                                    sl.key   = bs.key;
+                                    sl.valid = true;
+                                } else {
+                                    sl.key   = UINT64_MAX;
+                                    sl.valid = false;
+                                }
+                            } else {
+                                ds4_exl3_exp_map_.emplace(bs.key, Ds4Exl3MapEntry{bs.sid, /*has_lru=*/false, {}});
                                 sl.key   = bs.key;
                                 sl.valid = true;
-                            } else {
-                                ds4_exl3_lru_.splice(ds4_exl3_lru_.end(), ds4_exl3_lru_, lru_begin);
-                                sl.valid = false;
-                                sl.key   = UINT64_MAX;
                             }
                         } else {
-                            ds4_exl3_exp_map_.emplace(bs.key, std::make_pair(bs.sid, lru_begin));
-                            sl.key   = bs.key;
-                            sl.valid = true;
+                            sl.valid    = false;
+                            sl.key      = UINT64_MAX;
+                            bs.map_node = {};
+                            bs.has_map  = false;
                         }
-                    } else {
-                        sl.valid = false;
-                        sl.key   = UINT64_MAX;
-                        if (bs.has_lru) {
-                            ds4_exl3_lru_.splice(ds4_exl3_lru_.end(), ds4_exl3_borrowed_lru_, bs.lru_it);
-                            bs.has_lru = false;
+                    } else if (bs.owner_layer < ds4_exl3_layers_.size()) {
+                        auto &lru = ds4_exl3_layers_[bs.owner_layer].recent_lru;
+                        if (can_restore_key) {
+                            if (bs.has_lru) {
+                                lru.splice(lru.begin(), ds4_exl3_borrowed_lru_, bs.lru_it);
+                                bs.has_lru = false;
+                            } else {
+                                lru.push_front(bs.sid);
+                            }
+                            auto lru_begin = lru.begin();
+                            if (bs.has_map && !bs.map_node.empty()) {
+                                bs.map_node.mapped() = Ds4Exl3MapEntry{bs.sid, /*has_lru=*/true, lru_begin};
+                                auto ins             = ds4_exl3_exp_map_.insert(std::move(bs.map_node));
+                                bs.has_map           = false;
+                                if (ins.inserted) {
+                                    sl.key   = bs.key;
+                                    sl.valid = true;
+                                } else {
+                                    lru.splice(lru.end(), lru, lru_begin);
+                                    sl.valid = false;
+                                    sl.key   = UINT64_MAX;
+                                }
+                            } else {
+                                ds4_exl3_exp_map_.emplace(bs.key, Ds4Exl3MapEntry{bs.sid, /*has_lru=*/true, lru_begin});
+                                sl.key   = bs.key;
+                                sl.valid = true;
+                            }
                         } else {
-                            ds4_exl3_lru_.push_back(bs.sid);
+                            sl.valid = false;
+                            sl.key   = UINT64_MAX;
+                            if (bs.has_lru) {
+                                lru.splice(lru.end(), ds4_exl3_borrowed_lru_, bs.lru_it);
+                                bs.has_lru = false;
+                            } else {
+                                lru.push_back(bs.sid);
+                            }
+                            bs.map_node = {};
+                            bs.has_map  = false;
                         }
-                        bs.map_node = {};
-                        bs.has_map  = false;
                     }
                 }
                 ds4_exl3_borrowed_saved_.clear();
                 ds4_exl3_borrowed_lru_.clear();
-                ds4_exl3_active_slots_   = restore_end;
-                ds4_exl3_borrowed_slots_ = 0u;
+                ds4_exl3_active_slots_   += restored;
+                ds4_exl3_borrowed_slots_  = 0u;
                 ++ds4_exl3_residency_gen_;
             }
             return ds4_tp_borrow_lender_.reclaim_for_prefill();
@@ -11186,26 +12009,56 @@ struct gpu_model::impl {
     }
 
     std::vector<uint64_t> ds4_exl3_resident_keys() const {
-        if (ds4_exl3_lru_.size() != ds4_exl3_active_slots_) {
-            throw std::runtime_error("gpu_model(ds4): EXL3 LRU size mismatch with active slots");
-        }
+        const_cast<impl *>(this)->drain_ds4_recent_async_promos(/*commit_ready=*/true, /*shutdown_worker=*/false);
         std::vector<uint64_t> keys;
         keys.reserve(ds4_exl3_active_slots_);
-        size_t valid_cnt = 0u;
+        uint32_t active_cnt   = 0u;
+        uint32_t borrowed_cnt = 0u;
+        size_t   valid_cnt    = 0u;
+        std::vector<uint32_t> layer_active_recent(ds4_exl3_layers_.size(), 0u);
         for (uint32_t sid = 0u; sid < ds4_exl3_exp_slots_.size(); ++sid) {
             const auto &sl = ds4_exl3_exp_slots_[sid];
-            if (sid < ds4_exl3_active_slots_) {
+            if (!sl.borrowed) {
+                ++active_cnt;
+                if (!sl.is_static && sl.owner_layer < layer_active_recent.size()) {
+                    ++layer_active_recent[sl.owner_layer];
+                }
                 if (sl.valid) {
                     ++valid_cnt;
                     auto mit = ds4_exl3_exp_map_.find(sl.key);
-                    if (mit == ds4_exl3_exp_map_.end() || mit->second.first != sid || *mit->second.second != sid) {
-                        throw std::runtime_error("gpu_model(ds4): EXL3 resident map/LRU mismatch");
+                    if (mit == ds4_exl3_exp_map_.end() || mit->second.sid != sid) {
+                        throw std::runtime_error("gpu_model(ds4): EXL3 resident map mismatch");
+                    }
+                    if (sl.is_static) {
+                        if (mit->second.has_lru) {
+                            throw std::runtime_error("gpu_model(ds4): static EXL3 slot unexpectedly in LRU");
+                        }
+                    } else {
+                        if (!mit->second.has_lru || *mit->second.lru_it != sid) {
+                            throw std::runtime_error("gpu_model(ds4): recent EXL3 slot LRU mismatch");
+                        }
                     }
                     keys.push_back(sl.key);
                 }
             } else {
+                ++borrowed_cnt;
                 if (sl.valid || sl.key != UINT64_MAX) {
-                    throw std::runtime_error("gpu_model(ds4): borrowed EXL3 tail slot still marked valid");
+                    throw std::runtime_error("gpu_model(ds4): borrowed EXL3 slot still marked valid");
+                }
+            }
+        }
+        if (active_cnt != ds4_exl3_active_slots_ || borrowed_cnt != ds4_exl3_borrowed_slots_) {
+            throw std::runtime_error("gpu_model(ds4): EXL3 active/borrowed slot count mismatch");
+        }
+        for (size_t il = 0u; il < ds4_exl3_layers_.size(); ++il) {
+            const auto &lc = ds4_exl3_layers_[il];
+            if (lc.recent_lru.size() != layer_active_recent[il]) {
+                throw std::runtime_error("gpu_model(ds4): EXL3 per-layer recent LRU size mismatch");
+            }
+            for (uint32_t sid : lc.recent_lru) {
+                if (sid >= ds4_exl3_exp_slots_.size() || ds4_exl3_exp_slots_[sid].owner_layer != il ||
+                    ds4_exl3_exp_slots_[sid].is_static || ds4_exl3_exp_slots_[sid].borrowed) {
+                    throw std::runtime_error("gpu_model(ds4): EXL3 per-layer recent LRU invalid member");
                 }
             }
         }
@@ -11216,38 +12069,209 @@ struct gpu_model::impl {
         return keys;
     }
 
+    std::vector<uint64_t> ds4_exl3_static_resident_keys() const {
+        std::vector<uint64_t> keys;
+        for (const auto &sl : ds4_exl3_exp_slots_) {
+            if (!sl.borrowed && sl.valid && sl.is_static) keys.push_back(sl.key);
+        }
+        std::sort(keys.begin(), keys.end());
+        return keys;
+    }
+
+    std::vector<uint64_t> ds4_exl3_recent_resident_keys() const {
+        const_cast<impl *>(this)->drain_ds4_recent_async_promos(/*commit_ready=*/true, /*shutdown_worker=*/false);
+        std::vector<uint64_t> keys;
+        for (const auto &sl : ds4_exl3_exp_slots_) {
+            if (!sl.borrowed && sl.valid && !sl.is_static) keys.push_back(sl.key);
+        }
+        std::sort(keys.begin(), keys.end());
+        return keys;
+    }
+
+    // Returns layer `il`'s active `recent_lru` keys in EXACT MRU-to-LRU order (unsorted).
+    std::vector<uint64_t> ds4_exl3_layer_recent_lru_keys(uint32_t il) const {
+        const_cast<impl *>(this)->drain_ds4_recent_async_promos(/*commit_ready=*/true, /*shutdown_worker=*/false);
+        std::vector<uint64_t> keys;
+        if (il < ds4_exl3_layers_.size()) {
+            for (uint32_t sid : ds4_exl3_layers_[il].recent_lru) {
+                if (sid < ds4_exl3_exp_slots_.size() && !ds4_exl3_exp_slots_[sid].borrowed &&
+                    ds4_exl3_exp_slots_[sid].valid) {
+                    keys.push_back(ds4_exl3_exp_slots_[sid].key);
+                }
+            }
+        }
+        return keys;
+    }
+
     void sync_ds4_exl3_tp_group_caps(uint32_t aligned_res_slots, uint32_t aligned_stream_slots) {
         if (!ds4_exl3_active_) return;
+        const uint32_t clamped_stream =
+            std::min<uint32_t>(aligned_stream_slots, static_cast<uint32_t>(ds4_exl3_stream_slots_.size()));
+        if (ds4_exl3_borrowed_slots_ == 0u &&
+            aligned_res_slots >= ds4_exl3_active_slots_ &&
+            clamped_stream >= ds4_exl3_stream_slots_.size()) {
+            return;
+        }
+        drain_ds4_recent_async_promos(/*commit_ready=*/true, /*shutdown_worker=*/false);
         bool changed = false;
         if (ds4_exl3_borrowed_slots_ > 0u) {
             (void) ds4_tp_reclaim_for_decode();
         }
         if (aligned_res_slots < ds4_exl3_active_slots_) {
-            for (uint32_t sid = aligned_res_slots; sid < ds4_exl3_active_slots_; ++sid) {
-                auto &sl = ds4_exl3_exp_slots_[sid];
-                if (sl.valid) {
-                    auto mit = ds4_exl3_exp_map_.find(sl.key);
-                    if (mit != ds4_exl3_exp_map_.end()) {
-                        ds4_exl3_lru_.erase(mit->second.second);
-                        ds4_exl3_exp_map_.erase(mit);
-                    }
-                    sl.valid = false;
-                    sl.key   = UINT64_MAX;
-                } else {
-                    ds4_exl3_lru_.remove(sid);
+            if (aligned_res_slots == 0u) {
+                ds4_exl3_exp_slots_.clear();
+                ds4_exl3_exp_map_.clear();
+                for (auto &lc : ds4_exl3_layers_) {
+                    lc.slot_begin = 0u;
+                    lc.n_slots    = 0u;
+                    lc.n_static   = 0u;
+                    lc.n_recent   = 0u;
+                    lc.recent_lru.clear();
+                    lc.clear_decode_hist();
                 }
-                sl.reserved_epoch = 0u;
+                ds4_exl3_active_slots_ = 0u;
+            } else {
+                const auto [lo, hi] = stage_bounds(n_layer);
+                const uint32_t n_stage = (lo < hi) ? (hi - lo) : 0u;
+                const uint32_t NE_c    = ds4_cfg_.n_expert;
+                const bool tp_on       = ds4_tp_active();
+                const uint32_t tp_n    = tp_on ? tp_cfg_.tp_degree : 1u;
+                const uint32_t tp_r    = tp_on ? tp_cfg_.tp_rank : 0u;
+                const auto ffs         = ds4_compute_ff_shard(ds4_cfg_.n_ff, tp_n, tp_r);
+                const uint32_t ep_mod  = (tp_on && !ffs.tp_sliced) ? tp_n : 1u;
+                const uint32_t ep_rem  = (tp_on && !ffs.tp_sliced) ? tp_r : 0u;
+
+                std::vector<uint64_t> ref_units(n_stage, 0ull);
+                std::vector<uint32_t> cur_n(n_stage, 0u);
+                for (uint32_t i = 0u; i < n_stage; ++i) {
+                    const uint32_t il = lo + i;
+                    if (il < ds4_exl3_layers_.size()) {
+                        ref_units[i] = static_cast<uint64_t>(ds4_exl3_layers_[il].ref_slot_bytes);
+                        cur_n[i]     = ds4_exl3_layers_[il].n_slots;
+                    }
+                }
+                maya::policy::Ds4ExpertProfile prof{};
+                const std::string prof_path =
+                    maya::policy::find_ds4_expert_profile(source.file().path(), expert_profile_path_);
+                const bool has_prof =
+                    !prof_path.empty() && maya::policy::load_ds4_expert_profile_file(prof_path, n_layer, NE_c, prof);
+
+                auto want = maya::policy::plan_ds4_exl3_layer_slots(
+                    has_prof ? &prof : nullptr, lo, hi, NE_c, ref_units,
+                    std::numeric_limits<uint64_t>::max(), aligned_res_slots, ep_mod, ep_rem);
+                std::vector<uint32_t> new_n(n_stage, 0u);
+                uint32_t sum_new = 0u;
+                for (uint32_t i = 0u; i < n_stage; ++i) {
+                    new_n[i] = std::min(cur_n[i], (i < want.size()) ? want[i] : 0u);
+                    sum_new += new_n[i];
+                }
+                while (sum_new < aligned_res_slots) {
+                    bool prog = false;
+                    for (uint32_t i = 0u; i < n_stage && sum_new < aligned_res_slots; ++i) {
+                        if (new_n[i] < cur_n[i]) {
+                            ++new_n[i];
+                            ++sum_new;
+                            prog = true;
+                        }
+                    }
+                    if (!prog) break;
+                }
+                while (sum_new > aligned_res_slots) {
+                    bool prog = false;
+                    for (uint32_t i = n_stage; i-- > 0u && sum_new > aligned_res_slots;) {
+                        if (new_n[i] > 0u) {
+                            --new_n[i];
+                            --sum_new;
+                            prog = true;
+                        }
+                    }
+                    if (!prog) break;
+                }
+
+                const uint32_t recent_target = maya::policy::resolve_ds4_recent_target();
+                std::vector<ds4_exl3_exp_slot> new_slots;
+                new_slots.reserve(sum_new);
+                for (uint32_t il = 0u; il < ds4_exl3_layers_.size(); ++il) {
+                    auto &lc = ds4_exl3_layers_[il];
+                    lc.recent_lru.clear();
+                    if (il < lo || il >= hi) {
+                        lc.slot_begin = 0u;
+                        lc.n_slots    = 0u;
+                        lc.n_static   = 0u;
+                        lc.n_recent   = 0u;
+                        continue;
+                    }
+                    const uint32_t keep_n    = new_n[il - lo];
+                    const uint32_t old_begin = lc.slot_begin;
+                    const auto sp =
+                        maya::policy::compute_ds4_layer_pool_split(keep_n, lc.exp_cap, repeatable_, recent_target);
+                    lc.slot_begin = static_cast<uint32_t>(new_slots.size());
+                    lc.n_slots    = keep_n;
+                    lc.n_static   = sp.statics;
+                    lc.n_recent   = sp.recent;
+                    for (uint32_t j = 0u; j < keep_n; ++j) {
+                        ds4_exl3_exp_slot sl = ds4_exl3_exp_slots_[old_begin + j];
+                        sl.is_static         = (j < lc.n_static);
+                        sl.borrowed          = false;
+                        sl.reserved_epoch    = 0u;
+                        const uint32_t nsid  = static_cast<uint32_t>(new_slots.size());
+                        new_slots.push_back(sl);
+                        if (!sl.is_static) {
+                            lc.recent_lru.push_back(nsid);
+                        }
+                    }
+                }
+                // Single-slot safety when trimmed down to 1 cache slot + 0 stream slots before prepopulate.
+                if (new_slots.size() == 1u && clamped_stream == 0u && !new_slots[0].valid &&
+                    d_ds4_exl3_exp_pool_.ptr != nullptr && d_ds4_exl3_exp_pool_.bytes >= ds4_exl3_slot_bytes_) {
+                    uint8_t *p        = static_cast<uint8_t *>(d_ds4_exl3_exp_pool_.ptr);
+                    auto &sl          = new_slots[0];
+                    sl.w1.p_trellis   = p; p += ds4_exl3_max_w1_tr_b_;
+                    sl.w1.p_suh       = p; p += ds4_exl3_suh_up_b_;
+                    sl.w1.p_svh       = p; p += ds4_exl3_svh_up_b_;
+                    sl.w3.p_trellis   = p; p += ds4_exl3_max_w3_tr_b_;
+                    sl.w3.p_suh       = p; p += ds4_exl3_suh_up_b_;
+                    sl.w3.p_svh       = p; p += ds4_exl3_svh_up_b_;
+                    sl.w2.p_trellis   = p; p += ds4_exl3_max_w2_tr_b_;
+                    sl.w2.p_suh       = p; p += ds4_exl3_suh_dn_b_;
+                    sl.w2.p_svh       = p; p += ds4_exl3_svh_dn_b_;
+                    sl.slot_bytes     = ds4_exl3_slot_bytes_;
+                    sl.w1_cap_b       = ds4_exl3_max_w1_tr_b_;
+                    sl.w3_cap_b       = ds4_exl3_max_w3_tr_b_;
+                    sl.w2_cap_b       = ds4_exl3_max_w2_tr_b_;
+                }
+
+                ds4_exl3_exp_slots_.swap(new_slots);
+                ds4_exl3_active_slots_ = static_cast<uint32_t>(ds4_exl3_exp_slots_.size());
+                ds4_exl3_exp_map_.clear();
+                for (uint32_t il = 0u; il < ds4_exl3_layers_.size(); ++il) {
+                    auto &lc = ds4_exl3_layers_[il];
+                    for (uint32_t j = 0u; j < lc.n_static; ++j) {
+                        const uint32_t sid = lc.slot_begin + j;
+                        const auto &sl     = ds4_exl3_exp_slots_[sid];
+                        if (sl.valid) {
+                            ds4_exl3_exp_map_.emplace(sl.key, Ds4Exl3MapEntry{sid, /*has_lru=*/false, {}});
+                        }
+                    }
+                    for (auto it = lc.recent_lru.begin(); it != lc.recent_lru.end(); ++it) {
+                        const uint32_t sid = *it;
+                        const auto &sl     = ds4_exl3_exp_slots_[sid];
+                        if (sl.valid) {
+                            ds4_exl3_exp_map_.emplace(sl.key, Ds4Exl3MapEntry{sid, /*has_lru=*/true, it});
+                        }
+                    }
+                }
             }
-            ds4_exl3_active_slots_ = aligned_res_slots;
-            ds4_exl3_exp_slots_.resize(aligned_res_slots);
             changed = true;
         }
-        const uint32_t clamped_stream = std::min<uint32_t>(aligned_stream_slots, 2u);
-        for (uint32_t s = clamped_stream; s < 2u; ++s) {
-            if (ds4_exl3_stream_slots_[s].w1.p_trellis != nullptr) {
-                ds4_exl3_stream_slots_[s] = ds4_exl3_exp_slot{};
-                changed = true;
+        if (clamped_stream < ds4_exl3_stream_slots_.size()) {
+            for (int b = 0; b < 2; ++b) {
+                wait_pinned_ev(ds4_stream_comp_ev_[b]);
+                wait_pinned_ev(ds4_stream_copy_ev_[b]);
             }
+            ds4_stream_dirty_on_launch_ = false;
+            ds4_exl3_stream_slots_.resize(clamped_stream);
+            changed = true;
         }
         // Reconfigure borrow eligibility from the aligned resident slot count across all ranks.
         const uint32_t effective_res = std::min(ds4_exl3_active_slots_, aligned_res_slots);
@@ -11261,10 +12285,12 @@ struct gpu_model::impl {
         sync_ds4_exl3_tp_group_caps(aligned_slots, ds4_exl3_stream_slot_count());
     }
 
-    // Pre-populate hot VRAM expert cache across layers [lo..hi) using expert-profile.bin hot
-    // ranking (deterministic even under --repeatable), falling back to balanced per-layer
-    // allocation if no profile is present. Identical across TP ranks!
-    // Also eagerly pre-populates cold experts into Exl3NumaColdStore before READY (bounded by host RAM budget).
+    // Pre-populate per-layer (statics, recent) VRAM pools across layers [lo..hi) using expert-profile
+    // hot ranking (deterministic even under --repeatable):
+    //   - statics [0 .. n_static): pinned top-profile experts (NEVER evicted).
+    //   - recent  [n_static .. n_static + n_recent): pre-seeded with the next hottest profile experts
+    //     when DS4_RECENT_PRESEED != 0 (hottest at MRU front, coldest at LRU back so coldest evicts first).
+    // Also eagerly pre-populates cold experts (+ evictable recent residents) into Exl3NumaColdStore.
     void prepopulate_ds4_exl3_expert_cache() {
         if (!ds4_exl3_active_) return;
         if (!ds4_exl3_prepopulated_ && ds4_exl3_active_slots_ > 0u) {
@@ -11287,23 +12313,58 @@ struct gpu_model::impl {
 
                     const uint32_t ep_mod = (tp_on && !ffs.tp_sliced) ? tp_n : 1u;
                     const uint32_t ep_rem = (tp_on && !ffs.tp_sliced) ? tp_r : 0u;
-                    const auto choices = maya::policy::rank_ds4_exl3_hot_experts(
-                        has_prof ? &prof : nullptr, lo, hi, NE_c, ds4_exl3_active_slots_, ep_mod, ep_rem);
+                    const bool preseed_recent = []() {
+                        const char *v = std::getenv("MAYA_DS4_RECENT_PRESEED");
+                        if (!v || !v[0]) v = std::getenv("DS4_RECENT_PRESEED");
+                        return !v || !v[0] || std::atoi(v) != 0;
+                    }();
+
+                    std::vector<uint32_t> quotas(hi - lo, 0u);
+                    for (uint32_t il = lo; il < hi; ++il) {
+                        if (il < ds4_exl3_layers_.size()) {
+                            const auto &lc = ds4_exl3_layers_[il];
+                            quotas[il - lo] = preseed_recent ? lc.n_slots : lc.n_static;
+                        }
+                    }
+                    const auto choices = maya::policy::rank_ds4_exl3_hot_experts_for_layer_quotas(
+                        has_prof ? &prof : nullptr, lo, hi, NE_c, quotas, ep_mod, ep_rem);
+
+                    std::vector<uint32_t> layer_fill_cursor(n_layer, 0u);
+                    std::vector<std::list<uint32_t>::iterator> layer_recent_it(n_layer);
+                    for (uint32_t il = lo; il < hi && il < ds4_exl3_layers_.size(); ++il) {
+                        layer_recent_it[il] = ds4_exl3_layers_[il].recent_lru.begin();
+                    }
 
                     for (const auto &ch : choices) {
                         const uint32_t il = ch.layer;
                         const uint32_t e  = ch.expert;
+                        if (il >= ds4_exl3_layers_.size()) continue;
+                        auto &lc               = ds4_exl3_layers_[il];
                         const gguf_tensor *g_t = role(il, ds4_ffn_gate_exps);
                         const gguf_tensor *u_t = role(il, ds4_ffn_up_exps);
                         const gguf_tensor *d_t = role(il, ds4_ffn_down_exps);
-                        if (!g_t || !u_t || !d_t || g_t->type != q4::T_EXL3 || !g_t->exl3 || !u_t->exl3 || !d_t->exl3) continue;
+                        if (!g_t || !u_t || !d_t || g_t->type != q4::T_EXL3 || !g_t->exl3 || !u_t->exl3 || !d_t->exl3) {
+                            continue;
+                        }
                         if (e >= g_t->exl3->pieces.size()) continue;
                         const uint64_t key = (static_cast<uint64_t>(il) << 32) | static_cast<uint64_t>(e);
                         if (ds4_exl3_exp_map_.find(key) != ds4_exl3_exp_map_.end()) continue;
-                        if (ds4_exl3_exp_map_.size() >= ds4_exl3_active_slots_) break;
-                        const uint32_t sid = ds4_exl3_lru_.back();
-                        ds4_exl3_lru_.pop_back();
-                        ds4_exl3_lru_.push_front(sid);
+
+                        const uint32_t pos = layer_fill_cursor[il];
+                        uint32_t sid       = UINT32_MAX;
+                        bool has_lru       = false;
+                        std::list<uint32_t>::iterator lru_it{};
+                        if (pos < lc.n_static) {
+                            sid     = lc.slot_begin + pos;
+                            has_lru = false;
+                        } else if (preseed_recent && layer_recent_it[il] != lc.recent_lru.end()) {
+                            lru_it  = layer_recent_it[il]++;
+                            sid     = *lru_it;
+                            has_lru = true;
+                        } else {
+                            continue;
+                        }
+                        ++layer_fill_cursor[il];
                         auto &sl = ds4_exl3_exp_slots_[sid];
                         if (sl.valid) ds4_exl3_exp_map_.erase(sl.key);
                         upload_exl3_piece_slice_into(g_t->exl3->pieces[e], g_t->exl3->n_in, g_t->exl3->n_out,
@@ -11312,14 +12373,10 @@ struct gpu_model::impl {
                                                      0u, u_t->exl3->n_in, ffs.off, ffs.len, sl.w3, false, true, true);
                         upload_exl3_piece_slice_into(d_t->exl3->pieces[e], d_t->exl3->n_in, d_t->exl3->n_out,
                                                      ffs.off, ffs.len, 0u, d_t->exl3->n_out, sl.w2, false, true, true);
-                        sl.key   = key;
-                        sl.valid = true;
-                        ds4_exl3_exp_map_.emplace(key, std::make_pair(sid, ds4_exl3_lru_.begin()));
-                        if (!repeatable_ && has_prof) {
-                            // Light prior keeps profile-hot experts ahead of single-hit cold experts
-                            // without blocking genuinely hotter session experts from promoting.
-                            ds4_exl3_exp_picks_[key] = 1ull;
-                        }
+                        sl.key            = key;
+                        sl.valid          = true;
+                        sl.reserved_epoch = 0u;
+                        ds4_exl3_exp_map_.emplace(key, Ds4Exl3MapEntry{sid, has_lru, lru_it});
                     }
                     dev_ops_->sync(launch_);
                 }
@@ -11328,9 +12385,13 @@ struct gpu_model::impl {
         prepopulate_ds4_exl3_cold_store();
     }
 
-    // Eagerly pre-populate cold EXL3 experts into NUMA-bound RAM arenas before READY so first-round
-    // decode avoids synchronous NVMe reads and MADV_DONTNEED TLB shootdowns. Strictly bounded by
-    // host RAM budget; any experts exceeding budget stay cleanly on direct mmap fallback.
+    // Eagerly pre-populate EXL3 experts into NUMA-bound RAM arenas before READY:
+    //   Pass 1: Copy all initially-cold (non-VRAM-resident) experts across [lo, hi) up to budget,
+    //           releasing source mmap + OS page-cache ranges ONLY for experts actually copied.
+    //   Pass 2 (when !repeatable_ and budget remains): Also copy initially-VRAM-resident experts
+    //           in bounded batches so dynamic VRAM promotions/evictions never fault evicted experts
+    //           cold from NVMe disk mid-request; release source ranges ONLY for experts actually
+    //           copied. Never call blanket release_all_exl3_caches() on uncopied ranges.
     void prepopulate_ds4_exl3_cold_store() {
         if (ds4_exl3_cold_prepopulated_ || !ds4_exl3_active_) return;
         ds4_exl3_cold_prepopulated_ = true;
@@ -11351,8 +12412,129 @@ struct gpu_model::impl {
 
         ensure_ds4_numa_cpu_lane();
         auto *wpool = ds4_numa_cpu_lane_ ? ds4_numa_cpu_lane_->worker_pool() : nullptr;
+        const bool drop_cache = []() {
+            const char *v = std::getenv("MAYA_DS4_LOAD_DROP_CACHE");
+            return !v || !v[0] || std::atoi(v) != 0;
+        }();
+
+        const int n_parts = ds4_exl3_cold_store_->numa_parts();
+        auto align64_u64  = [](uint64_t v) -> uint64_t { return (v + 63ull) & ~63ull; };
+        auto add_expert_need = [&](const gguf_tensor *g_t, const gguf_tensor *u_t, const gguf_tensor *d_t,
+                                   uint32_t e, uint64_t (&need_n)[2]) {
+            const q4::exl3_tensor_desc *ds[3] = {g_t->exl3, u_t->exl3, d_t->exl3};
+            for (int m = 0; m < 3; ++m) {
+                const auto &pc         = ds[m]->pieces[e];
+                const uint64_t tr_b    = pc.trellis_bytes;
+                const uint32_t n_tiles = ds[m]->n_out / 16u;
+                if (n_parts >= 2 && n_tiles >= 16u) {
+                    uint32_t mid = (n_tiles / 2u) & ~7u;
+                    if (mid == 0u || mid >= n_tiles) mid = n_tiles / 2u;
+                    const uint64_t b0 = (tr_b * mid) / n_tiles;
+                    const uint64_t b1 = tr_b - b0;
+                    need_n[0] += align64_u64(b0);
+                    need_n[1] += align64_u64(b1);
+                } else {
+                    need_n[0] += align64_u64(tr_b);
+                }
+                need_n[0] += align64_u64(static_cast<uint64_t>(ds[m]->n_in) * sizeof(uint16_t));
+                need_n[0] += align64_u64(static_cast<uint64_t>(ds[m]->n_out) * sizeof(uint16_t));
+            }
+        };
+
+        auto copy_layer_specs = [&](uint32_t il, const gguf_tensor *g_t, const gguf_tensor *u_t,
+                                    const gguf_tensor *d_t,
+                                    const std::vector<maya::exec::Exl3ColdExpertSpec> &specs) -> bool {
+            if (specs.empty()) return false;
+            const size_t added = ds4_exl3_cold_store_->ensure_layer_experts(
+                il, specs, wpool, /*release_mmap_pages=*/drop_cache);
+            if (drop_cache && added > 0u) {
+                for (const auto &sp : specs) {
+                    maya::exec::Exl3TrellisPieceRef tmp{};
+                    if (!ds4_exl3_cold_store_->lookup_piece(il, sp.expert_id, 0u, tmp)) continue;
+                    const uint32_t e = sp.expert_id;
+                    const auto &p1   = g_t->exl3->pieces[e];
+                    const auto &p3   = u_t->exl3->pieces[e];
+                    const auto &p2   = d_t->exl3->pieces[e];
+                    source.file().release_exl3_range_cache(p1.trellis_part, p1.trellis_off, p1.trellis_bytes);
+                    source.file().release_exl3_range_cache(p3.trellis_part, p3.trellis_off, p3.trellis_bytes);
+                    source.file().release_exl3_range_cache(p2.trellis_part, p2.trellis_off, p2.trellis_bytes);
+                }
+            }
+            if (added < specs.size()) {
+                for (const auto &sp : specs) {
+                    maya::exec::Exl3TrellisPieceRef tmp{};
+                    if (!ds4_exl3_cold_store_->lookup_piece(il, sp.expert_id, 0u, tmp)) {
+                        return true;  // hit budget
+                    }
+                }
+            }
+            return false;
+        };
+
+        // Drop process PTE mappings (madvise MADV_DONTNEED only - NO posix_fadvise!) for dense EXL3
+        // tensors already uploaded to GPU VRAM and initially-VRAM-resident experts so RssFile/Mapped
+        // stay bounded and make_numa_room can cleanly reclaim stale file cache if needed, while
+        // preserving OS page cache for uncopied experts and Pass 2 warm memory-to-memory copies.
+        if (drop_cache) {
+            for (const auto &kv : exl3_mat_cache_) {
+                const gguf_tensor *t = kv.first;
+                if (!t || !t->exl3) continue;
+                for (const auto &pc : t->exl3->pieces) {
+                    q4::os::advise_dontneed_mapping(pc.trellis, static_cast<size_t>(pc.trellis_bytes));
+                }
+            }
+            for (uint32_t il = lo; il < hi; ++il) {
+                const gguf_tensor *g_t = role(il, ds4_ffn_gate_exps);
+                const gguf_tensor *u_t = role(il, ds4_ffn_up_exps);
+                const gguf_tensor *d_t = role(il, ds4_ffn_down_exps);
+                if (!g_t || !u_t || !d_t || g_t->type != q4::T_EXL3 || !g_t->exl3 || !u_t->exl3 || !d_t->exl3) {
+                    continue;
+                }
+                const uint32_t lim = std::min<uint32_t>(NE_c, static_cast<uint32_t>(g_t->exl3->pieces.size()));
+                for (uint32_t e = 0u; e < lim; ++e) {
+                    if (tp_on && !ffs.tp_sliced && (e % tp_n) != tp_r) continue;
+                    const uint64_t key = (static_cast<uint64_t>(il) << 32) | static_cast<uint64_t>(e);
+                    if (ds4_exl3_exp_map_.find(key) == ds4_exl3_exp_map_.end()) continue;
+                    const auto &p1 = g_t->exl3->pieces[e];
+                    const auto &p3 = u_t->exl3->pieces[e];
+                    const auto &p2 = d_t->exl3->pieces[e];
+                    q4::os::advise_dontneed_mapping(p1.trellis, static_cast<size_t>(p1.trellis_bytes));
+                    q4::os::advise_dontneed_mapping(p3.trellis, static_cast<size_t>(p3.trellis_bytes));
+                    q4::os::advise_dontneed_mapping(p2.trellis, static_cast<size_t>(p2.trellis_bytes));
+                }
+            }
+        }
+
+        // Pass 1: Estimate per-NUMA-node bytes for initially-cold (non-VRAM-resident) experts across
+        // [lo, hi), pre-touch local 2 MB THP arenas, and copy layer-by-layer while releasing page cache
+        // ONLY for experts actually copied into Exl3NumaColdStore.
+        {
+            uint64_t need_n[2] = {0ull, 0ull};
+            for (uint32_t il = lo; il < hi; ++il) {
+                const gguf_tensor *g_t = role(il, ds4_ffn_gate_exps);
+                const gguf_tensor *u_t = role(il, ds4_ffn_up_exps);
+                const gguf_tensor *d_t = role(il, ds4_ffn_down_exps);
+                if (!g_t || !u_t || !d_t || g_t->type != q4::T_EXL3 || !g_t->exl3 || !u_t->exl3 || !d_t->exl3) {
+                    continue;
+                }
+                const uint32_t lim = std::min<uint32_t>(NE_c, static_cast<uint32_t>(g_t->exl3->pieces.size()));
+                for (uint32_t e = 0u; e < lim; ++e) {
+                    if (tp_on && !ffs.tp_sliced && (e % tp_n) != tp_r) continue;
+                    const uint64_t key = (static_cast<uint64_t>(il) << 32) | static_cast<uint64_t>(e);
+                    if (ds4_exl3_exp_map_.find(key) != ds4_exl3_exp_map_.end()) continue;
+                    maya::exec::Exl3TrellisPieceRef tmp{};
+                    if (ds4_exl3_cold_store_->lookup_piece(il, e, 0u, tmp)) continue;
+                    add_expert_need(g_t, u_t, d_t, e, need_n);
+                }
+            }
+            if (need_n[0] > 0ull || need_n[1] > 0ull) {
+                ds4_exl3_cold_store_->prepare_numa_arenas(need_n[0], need_n[1], wpool);
+            }
+        }
+
         std::vector<maya::exec::Exl3ColdExpertSpec> specs;
         specs.reserve(NE_c);
+        bool pass1_hit_budget = false;
         for (uint32_t il = lo; il < hi; ++il) {
             const gguf_tensor *g_t = role(il, ds4_ffn_gate_exps);
             const gguf_tensor *u_t = role(il, ds4_ffn_up_exps);
@@ -11378,11 +12560,160 @@ struct gpu_model::impl {
                 sp.w2          = {p2.trellis, p2.suh, p2.svh, d_t->exl3->n_in, d_t->exl3->n_out, p2.k2, p2.codebook};
                 specs.push_back(sp);
             }
-            if (specs.empty()) continue;
-            const size_t added = ds4_exl3_cold_store_->ensure_layer_experts(
-                il, specs, wpool, /*release_mmap_pages=*/false);
-            if (added < specs.size() && ds4_exl3_cold_store_->used_bytes() >= ds4_exl3_cold_store_->budget_bytes()) {
+            if (copy_layer_specs(il, g_t, u_t, d_t, specs)) {
+                pass1_hit_budget = true;
                 break;
+            }
+        }
+
+        // Pass 2 (non-repeatable only): When remaining host RAM budget permits, copy ONLY initially-
+        // VRAM-resident experts residing in evictable `recent` slots into Exl3NumaColdStore in bounded
+        // ~2 GiB batches so dynamic VRAM evictions never fault cold from NVMe disk mid-request.
+        // SKIP permanently pinned `static` VRAM residents (statics can never be evicted during inference,
+        // saving ~15-25 GiB of anonymous RAM on 4x and preventing swap-in spikes).
+        // Releases source page cache ONLY for experts actually copied; uncopied ranges stay untouched.
+        if (!repeatable_ && !pass1_hit_budget && ds4_exl3_cold_store_->remaining_capacity_bytes() > 0ull) {
+            if (ds4_exl3_cold_headroom_capped_) {
+                ds4_exl3_cold_headroom_capped_->store(false, std::memory_order_release);
+            }
+            constexpr uint64_t kPass2BatchBytes  = 2ull << 30;
+            constexpr uint64_t kPass2OsMarginMax = 16ull << 30;
+            const q4::os::memory_info mi_p2      = q4::os::query_memory();
+            const uint64_t total_ram_p2          = mi_p2.ram_total;
+            const uint64_t os_margin_p2 =
+                (total_ram_p2 >= (32ull << 30)) ? kPass2OsMarginMax : (total_ram_p2 / 4ull);
+            const int n_numa_p2 = std::max(1, ds4_numa_cpu_lane_ ? ds4_numa_cpu_lane_->numa_nodes() : 1);
+            const uint64_t per_node_margin_p2 =
+                maya::policy::compute_ds4_pass2_per_node_margin(total_ram_p2, n_numa_p2);
+            auto pass2_has_zero_swap_headroom = [&](uint64_t need0, uint64_t need1) -> bool {
+                const uint64_t batch_bytes = need0 + need1;
+                const uint64_t cur_used    = ds4_exl3_cold_store_->used_bytes();
+                // Keep explicit small test caps (< 64 MiB) deterministic on shared CI runners while
+                // strictly enforcing per-NUMA-node zero-swap OS margin on all real model loads!
+                if (has_ram_cap_ && cur_used + batch_bytes <= (64ull << 20)) return true;
+                if (total_ram_p2 > 0ull && os_margin_p2 > 0ull) {
+                    if (cur_used > total_ram_p2 || batch_bytes > total_ram_p2 - cur_used ||
+                        os_margin_p2 > total_ram_p2 - cur_used - batch_bytes) {
+                        return false;
+                    }
+                }
+                std::vector<q4::os::numa_node_mem> node_mem(static_cast<size_t>(n_numa_p2));
+                std::vector<uint64_t>              node_need(static_cast<size_t>(n_numa_p2), 0ull);
+                if (n_numa_p2 == 1) {
+                    node_need[0] = batch_bytes;
+                } else {
+                    node_need[0] = need0;
+                    node_need[1] = need1;
+                }
+                int numa_ok = 0;
+                for (int nd = 0; nd < n_numa_p2; ++nd) {
+                    if (q4::os::query_numa_node_mem(nd, node_mem[static_cast<size_t>(nd)])) {
+                        ++numa_ok;
+                    }
+                }
+                if (numa_ok == n_numa_p2) {
+                    // Proactively reclaim clean file cache BEFORE checking per-node headroom so
+                    // stale page cache never falsely blocks Pass-2 prepopulation of recent experts!
+                    bool reclaimed_any = false;
+                    for (int nd = 0; nd < n_numa_p2; ++nd) {
+                        const size_t idx = static_cast<size_t>(nd);
+                        const uint64_t want_free =
+                            (node_need[idx] > std::numeric_limits<uint64_t>::max() - per_node_margin_p2)
+                                ? std::numeric_limits<uint64_t>::max()
+                                : (node_need[idx] + per_node_margin_p2);
+                        if (node_need[idx] > 0ull && node_mem[idx].free_bytes < want_free &&
+                            node_mem[idx].file_bytes >= (256ull << 20)) {
+                            (void) q4::os::make_numa_room(nd, want_free);
+                            reclaimed_any = true;
+                        }
+                    }
+                    if (reclaimed_any) {
+                        for (int nd = 0; nd < n_numa_p2; ++nd) {
+                            if (!q4::os::query_numa_node_mem(nd, node_mem[static_cast<size_t>(nd)])) {
+                                return false;
+                            }
+                        }
+                    }
+                    if (!maya::policy::ds4_pass2_per_node_headroom_ok(node_mem, node_need, total_ram_p2)) {
+                        return false;
+                    }
+                } else {
+                    const uint64_t usable_now = q4::os::usable_ram(q4::os::query_memory());
+                    if (usable_now > 0ull && usable_now < batch_bytes + os_margin_p2) return false;
+                }
+                return true;
+            };
+            uint32_t il_batch = lo;
+            while (il_batch < hi && ds4_exl3_cold_store_->remaining_capacity_bytes() > 0ull) {
+                uint64_t batch_need[2] = {0ull, 0ull};
+                uint32_t il_end        = il_batch;
+                while (il_end < hi) {
+                    const gguf_tensor *g_t = role(il_end, ds4_ffn_gate_exps);
+                    const gguf_tensor *u_t = role(il_end, ds4_ffn_up_exps);
+                    const gguf_tensor *d_t = role(il_end, ds4_ffn_down_exps);
+                    if (g_t && u_t && d_t && g_t->type == q4::T_EXL3 && g_t->exl3 && u_t->exl3 && d_t->exl3) {
+                        const uint32_t lim =
+                            std::min<uint32_t>(NE_c, static_cast<uint32_t>(g_t->exl3->pieces.size()));
+                        for (uint32_t e = 0u; e < lim; ++e) {
+                            if (tp_on && !ffs.tp_sliced && (e % tp_n) != tp_r) continue;
+                            const uint64_t key = (static_cast<uint64_t>(il_end) << 32) | static_cast<uint64_t>(e);
+                            auto mit = ds4_exl3_exp_map_.find(key);
+                            if (mit == ds4_exl3_exp_map_.end()) continue;
+                            if (ds4_exl3_exp_slots_[mit->second.sid].is_static) continue;
+                            maya::exec::Exl3TrellisPieceRef tmp{};
+                            if (ds4_exl3_cold_store_->lookup_piece(il_end, e, 0u, tmp)) continue;
+                            add_expert_need(g_t, u_t, d_t, e, batch_need);
+                        }
+                    }
+                    ++il_end;
+                    if (batch_need[0] + batch_need[1] >= kPass2BatchBytes) break;
+                }
+                if (batch_need[0] == 0ull && batch_need[1] == 0ull) {
+                    il_batch = il_end;
+                    continue;
+                }
+                if (!pass2_has_zero_swap_headroom(batch_need[0], batch_need[1])) {
+                    if (ds4_exl3_cold_headroom_capped_) {
+                        ds4_exl3_cold_headroom_capped_->store(true, std::memory_order_release);
+                    }
+                    break;
+                }
+                ds4_exl3_cold_store_->prepare_numa_arenas(batch_need[0], batch_need[1], wpool);
+                bool pass2_hit_budget = false;
+                for (uint32_t il = il_batch; il < il_end; ++il) {
+                    const gguf_tensor *g_t = role(il, ds4_ffn_gate_exps);
+                    const gguf_tensor *u_t = role(il, ds4_ffn_up_exps);
+                    const gguf_tensor *d_t = role(il, ds4_ffn_down_exps);
+                    if (!g_t || !u_t || !d_t || g_t->type != q4::T_EXL3 || !g_t->exl3 || !u_t->exl3 || !d_t->exl3) {
+                        continue;
+                    }
+                    specs.clear();
+                    const uint32_t lim = std::min<uint32_t>(NE_c, static_cast<uint32_t>(g_t->exl3->pieces.size()));
+                    for (uint32_t e = 0u; e < lim; ++e) {
+                        if (tp_on && !ffs.tp_sliced && (e % tp_n) != tp_r) continue;
+                        const uint64_t key = (static_cast<uint64_t>(il) << 32) | static_cast<uint64_t>(e);
+                        auto mit = ds4_exl3_exp_map_.find(key);
+                        if (mit == ds4_exl3_exp_map_.end()) continue;
+                        if (ds4_exl3_exp_slots_[mit->second.sid].is_static) continue;
+                        maya::exec::Exl3TrellisPieceRef tmp{};
+                        if (ds4_exl3_cold_store_->lookup_piece(il, e, 0u, tmp)) continue;
+                        maya::exec::Exl3ColdExpertSpec sp{};
+                        sp.expert_id   = e;
+                        const auto &p1 = g_t->exl3->pieces[e];
+                        const auto &p3 = u_t->exl3->pieces[e];
+                        const auto &p2 = d_t->exl3->pieces[e];
+                        sp.w1          = {p1.trellis, p1.suh, p1.svh, g_t->exl3->n_in, g_t->exl3->n_out, p1.k2, p1.codebook};
+                        sp.w3          = {p3.trellis, p3.suh, p3.svh, u_t->exl3->n_in, u_t->exl3->n_out, p3.k2, p3.codebook};
+                        sp.w2          = {p2.trellis, p2.suh, p2.svh, d_t->exl3->n_in, d_t->exl3->n_out, p2.k2, p2.codebook};
+                        specs.push_back(sp);
+                    }
+                    if (copy_layer_specs(il, g_t, u_t, d_t, specs)) {
+                        pass2_hit_budget = true;
+                        break;
+                    }
+                }
+                if (pass2_hit_budget) break;
+                il_batch = il_end;
             }
         }
     }
@@ -11398,105 +12729,61 @@ struct gpu_model::impl {
         return ds4_exl3_dispatch_epoch_;
     }
 
-    // Look up or admit an EXL3 expert (or its TP4 slice) into the VRAM hot-expert cache.
-    // Returns pointer to VRAM slot if resident/admitted, or nullptr if cache is full (or all active
-    // resident slots are reserved by experts already queued in this dispatch_epoch) and expert
-    // should run on the NUMA-pinned CPU RAM lane or independent streaming path (zero slot overwrite!).
-    const ds4_exl3_exp_slot *try_get_or_admit_ds4_exl3_expert(uint32_t il, uint32_t e, const gguf_tensor *g_t,
-                                                              const gguf_tensor *u_t, const gguf_tensor *d_t,
-                                                              bool allow_evict, uint32_t *step_promos = nullptr,
-                                                              uint32_t max_step_promos = 0u,
-                                                              uint64_t pick_inc = 1ull,
-                                                              uint64_t dispatch_epoch = 0ull) {
+    // Lookup an already-resident EXL3 expert in VRAM (static or recent).
+    // Marks `reserved_epoch = dispatch_epoch` so no later promotion in the same dispatch can evict it,
+    // and touches MRU in its layer's `recent_lru` when `!repeatable_` and residing in a recent slot.
+    const ds4_exl3_exp_slot *try_lookup_ds4_exl3_hit(uint32_t il, uint32_t e, uint64_t pick_inc,
+                                                     uint64_t dispatch_epoch) noexcept {
         const uint64_t inc = std::max<uint64_t>(1ull, pick_inc);
         ds4_exl3_exp_lookups_ += inc;
-        if (ds4_exl3_active_slots_ == 0u || ds4_exl3_lru_.empty()) return nullptr;
+        if (ds4_exl3_active_slots_ == 0u) return nullptr;
         const uint64_t key = (static_cast<uint64_t>(il) << 32) | static_cast<uint64_t>(e);
-        if (repeatable_) {
-            // Fixed deterministic expert placement in --repeatable mode: never mutate LRU or
-            // frequency counters, and never dynamically admit/promote cold experts across steps or requests.
-            auto it = ds4_exl3_exp_map_.find(key);
-            if (it != ds4_exl3_exp_map_.end()) {
-                const uint32_t sid = it->second.first;
-                if (dispatch_epoch != 0ull) {
-                    ds4_exl3_exp_slots_[sid].reserved_epoch = dispatch_epoch;
-                }
-                ds4_exl3_exp_hits_ += inc;
-                return &ds4_exl3_exp_slots_[sid];
-            }
-            if (!allow_evict) {
-                return nullptr;
-            }
+        auto it            = ds4_exl3_exp_map_.find(key);
+        if (it == ds4_exl3_exp_map_.end()) return nullptr;
+        const uint32_t sid = it->second.sid;
+        auto &sl           = ds4_exl3_exp_slots_[sid];
+        if (!repeatable_ && it->second.has_lru && sl.owner_layer < ds4_exl3_layers_.size()) {
+            auto &lru = ds4_exl3_layers_[sl.owner_layer].recent_lru;
+            lru.splice(lru.begin(), lru, it->second.lru_it);
         }
-        const uint64_t picks = repeatable_ ? 0ull : (ds4_exl3_exp_picks_[key] += inc);
-        if (!repeatable_) {
-            auto it = ds4_exl3_exp_map_.find(key);
-            if (it != ds4_exl3_exp_map_.end()) {
-                const uint32_t sid = it->second.first;
-                ds4_exl3_lru_.splice(ds4_exl3_lru_.begin(), ds4_exl3_lru_, it->second.second);
-                if (dispatch_epoch != 0ull) {
-                    ds4_exl3_exp_slots_[sid].reserved_epoch = dispatch_epoch;
-                }
-                ds4_exl3_exp_hits_ += inc;
-                return &ds4_exl3_exp_slots_[sid];
-            }
+        if (dispatch_epoch != 0ull) {
+            sl.reserved_epoch = dispatch_epoch;
         }
+        ds4_exl3_exp_hits_ += inc;
+        return &sl;
+    }
 
-        // Select the coldest UNRESERVED slot from the LRU tail (preferring any invalid/free slot).
-        // Never evict a slot already referenced by an earlier queued job in the same dispatch_epoch.
-        auto victim_rit = ds4_exl3_lru_.rend();
-        for (auto rit = ds4_exl3_lru_.rbegin(); rit != ds4_exl3_lru_.rend(); ++rit) {
-            const uint32_t cand_sid = *rit;
-            const auto &cand_sl     = ds4_exl3_exp_slots_[cand_sid];
-            if (dispatch_epoch != 0ull && cand_sl.reserved_epoch == dispatch_epoch) {
-                continue;
-            }
-            if (!cand_sl.valid) {
-                victim_rit = rit;
-                break;
-            }
-            if (victim_rit == ds4_exl3_lru_.rend()) {
-                victim_rit = rit;
-            }
-        }
-        if (victim_rit == ds4_exl3_lru_.rend()) {
-            return nullptr;
-        }
-
-        const uint32_t sid        = *victim_rit;
-        const bool slot_is_free   = !ds4_exl3_exp_slots_[sid].valid;
-        bool promote_hot          = false;
-        if (!slot_is_free && !allow_evict) {
-            // Bounded hysteresis promotion: promote a cold RAM expert only if it clearly outperforms
-            // the coldest UNRESERVED VRAM resident and stays within the per-layer promotion budget.
-            if (step_promos && *step_promos >= max_step_promos) {
-                return nullptr;
-            }
-            const auto &tail_sl       = ds4_exl3_exp_slots_[sid];
-            const uint64_t cold_picks = tail_sl.valid ? ds4_exl3_exp_picks_[tail_sl.key] : 0ull;
-            const uint64_t min_lead   = (cold_picks == 0ull)
-                                            ? ((inc > 1ull || max_step_promos >= 32u) ? 1ull : 2ull)
-                                            : ((inc > 1ull) ? 2ull : (ds4_tp_active() ? 6ull : 8ull));
-            if (picks >= cold_picks + min_lead) {
-                promote_hot = true;
-                if (step_promos) ++(*step_promos);
-            } else {
-                return nullptr;
-            }
-        }
-
-        ++ds4_exl3_exp_misses_;
-        if (promote_hot) ++ds4_exl3_exp_promos_;
-        auto victim_it = std::prev(victim_rit.base());
-        ds4_exl3_lru_.splice(ds4_exl3_lru_.begin(), ds4_exl3_lru_, victim_it);
-        auto &sl = ds4_exl3_exp_slots_[sid];
-        if (sl.valid) {
-            ds4_exl3_exp_map_.erase(sl.key);
-        }
+    bool ds4_exl3_slot_fits_expert(const ds4_exl3_exp_slot &sl, uint32_t e, const gguf_tensor *g_t,
+                                   const gguf_tensor *u_t, const gguf_tensor *d_t) const {
         const bool tp_on    = ds4_tp_active();
         const uint32_t tp_n = tp_on ? tp_cfg_.tp_degree : 1u;
         const uint32_t tp_r = tp_on ? tp_cfg_.tp_rank : 0u;
         const auto ffs      = ds4_compute_ff_shard(ds4_cfg_.n_ff, tp_n, tp_r);
+        const uint32_t k_up = g_t->exl3->n_in;
+        const uint32_t n_up = ffs.tp_sliced ? ffs.len : g_t->exl3->n_out;
+        const uint32_t k_dn = ffs.tp_sliced ? ffs.len : d_t->exl3->n_in;
+        const uint32_t n_dn = d_t->exl3->n_out;
+        const size_t w1_b   = static_cast<size_t>(k_up / 16u) * (n_up / 16u) *
+                              (4u * g_t->exl3->pieces[e].k2) * sizeof(uint32_t);
+        const size_t w3_b   = static_cast<size_t>(k_up / 16u) * (n_up / 16u) *
+                              (4u * u_t->exl3->pieces[e].k2) * sizeof(uint32_t);
+        const size_t w2_b   = static_cast<size_t>(k_dn / 16u) * (n_dn / 16u) *
+                              (4u * d_t->exl3->pieces[e].k2) * sizeof(uint32_t);
+        return w1_b <= sl.w1_cap_b && w3_b <= sl.w3_cap_b && w2_b <= sl.w2_cap_b;
+    }
+
+    const ds4_exl3_exp_slot *populate_ds4_exl3_slot(uint32_t sid, uint32_t il, uint32_t e, const gguf_tensor *g_t,
+                                                    const gguf_tensor *u_t, const gguf_tensor *d_t,
+                                                    uint64_t dispatch_epoch, bool has_lru,
+                                                    std::list<uint32_t>::iterator lru_it, bool count_promo) {
+        auto &sl = ds4_exl3_exp_slots_[sid];
+        if (sl.valid) {
+            ds4_exl3_exp_map_.erase(sl.key);
+        }
+        const bool tp_on         = ds4_tp_active();
+        const uint32_t tp_n      = tp_on ? tp_cfg_.tp_degree : 1u;
+        const uint32_t tp_r      = tp_on ? tp_cfg_.tp_rank : 0u;
+        const auto ffs           = ds4_compute_ff_shard(ds4_cfg_.n_ff, tp_n, tp_r);
         const uint32_t full_k_up = g_t->exl3->n_in;
         const uint32_t full_n_up = g_t->exl3->n_out;
         const uint32_t full_k_dn = d_t->exl3->n_in;
@@ -11509,18 +12796,635 @@ struct gpu_model::impl {
                                      ffs.off, ffs.len, sl.w3, false, true, true, cs, il, e, 1u);
         upload_exl3_piece_slice_into(d_t->exl3->pieces[e], full_k_dn, full_n_dn, ffs.off, ffs.len,
                                      0u, full_n_dn, sl.w2, false, true, true, cs, il, e, 2u);
-        sl.key            = key;
-        sl.valid          = true;
+        const uint64_t key = (static_cast<uint64_t>(il) << 32) | static_cast<uint64_t>(e);
+        sl.key             = key;
+        sl.valid           = true;
         if (dispatch_epoch != 0ull) {
             sl.reserved_epoch = dispatch_epoch;
         }
-        ds4_exl3_exp_map_.emplace(key, std::make_pair(sid, ds4_exl3_lru_.begin()));
+        if (has_lru && sl.owner_layer < ds4_exl3_layers_.size()) {
+            auto &lru = ds4_exl3_layers_[sl.owner_layer].recent_lru;
+            lru.splice(lru.begin(), lru, lru_it);
+            ds4_exl3_exp_map_.emplace(key, Ds4Exl3MapEntry{sid, /*has_lru=*/true, lru.begin()});
+        } else {
+            ds4_exl3_exp_map_.emplace(key, Ds4Exl3MapEntry{sid, /*has_lru=*/false, {}});
+        }
+        ++ds4_exl3_exp_misses_;
+        if (count_promo) ++ds4_exl3_exp_promos_;
         return &sl;
+    }
+
+    static bool ds4_async_promo_enabled() noexcept {
+        const char *v = std::getenv("MAYA_DS4_ASYNC_PROMO");
+        if (!v || !v[0]) return true;
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "false") != 0;
+    }
+
+    // Non-blocking Stage-B poll (O(<=8)): commits finished q4_queue_copy fills into ds4_exl3_exp_map_ +
+    // MRU front of the layer's recent LRU, and (when `launch_h2d == true`) advances Stage-A-ready fills
+    // onto q4_queue_copy. On multi-GPU TP, `launch_h2d` is false during the layer loop and true only at
+    // end-of-token (`ds4_tp_dispatch_async_promos`) so PCIe H2D NEVER collides with TP AllReduces.
+    void poll_ds4_recent_async_promos(bool launch_h2d = true) {
+        if (ds4_async_filling_sids_.empty()) return;
+        q4_launch copy_l = launch_;
+        copy_l.queue     = q4_queue_copy;
+        size_t i         = 0u;
+        while (i < ds4_async_filling_sids_.size()) {
+            const uint32_t sid = ds4_async_filling_sids_[i];
+            if (sid >= ds4_exl3_exp_slots_.size()) {
+                ds4_async_filling_sids_[i] = ds4_async_filling_sids_.back();
+                ds4_async_filling_sids_.pop_back();
+                continue;
+            }
+            auto &sl = ds4_exl3_exp_slots_[sid];
+            if (!sl.filling || sl.fill_stage_idx < 0 || sl.fill_stage_idx >= kDs4PromoStages) {
+                sl.filling                 = false;
+                ds4_async_filling_sids_[i] = ds4_async_filling_sids_.back();
+                ds4_async_filling_sids_.pop_back();
+                continue;
+            }
+            auto &st = ds4_promo_stages_[sl.fill_stage_idx];
+            if (sl.fill_ev >= 0) {
+                if (dev_ops_ == nullptr || dev_ops_->event_done(sl.fill_ev)) {
+                    const int ev     = sl.fill_ev;
+                    const int pre_ev = sl.fill_pre_ev;
+                    sl.fill_ev       = -1;
+                    sl.fill_pre_ev   = -1;
+                    if (dev_ops_ != nullptr) {
+                        if (ev >= 0) dev_ops_->event_free(ev);
+                        if (pre_ev >= 0) dev_ops_->event_free(pre_ev);
+                    }
+                    st.in_use          = false;
+                    sl.fill_stage_idx  = -1;
+                    const uint64_t fk  = sl.fill_key;
+                    sl.fill_key        = UINT64_MAX;
+                    sl.filling         = false;
+                    const bool has_lru = sl.fill_has_lru;
+                    auto lru_it        = sl.fill_lru_it;
+                    sl.fill_has_lru    = false;
+                    if (!sl.borrowed && fk != UINT64_MAX &&
+                        ds4_exl3_exp_map_.find(fk) == ds4_exl3_exp_map_.end()) {
+                        sl.key   = fk;
+                        sl.valid = true;
+                        if (has_lru && sl.owner_layer < ds4_exl3_layers_.size()) {
+                            auto &lru = ds4_exl3_layers_[sl.owner_layer].recent_lru;
+                            lru.splice(lru.begin(), lru, lru_it);
+                            ds4_exl3_exp_map_.emplace(fk, Ds4Exl3MapEntry{sid, /*has_lru=*/true, lru.begin()});
+                        } else {
+                            ds4_exl3_exp_map_.emplace(fk, Ds4Exl3MapEntry{sid, /*has_lru=*/false, {}});
+                        }
+                    }
+                    ds4_async_filling_sids_[i] = ds4_async_filling_sids_.back();
+                    ds4_async_filling_sids_.pop_back();
+                    continue;
+                }
+                ++i;
+                continue;
+            }
+            if (!st.ready.load(std::memory_order_acquire)) {
+                ++i;
+                continue;
+            }
+            if (st.failed.load(std::memory_order_relaxed) || dev_ops_ == nullptr) {
+                if (sl.fill_pre_ev >= 0 && dev_ops_ != nullptr) {
+                    dev_ops_->event_free(sl.fill_pre_ev);
+                }
+                sl.fill_pre_ev             = -1;
+                st.in_use                  = false;
+                sl.fill_stage_idx          = -1;
+                sl.fill_key                = UINT64_MAX;
+                sl.filling                 = false;
+                sl.fill_has_lru            = false;
+                ds4_async_filling_sids_[i] = ds4_async_filling_sids_.back();
+                ds4_async_filling_sids_.pop_back();
+                continue;
+            }
+            if (!launch_h2d) {
+                ++i;
+                continue;
+            }
+            try {
+                if (sl.fill_pre_ev >= 0) {
+                    dev_ops_->event_wait(copy_l, sl.fill_pre_ev);
+                }
+                dev_ops_->copy(copy_l, sl.w1.p_trellis, st.packed_ptr + st.off_w1_tr, st.w1_tr_b);
+                dev_ops_->copy(copy_l, sl.w1.p_suh, st.packed_ptr + st.off_w1_suh, st.w1_suh_b);
+                dev_ops_->copy(copy_l, sl.w1.p_svh, st.packed_ptr + st.off_w1_svh, st.w1_svh_b);
+                dev_ops_->copy(copy_l, sl.w3.p_trellis, st.packed_ptr + st.off_w3_tr, st.w3_tr_b);
+                dev_ops_->copy(copy_l, sl.w3.p_suh, st.packed_ptr + st.off_w3_suh, st.w3_suh_b);
+                dev_ops_->copy(copy_l, sl.w3.p_svh, st.packed_ptr + st.off_w3_svh, st.w3_svh_b);
+                dev_ops_->copy(copy_l, sl.w2.p_trellis, st.packed_ptr + st.off_w2_tr, st.w2_tr_b);
+                dev_ops_->copy(copy_l, sl.w2.p_suh, st.packed_ptr + st.off_w2_suh, st.w2_suh_b);
+                dev_ops_->copy(copy_l, sl.w2.p_svh, st.packed_ptr + st.off_w2_svh, st.w2_svh_b);
+                sl.w1.n_in = st.full_k_up; sl.w1.n_out = st.ff_len;    sl.w1.k2 = st.k2_1; sl.w1.codebook = st.cb_1;
+                sl.w3.n_in = st.full_k_up; sl.w3.n_out = st.ff_len;    sl.w3.k2 = st.k2_3; sl.w3.codebook = st.cb_3;
+                sl.w2.n_in = st.ff_len;    sl.w2.n_out = st.full_n_dn; sl.w2.k2 = st.k2_2; sl.w2.codebook = st.cb_2;
+                sl.fill_ev = dev_ops_->event_record(copy_l);
+                ++i;
+            } catch (...) {
+                try {
+                    dev_ops_->sync(copy_l);
+                } catch (...) {
+                }
+                if (sl.fill_pre_ev >= 0) {
+                    try {
+                        dev_ops_->event_free(sl.fill_pre_ev);
+                    } catch (...) {
+                    }
+                }
+                sl.fill_pre_ev             = -1;
+                sl.fill_ev                 = -1;
+                st.in_use                  = false;
+                sl.fill_stage_idx          = -1;
+                sl.fill_key                = UINT64_MAX;
+                sl.filling                 = false;
+                sl.fill_has_lru            = false;
+                ds4_async_filling_sids_[i] = ds4_async_filling_sids_.back();
+                ds4_async_filling_sids_.pop_back();
+            }
+        }
+    }
+
+    static bool ds4_strict_evict_safe_enabled() noexcept {
+        return maya::policy::parse_tri_flag(std::getenv("MAYA_DS4_STRICT_EVICT_SAFE")) == 1;
+    }
+
+    // Cold-store-backed victim check: true when evicting `cand_sl` is already backed by
+    // Exl3NumaColdStore (zero disk fault). Used as a strong preference by default (never freezing
+    // DS4_RECENT when Pass 2 stops early on per-node OS headroom) and as a hard gate when
+    // MAYA_DS4_STRICT_EVICT_SAFE=1.
+    bool ds4_recent_victim_evict_safe(const ds4_exl3_exp_slot &cand_sl) const noexcept {
+        if (!cand_sl.valid || !ds4_exl3_cold_store_) return true;
+        if (!cpu_ram_lane_enabled_ || force_cpu_ram_lane_env_ == 0) return true;
+        const uint32_t victim_il  = static_cast<uint32_t>(cand_sl.key >> 32);
+        const uint32_t victim_eid = static_cast<uint32_t>(cand_sl.key & 0xffffffffu);
+        maya::exec::Exl3TrellisPieceRef tmp{};
+        if (ds4_exl3_cold_store_->lookup_piece(victim_il, victim_eid, 0u, tmp)) return true;
+        if (ds4_exl3_cold_headroom_capped_ &&
+            ds4_exl3_cold_headroom_capped_->load(std::memory_order_acquire)) {
+            return false;
+        }
+        return ds4_exl3_cold_store_->remaining_capacity_bytes() >= (32ull << 20);
+    }
+
+    // Enqueues a 2-stage async recent-slot promotion (returns true if enqueued, false if no stage/victim).
+    // NEVER blocks on launch_ or copy_l; the promoted expert runs on CPU this token and hits VRAM once ready!
+    bool enqueue_ds4_recent_async_promo(uint32_t il, uint32_t e, const gguf_tensor *g_t, const gguf_tensor *u_t,
+                                        const gguf_tensor *d_t, uint64_t dispatch_epoch, bool allow_evict_valid) {
+        if (repeatable_ || il >= ds4_exl3_layers_.size()) return false;
+        auto &lc = ds4_exl3_layers_[il];
+        if (lc.n_recent == 0u || lc.recent_lru.empty()) return false;
+
+        const uint64_t key = (static_cast<uint64_t>(il) << 32) | static_cast<uint64_t>(e);
+        if (ds4_exl3_exp_map_.find(key) != ds4_exl3_exp_map_.end()) return false;
+        for (uint32_t fsid : ds4_async_filling_sids_) {
+            if (fsid < ds4_exl3_exp_slots_.size() && ds4_exl3_exp_slots_[fsid].fill_key == key) {
+                return false;
+            }
+        }
+
+        int stage_idx = -1;
+        for (int s = 0; s < kDs4PromoStages; ++s) {
+            if (!ds4_promo_stages_[s].in_use) {
+                stage_idx = s;
+                break;
+            }
+        }
+        if (stage_idx < 0) return false;
+
+        auto victim_rit   = lc.recent_lru.rend();
+        auto fallback_rit = lc.recent_lru.rend();
+        const bool strict_safe = ds4_strict_evict_safe_enabled();
+        for (auto rit = lc.recent_lru.rbegin(); rit != lc.recent_lru.rend(); ++rit) {
+            const uint32_t cand_sid = *rit;
+            const auto &cand_sl     = ds4_exl3_exp_slots_[cand_sid];
+            if (cand_sl.borrowed || cand_sl.is_static || cand_sl.filling) continue;
+            if (dispatch_epoch != 0ull && cand_sl.reserved_epoch == dispatch_epoch) continue;
+            if (!cand_sl.valid) {
+                victim_rit = rit;
+                break;
+            }
+            if (allow_evict_valid) {
+                if (fallback_rit == lc.recent_lru.rend()) fallback_rit = rit;
+                if (victim_rit == lc.recent_lru.rend() && ds4_recent_victim_evict_safe(cand_sl)) {
+                    victim_rit = rit;
+                }
+            }
+        }
+        if (victim_rit == lc.recent_lru.rend() && !strict_safe) {
+            victim_rit = fallback_rit;
+        }
+        if (victim_rit == lc.recent_lru.rend()) return false;
+
+        const uint32_t sid       = *victim_rit;
+        auto victim_it           = std::prev(victim_rit.base());
+        auto &sl                 = ds4_exl3_exp_slots_[sid];
+        const bool tp_on         = ds4_tp_active();
+        const uint32_t tp_n      = tp_on ? tp_cfg_.tp_degree : 1u;
+        const uint32_t tp_r      = tp_on ? tp_cfg_.tp_rank : 0u;
+        const auto ffs           = ds4_compute_ff_shard(ds4_cfg_.n_ff, tp_n, tp_r);
+        const uint32_t full_k_up = g_t->exl3->n_in;
+        const uint32_t full_n_up = g_t->exl3->n_out;
+        const uint32_t full_k_dn = d_t->exl3->n_in;
+        const uint32_t full_n_dn = d_t->exl3->n_out;
+        const auto &p1           = g_t->exl3->pieces[e];
+        const auto &p3           = u_t->exl3->pieces[e];
+        const auto &p2           = d_t->exl3->pieces[e];
+        if (!p1.trellis || !p1.suh || !p1.svh || !p3.trellis || !p3.suh || !p3.svh ||
+            !p2.trellis || !p2.suh || !p2.svh) {
+            return false;
+        }
+        auto piece_tr_b = [](uint32_t kl, uint32_t nl, uint32_t k2) -> size_t {
+            return static_cast<size_t>(kl / 16u) * (nl / 16u) * static_cast<size_t>(4u * k2) * sizeof(uint32_t);
+        };
+        auto align256        = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
+        const size_t w1_tr_b = piece_tr_b(full_k_up, ffs.len, p1.k2);
+        const size_t w3_tr_b = piece_tr_b(full_k_up, ffs.len, p3.k2);
+        const size_t w2_tr_b = piece_tr_b(ffs.len, full_n_dn, p2.k2);
+        if (w1_tr_b > sl.w1_cap_b || w3_tr_b > sl.w3_cap_b || w2_tr_b > sl.w2_cap_b) {
+            return false;
+        }
+        const size_t w1_suh_b = static_cast<size_t>(full_k_up) * sizeof(uint16_t);
+        const size_t w1_svh_b = static_cast<size_t>(ffs.len) * sizeof(uint16_t);
+        const size_t w3_suh_b = w1_suh_b;
+        const size_t w3_svh_b = w1_svh_b;
+        const size_t w2_suh_b = static_cast<size_t>(ffs.len) * sizeof(uint16_t);
+        const size_t w2_svh_b = static_cast<size_t>(full_n_dn) * sizeof(uint16_t);
+
+        size_t off              = 0u;
+        const size_t off_w1_tr  = off; off = align256(off + w1_tr_b);
+        const size_t off_w1_suh = off; off = align256(off + w1_suh_b);
+        const size_t off_w1_svh = off; off = align256(off + w1_svh_b);
+        const size_t off_w3_tr  = off; off = align256(off + w3_tr_b);
+        const size_t off_w3_suh = off; off = align256(off + w3_suh_b);
+        const size_t off_w3_svh = off; off = align256(off + w3_svh_b);
+        const size_t off_w2_tr  = off; off = align256(off + w2_tr_b);
+        const size_t off_w2_suh = off; off = align256(off + w2_suh_b);
+        const size_t off_w2_svh = off; off = align256(off + w2_svh_b);
+
+        auto &st        = ds4_promo_stages_[stage_idx];
+        const size_t stage_req_b = std::max<size_t>(off, ds4_exl3_slot_bytes_);
+        uint8_t *packed = nullptr;
+        try {
+            packed = static_cast<uint8_t *>(ensure_buf(st.buf, stage_req_b, q4_mem::host_pinned));
+            ds4_async_filling_sids_.reserve(static_cast<size_t>(kDs4PromoStages));
+        } catch (...) {
+            return false;
+        }
+        if (!packed) return false;
+
+        int pre_ev = -1;
+        if (dev_ops_ != nullptr) {
+            try {
+                pre_ev = dev_ops_->event_record(launch_);
+            } catch (...) {
+                return false;
+            }
+        }
+
+        if (sl.valid) {
+            ds4_exl3_exp_map_.erase(sl.key);
+            sl.valid = false;
+            sl.key   = UINT64_MAX;
+        }
+        st.in_use = true;
+        st.ready.store(false, std::memory_order_relaxed);
+        st.failed.store(false, std::memory_order_relaxed);
+        st.il          = il;
+        st.eid         = e;
+        st.sid         = sid;
+        st.full_k_up   = full_k_up;
+        st.full_n_up   = full_n_up;
+        st.full_k_dn   = full_k_dn;
+        st.full_n_dn   = full_n_dn;
+        st.ff_off      = ffs.off;
+        st.ff_len      = ffs.len;
+        st.src_w1      = &p1;
+        st.src_w3      = &p3;
+        st.src_w2      = &p2;
+        st.cold_store  = ds4_exl3_cold_store_.get();
+        st.packed_ptr  = packed;
+        st.off_w1_tr   = off_w1_tr;  st.w1_tr_b  = w1_tr_b;
+        st.off_w1_suh  = off_w1_suh; st.w1_suh_b = w1_suh_b;
+        st.off_w1_svh  = off_w1_svh; st.w1_svh_b = w1_svh_b;
+        st.off_w3_tr   = off_w3_tr;  st.w3_tr_b  = w3_tr_b;
+        st.off_w3_suh  = off_w3_suh; st.w3_suh_b = w3_suh_b;
+        st.off_w3_svh  = off_w3_svh; st.w3_svh_b = w3_svh_b;
+        st.off_w2_tr   = off_w2_tr;  st.w2_tr_b  = w2_tr_b;
+        st.off_w2_suh  = off_w2_suh; st.w2_suh_b = w2_suh_b;
+        st.off_w2_svh  = off_w2_svh; st.w2_svh_b = w2_svh_b;
+        st.k2_1        = p1.k2; st.k2_3 = p3.k2; st.k2_2 = p2.k2;
+        st.cb_1        = p1.codebook; st.cb_3 = p3.codebook; st.cb_2 = p2.codebook;
+
+        sl.filling        = true;
+        sl.fill_key       = key;
+        sl.fill_ev        = -1;
+        sl.fill_pre_ev    = pre_ev;
+        sl.fill_stage_idx = stage_idx;
+        sl.fill_lru_it    = victim_it;
+        sl.fill_has_lru   = true;
+        ds4_async_filling_sids_.push_back(sid);
+        ++ds4_exl3_exp_misses_;
+        ++ds4_exl3_exp_promos_;
+        ds4_promo_worker_.enqueue(ds4_promo_stages_, stage_idx);
+        return true;
+    }
+
+    // End-of-token Stage-B FIFO dispatch for multi-GPU TP:
+    // Waits briefly for all queued Stage-A host memcpys (~0.1 ms) and launches Stage-B
+    // q4_queue_copy H2D copies in EXACT FIFO enqueue order (0, 1, ..., k-1) strictly AFTER
+    // all intra-layer TP AllReduces finish (overlapping with lm_head + sampling + HTTP).
+    void ds4_tp_dispatch_async_promos() noexcept {
+        if (ds4_async_filling_sids_.empty()) return;
+        try {
+            ds4_promo_worker_.wait_idle();
+            q4_launch copy_l = launch_;
+            copy_l.queue     = q4_queue_copy;
+            size_t write_idx = 0u;
+            for (size_t i = 0u; i < ds4_async_filling_sids_.size(); ++i) {
+                const uint32_t sid = ds4_async_filling_sids_[i];
+                if (sid >= ds4_exl3_exp_slots_.size()) continue;
+                auto &sl = ds4_exl3_exp_slots_[sid];
+                if (!sl.filling || sl.fill_stage_idx < 0 || sl.fill_stage_idx >= kDs4PromoStages) {
+                    sl.filling = false;
+                    continue;
+                }
+                if (sl.fill_ev >= 0) {
+                    ds4_async_filling_sids_[write_idx++] = sid;
+                    continue;
+                }
+                auto &st = ds4_promo_stages_[sl.fill_stage_idx];
+                if (!st.ready.load(std::memory_order_acquire) ||
+                    st.failed.load(std::memory_order_relaxed) || dev_ops_ == nullptr) {
+                    if (sl.fill_pre_ev >= 0 && dev_ops_ != nullptr) {
+                        try { dev_ops_->event_free(sl.fill_pre_ev); } catch (...) {}
+                    }
+                    sl.fill_pre_ev    = -1;
+                    st.in_use         = false;
+                    sl.fill_stage_idx = -1;
+                    sl.fill_key       = UINT64_MAX;
+                    sl.filling        = false;
+                    sl.fill_has_lru   = false;
+                    continue;
+                }
+                try {
+                    if (sl.fill_pre_ev >= 0) {
+                        dev_ops_->event_wait(copy_l, sl.fill_pre_ev);
+                    }
+                    dev_ops_->copy(copy_l, sl.w1.p_trellis, st.packed_ptr + st.off_w1_tr, st.w1_tr_b);
+                    dev_ops_->copy(copy_l, sl.w1.p_suh, st.packed_ptr + st.off_w1_suh, st.w1_suh_b);
+                    dev_ops_->copy(copy_l, sl.w1.p_svh, st.packed_ptr + st.off_w1_svh, st.w1_svh_b);
+                    dev_ops_->copy(copy_l, sl.w3.p_trellis, st.packed_ptr + st.off_w3_tr, st.w3_tr_b);
+                    dev_ops_->copy(copy_l, sl.w3.p_suh, st.packed_ptr + st.off_w3_suh, st.w3_suh_b);
+                    dev_ops_->copy(copy_l, sl.w3.p_svh, st.packed_ptr + st.off_w3_svh, st.w3_svh_b);
+                    dev_ops_->copy(copy_l, sl.w2.p_trellis, st.packed_ptr + st.off_w2_tr, st.w2_tr_b);
+                    dev_ops_->copy(copy_l, sl.w2.p_suh, st.packed_ptr + st.off_w2_suh, st.w2_suh_b);
+                    dev_ops_->copy(copy_l, sl.w2.p_svh, st.packed_ptr + st.off_w2_svh, st.w2_svh_b);
+                    sl.w1.n_in = st.full_k_up; sl.w1.n_out = st.ff_len;    sl.w1.k2 = st.k2_1; sl.w1.codebook = st.cb_1;
+                    sl.w3.n_in = st.full_k_up; sl.w3.n_out = st.ff_len;    sl.w3.k2 = st.k2_3; sl.w3.codebook = st.cb_3;
+                    sl.w2.n_in = st.ff_len;    sl.w2.n_out = st.full_n_dn; sl.w2.k2 = st.k2_2; sl.w2.codebook = st.cb_2;
+                    sl.fill_ev = dev_ops_->event_record(copy_l);
+                    ds4_async_filling_sids_[write_idx++] = sid;
+                } catch (...) {
+                    try { dev_ops_->sync(copy_l); } catch (...) {}
+                    if (sl.fill_pre_ev >= 0) {
+                        try { dev_ops_->event_free(sl.fill_pre_ev); } catch (...) {}
+                    }
+                    sl.fill_pre_ev    = -1;
+                    sl.fill_ev        = -1;
+                    st.in_use         = false;
+                    sl.fill_stage_idx = -1;
+                    sl.fill_key       = UINT64_MAX;
+                    sl.filling        = false;
+                    sl.fill_has_lru   = false;
+                }
+            }
+            ds4_async_filling_sids_.resize(write_idx);
+        } catch (...) {
+        }
+    }
+
+    // Start-of-step Stage-B FIFO commit/quiesce for multi-GPU TP:
+    // Waits on and commits ALL in-flight Stage-B H2D fills in EXACT FIFO enqueue order (0, 1, ..., k-1)
+    // BEFORE layer 0 starts, guaranteeing ZERO copy-queue DMA collides with layer 0..N-1 TP AllReduces
+    // AND keeping per-layer `recent_lru` 100% bit-identical in lockstep across all W TP ranks!
+    void ds4_tp_finish_async_promos_before_step(uint32_t count) {
+        if (ds4_async_filling_sids_.empty()) return;
+        if (count > 1u) {
+            drain_ds4_recent_async_promos(/*commit_ready=*/true, /*shutdown_worker=*/false);
+            return;
+        }
+        size_t write_idx = 0u;
+        for (size_t i = 0u; i < ds4_async_filling_sids_.size(); ++i) {
+            const uint32_t sid = ds4_async_filling_sids_[i];
+            if (sid >= ds4_exl3_exp_slots_.size()) continue;
+            auto &sl = ds4_exl3_exp_slots_[sid];
+            if (!sl.filling || sl.fill_stage_idx < 0 || sl.fill_stage_idx >= kDs4PromoStages) {
+                sl.filling = false;
+                continue;
+            }
+            if (sl.fill_ev < 0) {
+                ds4_async_filling_sids_[write_idx++] = sid;
+                continue;
+            }
+            const int ev     = sl.fill_ev;
+            const int pre_ev = sl.fill_pre_ev;
+            if (dev_ops_ != nullptr && !dev_ops_->event_done(ev)) {
+                q4_dev_wait(*dev_ops_, ev);
+            }
+            sl.fill_ev     = -1;
+            sl.fill_pre_ev = -1;
+            if (dev_ops_ != nullptr) {
+                if (ev >= 0) dev_ops_->event_free(ev);
+                if (pre_ev >= 0) dev_ops_->event_free(pre_ev);
+            }
+            auto &st           = ds4_promo_stages_[sl.fill_stage_idx];
+            st.in_use          = false;
+            sl.fill_stage_idx  = -1;
+            const uint64_t fk  = sl.fill_key;
+            sl.fill_key        = UINT64_MAX;
+            sl.filling         = false;
+            const bool has_lru = sl.fill_has_lru;
+            auto lru_it        = sl.fill_lru_it;
+            sl.fill_has_lru    = false;
+            if (!sl.borrowed && fk != UINT64_MAX &&
+                ds4_exl3_exp_map_.find(fk) == ds4_exl3_exp_map_.end()) {
+                sl.key   = fk;
+                sl.valid = true;
+                if (has_lru && sl.owner_layer < ds4_exl3_layers_.size()) {
+                    auto &lru = ds4_exl3_layers_[sl.owner_layer].recent_lru;
+                    lru.splice(lru.begin(), lru, lru_it);
+                    ds4_exl3_exp_map_.emplace(fk, Ds4Exl3MapEntry{sid, /*has_lru=*/true, lru.begin()});
+                } else {
+                    ds4_exl3_exp_map_.emplace(fk, Ds4Exl3MapEntry{sid, /*has_lru=*/false, {}});
+                }
+            }
+        }
+        ds4_async_filling_sids_.resize(write_idx);
+    }
+
+    // Drains all in-flight 2-stage async DS4_RECENT fills (committing completed fills in exact FIFO order
+    // if `commit_ready`, freeing all events, and joining/shutting down the host-memcpy thread if `shutdown_worker`).
+    void drain_ds4_recent_async_promos(bool commit_ready, bool shutdown_worker) noexcept {
+        if (shutdown_worker) {
+            ds4_promo_worker_.shutdown();
+        } else {
+            ds4_promo_worker_.wait_idle();
+        }
+        if (commit_ready && !ds4_async_filling_sids_.empty()) {
+            try {
+                ds4_tp_dispatch_async_promos();
+                ds4_tp_finish_async_promos_before_step(1u);
+            } catch (...) {
+            }
+        }
+        if (!ds4_async_filling_sids_.empty()) {
+            q4_launch copy_l = launch_;
+            copy_l.queue     = q4_queue_copy;
+            for (uint32_t sid : ds4_async_filling_sids_) {
+                if (sid >= ds4_exl3_exp_slots_.size()) continue;
+                auto &sl = ds4_exl3_exp_slots_[sid];
+                if (sl.fill_ev >= 0 && dev_ops_ != nullptr) {
+                    try {
+                        if (!dev_ops_->event_done(sl.fill_ev)) {
+                            q4_dev_wait(*dev_ops_, sl.fill_ev);
+                        }
+                    } catch (...) {
+                        try {
+                            dev_ops_->sync(copy_l);
+                        } catch (...) {
+                        }
+                    }
+                    try {
+                        dev_ops_->event_free(sl.fill_ev);
+                    } catch (...) {
+                    }
+                }
+                if (sl.fill_pre_ev >= 0 && dev_ops_ != nullptr) {
+                    try {
+                        dev_ops_->event_free(sl.fill_pre_ev);
+                    } catch (...) {
+                    }
+                }
+                if (sl.fill_stage_idx >= 0 && sl.fill_stage_idx < kDs4PromoStages) {
+                    ds4_promo_stages_[sl.fill_stage_idx].in_use = false;
+                }
+                sl.filling        = false;
+                sl.fill_key       = UINT64_MAX;
+                sl.fill_ev        = -1;
+                sl.fill_pre_ev    = -1;
+                sl.fill_stage_idx = -1;
+                sl.fill_has_lru   = false;
+            }
+            ds4_async_filling_sids_.clear();
+        }
+        if (shutdown_worker) {
+            for (int s = 0; s < kDs4PromoStages; ++s) {
+                ds4_promo_stages_[s].in_use = false;
+                free_buf(ds4_promo_stages_[s].buf, q4_mem::host_pinned);
+            }
+        }
+    }
+
+    // Promotes a cold expert strictly into layer `il`'s own `recent` LRU pool.
+    // NEVER evicts a `static` slot, NEVER steals a slot from another layer, and NEVER evicts a slot
+    // reserved by `dispatch_epoch`. When `allow_evict_valid == false`, only fills an empty (`!valid`) slot.
+    const ds4_exl3_exp_slot *try_promote_ds4_exl3_recent(uint32_t il, uint32_t e, const gguf_tensor *g_t,
+                                                         const gguf_tensor *u_t, const gguf_tensor *d_t,
+                                                         uint64_t dispatch_epoch, bool allow_evict_valid) {
+        if (repeatable_ || il >= ds4_exl3_layers_.size()) return nullptr;
+        auto &lc = ds4_exl3_layers_[il];
+        if (lc.n_recent == 0u || lc.recent_lru.empty()) return nullptr;
+        auto victim_rit   = lc.recent_lru.rend();
+        auto fallback_rit = lc.recent_lru.rend();
+        const bool strict_safe = ds4_strict_evict_safe_enabled();
+        for (auto rit = lc.recent_lru.rbegin(); rit != lc.recent_lru.rend(); ++rit) {
+            const uint32_t cand_sid = *rit;
+            const auto &cand_sl     = ds4_exl3_exp_slots_[cand_sid];
+            if (cand_sl.borrowed || cand_sl.is_static || cand_sl.filling) continue;
+            if (dispatch_epoch != 0ull && cand_sl.reserved_epoch == dispatch_epoch) continue;
+            if (!cand_sl.valid) {
+                victim_rit = rit;
+                break;
+            }
+            if (allow_evict_valid) {
+                if (fallback_rit == lc.recent_lru.rend()) fallback_rit = rit;
+                if (victim_rit == lc.recent_lru.rend() && ds4_recent_victim_evict_safe(cand_sl)) {
+                    victim_rit = rit;
+                }
+            }
+        }
+        if (victim_rit == lc.recent_lru.rend() && !strict_safe) {
+            victim_rit = fallback_rit;
+        }
+        if (victim_rit == lc.recent_lru.rend()) return nullptr;
+        const uint32_t sid = *victim_rit;
+        auto victim_it     = std::prev(victim_rit.base());
+        return populate_ds4_exl3_slot(sid, il, e, g_t, u_t, d_t, dispatch_epoch, /*has_lru=*/true, victim_it,
+                                      /*count_promo=*/true);
+    }
+
+    // CPU-off (`!use_cpu_for_cold`) GPU overflow admission when no CPU RAM lane is available.
+    // Prefers layer `il`'s unreserved recent slots; when no stream slot exists (1-slot pool), falls
+    // back to any compatible unreserved active slot so 1-slot CPU-off execution always succeeds cleanly.
+    const ds4_exl3_exp_slot *try_admit_ds4_exl3_overflow(uint32_t il, uint32_t e, const gguf_tensor *g_t,
+                                                         const gguf_tensor *u_t, const gguf_tensor *d_t,
+                                                         uint64_t dispatch_epoch) {
+        if (ds4_exl3_active_slots_ == 0u) return nullptr;
+        if (il < ds4_exl3_layers_.size() && !ds4_exl3_layers_[il].recent_lru.empty()) {
+            auto &lc        = ds4_exl3_layers_[il];
+            auto victim_rit = lc.recent_lru.rend();
+            for (auto rit = lc.recent_lru.rbegin(); rit != lc.recent_lru.rend(); ++rit) {
+                const uint32_t cand_sid = *rit;
+                const auto &cand_sl     = ds4_exl3_exp_slots_[cand_sid];
+                if (cand_sl.borrowed || cand_sl.is_static || cand_sl.filling) continue;
+                if (dispatch_epoch != 0ull && cand_sl.reserved_epoch == dispatch_epoch) continue;
+                if (!cand_sl.valid) {
+                    victim_rit = rit;
+                    break;
+                }
+                if (victim_rit == lc.recent_lru.rend()) victim_rit = rit;
+            }
+            if (victim_rit != lc.recent_lru.rend()) {
+                const uint32_t sid = *victim_rit;
+                auto victim_it     = std::prev(victim_rit.base());
+                return populate_ds4_exl3_slot(sid, il, e, g_t, u_t, d_t, dispatch_epoch, /*has_lru=*/true, victim_it,
+                                              /*count_promo=*/false);
+            }
+        }
+        // If stream slots exist, let execute_ds4_exl3_moe_layer stream cold overflow cleanly without
+        // evicting any static slot. Only evict a compatible static/other-layer slot when stream_slots == 0.
+        if (has_ds4_exl3_stream_slot()) return nullptr;
+
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool allow_static = (pass == 1);
+            for (size_t i = ds4_exl3_exp_slots_.size(); i-- > 0u;) {
+                const uint32_t sid = static_cast<uint32_t>(i);
+                const auto &sl     = ds4_exl3_exp_slots_[sid];
+                if (sl.borrowed || sl.filling || (sl.is_static != allow_static)) continue;
+                if (dispatch_epoch != 0ull && sl.reserved_epoch == dispatch_epoch) continue;
+                if (!ds4_exl3_slot_fits_expert(sl, e, g_t, u_t, d_t)) continue;
+                if (!sl.is_static && sl.owner_layer < ds4_exl3_layers_.size()) {
+                    auto &lru = ds4_exl3_layers_[sl.owner_layer].recent_lru;
+                    auto lit  = std::find(lru.begin(), lru.end(), sid);
+                    if (lit != lru.end()) {
+                        return populate_ds4_exl3_slot(sid, il, e, g_t, u_t, d_t, dispatch_epoch, /*has_lru=*/true, lit,
+                                                      /*count_promo=*/false);
+                    }
+                }
+                return populate_ds4_exl3_slot(sid, il, e, g_t, u_t, d_t, dispatch_epoch, /*has_lru=*/false, {},
+                                              /*count_promo=*/false);
+            }
+        }
+        return nullptr;
     }
 
     const ds4_exl3_exp_slot &fetch_ds4_exl3_expert(uint32_t il, uint32_t e, const gguf_tensor *g_t,
                                                    const gguf_tensor *u_t, const gguf_tensor *d_t) {
-        const ds4_exl3_exp_slot *sl = try_get_or_admit_ds4_exl3_expert(il, e, g_t, u_t, d_t, /*allow_evict=*/true);
+        if (const ds4_exl3_exp_slot *hit = try_lookup_ds4_exl3_hit(il, e, 1ull, 0ull)) {
+            return *hit;
+        }
+        const ds4_exl3_exp_slot *sl = try_admit_ds4_exl3_overflow(il, e, g_t, u_t, d_t, 0ull);
         if (!sl) throw std::runtime_error("gpu_model(ds4): EXL3 expert cache not initialized");
         return *sl;
     }
@@ -11883,8 +13787,31 @@ struct gpu_model::impl {
         return {b0 * align, bn * align};
     }
 
-    bool nc_tp_shexp_sharded(uint32_t il, uint32_t *off_out = nullptr, uint32_t *cnt_out = nullptr) const {
-        if (tp_cfg_.tp_degree <= 1u) return false;
+    // Block-aligned GDP head split (see maya::policy::nc_gdp_head_range): whole groups of
+    // lcm(wo_blk, VD) / VD heads per rank, e.g. NH=24, VD=64, Q6_K at TP=4 -> [8, 8, 4, 4].
+    static std::pair<uint32_t, uint32_t> nc_gdp_head_range(uint32_t NH, uint32_t VD, uint32_t wo_blk, uint32_t rank,
+                                                           uint32_t tp_deg) {
+        return maya::policy::nc_gdp_head_range(NH, VD, wo_blk, rank, tp_deg);
+    }
+
+    // Quant block width of a column-sharded TP weight (1 when it is not uploaded natively).
+    static uint32_t nc_tp_col_block(const gguf_tensor *t) {
+        if (!t || !is_gpu_native_weight_type(t->type)) return 1u;
+        const q4::type_info *ti = q4::get_type_info(t->type);
+        return (ti && ti->block > 0) ? static_cast<uint32_t>(ti->block) : 1u;
+    }
+
+    // Per-layer GDP head window for TP rank `rank` of `deg`; every GDP shard site
+    // (weights, conv taps, decay/beta, o_norm, state/ring sizing, forward) uses this.
+    std::pair<uint32_t, uint32_t> nc_gdp_heads(uint32_t il, uint32_t rank, uint32_t deg) const {
+        return nc_gdp_head_range(nc_cfg_.gdp_n_v_heads, nc_cfg_.gdp_v_head_dim, nc_tp_col_block(role(il, nc_gdp_wo)),
+                                 rank, deg);
+    }
+
+    // Shared-expert TP slice for rank `rank` of `deg` (false when the shared expert stays replicated).
+    bool nc_tp_shexp_range(uint32_t il, uint32_t rank, uint32_t deg, uint32_t *off_out = nullptr,
+                           uint32_t *cnt_out = nullptr) const {
+        if (deg <= 1u) return false;
         const gguf_tensor *sw1 = role(il, nc_moe_shexp_w1);
         const gguf_tensor *sw2 = role(il, nc_moe_shexp_w2);
         if (!sw1 || !sw2) return false;
@@ -11893,13 +13820,17 @@ struct gpu_model::impl {
         const q4::type_info *ti = q4::get_type_info(sw2->type);
         const uint32_t align = std::max<uint32_t>(64u, (ti && ti->block > 0) ? static_cast<uint32_t>(ti->block) : 64u);
         const uint32_t sw_w  = static_cast<uint32_t>(sw1->ne[1]);
-        if (sw_w < tp_cfg_.tp_degree * align || (sw_w % align) != 0u) return false;
+        if (sw_w < deg * align || (sw_w % align) != 0u) return false;
         if (off_out || cnt_out) {
-            const auto [o, c] = nc_shard_range_aligned(sw_w, tp_cfg_.tp_rank, tp_cfg_.tp_degree, align);
+            const auto [o, c] = nc_shard_range_aligned(sw_w, rank, deg, align);
             if (off_out) *off_out = o;
             if (cnt_out) *cnt_out = c;
         }
         return true;
+    }
+
+    bool nc_tp_shexp_sharded(uint32_t il, uint32_t *off_out = nullptr, uint32_t *cnt_out = nullptr) const {
+        return nc_tp_shexp_range(il, tp_cfg_.tp_rank, tp_cfg_.tp_degree, off_out, cnt_out);
     }
 
     uint64_t nc_tp_moe_ar_floats(uint32_t il, uint32_t count) const {
@@ -12008,7 +13939,7 @@ struct gpu_model::impl {
                 if (NH < tp_deg) return false;
                 const gguf_tensor *wo = role(il, nc_gdp_wo);
                 for (uint32_t r = 0; r < tp_deg; ++r) {
-                    const auto [nh0, nh_l] = nc_shard_range(NH, r, tp_deg);
+                    const auto [nh0, nh_l] = nc_gdp_heads(il, r, tp_deg);
                     if (nh_l == 0u || !blk_ok(wo, nh0 * VD, nh_l * VD)) return false;
                 }
                 if (nc_cfg_.has_paired_moe(il) && NE_c < tp_deg) return false;
@@ -12035,6 +13966,132 @@ struct gpu_model::impl {
             }
         }
         return true;
+    }
+
+    // Exact NemoChonk TP byte accounting mirroring preload_nc_weights_and_buffers(): GDP projections,
+    // conv taps, decay/beta, o_norm and wo (by block-aligned head window), DSA wq/wo (by head),
+    // dense-FFN w1/w2 (by ff row), routed experts (by expert) and TP-eligible shared experts are
+    // sharded; connectors, norms, routers, latent projections, DSA wk/wv, the DSA indexer and quant
+    // scales stay replicated on every rank. The sharded total is reported as per-layer routed bytes
+    // (split 1/W by the planner) and the replicated trunk plus the worst rank-0 surplus of any uneven
+    // split across every eligible degree is reported as replicated bytes, so rank 0 is never
+    // under-charged (e.g. the [8, 8, 4, 4] GDP head split at TP=4). tok_embd/output are excluded.
+    void nc_tp_byte_split(uint32_t n_lay, uint64_t &sharded_per_layer, uint64_t &replicated) const {
+        constexpr uint32_t kMaxDeg = 8u;
+        std::vector<uint32_t> degs;
+        for (uint32_t w = 2u; w <= kMaxDeg; ++w) {
+            if (nc_tp_can_shard(w)) degs.push_back(w);
+        }
+        uint64_t sharded_b = 0ull;
+        uint64_t repl_b    = 0ull;
+        std::vector<uint64_t> r0_b(kMaxDeg + 1u, 0ull);
+        std::unordered_set<const gguf_tensor *> seen;
+        if (tok_embd) seen.insert(tok_embd);
+        if (out_w) seen.insert(out_w);
+        if (out_norm) seen.insert(out_norm);
+        auto add_rp = [&](const gguf_tensor *t) {
+            if (t && seen.insert(t).second) repl_b += t->nbytes;
+        };
+        auto add_sh = [&](const gguf_tensor *t, uint32_t total, const auto &cnt0) {
+            if (!t || !seen.insert(t).second) return;
+            if (total == 0u) {
+                repl_b += t->nbytes;
+                return;
+            }
+            sharded_b += t->nbytes;
+            for (uint32_t w : degs) r0_b[w] += (t->nbytes * static_cast<uint64_t>(cnt0(w))) / total;
+        };
+        const uint32_t NH   = nc_cfg_.gdp_n_v_heads;
+        const uint32_t NE_c = nc_cfg_.n_expert;
+        auto add_moe = [&](uint32_t il) {
+            add_rp(role(il, nc_ffn_conn_read));
+            add_rp(role(il, nc_ffn_conn_retain));
+            add_rp(role(il, nc_ffn_conn_write));
+            add_rp(role(il, nc_ffn_norm));
+            add_rp(role(il, nc_shortcut_moe_reader));
+            add_rp(role(il, nc_shortcut_moe_pre_norm));
+            add_rp(role(il, nc_moe_gate));
+            add_rp(role(il, nc_moe_router_biases));
+            add_rp(role(il, nc_moe_down_proj));
+            add_rp(role(il, nc_moe_latent_norm));
+            add_rp(role(il, nc_moe_up_proj));
+            const gguf_tensor *sw1 = role(il, nc_moe_shexp_w1);
+            const gguf_tensor *sw2 = role(il, nc_moe_shexp_w2);
+            bool sh_ok = !degs.empty() && sw1 && sw2;
+            for (uint32_t w : degs) sh_ok = sh_ok && nc_tp_shexp_range(il, 0u, w);
+            if (sh_ok) {
+                const uint32_t sw_w = static_cast<uint32_t>(sw1->ne[1]);
+                auto sh_cnt0 = [&](uint32_t w) -> uint32_t {
+                    uint32_t c = 0u;
+                    (void) nc_tp_shexp_range(il, 0u, w, nullptr, &c);
+                    return c;
+                };
+                add_sh(sw1, sw_w, sh_cnt0);
+                add_sh(sw2, sw_w, sh_cnt0);
+            } else {
+                add_rp(sw1);
+                add_rp(sw2);
+            }
+            add_rp(role(il, nc_moe_shexp_w1_scale));
+            add_rp(role(il, nc_moe_shexp_w2_scale));
+            auto ex_cnt0 = [&](uint32_t w) -> uint32_t { return nc_shard_range(NE_c, 0u, w).second; };
+            add_sh(role(il, nc_moe_exps_w1), NE_c, ex_cnt0);
+            add_sh(role(il, nc_moe_exps_w2), NE_c, ex_cnt0);
+        };
+        add_rp(binder.find(0, nc_wide_res_readout));
+        const uint32_t nl = std::min(n_lay, n_layer);
+        for (uint32_t il = 0; il < nl; ++il) {
+            if (nc_cfg_.is_paired_moe_slot(il)) continue;
+            const char k = nc_cfg_.kind(il);
+            if (k == 'M' || k == '*') {
+                add_rp(role(il, nc_attn_conn_read));
+                add_rp(role(il, nc_attn_conn_retain));
+                add_rp(role(il, nc_attn_conn_write));
+                add_rp(role(il, nc_attn_norm));
+            }
+            if (k == 'M') {
+                auto gdp_cnt0 = [&](uint32_t w) -> uint32_t { return nc_gdp_heads(il, 0u, w).second; };
+                const nc_real_role gdp_sh[] = {nc_gdp_wq,       nc_gdp_wk,       nc_gdp_wv,          nc_gdp_w_decay,
+                                               nc_gdp_w_beta,   nc_gdp_wo_gate,  nc_gdp_q_conv1d,    nc_gdp_k_conv1d,
+                                               nc_gdp_v_conv1d, nc_gdp_decay_a_log, nc_gdp_decay_dt_bias, nc_gdp_o_norm,
+                                               nc_gdp_wo};
+                for (nc_real_role r : gdp_sh) add_sh(role(il, r), NH, gdp_cnt0);
+                if (nc_cfg_.has_paired_moe(il)) add_moe(il);
+            } else if (k == '*') {
+                auto dsa_cnt0 = [&](uint32_t w) -> uint32_t { return nc_shard_range(H, 0u, w).second; };
+                add_sh(role(il, nc_dsa_wq), H, dsa_cnt0);
+                add_sh(role(il, nc_dsa_wo), H, dsa_cnt0);
+                const nc_real_role dsa_rp[] = {nc_dsa_wq_scale,      nc_dsa_wk,           nc_dsa_wk_scale,
+                                               nc_dsa_wv,            nc_dsa_wv_scale,     nc_dsa_wo_scale,
+                                               nc_dsa_idx_q_norm,    nc_dsa_idx_q_norm_bias, nc_dsa_idx_k_norm,
+                                               nc_dsa_idx_k_norm_bias, nc_dsa_idx_wq_b,   nc_dsa_idx_wq_b_scale,
+                                               nc_dsa_idx_wk,        nc_dsa_idx_weights_proj};
+                for (nc_real_role r : dsa_rp) add_rp(role(il, r));
+                if (nc_cfg_.has_paired_moe(il)) add_moe(il);
+            } else if (k == '-') {
+                add_rp(role(il, nc_ffn_conn_read));
+                add_rp(role(il, nc_ffn_conn_retain));
+                add_rp(role(il, nc_ffn_conn_write));
+                add_rp(role(il, nc_ffn_norm));
+                const gguf_tensor *w1 = role(il, nc_dense_w1);
+                const uint32_t ff     = w1 ? static_cast<uint32_t>(w1->ne[1]) : 0u;
+                auto ff_cnt0 = [&](uint32_t w) -> uint32_t { return nc_shard_range(ff, 0u, w).second; };
+                add_sh(w1, ff, ff_cnt0);
+                add_sh(role(il, nc_dense_w2), ff, ff_cnt0);
+                add_rp(role(il, nc_dense_w1_scale));
+                add_rp(role(il, nc_dense_w2_scale));
+            } else if (k == 'E') {
+                add_moe(il);
+            }
+        }
+        uint64_t surplus = 0ull;
+        for (uint32_t w : degs) {
+            const uint64_t even = (sharded_b + w - 1u) / w;
+            if (r0_b[w] > even) surplus = std::max(surplus, r0_b[w] - even);
+        }
+        const uint32_t lay_div = std::max<uint32_t>(1u, n_lay);
+        sharded_per_layer      = (sharded_b + lay_div - 1u) / lay_div;
+        replicated             = repl_b + surplus;
     }
 
     uint32_t nc_n_layers() const { return n_layer; }
@@ -13488,7 +15545,28 @@ struct gpu_model::impl {
                 }
                 if (any_reg && !expert_pool_.is_finalized()) {
                     dev_ops_->sync(launch_);
-                    finalize_expert_pool();
+                    uint64_t gen_rt_headroom = 0ull;
+                    if (!dev_info_.integrated && dev_info_.backend != "emu" && E >= 1024u && NE >= 8u) {
+                        const q4_dev_info live_di = dev_ops_->info(dev_);
+                        gen_rt_headroom = maya::policy::adaptive_single_gpu_runtime_headroom(
+                            live_di.mem_free, vram_reserve_);
+                        if (planned_max_context_ > 0u && KVH > 0u && HD > 0u) {
+                            const uint32_t eff_ctx =
+                                (kv_resident_ > 0u) ? std::min(planned_max_context_, kv_resident_) : planned_max_context_;
+                            const uint64_t kv_row_b =
+                                static_cast<uint64_t>(maya::kv::GpuStore::elem_bytes_for(kv_fmt_, KVH * HD));
+                            const uint64_t kv_all_b = LedgerTracker::sat_mul_u64(
+                                static_cast<uint64_t>(n_layer) * 2ull,
+                                LedgerTracker::sat_mul_u64(static_cast<uint64_t>(eff_ctx), kv_row_b));
+                            const uint64_t kv_cap_b = std::min<uint64_t>(kv_all_b, 2ull << 30);
+                            gen_rt_headroom = LedgerTracker::sat_add_u64(gen_rt_headroom, kv_cap_b);
+                        }
+                        const uint64_t cap = live_di.mem_free / 2ull;
+                        if (gen_rt_headroom > cap) gen_rt_headroom = cap;
+                    }
+                    ExpertPoolFinalizeOpts gen_fopts{};
+                    gen_fopts.runtime_headroom_bytes = gen_rt_headroom;
+                    finalize_expert_pool(gen_fopts);
                 }
                 generic_pool_ready_ = true;
                 preload_guard.commit();
@@ -16211,7 +18289,45 @@ struct gpu_model::impl {
             }
             if (!expert_pool_.is_finalized()) {
                 dev_ops_->sync(launch_);
-                finalize_expert_pool();
+                uint64_t ik2_rt_headroom = 0ull;
+                if (!dev_info_.integrated && dev_info_.backend != "emu" && E >= 1024u && NE >= 8u) {
+                    const q4_dev_info live_di = dev_ops_->info(dev_);
+                    ik2_rt_headroom = maya::policy::adaptive_single_gpu_runtime_headroom(
+                        live_di.mem_free, vram_reserve_);
+                    const uint32_t eff_ctx =
+                        (kv_resident_ > 0u && planned_max_context_ > 0u)
+                            ? std::min(planned_max_context_, kv_resident_)
+                            : planned_max_context_;
+                    if (eff_ctx > need_seq && KV > 0u) {
+                        const maya_kv_format eff_fmt =
+                            (kv_fmt_ == MAYA_KV_Q8 || (kv_fmt_ == MAYA_KV_FP8 && (HD & 31u) != 0u))
+                                ? MAYA_KV_F16
+                                : kv_fmt_;
+                        const uint64_t kv_rb =
+                            static_cast<uint64_t>(maya::kv::GpuStore::elem_bytes_for(eff_fmt, KV));
+                        uint64_t kv_delta = 0ull;
+                        const uint32_t swa_w = ik2_cfg_.sliding_window;
+                        for (uint32_t v = 0; v < n_layer; ++v) {
+                            const uint32_t phys = ik2_cfg_.physical_layer(v);
+                            const bool sliding = ik2_cfg_.is_swa_phys(phys);
+                            const uint32_t target_rows = (sliding && swa_w > 0u) ? std::min(eff_ctx, swa_w) : eff_ctx;
+                            const uint32_t cur_cap = layers[v].cache_cap;
+                            if (target_rows > cur_cap) {
+                                uint64_t next_cap = std::max<uint64_t>(cur_cap, 256ull);
+                                while (next_cap < target_rows && next_cap < (1ull << 30)) next_cap <<= 1u;
+                                const uint64_t add_rows = (next_cap > cur_cap) ? (next_cap - cur_cap) : 0ull;
+                                kv_delta = LedgerTracker::sat_add_u64(
+                                    kv_delta, LedgerTracker::sat_mul_u64(2ull * add_rows, kv_rb));
+                            }
+                        }
+                        ik2_rt_headroom = LedgerTracker::sat_add_u64(ik2_rt_headroom, kv_delta);
+                    }
+                    const uint64_t cap = live_di.mem_free / 2ull;
+                    if (ik2_rt_headroom > cap) ik2_rt_headroom = cap;
+                }
+                ExpertPoolFinalizeOpts ik2_fopts{};
+                ik2_fopts.runtime_headroom_bytes = ik2_rt_headroom;
+                finalize_expert_pool(ik2_fopts);
             }
             ik2_weights_preloaded_ = true;
             preload_guard.commit();
@@ -16715,7 +18831,13 @@ struct gpu_model::impl {
 
         for (uint32_t li = 0; li < dspark_.n_layer; ++li) {
             dspark_layer_gpu &dl = dspark_.layers[li];
-            if (!dl.is_swa && pos0 + m > dl.cap) {
+            if (dl.d_kc.ptr == nullptr || dl.d_vc.ptr == nullptr) {
+                const uint32_t min_cap = std::max<uint32_t>(256u, pos0 + m);
+                dl.cap = dl.is_swa ? std::max<uint32_t>(min_cap, dspark_.sliding_window + dspark_.block_size) : min_cap;
+                free_ik2_graphs();
+                (void)ensure_f32(dl.d_kc, static_cast<size_t>(dl.cap) * KD);
+                (void)ensure_f32(dl.d_vc, static_cast<size_t>(dl.cap) * KD);
+            } else if (!dl.is_swa && pos0 + m > dl.cap) {
                 uint32_t ncap = std::max<uint32_t>(256u, dl.cap * 2u);
                 while (ncap < pos0 + m) ncap *= 2u;
                 free_ik2_graphs();
@@ -16772,6 +18894,7 @@ struct gpu_model::impl {
 
     void dspark_set_f_rnn(uint32_t row) {
         if (!dspark_.active) return;
+        float *f_rnn_ptr = ensure_f32(dspark_.d_f_rnn, E);
         q4a_ik2 mx{};
         mx.op = q4_ik2_dspark_mix_rms;
         mx.T = 1;
@@ -16784,8 +18907,49 @@ struct gpu_model::impl {
         mx.w = static_cast<const float *>(dspark_.d_alpha.ptr) +
                static_cast<size_t>(dspark_.n_layer) * dspark_.n_taps;
         mx.w2 = static_cast<const float *>(dspark_.d_dspark_norm.ptr);
-        mx.out = static_cast<float *>(dspark_.d_f_rnn.ptr);
+        mx.out = f_rnn_ptr;
         gpu_ik2(mx);
+    }
+
+    int32_t draft_dspark_propose(uint32_t last_token, int32_t n_max,
+                                 std::vector<int32_t> &tokens_out, std::vector<float> &p_out) {
+        tokens_out.clear();
+        p_out.clear();
+        if (!dspark_.active || n_max <= 0 || position == 0u ||
+            last_token >= ik2_cfg_.n_vocab || dspark_.d_f_rnn.ptr == nullptr) {
+            return 0;
+        }
+        for (uint32_t li = 0; li < dspark_.n_layer; ++li) {
+            if (dspark_.layers[li].d_kc.ptr == nullptr || dspark_.layers[li].d_vc.ptr == nullptr) {
+                return 0;
+            }
+        }
+        const uint32_t cap_drafts = dspark_.block_size > 1u ? (dspark_.block_size - 1u) : 0u;
+        const uint32_t nd = std::min<uint32_t>(static_cast<uint32_t>(n_max), cap_drafts);
+        if (nd == 0u) return 0;
+
+        int32_t *h_par = static_cast<int32_t *>(dspark_.h_par.ptr);
+        h_par[0] = static_cast<int32_t>(position);
+        h_par[1] = static_cast<int32_t>(last_token);
+        dev_ops_->copy(launch_, dspark_.d_par.ptr, h_par, 2u * sizeof(int32_t));
+        emit_dspark_propose(nd);
+
+        const auto *d_tok_ptr = static_cast<const int32_t *>(dspark_.d_toks.ptr);
+        int32_t *h_drafts = static_cast<int32_t *>(dspark_.h_toks_out.ptr);
+        dev_ops_->copy(launch_, h_drafts, d_tok_ptr + 1, static_cast<size_t>(nd) * sizeof(int32_t));
+        sync_ik2_launch();
+
+        tokens_out.reserve(nd);
+        p_out.reserve(nd);
+        for (uint32_t i = 0; i < nd; ++i) {
+            const int32_t tok = h_drafts[i];
+            if (tok < 0 || static_cast<uint32_t>(tok) >= ik2_cfg_.n_vocab) break;
+            tokens_out.push_back(tok);
+            p_out.push_back(1.0f);
+        }
+        ++stats_.dspark_steps;
+        stats_.dspark_proposed += tokens_out.size();
+        return static_cast<int32_t>(tokens_out.size());
     }
 
     // 100% graph-invariant DSpark proposal pass (reads {P, anchor} from dspark_.d_par).
@@ -18419,7 +20583,7 @@ struct gpu_model::impl {
                     if (const gguf_tensor *t = role(il, nc_attn_conn_retain)) upload_f32(t);
                     if (const gguf_tensor *t = role(il, nc_attn_conn_write)) upload_f32(t);
                     upload_f32(need(role(il, nc_attn_norm), "nc attn_norm"));
-                    const auto [nh0, nh_l] = is_tp ? nc_shard_range(NH, tp_r, tp_d) : std::pair<uint32_t, uint32_t>{0u, NH};
+                    const auto [nh0, nh_l] = is_tp ? nc_gdp_heads(il, tp_r, tp_d) : std::pair<uint32_t, uint32_t>{0u, NH};
                     if (is_tp) {
                         upload_mat_rows_cached(need(role(il, nc_gdp_wq), "nc gdp wq"), nh0 * QKD, nh_l * QKD);
                         upload_mat_rows_cached(need(role(il, nc_gdp_wk), "nc gdp wk"), nh0 * HH * QKD, nh_l * HH * QKD);
@@ -18579,10 +20743,70 @@ struct gpu_model::impl {
                 }
                 const gguf_tensor *mew1 = need(binder.find(0, nc_mtp_moe_exps_w1), "nc mtp_moe_exps_w1");
                 const gguf_tensor *mew2 = need(binder.find(0, nc_mtp_moe_exps_w2), "nc mtp_moe_exps_w2");
-                nc_mtp_pool_group_ = static_cast<int32_t>(register_expert_group(n_layer, NE_c, {mew1, mew2}));
+                // Keep NemoChonk MTP routed experts (~0.77 GiB) permanently contiguous in VRAM whenever
+                // ample VRAM remains for trunk experts & scratch (12 GB+ GPUs), avoiding draft_ram_gb spill
+                // on every speculative draft step; tight GPUs / constrained ledgers fall back to ExpertPool.
+                const uint64_t mtp_exp_b    = mew1->nbytes + mew2->nbytes;
+                const q4_dev_info mtp_di    = dev_ops_ ? dev_ops_->info(dev_) : dev_info_;
+                const uint64_t mtp_res_b    = device_reserved_vram_bytes();
+                const uint64_t mtp_free_b   = (mtp_di.mem_free > mtp_res_b) ? (mtp_di.mem_free - mtp_res_b) : 0ull;
+                const uint64_t mtp_ledger_b = ledger_budget_active() ? ledger_remaining_bytes() : UINT64_MAX;
+                const bool pin_mtp_vram     = !dev_info_.integrated && !is_tp &&
+                                              (std::min(mtp_free_b, mtp_ledger_b) >= mtp_exp_b + (4ull << 30));
+                if (pin_mtp_vram) {
+                    auto upload_mtp_exp_direct = [&](const gguf_tensor *t, dev_buf &buf, q4_wdesc &desc) {
+                        const q4::type_info *ti = q4::get_type_info(t->type);
+                        const bool native_ok = is_gpu_native_weight_type(t->type) && ti != nullptr && ti->block > 0 &&
+                                               t->ne[0] > 0 && (t->ne[0] % ti->block) == 0;
+                        const uint64_t rb = native_ok ? q4::row_bytes(t->type, t->ne[0])
+                                                      : static_cast<uint64_t>(t->ne[0]) * sizeof(float);
+                        const uint64_t exp_stride = rb * static_cast<uint64_t>(t->ne[1]);
+                        const size_t nbytes = static_cast<size_t>(NE_c) * static_cast<size_t>(exp_stride);
+                        uint8_t *dev_p = static_cast<uint8_t *>(ensure_buf(buf, nbytes));
+                        if (native_ok) {
+                            dev_ops_->copy(launch_, dev_p, t->data, nbytes);
+                            desc.type = t->type;
+                        } else {
+                            const std::vector<float> full = decode_tensor_f32(t);
+                            dev_ops_->copy(launch_, dev_p, full.data(), nbytes);
+                            desc.type = q4::T_F32;
+                        }
+                        if (buf.kind == q4_mem::device) stats_.weight_bytes_gpu += nbytes;
+                        ++stats_.weight_tensors_uploaded;
+                        desc.data          = dev_p;
+                        desc.experts       = nullptr;
+                        desc.n_in          = static_cast<int32_t>(t->ne[0]);
+                        desc.n_out         = static_cast<int32_t>(t->ne[1]);
+                        desc.row_bytes     = rb;
+                        desc.expert_stride = exp_stride;
+                        desc.scale         = 1.0f;
+                    };
+                    upload_mtp_exp_direct(mew1, nc_mtp_vram_w1_buf_, nc_mtp_vram_w1_desc_);
+                    upload_mtp_exp_direct(mew2, nc_mtp_vram_w2_buf_, nc_mtp_vram_w2_desc_);
+                    nc_mtp_vram_direct_ = true;
+                    nc_mtp_pool_group_  = -1;
+                } else {
+                    nc_mtp_vram_direct_ = false;
+                    nc_mtp_pool_group_  = static_cast<int32_t>(register_expert_group(n_layer, NE_c, {mew1, mew2}));
+                }
             }
         }
         }  // end weight upload when !nc_preloaded_
+        uint32_t max_dense_w_cfg = 0u;
+        uint32_t max_sh_w_cfg    = 0u;
+        for (uint32_t il = lo; il < hi; ++il) {
+            if (const gguf_tensor *dw1 = role(il, nc_dense_w1)) {
+                max_dense_w_cfg = std::max<uint32_t>(max_dense_w_cfg, static_cast<uint32_t>(dw1->ne[1]));
+            }
+            if (const gguf_tensor *sw1 = role(il, nc_moe_shexp_w1)) {
+                max_sh_w_cfg = std::max<uint32_t>(max_sh_w_cfg, static_cast<uint32_t>(sw1->ne[1]));
+            }
+        }
+        if (stage_last_ && mtp_enabled_) {
+            if (const gguf_tensor *msw1 = binder.find(0, nc_mtp_moe_shexp_w1)) {
+                max_sh_w_cfg = std::max<uint32_t>(max_sh_w_cfg, static_cast<uint32_t>(msw1->ne[1]));
+            }
+        }
         auto ensure_nc_runtime_scratch = [&]() {
             ensure_active_slot_state();
 
@@ -18598,27 +20822,14 @@ struct gpu_model::impl {
             ensure_f32(d_router_wts_, static_cast<size_t>(max_t) * K);
             ensure_f32(d_nc_lat_in_, static_cast<size_t>(max_t) * EL);
             ensure_f32(d_nc_lat_out_, static_cast<size_t>(max_t) * (is_tp ? (EL + E) : EL));
-            uint32_t max_dense_w = 0u;
-            uint32_t max_sh_w    = 0u;
-            for (uint32_t il = lo; il < hi; ++il) {
-                if (const gguf_tensor *dw1 = role(il, nc_dense_w1)) {
-                    max_dense_w = std::max<uint32_t>(max_dense_w, static_cast<uint32_t>(dw1->ne[1]));
-                }
-                if (const gguf_tensor *sw1 = role(il, nc_moe_shexp_w1)) {
-                    max_sh_w = std::max<uint32_t>(max_sh_w, static_cast<uint32_t>(sw1->ne[1]));
-                }
-            }
-            if (stage_last_ && mtp_enabled_) {
-                if (const gguf_tensor *msw1 = binder.find(0, nc_mtp_moe_shexp_w1)) {
-                    max_sh_w = std::max<uint32_t>(max_sh_w, static_cast<uint32_t>(msw1->ne[1]));
-                }
-            }
-            const size_t max_h1 = std::max(static_cast<size_t>(max_t) * K * EFF,
-                                           static_cast<size_t>(max_t) * max_dense_w);
+            ensure_f32(d_tmp1_, static_cast<size_t>(max_t) * EL);
+            const uint32_t h1_t = std::min<uint32_t>(max_t, nc_h1_max_tile_tokens());
+            const size_t max_h1 = std::max(static_cast<size_t>(h1_t) * K * EFF,
+                                           static_cast<size_t>(h1_t) * max_dense_w_cfg);
             ensure_f32(d_nc_h1_, max_h1);
             ensure_f32(d_ffn_out_, static_cast<size_t>(max_t) * E);
-            if (max_sh_w > 0u) {
-                ensure_f32(d_nc_sh_, static_cast<size_t>(max_t) * max_sh_w);
+            if (max_sh_w_cfg > 0u) {
+                ensure_f32(d_nc_sh_, static_cast<size_t>(max_t) * max_sh_w_cfg);
                 ensure_f32(d_nc_sh_out_, static_cast<size_t>(max_t) * E);
             }
             ensure_f32(d_nc_q_, static_cast<size_t>(max_t) * std::max<size_t>(static_cast<size_t>(NH) * QKD, static_cast<size_t>(H) * HD));
@@ -18656,7 +20867,7 @@ struct gpu_model::impl {
                 }
                 ensure_f32(d_nc_mtp_h_all_, static_cast<size_t>(std::max<uint32_t>(1u, max_t)) * E);
                 if (stage_last_ && mtp_enabled_ && has_nc_mtp_weights()) {
-                    const uint32_t mt = std::max<uint32_t>(8u, max_t);
+                    const uint32_t mt = std::max<uint32_t>(8u, std::min<uint32_t>(max_t, kNcH1MaxTileTokens));
                     nc_mtp_ensure_kv_cap(need_seq + 8u);
                     ensure_f32(d_nc_mtp_emb_, static_cast<size_t>(mt) * E);
                     ensure_f32(d_nc_mtp_en_, static_cast<size_t>(mt) * E);
@@ -18664,10 +20875,10 @@ struct gpu_model::impl {
                     ensure_f32(d_nc_mtp_cat_, static_cast<size_t>(mt) * 2u * E);
                     ensure_f32(d_nc_mtp_res_, static_cast<size_t>(mt) * E);
                     ensure_f32(d_nc_mtp_h_out_, static_cast<size_t>(mt) * E);
-                    ensure_f32(d_nc_mtp_h_all_, static_cast<size_t>(mt) * E);
+                    ensure_f32(d_nc_mtp_h_all_, static_cast<size_t>(std::max<uint32_t>(8u, max_t)) * E);
                     ensure_f32(d_nc_mtp_h_in_, static_cast<size_t>(mt) * E);
                     ensure_f32(d_nc_mtp_prev_h_, E);
-                    ensure_f32(d_nc_mtp_win_h_, static_cast<size_t>(mt) * E);
+                    ensure_f32(d_nc_mtp_win_h_, static_cast<size_t>(layer_gpu_state::kMaxWinSnap) * E);
                     ensure_f32(d_nc_mtp_last_h_, E);
                     ensure_f32(d_nc_mtp_logits_, V);
                     if (!h_nc_mtp_logits_pinned_.ptr) {
@@ -18691,7 +20902,48 @@ struct gpu_model::impl {
             uint64_t nc_rt_headroom = 0ull;
             if (nc_full_single) {
                 const q4_dev_info live_di = dev_ops_->info(dev_);
-                nc_rt_headroom = maya::policy::adaptive_single_gpu_runtime_headroom(live_di.mem_free, vram_reserve_);
+                const uint64_t base_hr =
+                    maya::policy::adaptive_single_gpu_runtime_headroom(live_di.mem_free, vram_reserve_);
+                // Reserve exact NemoChonk prefill scratch + conditional 128 MiB DMA staging banks
+                // BEFORE ExpertPool finalization so the first 2K prompt never triggers a w31a_late
+                // expert eviction storm. Cap plan_t to 512 on <8 GiB free GPUs where auto prefill caps to 512.
+                const uint32_t raw_chunk = std::clamp<uint32_t>(planned_prefill_chunk_, 512u, 2048u);
+                const uint32_t plan_t    = (live_di.mem_free < (8ull << 30))
+                                               ? std::min<uint32_t>(raw_chunk, 512u)
+                                               : std::max<uint32_t>(raw_chunk, 2048u);
+                const uint32_t h1_t      = std::min<uint32_t>(plan_t, nc_h1_max_tile_tokens());
+                const size_t q_w = std::max<size_t>(static_cast<size_t>(NH) * QKD, static_cast<size_t>(H) * HD);
+                const size_t k_w = std::max<size_t>(static_cast<size_t>(HH) * NH * QKD, static_cast<size_t>(KVH) * HD);
+                const size_t v_w = std::max<size_t>(static_cast<size_t>(HH) * NH * VD, static_cast<size_t>(KVH) * HD);
+                uint64_t scr_floats =
+                    static_cast<uint64_t>(plan_t) *
+                        (static_cast<uint64_t>(WR + 6u) * E + NE_c + 2u * K + 3u * EL +
+                         static_cast<uint64_t>(max_sh_w_cfg) + (max_sh_w_cfg > 0u ? E : 0u) +
+                         q_w + k_w + v_w + NH + static_cast<uint64_t>(HH) * NH +
+                         3u * static_cast<uint64_t>(NH) * VD + static_cast<uint64_t>(IH) * ID + ID + IH +
+                         static_cast<uint64_t>(H) * HD + static_cast<uint64_t>(nc_cfg_.dsa_topk)) +
+                    std::max<uint64_t>(static_cast<uint64_t>(h1_t) * K * EFF,
+                                       static_cast<uint64_t>(h1_t) * max_dense_w_cfg);
+                if (stage_holds_head_) {
+                    scr_floats += static_cast<uint64_t>(plan_t) * E;  // d_nc_mtp_h_all_
+                    if (stage_last_ && mtp_enabled_ && has_nc_mtp_weights()) {
+                        scr_floats += static_cast<uint64_t>(h1_t) * 8u * E;  // d_nc_mtp_{emb,en,hn,cat(2E),res,h_out,h_in}
+                    }
+                }
+                const uint64_t scr_bytes = scr_floats * sizeof(float) + (8ull << 20);  // +8 MiB score tile
+                uint64_t total_exp_b = 0ull;
+                for (const auto &gm : expert_group_meta_) {
+                    total_exp_b += gm.n_expert * gm.expert_bytes;
+                }
+                const uint64_t avail_for_exp =
+                    (live_di.mem_free > vram_reserve_ + scr_bytes) ? (live_di.mem_free - vram_reserve_ - scr_bytes) : 0ull;
+                const uint64_t dma_bytes = (total_exp_b > avail_for_exp) ? (128ull << 20) : 0ull;
+                const uint64_t backend_pf_bytes = (plan_t >= 2048u) ? (128ull << 20) : (32ull << 20);
+                const uint64_t need_hr   = scr_bytes + dma_bytes + backend_pf_bytes;
+                const uint64_t cap_hr    = (live_di.mem_free > vram_reserve_)
+                                               ? std::max<uint64_t>(base_hr, (live_di.mem_free - vram_reserve_) / 4u)
+                                               : base_hr;
+                nc_rt_headroom = std::max<uint64_t>(base_hr, std::min<uint64_t>(need_hr, cap_hr));
             }
             ExpertPoolFinalizeOpts nc_fopts{};
             nc_fopts.runtime_headroom_bytes = nc_rt_headroom;
@@ -18751,24 +21003,27 @@ struct gpu_model::impl {
 
     void run_nc_mtp_rows(const uint32_t *tokens, const float *d_h_in, uint32_t count, uint32_t mtp_pos0,
                          float *d_h_out, float *d_logits_out, const int32_t *d_tok_ptr = nullptr) {
-        if (count == 0 || !has_nc_mtp_weights() || nc_mtp_pool_group_ < 0) return;
+        if (count == 0 || !has_nc_mtp_weights() || (!nc_mtp_vram_direct_ && nc_mtp_pool_group_ < 0)) return;
+        const bool kv_only = (d_h_out == nullptr && d_logits_out == nullptr);
         nc_mtp_ensure_kv_cap(mtp_pos0 + count + 1u);
         ensure_f32(d_nc_mtp_emb_, static_cast<size_t>(count) * E);
         ensure_f32(d_nc_mtp_en_, static_cast<size_t>(count) * E);
         ensure_f32(d_nc_mtp_hn_, static_cast<size_t>(count) * E);
         ensure_f32(d_nc_mtp_cat_, static_cast<size_t>(count) * 2u * E);
         ensure_f32(d_nc_mtp_res_, static_cast<size_t>(count) * E);
-        ensure_f32(d_nc_mtp_h_out_, static_cast<size_t>(count) * E);
-        if (nc_mtp_kv_cap_ > 0) {
-            const uint32_t sc_tile = nc_score_tile_rows(count, nc_mtp_kv_cap_);
-            ensure_f32(d_nc_scores_, static_cast<size_t>(sc_tile) * nc_mtp_kv_cap_);
-        }
-        if (nc_cfg_.dsa_topk > 0) {
-            ensure_buf(d_nc_sel_idx_, static_cast<size_t>(count) * nc_cfg_.dsa_topk * sizeof(int32_t));
+        if (!kv_only) {
+            ensure_f32(d_nc_mtp_h_out_, static_cast<size_t>(count) * E);
+            if (nc_mtp_kv_cap_ > 0) {
+                const uint32_t sc_tile = nc_score_tile_rows(count, nc_mtp_kv_cap_);
+                ensure_f32(d_nc_scores_, static_cast<size_t>(sc_tile) * nc_mtp_kv_cap_);
+            }
+            if (nc_cfg_.dsa_topk > 0) {
+                ensure_buf(d_nc_sel_idx_, static_cast<size_t>(count) * nc_cfg_.dsa_topk * sizeof(int32_t));
+            }
         }
 
         // 1. GPU-resident embedding gather when d_tok_ptr is provided (zero host round-trip/sync),
-        //    else decode token embeddings on host and copy to GPU.
+        //    else decode token embeddings into pinned host staging and copy asynchronously.
         float *d_emb = static_cast<float *>(d_nc_mtp_emb_.ptr);
         if (d_tok_ptr != nullptr && count == 1u && tok_embd != nullptr) {
             auto emb_it = mat_cache_.find(tok_embd);
@@ -18787,13 +21042,19 @@ struct gpu_model::impl {
             em.out   = d_emb;
             gpu_ik2(em);
         } else {
-            std::vector<float> emb_h(static_cast<size_t>(count) * E);
             for (uint32_t t = 0; t < count; ++t) {
                 if (tokens[t] >= V) throw std::runtime_error("gpu_model(nc_mtp): token id out of range");
-                decode_single_row_f32(host_tok_embd(), tokens[t], emb_h.data() + static_cast<size_t>(t) * E);
             }
-            dev_ops_->copy(launch_, d_emb, emb_h.data(), emb_h.size() * sizeof(float));
-            dev_ops_->sync(launch_);
+            wait_pinned_ev(h_emb_ev_[0]);
+            const size_t emb_bytes = static_cast<size_t>(count) * E * sizeof(float);
+            float *emb_h = static_cast<float *>(ensure_buf(h_emb_pinned_[0], emb_bytes, q4_mem::host_pinned));
+            if (count == 1u) {
+                decode_single_row_f32(host_tok_embd(), tokens[0], emb_h);
+            } else {
+                decode_chunk_embeddings_f32(host_tok_embd(), tokens, count, E, emb_h);
+            }
+            dev_ops_->copy(launch_, d_emb, emb_h, emb_bytes);
+            record_pinned_ev(h_emb_ev_[0]);
         }
 
         // 2. RMSNorm(e; mtp_norm_e) || RMSNorm(h; mtp_norm_h) -> mtp_linear -> d_res.
@@ -18811,13 +21072,15 @@ struct gpu_model::impl {
                  static_cast<int32_t>(count), static_cast<int32_t>(E));
         gpu_mm_tensor(need(binder.find(0, nc_mtp_linear), "mtp_linear"), d_cat, d_res, count);
 
-        // 3. Shortcut MoE pre-norm (reads pre-attention residual d_res).
+        // 3. Shortcut MoE pre-norm (reads pre-attention residual d_res; skipped on kv_only prefill/sync).
         const float *d_sc_normed = nullptr;
-        if (const gguf_tensor *sc_pnorm = binder.find(0, nc_mtp_shortcut_pre_norm)) {
-            float *d_sc = ensure_f32(d_nc_sc_normed_, static_cast<size_t>(count) * E);
-            gpu_norm(d_res, static_cast<int32_t>(E), d_sc, static_cast<int32_t>(E), static_cast<int32_t>(count),
-                     static_cast<int32_t>(E), nc_cfg_.rms_eps, upload_f32(sc_pnorm));
-            d_sc_normed = d_sc;
+        if (!kv_only) {
+            if (const gguf_tensor *sc_pnorm = binder.find(0, nc_mtp_shortcut_pre_norm)) {
+                float *d_sc = ensure_f32(d_nc_sc_normed_, static_cast<size_t>(count) * E);
+                gpu_norm(d_res, static_cast<int32_t>(E), d_sc, static_cast<int32_t>(E), static_cast<int32_t>(count),
+                         static_cast<int32_t>(E), nc_cfg_.rms_eps, upload_f32(sc_pnorm));
+                d_sc_normed = d_sc;
+            }
         }
 
         // 4. MTP DSA attention block on nc_mtp_{k,v,ki}_store_.
@@ -18826,10 +21089,15 @@ struct gpu_model::impl {
                  static_cast<int32_t>(E), nc_cfg_.rms_eps,
                  upload_f32(need(binder.find(0, nc_mtp_attn_norm), "mtp_attn_norm")));
 
-        float *d_q  = ensure_f32(d_nc_q_, static_cast<size_t>(count) * H * HD);
+        float *d_q  = kv_only ? nullptr : ensure_f32(d_nc_q_, static_cast<size_t>(count) * H * HD);
         float *d_kn = ensure_f32(d_nc_k_, static_cast<size_t>(count) * KVH * HD);
         float *d_vn = ensure_f32(d_nc_v_, static_cast<size_t>(count) * KVH * HD);
-        {
+        if (kv_only) {
+            const gguf_tensor *ts[2] = {need(binder.find(0, nc_mtp_dsa_wk), "mtp_dsa_wk"),
+                                        need(binder.find(0, nc_mtp_dsa_wv), "mtp_dsa_wv")};
+            float *ys[2]             = {d_kn, d_vn};
+            gpu_mm_multi_tensors(ts, ys, 2, d_xn, count);
+        } else {
             const gguf_tensor *ts[3] = {need(binder.find(0, nc_mtp_dsa_wq), "mtp_dsa_wq"),
                                         need(binder.find(0, nc_mtp_dsa_wk), "mtp_dsa_wk"),
                                         need(binder.find(0, nc_mtp_dsa_wv), "mtp_dsa_wv")};
@@ -18845,17 +21113,19 @@ struct gpu_model::impl {
         const uint32_t ID      = nc_cfg_.dsa_head_dim;
         float *d_q_idx = nullptr, *d_k_idx_new = nullptr, *d_idx_w = nullptr;
         if (has_idx) {
-            float *d_ln_in = ensure_f32(d_nc_ln_in_, static_cast<size_t>(count) * E);
-            gpu_layernorm(d_xn, d_ln_in, count, E, binder.find(0, nc_mtp_idx_q_norm),
-                          binder.find(0, nc_mtp_idx_q_norm_bias), nc_cfg_.dsa_norm_eps);
-            d_q_idx = ensure_f32(d_nc_q_idx_, static_cast<size_t>(count) * IH * ID);
-            gpu_mm_tensor(iwq, d_ln_in, d_q_idx, count);
             d_k_idx_new = ensure_f32(d_nc_k_idx_, static_cast<size_t>(count) * ID);
             gpu_mm_tensor(iwk, d_xn, d_k_idx_new, count);
             gpu_layernorm(d_k_idx_new, d_k_idx_new, count, ID, binder.find(0, nc_mtp_idx_k_norm),
                           binder.find(0, nc_mtp_idx_k_norm_bias), nc_cfg_.dsa_norm_eps);
-            d_idx_w = ensure_f32(d_nc_idx_w_, static_cast<size_t>(count) * IH);
-            gpu_mm_tensor(iwp, d_xn, d_idx_w, count);
+            if (!kv_only) {
+                float *d_ln_in = ensure_f32(d_nc_ln_in_, static_cast<size_t>(count) * E);
+                gpu_layernorm(d_xn, d_ln_in, count, E, binder.find(0, nc_mtp_idx_q_norm),
+                              binder.find(0, nc_mtp_idx_q_norm_bias), nc_cfg_.dsa_norm_eps);
+                d_q_idx = ensure_f32(d_nc_q_idx_, static_cast<size_t>(count) * IH * ID);
+                gpu_mm_tensor(iwq, d_ln_in, d_q_idx, count);
+                d_idx_w = ensure_f32(d_nc_idx_w_, static_cast<size_t>(count) * IH);
+                gpu_mm_tensor(iwp, d_xn, d_idx_w, count);
+            }
         }
 
         const int32_t kv_fmt_code = nc_mtp_k_store_.kernel_fmt_code();
@@ -18876,6 +21146,9 @@ struct gpu_model::impl {
             a.state3 = has_idx ? nc_mtp_ki_store_.kernel_f32_ptr(*dev_ops_) : nullptr;
             gpu_nc(a);
         }
+        // On prefill and window-sync calls (d_h_out == nullptr && d_logits_out == nullptr), the MTP
+        // block only needs its K/V/Ki cache populated; skip attention + 512-expert MoE FFN completely.
+        if (kv_only) return;
 
         const uint32_t seq     = mtp_pos0 + count;
         const bool need_sparse = has_idx && nc_cfg_.dsa_topk > 0 && seq > nc_cfg_.dsa_topk;
@@ -18944,8 +21217,12 @@ struct gpu_model::impl {
             a.scores       = d_wts;
             gpu_nc(a);
         }
-        const uint32_t gid = static_cast<uint32_t>(nc_mtp_pool_group_);
         float *d_lat_out = ensure_f32(d_nc_lat_out_, static_cast<size_t>(count) * EL);
+        if (nc_mtp_vram_direct_) {
+            run_nc_moe_w1w2_tiled(count, NE_c, K, EL, EFF, d_lat_in, d_sel, d_wts, d_lat_out,
+                                  nc_mtp_vram_w1_desc_, nc_mtp_vram_w2_desc_, /*reuse_x=*/false);
+        } else {
+        const uint32_t gid = static_cast<uint32_t>(nc_mtp_pool_group_);
         maya::exec::HybridMoEArgs nc_mtp_ha{};
         nc_mtp_ha.up_idx   = 0;
         nc_mtp_ha.down_idx = 1;
@@ -18959,37 +21236,10 @@ struct gpu_model::impl {
         nc_mtp_ha.d_out              = d_lat_out;
         nc_mtp_ha.gpu_vram_inits_out = true;
         nc_mtp_ha.gpu_vram_batch_fn  = [&](int32_t *) {
-            float *d_h1 = ensure_f32(d_nc_h1_, static_cast<size_t>(count) * K * EFF);
-            {
-                q4a_nc a{};
-                a.op          = q4_nc_moe_w1_sqrelu;
-                a.mode        = repeatable_ ? 2 : 0;
-                a.T           = static_cast<int32_t>(count);
-                a.n_expert    = static_cast<int32_t>(NE_c);
-                a.top_k       = static_cast<int32_t>(K);
-                a.clamp_scale = nc_cfg_.sq_relu_clamp_scale;
-                a.x           = d_lat_in;
-                a.sel_idx     = d_sel;
-                a.out         = d_h1;
-                a.w_d         = expert_pool_.wdesc_gpu_visible(gid, 0);
-                gpu_nc(a);
-            }
-            {
-                q4a_nc a{};
-                a.op       = q4_nc_moe_w2_accum;
-                a.mode     = repeatable_ ? 2 : 0;
-                a.T        = static_cast<int32_t>(count);
-                a.n_expert = static_cast<int32_t>(NE_c);
-                a.top_k    = static_cast<int32_t>(K);
-                a.x        = d_h1;
-                a.sel_idx  = d_sel;
-                a.scores   = d_wts;
-                a.out      = d_lat_out;
-                a.w_d      = expert_pool_.wdesc_gpu_visible(gid, 1);
-                gpu_nc(a);
-            }
+            run_nc_moe_w1w2_tiled(count, NE_c, K, EL, EFF, d_lat_in, d_sel, d_wts, d_lat_out,
+                                  expert_pool_.wdesc_gpu_visible(gid, 0), expert_pool_.wdesc_gpu_visible(gid, 1),
+                                  /*reuse_x=*/false);
         };
-        float *d_h1 = ensure_f32(d_nc_h1_, static_cast<size_t>(count) * K * EFF);
         bool ran_disk_staged = false;
         if (!expert_pool_.all_gpu_accessible(gid)) {
             float *d_lat_tmp = ensure_f32(d_tmp1_, static_cast<size_t>(count) * EL);
@@ -18997,34 +21247,8 @@ struct gpu_model::impl {
                 *dev_ops_, launch_, gid, d_sel, static_cast<size_t>(count) * K, count,
                 [&](const int32_t *d_sel_use, const std::vector<q4_wdesc> &ws, bool accumulate) {
                     float *dst_lat = accumulate ? d_lat_tmp : d_lat_out;
-                    {
-                        q4a_nc a{};
-                        a.op          = q4_nc_moe_w1_sqrelu;
-                        a.mode        = repeatable_ ? 2 : 0;
-                        a.T           = static_cast<int32_t>(count);
-                        a.n_expert    = static_cast<int32_t>(NE_c);
-                        a.top_k       = static_cast<int32_t>(K);
-                        a.clamp_scale = nc_cfg_.sq_relu_clamp_scale;
-                        a.x           = d_lat_in;
-                        a.sel_idx     = const_cast<int32_t *>(d_sel_use);
-                        a.out         = d_h1;
-                        a.w_d         = ws[0];
-                        gpu_nc(a);
-                    }
-                    {
-                        q4a_nc a{};
-                        a.op       = q4_nc_moe_w2_accum;
-                        a.mode     = repeatable_ ? 2 : 0;
-                        a.T        = static_cast<int32_t>(count);
-                        a.n_expert = static_cast<int32_t>(NE_c);
-                        a.top_k    = static_cast<int32_t>(K);
-                        a.x        = d_h1;
-                        a.sel_idx  = const_cast<int32_t *>(d_sel_use);
-                        a.scores   = d_wts;
-                        a.out      = dst_lat;
-                        a.w_d      = ws[1];
-                        gpu_nc(a);
-                    }
+                    run_nc_moe_w1w2_tiled(count, NE_c, K, EL, EFF, d_lat_in, d_sel_use, d_wts, dst_lat,
+                                          ws[0], ws[1], /*reuse_x=*/accumulate);
                     if (accumulate) {
                         gpu_elem(q4_elem_add, d_lat_out, static_cast<int32_t>(EL),
                                  dst_lat, static_cast<int32_t>(EL),
@@ -19035,34 +21259,9 @@ struct gpu_model::impl {
         }
         if (!ran_disk_staged && !try_run_cpu_ram_lane_moe(gid, nc_mtp_ha, d_sel, d_wts)) {
             prepare_gpu_only_experts_checked(gid, d_sel, static_cast<size_t>(count) * K);
-            {
-                q4a_nc a{};
-                a.op          = q4_nc_moe_w1_sqrelu;
-                a.mode        = repeatable_ ? 2 : 0;
-                a.T           = static_cast<int32_t>(count);
-                a.n_expert    = static_cast<int32_t>(NE_c);
-                a.top_k       = static_cast<int32_t>(K);
-                a.clamp_scale = nc_cfg_.sq_relu_clamp_scale;
-                a.x           = d_lat_in;
-                a.sel_idx     = d_sel;
-                a.out         = d_h1;
-                a.w_d         = expert_pool_.wdesc(gid, 0);
-                gpu_nc(a);
-            }
-            {
-                q4a_nc a{};
-                a.op       = q4_nc_moe_w2_accum;
-                a.mode     = repeatable_ ? 2 : 0;
-                a.T        = static_cast<int32_t>(count);
-                a.n_expert = static_cast<int32_t>(NE_c);
-                a.top_k    = static_cast<int32_t>(K);
-                a.x        = d_h1;
-                a.sel_idx  = d_sel;
-                a.scores   = d_wts;
-                a.out      = d_lat_out;
-                a.w_d      = expert_pool_.wdesc(gid, 1);
-                gpu_nc(a);
-            }
+            run_nc_moe_w1w2_tiled(count, NE_c, K, EL, EFF, d_lat_in, d_sel, d_wts, d_lat_out,
+                                  expert_pool_.wdesc(gid, 0), expert_pool_.wdesc(gid, 1), /*reuse_x=*/false);
+        }
         }
         gpu_norm(d_lat_out, static_cast<int32_t>(EL), d_lat_out, static_cast<int32_t>(EL), static_cast<int32_t>(count),
                  static_cast<int32_t>(EL), nc_cfg_.rms_eps,
@@ -19123,17 +21322,32 @@ struct gpu_model::impl {
         }
         if (had_prev_h && pos0 > 0u) {
             nc_mtp_ensure_kv_cap(pos0 + count + 4u);
-            float *d_hin = ensure_f32(d_nc_mtp_h_in_, static_cast<size_t>(count) * E);
-            dev_ops_->copy(launch_, d_hin, d_prev_h, row_bytes);
-            if (count > 1u) {
-                dev_ops_->copy(launch_, d_hin + E, d_rows_h, static_cast<size_t>(count - 1u) * row_bytes);
+            if (count <= kNcH1MaxTileTokens) {
+                float *d_hin = ensure_f32(d_nc_mtp_h_in_, static_cast<size_t>(count) * E);
+                dev_ops_->copy(launch_, d_hin, d_prev_h, row_bytes);
+                if (count > 1u) {
+                    dev_ops_->copy(launch_, d_hin + E, d_rows_h, static_cast<size_t>(count - 1u) * row_bytes);
+                }
+                run_nc_mtp_rows(tokens, d_hin, count, pos0 - 1u, nullptr, nullptr);
+            } else {
+                // Chunk large prefill MTP catchup to <= kNcH1MaxTileTokens so MTP scratch stays bounded.
+                run_nc_mtp_rows(tokens, d_prev_h, 1u, pos0 - 1u, nullptr, nullptr);
+                for (uint32_t off = 1u; off < count; off += kNcH1MaxTileTokens) {
+                    const uint32_t bt = std::min<uint32_t>(kNcH1MaxTileTokens, count - off);
+                    run_nc_mtp_rows(tokens + off, d_rows_h + static_cast<size_t>(off - 1u) * E, bt,
+                                    pos0 + off - 1u, nullptr, nullptr);
+                }
             }
-            run_nc_mtp_rows(tokens, d_hin, count, pos0 - 1u, nullptr, nullptr);
             nc_mtp_pos_ = pos0 + count - 1u;
         } else {
             if (count > 1u) {
                 nc_mtp_ensure_kv_cap(count + 4u);
-                run_nc_mtp_rows(tokens + 1u, d_rows_h, count - 1u, 0u, nullptr, nullptr);
+                const uint32_t total = count - 1u;
+                for (uint32_t off = 0u; off < total; off += kNcH1MaxTileTokens) {
+                    const uint32_t bt = std::min<uint32_t>(kNcH1MaxTileTokens, total - off);
+                    run_nc_mtp_rows(tokens + 1u + off, d_rows_h + static_cast<size_t>(off) * E, bt, off, nullptr,
+                                    nullptr);
+                }
             }
             nc_mtp_pos_ = count - 1u;
         }
@@ -19365,6 +21579,7 @@ struct gpu_model::impl {
         const auto [lo, hi] = stage_bounds(n_layer);
 
         float *d_streams = static_cast<float *>(d_streams_.ptr);
+        auto emit_nc_embed = [&]() {
         if (stage_first_) {
             float *d_emb = static_cast<float *>(d_res_.ptr);
             if (embd_override != nullptr) {
@@ -19419,6 +21634,7 @@ struct gpu_model::impl {
             a.state = d_streams;
             gpu_nc(a);
         }
+        };
 
         auto wide_read = [&](const gguf_tensor *logit_t, float *dst) {
             if (!logit_t || WR <= 1) {
@@ -19494,7 +21710,7 @@ struct gpu_model::impl {
             }
         };
 
-        auto run_moe = [&](uint32_t il, const float *d_sc_pre) {
+        auto emit_nc_moe_pre = [&](uint32_t il, const float *d_sc_pre) {
             float *d_in         = static_cast<float *>(d_mixer_in_.ptr);
             float *d_ffn_normed = static_cast<float *>(d_normed_.ptr);
             wide_read(role(il, nc_ffn_conn_read), d_in);
@@ -19518,7 +21734,6 @@ struct gpu_model::impl {
 
             const uint32_t NE_c = nc_cfg_.n_expert;
             const uint32_t K    = std::min(nc_cfg_.n_expert_used, NE_c);
-            const uint32_t EL   = nc_cfg_.expert_latent_dim;
 
             float *d_rlog   = static_cast<float *>(d_nc_rlogits_.ptr);
             float *d_lat_in = static_cast<float *>(d_nc_lat_in_.ptr);
@@ -19546,12 +21761,20 @@ struct gpu_model::impl {
                 a.scores       = d_wts;
                 gpu_nc(a);
             }
+        };
 
+        auto emit_nc_moe_dispatch = [&](uint32_t il) {
+            const uint32_t NE_c = nc_cfg_.n_expert;
+            const uint32_t K    = std::min(nc_cfg_.n_expert_used, NE_c);
+            const uint32_t EL   = nc_cfg_.expert_latent_dim;
+            const uint32_t EFF  = nc_cfg_.expert_ff;
             const int32_t gid_i = (il < nc_pool_group_.size()) ? nc_pool_group_[il] : -1;
             if (gid_i < 0) throw std::runtime_error("gpu_model(nc): missing ExpertPool group");
             const uint32_t gid = static_cast<uint32_t>(gid_i);
-            float *d_h1        = static_cast<float *>(d_nc_h1_.ptr);
-            float *d_lat_out   = static_cast<float *>(d_nc_lat_out_.ptr);
+            float   *d_lat_in  = static_cast<float *>(d_nc_lat_in_.ptr);
+            float   *d_lat_out = static_cast<float *>(d_nc_lat_out_.ptr);
+            int32_t *d_sel     = static_cast<int32_t *>(d_router_sel_.ptr);
+            float   *d_wts     = static_cast<float *>(d_router_wts_.ptr);
             maya::exec::HybridMoEArgs nc_ha{};
             nc_ha.up_idx   = 0;
             nc_ha.down_idx = 1;
@@ -19559,85 +21782,39 @@ struct gpu_model::impl {
             nc_ha.gate_cap = nc_cfg_.sq_relu_clamp_scale;
             nc_ha.T        = static_cast<int32_t>(T);
             nc_ha.E        = static_cast<int32_t>(EL);
-            nc_ha.NFF      = static_cast<int32_t>(nc_cfg_.expert_ff);
+            nc_ha.NFF      = static_cast<int32_t>(EFF);
             nc_ha.k_used   = static_cast<int32_t>(K);
             nc_ha.d_x                = d_lat_in;
             nc_ha.d_out              = d_lat_out;
             nc_ha.gpu_vram_inits_out = true;
             nc_ha.gpu_vram_batch_fn  = [&](int32_t *) {
-                {
-                    q4a_nc a{};
-                    a.op          = q4_nc_moe_w1_sqrelu;
-                    a.mode        = repeatable_ ? 2 : 0;
-                    a.T           = static_cast<int32_t>(T);
-                    a.n_expert    = static_cast<int32_t>(NE_c);
-                    a.top_k       = static_cast<int32_t>(K);
-                    a.clamp_scale = nc_cfg_.sq_relu_clamp_scale;
-                    a.x           = d_lat_in;
-                    a.sel_idx     = d_sel;
-                    a.out         = d_h1;
-                    a.w_d         = expert_pool_.wdesc_gpu_visible(gid, 0);
-                    gpu_nc(a);
-                }
-                {
-                    q4a_nc a{};
-                    a.op       = q4_nc_moe_w2_accum;
-                    a.mode     = repeatable_ ? 2 : 0;
-                    a.T        = static_cast<int32_t>(T);
-                    a.n_expert = static_cast<int32_t>(NE_c);
-                    a.top_k    = static_cast<int32_t>(K);
-                    a.x        = d_h1;
-                    a.sel_idx  = d_sel;
-                    a.scores   = d_wts;
-                    a.out      = d_lat_out;
-                    a.w_d      = expert_pool_.wdesc_gpu_visible(gid, 1);
-                    gpu_nc(a);
-                }
+                run_nc_moe_w1w2_tiled(T, NE_c, K, EL, EFF, d_lat_in, d_sel, d_wts, d_lat_out,
+                                      expert_pool_.wdesc_gpu_visible(gid, 0), expert_pool_.wdesc_gpu_visible(gid, 1),
+                                      /*reuse_x=*/false);
             };
             bool ran_dma_staged = false;
             if (prefer_gpu_mapped_ram_experts(/*allow_repeatable_deferred=*/false, T,
                                               /*caller_uses_dma_stage=*/true, K) &&
                 expert_pool_.has_ram_experts(gid)) {
                 float *d_lat_tmp = ensure_f32(d_tmp1_, static_cast<size_t>(T) * EL);
+                const uint64_t sgen_before = expert_pool_.structural_residency_generation();
                 ran_dma_staged = expert_pool_.run_gpu_dma_staged(
                     *dev_ops_, launch_, gid, d_sel, static_cast<size_t>(T) * K, T,
                     [&](const int32_t *d_sel_use, const std::vector<q4_wdesc> &ws, bool accumulate) {
                         float *dst_lat = accumulate ? d_lat_tmp : d_lat_out;
-                        {
-                            q4a_nc a{};
-                            a.op          = q4_nc_moe_w1_sqrelu;
-                            a.mode        = repeatable_ ? 2 : 0;
-                            a.T           = static_cast<int32_t>(T);
-                            a.n_expert    = static_cast<int32_t>(NE_c);
-                            a.top_k       = static_cast<int32_t>(K);
-                            a.clamp_scale = nc_cfg_.sq_relu_clamp_scale;
-                            a.x           = d_lat_in;
-                            a.sel_idx     = const_cast<int32_t *>(d_sel_use);
-                            a.out         = d_h1;
-                            a.w_d         = ws[0];
-                            gpu_nc(a);
-                        }
-                        {
-                            q4a_nc a{};
-                            a.op       = q4_nc_moe_w2_accum;
-                            a.mode     = repeatable_ ? 2 : 0;
-                            a.T        = static_cast<int32_t>(T);
-                            a.n_expert = static_cast<int32_t>(NE_c);
-                            a.top_k    = static_cast<int32_t>(K);
-                            a.x        = d_h1;
-                            a.sel_idx  = const_cast<int32_t *>(d_sel_use);
-                            a.scores   = d_wts;
-                            a.out      = dst_lat;
-                            a.w_d      = ws[1];
-                            gpu_nc(a);
-                        }
+                        run_nc_moe_w1w2_tiled(T, NE_c, K, EL, EFF, d_lat_in, d_sel_use, d_wts, dst_lat,
+                                              ws[0], ws[1], /*reuse_x=*/accumulate);
                         if (accumulate) {
                             gpu_elem(q4_elem_add, d_lat_out, static_cast<int32_t>(EL),
                                      dst_lat, static_cast<int32_t>(EL),
                                      d_lat_out, static_cast<int32_t>(EL),
                                      static_cast<int32_t>(T), static_cast<int32_t>(EL));
                         }
-                    });
+                    },
+                    nullptr, /*allow_rebalance=*/!repeatable_);
+                if (expert_pool_.structural_residency_generation() != sgen_before) {
+                    step_graph_.invalidate();
+                }
             }
             bool ran_disk_staged = false;
             if (!ran_dma_staged && !expert_pool_.all_gpu_accessible(gid)) {
@@ -19646,34 +21823,8 @@ struct gpu_model::impl {
                     *dev_ops_, launch_, gid, d_sel, static_cast<size_t>(T) * K, T,
                     [&](const int32_t *d_sel_use, const std::vector<q4_wdesc> &ws, bool accumulate) {
                         float *dst_lat = accumulate ? d_lat_tmp : d_lat_out;
-                        {
-                            q4a_nc a{};
-                            a.op          = q4_nc_moe_w1_sqrelu;
-                            a.mode        = repeatable_ ? 2 : 0;
-                            a.T           = static_cast<int32_t>(T);
-                            a.n_expert    = static_cast<int32_t>(NE_c);
-                            a.top_k       = static_cast<int32_t>(K);
-                            a.clamp_scale = nc_cfg_.sq_relu_clamp_scale;
-                            a.x           = d_lat_in;
-                            a.sel_idx     = const_cast<int32_t *>(d_sel_use);
-                            a.out         = d_h1;
-                            a.w_d         = ws[0];
-                            gpu_nc(a);
-                        }
-                        {
-                            q4a_nc a{};
-                            a.op       = q4_nc_moe_w2_accum;
-                            a.mode     = repeatable_ ? 2 : 0;
-                            a.T        = static_cast<int32_t>(T);
-                            a.n_expert = static_cast<int32_t>(NE_c);
-                            a.top_k    = static_cast<int32_t>(K);
-                            a.x        = d_h1;
-                            a.sel_idx  = const_cast<int32_t *>(d_sel_use);
-                            a.scores   = d_wts;
-                            a.out      = dst_lat;
-                            a.w_d      = ws[1];
-                            gpu_nc(a);
-                        }
+                        run_nc_moe_w1w2_tiled(T, NE_c, K, EL, EFF, d_lat_in, d_sel_use, d_wts, dst_lat,
+                                              ws[0], ws[1], /*reuse_x=*/accumulate);
                         if (accumulate) {
                             gpu_elem(q4_elem_add, d_lat_out, static_cast<int32_t>(EL),
                                      dst_lat, static_cast<int32_t>(EL),
@@ -19684,37 +21835,16 @@ struct gpu_model::impl {
             }
             if (!ran_dma_staged && !ran_disk_staged && !try_run_cpu_ram_lane_moe(gid, nc_ha, d_sel, d_wts)) {
                 prepare_gpu_only_experts_checked(gid, d_sel, static_cast<size_t>(T) * K);
-                {
-                    q4a_nc a{};
-                    a.op          = q4_nc_moe_w1_sqrelu;
-                    a.mode        = repeatable_ ? 2 : 0;
-                    a.T           = static_cast<int32_t>(T);
-                    a.n_expert    = static_cast<int32_t>(NE_c);
-                    a.top_k       = static_cast<int32_t>(K);
-                    a.clamp_scale = nc_cfg_.sq_relu_clamp_scale;
-                    a.x           = d_lat_in;
-                    a.sel_idx     = d_sel;
-                    a.out         = d_h1;
-                    a.w_d         = expert_pool_.wdesc(gid, 0);
-                    gpu_nc(a);
-                }
-                {
-                    q4a_nc a{};
-                    a.op       = q4_nc_moe_w2_accum;
-                    a.mode     = repeatable_ ? 2 : 0;
-                    a.T        = static_cast<int32_t>(T);
-                    a.n_expert = static_cast<int32_t>(NE_c);
-                    a.top_k    = static_cast<int32_t>(K);
-                    a.x        = d_h1;
-                    a.sel_idx  = d_sel;
-                    a.scores   = d_wts;
-                    a.out      = d_lat_out;
-                    a.w_d      = expert_pool_.wdesc(gid, 1);
-                    gpu_nc(a);
-                }
+                run_nc_moe_w1w2_tiled(T, NE_c, K, EL, EFF, d_lat_in, d_sel, d_wts, d_lat_out,
+                                      expert_pool_.wdesc(gid, 0), expert_pool_.wdesc(gid, 1), /*reuse_x=*/false);
                 maybe_rebalance_after_prefill(gid, d_sel, static_cast<size_t>(T) * K, T);
             }
+        };
 
+        auto emit_nc_moe_post = [&](uint32_t il) {
+            const uint32_t EL   = nc_cfg_.expert_latent_dim;
+            float *d_ffn_normed = static_cast<float *>(d_normed_.ptr);
+            float *d_lat_out    = static_cast<float *>(d_nc_lat_out_.ptr);
             gpu_norm(d_lat_out, static_cast<int32_t>(EL), d_lat_out, static_cast<int32_t>(EL), static_cast<int32_t>(T),
                      static_cast<int32_t>(EL), nc_cfg_.rms_eps,
                      upload_f32(need(role(il, nc_moe_latent_norm), "nc latent_norm")));
@@ -19741,6 +21871,12 @@ struct gpu_model::impl {
             wide_write(role(il, nc_ffn_conn_retain), role(il, nc_ffn_conn_write), d_ffn_out);
         };
 
+        auto run_moe = [&](uint32_t il, const float *d_sc_pre) {
+            emit_nc_moe_pre(il, d_sc_pre);
+            emit_nc_moe_dispatch(il);
+            emit_nc_moe_post(il);
+        };
+
         const bool nc_seg_cap =
             (T == 1u && d_tok_ptr != nullptr && d_pos_ptr != nullptr && !all_logits && !record_window &&
              embd_override == nullptr && can_capture_partial_step_graph());
@@ -19755,9 +21891,9 @@ struct gpu_model::impl {
             const int32_t gid_i = (il < nc_pool_group_.size()) ? nc_pool_group_[il] : -1;
             return gid_i >= 0 && expert_pool_.has_ram_experts(static_cast<uint32_t>(gid_i));
         };
-        auto emit_nc_one_layer = [&](uint32_t il) {
+        auto emit_nc_layer_body = [&](uint32_t il, bool run_paired_moe) -> const float * {
             check_cancel();
-            if (nc_cfg_.is_paired_moe_slot(il)) return;
+            if (nc_cfg_.is_paired_moe_slot(il)) return nullptr;
             const char k        = nc_cfg_.kind(il);
             layer_gpu_state &st = layers[il];
 
@@ -19938,7 +22074,8 @@ struct gpu_model::impl {
                 float *d_out = static_cast<float *>(d_ffn_out_.ptr);
                 gpu_mm_tensor(need(role(il, nc_gdp_wo), "nc gdp wo"), d_yn, d_out, T);
                 wide_write(role(il, nc_attn_conn_retain), role(il, nc_attn_conn_write), d_out);
-                if (nc_cfg_.has_paired_moe(il)) run_moe(il, d_sc_pre);
+                if (run_paired_moe && nc_cfg_.has_paired_moe(il)) run_moe(il, d_sc_pre);
+                return d_sc_pre;
             } else if (k == '*') {
                 float *d_in           = static_cast<float *>(d_mixer_in_.ptr);
                 float *d_xn           = static_cast<float *>(d_normed_.ptr);
@@ -20075,7 +22212,8 @@ struct gpu_model::impl {
                 float *d_out = static_cast<float *>(d_ffn_out_.ptr);
                 gpu_mm_tensor(need(role(il, nc_dsa_wo), "nc dsa wo"), d_ctx, d_out, T);
                 wide_write(role(il, nc_attn_conn_retain), role(il, nc_attn_conn_write), d_out);
-                if (nc_cfg_.has_paired_moe(il)) run_moe(il, d_sc_pre);
+                if (run_paired_moe && nc_cfg_.has_paired_moe(il)) run_moe(il, d_sc_pre);
+                return d_sc_pre;
             } else if (k == '-') {
                 float *d_in = static_cast<float *>(d_mixer_in_.ptr);
                 float *d_xn = static_cast<float *>(d_normed_.ptr);
@@ -20084,39 +22222,29 @@ struct gpu_model::impl {
                          static_cast<int32_t>(E), nc_cfg_.rms_eps,
                          upload_f32(need(role(il, nc_ffn_norm), "nc dense ffn_norm")));
                 const gguf_tensor *w1 = need(role(il, nc_dense_w1), "nc dense w1");
+                const gguf_tensor *w2 = need(role(il, nc_dense_w2), "nc dense w2");
                 const uint32_t ff     = static_cast<uint32_t>(w1->ne[1]);
+                const uint32_t tile_t = std::min<uint32_t>(T, nc_h1_max_tile_tokens());
                 float *d_h1           = static_cast<float *>(d_nc_h1_.ptr);
-                gpu_mm_tensor(w1, d_xn, d_h1, T);
-                sq_relu_inplace(d_h1, T, ff);
-                float *d_out = static_cast<float *>(d_ffn_out_.ptr);
-                gpu_mm_tensor(need(role(il, nc_dense_w2), "nc dense w2"), d_h1, d_out, T);
-                wide_write(role(il, nc_ffn_conn_retain), role(il, nc_ffn_conn_write), d_out);
-            } else if (k == 'E') {
-                run_moe(il, nullptr);
-            }
-        };
-        if (nc_seg_cap) {
-            uint32_t il = lo;
-            while (il < hi) {
-                if (nc_layer_has_ram(il)) {
-                    emit_nc_one_layer(il);
-                    ++il;
-                } else {
-                    const uint32_t r0 = il;
-                    while (il < hi && !nc_layer_has_ram(il)) ++il;
-                    const uint32_t r1 = il;
-                    step_graph_.run_segment(launch_, nc_seg_id++, nc_seg_key, [&]() {
-                        for (uint32_t j = r0; j < r1; ++j) emit_nc_one_layer(j);
-                    });
+                float *d_out          = static_cast<float *>(d_ffn_out_.ptr);
+                for (uint32_t t0 = 0u; t0 < T; t0 += tile_t) {
+                    const uint32_t bt = std::min<uint32_t>(tile_t, T - t0);
+                    gpu_mm_tensor(w1, d_xn + static_cast<size_t>(t0) * E, d_h1, bt);
+                    sq_relu_inplace(d_h1, bt, ff);
+                    gpu_mm_tensor(w2, d_h1, d_out + static_cast<size_t>(t0) * E, bt);
                 }
+                wide_write(role(il, nc_ffn_conn_retain), role(il, nc_ffn_conn_write), d_out);
+                return nullptr;
+            } else if (k == 'E') {
+                if (run_paired_moe) run_moe(il, nullptr);
+                return nullptr;
             }
-        } else {
-            for (uint32_t il = lo; il < hi; ++il) emit_nc_one_layer(il);
-        }
+            return nullptr;
+        };
+        auto emit_nc_one_layer = [&](uint32_t il) { (void) emit_nc_layer_body(il, /*run_paired_moe=*/true); };
 
-        // Final readout -> RMSNorm -> output logits (last or all rows) -> optional device argmax.
-        if (!stage_last_ || !stage_holds_head_) return;
         auto emit_nc_head = [&]() {
+        if (!stage_last_ || !stage_holds_head_) return;
         float *d_h_all = static_cast<float *>(d_normed_.ptr);
         wide_read(binder.find(0, nc_wide_res_readout), d_h_all);
         const bool need_mtp_h = mtp_enabled_ && has_nc_mtp_weights();
@@ -20169,9 +22297,63 @@ struct gpu_model::impl {
             }
         }
         };
+
         if (nc_seg_cap) {
-            step_graph_.run_segment(launch_, nc_seg_id++, nc_seg_key, emit_nc_head);
+            // Capture contiguous GPU-resident segments across RAM-offload MoE cuts:
+            //   Seg 0:      embed + non-RAM layers + Mixer(first RAM layer) + MoE pre-route
+            //   (eager):    dynamic routed-expert dispatch (CpuRamExpertLane / DMA staging)
+            //   Seg k:      MoE post-processing(prev) + non-RAM layers + Mixer(next) + MoE pre-route
+            //   Final seg:  MoE post-processing(last) + final readout + out_norm + LM head + argmax
+            bool need_embed = stage_first_;
+            bool head_emitted = false;
+            int32_t pending_post_moe = -1;
+            uint32_t il = lo;
+            while (il < hi) {
+                const uint32_t seg_start = il;
+                int32_t cut_ram_il = -1;
+                while (il < hi) {
+                    if (nc_layer_has_ram(il)) {
+                        cut_ram_il = static_cast<int32_t>(il);
+                        ++il;
+                        break;
+                    }
+                    ++il;
+                }
+                const uint32_t seg_end = (cut_ram_il >= 0) ? static_cast<uint32_t>(cut_ram_il) : hi;
+                const bool include_head = (cut_ram_il < 0 && stage_last_ && stage_holds_head_);
+                const bool do_embed = need_embed;
+                const int32_t do_post = pending_post_moe;
+                need_embed = false;
+                pending_post_moe = cut_ram_il;
+                if (include_head) head_emitted = true;
+                step_graph_.run_segment(launch_, nc_seg_id++, nc_seg_key, [&]() {
+                    if (do_embed) emit_nc_embed();
+                    if (do_post >= 0) emit_nc_moe_post(static_cast<uint32_t>(do_post));
+                    for (uint32_t j = seg_start; j < seg_end; ++j) emit_nc_one_layer(j);
+                    if (cut_ram_il >= 0) {
+                        const uint32_t cil = static_cast<uint32_t>(cut_ram_il);
+                        const float *sc_pre = emit_nc_layer_body(cil, /*run_paired_moe=*/false);
+                        emit_nc_moe_pre(cil, sc_pre);
+                    }
+                    if (include_head) emit_nc_head();
+                });
+                if (cut_ram_il >= 0) {
+                    emit_nc_moe_dispatch(static_cast<uint32_t>(cut_ram_il));
+                }
+            }
+            if (need_embed || pending_post_moe >= 0 || (stage_last_ && stage_holds_head_ && !head_emitted)) {
+                const bool do_embed = need_embed;
+                const int32_t do_post = pending_post_moe;
+                const bool do_head = (stage_last_ && stage_holds_head_ && !head_emitted);
+                step_graph_.run_segment(launch_, nc_seg_id++, nc_seg_key, [&]() {
+                    if (do_embed) emit_nc_embed();
+                    if (do_post >= 0) emit_nc_moe_post(static_cast<uint32_t>(do_post));
+                    if (do_head) emit_nc_head();
+                });
+            }
         } else {
+            emit_nc_embed();
+            for (uint32_t il = lo; il < hi; ++il) emit_nc_one_layer(il);
             emit_nc_head();
         }
     }
@@ -20380,8 +22562,7 @@ struct gpu_model::impl {
                      static_cast<int32_t>(E), nc_cfg_.rms_eps,
                      upload_f32(need(role(il, nc_attn_norm), "nc attn_norm")));
 
-            const uint32_t NH     = nc_cfg_.gdp_n_v_heads;
-            const uint32_t nh_l   = nc_shard_range(NH, tp_cfg_.tp_rank, tp_cfg_.tp_degree).second;
+            const uint32_t nh_l   = nc_gdp_heads(il, tp_cfg_.tp_rank, tp_cfg_.tp_degree).second;
             const uint32_t QKD    = nc_cfg_.gdp_qk_head_dim;
             const uint32_t VD     = nc_cfg_.gdp_v_head_dim;
             const uint32_t HH     = nc_cfg_.gdp_num_householder;
@@ -20649,13 +22830,18 @@ struct gpu_model::impl {
                      static_cast<int32_t>(E), nc_cfg_.rms_eps,
                      upload_f32(need(role(il, nc_ffn_norm), "nc dense ffn_norm")));
             const gguf_tensor *w1 = need(role(il, nc_dense_w1), "nc dense w1");
+            const gguf_tensor *w2 = need(role(il, nc_dense_w2), "nc dense w2");
             const uint32_t ff     = static_cast<uint32_t>(w1->ne[1]);
             const uint32_t ff_l   = nc_shard_range(ff, tp_cfg_.tp_rank, tp_cfg_.tp_degree).second;
+            const uint32_t tile_t = std::min<uint32_t>(count, kNcH1MaxTileTokens);
             float *d_h1           = static_cast<float *>(d_nc_h1_.ptr);
-            gpu_mm_tensor(w1, d_xn, d_h1, count);
-            nc_tp_sq_relu_inplace(d_h1, count, ff_l);
-            float *d_out = static_cast<float *>(d_ffn_out_.ptr);
-            gpu_mm_tensor(need(role(il, nc_dense_w2), "nc dense w2"), d_h1, d_out, count);
+            float *d_out          = static_cast<float *>(d_ffn_out_.ptr);
+            for (uint32_t t0 = 0u; t0 < count; t0 += tile_t) {
+                const uint32_t bt = std::min<uint32_t>(tile_t, count - t0);
+                gpu_mm_tensor(w1, d_xn + static_cast<size_t>(t0) * E, d_h1, bt);
+                nc_tp_sq_relu_inplace(d_h1, bt, ff_l);
+                gpu_mm_tensor(w2, d_h1, d_out + static_cast<size_t>(t0) * E, bt);
+            }
             return {d_out, static_cast<uint64_t>(count) * E};
         }
         return {nullptr, 0ull};
@@ -20729,36 +22915,9 @@ struct gpu_model::impl {
             throw std::runtime_error("gpu_model(nc-tp): missing TP MoE shard");
         }
         const nc_tp_moe_dev &tm = nc_tp_moes_[il];
-        float *d_h1      = static_cast<float *>(d_nc_h1_.ptr);
         float *d_lat_out = static_cast<float *>(d_nc_lat_out_.ptr);
-        {
-            q4a_nc a{};
-            a.op          = q4_nc_moe_w1_sqrelu;
-            a.mode        = repeatable_ ? 2 : 0;
-            a.T           = static_cast<int32_t>(count);
-            a.n_expert    = static_cast<int32_t>(NE_c);
-            a.top_k       = static_cast<int32_t>(K);
-            a.clamp_scale = nc_cfg_.sq_relu_clamp_scale;
-            a.x           = d_lat_in;
-            a.sel_idx     = d_sel;
-            a.out         = d_h1;
-            a.w_d         = tm.w1_desc;
-            gpu_nc(a);
-        }
-        {
-            q4a_nc a{};
-            a.op       = q4_nc_moe_w2_accum;
-            a.mode     = repeatable_ ? 2 : 0;
-            a.T        = static_cast<int32_t>(count);
-            a.n_expert = static_cast<int32_t>(NE_c);
-            a.top_k    = static_cast<int32_t>(K);
-            a.x        = d_h1;
-            a.sel_idx  = d_sel;
-            a.scores   = d_wts;
-            a.out      = d_lat_out;
-            a.w_d      = tm.w2_desc;
-            gpu_nc(a);
-        }
+        run_nc_moe_w1w2_tiled(count, NE_c, K, EL, nc_cfg_.expert_ff, d_lat_in, d_sel, d_wts, d_lat_out,
+                              tm.w1_desc, tm.w2_desc, /*reuse_x=*/false);
         uint32_t sw_l = 0u;
         if (nc_tp_shexp_sharded(il, nullptr, &sw_l)) {
             const gguf_tensor *sw1 = need(role(il, nc_moe_shexp_w1), "nc shared w1");
@@ -22201,17 +24360,85 @@ struct gpu_model::impl {
             uint64_t drv_margin_b = 0ull;
             uint64_t reserve_cap = UINT64_MAX;
             if (!dev_info_.integrated && is_full_glm53) {
-                const bool tp_mtp_only = (is_tp && stage_last_ && mtp_enabled_ && has_glm53_mtp_weights());
-                tight_drv_margin = tp_mtp_only || (vram_reserve_ <= (512ull << 20));
-                drv_margin_b     = is_tp ? (192ull << 20) : (256ull << 20);
-                runtime_headroom = (stage_last_ && mtp_enabled_ && has_glm53_mtp_weights())
-                                       ? (is_tp ? ((dev_info_.backend == "cuda") ? (1536ull << 20) : (128ull << 20)) : (64ull << 20))
-                                       : 0ull;
-                if (tp_mtp_only) {
-                    // On CUDA 3x TP with single-group blk.45 MTP, keep GPU 0 headroom for p512 KV,
-                    // d_nc_win_snap, T=4 CUDA Graph capture, and a >=192 MiB dynamic LRU dma_stage cache.
-                    reserve_cap = 256ull << 20;
+                const bool has_mtp     = (stage_last_ && mtp_enabled_ && has_glm53_mtp_weights());
+                const bool tp_mtp_only = (is_tp && has_mtp);
+                const q4_dev_info live_di = dev_ops_->info(dev_);
+
+                // Estimate deferred KV + prefill-chunk scratch growth beyond pre-allocated (pre_kv_seq, pre_t)
+                // so offloading at 32K+ context never starves KV/scratch/DMA staging.
+                uint64_t kv_delta_b = 0ull;
+                const uint32_t eff_ctx =
+                    (kv_resident_ > 0u && planned_max_context_ > 0u)
+                        ? std::min(planned_max_context_, kv_resident_)
+                        : std::max(pre_kv_seq, planned_max_context_);
+                if (eff_ctx > pre_kv_cap) {
+                    uint64_t target_kv_cap = std::max<uint64_t>(pre_kv_cap, 256ull);
+                    while (target_kv_cap < eff_ctx && target_kv_cap < (1ull << 30)) target_kv_cap <<= 1u;
+                    const uint64_t add_rows = (target_kv_cap > pre_kv_cap) ? (target_kv_cap - pre_kv_cap) : 0ull;
+                    const maya_kv_format g53_kv_fmt = (kv_fmt_ == MAYA_KV_Q8) ? MAYA_KV_F16 : kv_fmt_;
+                    const uint64_t kv_rb = static_cast<uint64_t>(maya::kv::GpuStore::elem_bytes_for(g53_kv_fmt, KVR));
+                    const uint64_t ik_rb =
+                        (ID > 0u)
+                            ? (indexer_quant_ ? static_cast<uint64_t>(((static_cast<size_t>(ID) + 2u) + 3u) & ~size_t(3u))
+                                              : static_cast<uint64_t>(ID) * sizeof(float))
+                            : 0ull;
+                    const uint64_t ig_rb = (ID > 0u) ? static_cast<uint64_t>(ID) * sizeof(float) : 0ull;
+                    const uint64_t per_tok_b = LedgerTracker::sat_add_u64(kv_rb, LedgerTracker::sat_add_u64(ik_rb, ig_rb));
+                    uint64_t n_mla_layers = 0ull;
+                    for (uint32_t il = lo; il < hi; ++il) {
+                        if (!c.layer_is_kda(il)) ++n_mla_layers;
+                    }
+                    if (has_mtp) ++n_mla_layers;
+                    uint64_t pool_add_b = 0ull;
+                    if (ID > 0u && KP > 0u) {
+                        const uint64_t need_p = static_cast<uint64_t>(eff_ctx) / KP + 1ull;
+                        uint64_t target_p_cap = std::max<uint64_t>(pre_pool_cap, 64ull);
+                        while (target_p_cap < need_p && target_p_cap < (1ull << 30)) target_p_cap <<= 1u;
+                        const uint64_t add_p = (target_p_cap > pre_pool_cap) ? (target_p_cap - pre_pool_cap) : 0ull;
+                        pool_add_b = LedgerTracker::sat_mul_u64(add_p, ik_rb);
+                    }
+                    const uint64_t per_layer_add =
+                        LedgerTracker::sat_add_u64(LedgerTracker::sat_mul_u64(add_rows, per_tok_b), pool_add_b);
+                    const uint64_t overlap_b = LedgerTracker::sat_mul_u64(target_kv_cap, per_tok_b);
+                    kv_delta_b = LedgerTracker::sat_add_u64(
+                        LedgerTracker::sat_mul_u64(n_mla_layers, per_layer_add), overlap_b);
                 }
+                uint64_t scratch_delta_b = 0ull;
+                const uint32_t target_chunk = std::min<uint32_t>(std::max<uint32_t>(pre_t, planned_prefill_chunk_), 1024u);
+                if (target_chunk > pre_t) {
+                    const uint64_t dt = static_cast<uint64_t>(target_chunk - pre_t);
+                    const uint64_t H_est = is_tp ? H_l : H;
+                    uint64_t per_tok_f32 = 0ull;
+                    per_tok_f32 = LedgerTracker::sat_add_u64(per_tok_f32, LedgerTracker::sat_mul_u64(5ull + 2ull * S, E));
+                    per_tok_f32 = LedgerTracker::sat_add_u64(per_tok_f32, LedgerTracker::sat_mul_u64(H_est, MK + 2ull * KVR + MV));
+                    per_tok_f32 = LedgerTracker::sat_add_u64(per_tok_f32, LedgerTracker::sat_mul_u64(3ull, std::max(FFD, SFF)));
+                    per_tok_f32 = LedgerTracker::sat_add_u64(per_tok_f32, LedgerTracker::sat_mul_u64(K_c, 3ull * FF + E));
+                    scratch_delta_b = LedgerTracker::sat_mul_u64(LedgerTracker::sat_mul_u64(dt, per_tok_f32), sizeof(float));
+                }
+
+                if (is_tp) {
+                    tight_drv_margin = tp_mtp_only || (vram_reserve_ <= (512ull << 20));
+                    drv_margin_b     = 192ull << 20;
+                    runtime_headroom = has_mtp
+                                           ? ((dev_info_.backend == "cuda") ? (1536ull << 20) : (128ull << 20))
+                                           : 0ull;
+                    if (tp_mtp_only) {
+                        // On CUDA 3x TP with single-group blk.45 MTP, keep GPU 0 headroom for p512 KV,
+                        // d_nc_win_snap, T=4 CUDA Graph capture, and a >=192 MiB dynamic LRU dma_stage cache.
+                        reserve_cap = 256ull << 20;
+                    }
+                    const uint64_t tp_need_hr = LedgerTracker::sat_add_u64(kv_delta_b, 256ull << 20);
+                    runtime_headroom = std::max(runtime_headroom, tp_need_hr);
+                } else {
+                    const uint64_t base_hr = maya::policy::adaptive_single_gpu_runtime_headroom(
+                        live_di.mem_free, vram_reserve_);
+                    const uint64_t need_hr = LedgerTracker::sat_add_u64(
+                        base_hr, LedgerTracker::sat_add_u64(kv_delta_b, scratch_delta_b));
+                    const uint64_t min_hr = has_mtp ? (64ull << 20) : 0ull;
+                    runtime_headroom = std::max(min_hr, need_hr);
+                }
+                const uint64_t hr_cap = live_di.mem_free / 2ull;
+                if (runtime_headroom > hr_cap) runtime_headroom = hr_cap;
             }
             dev_ops_->sync(launch_);
             ExpertPoolFinalizeOpts g53_fopts{};
@@ -23547,16 +25774,20 @@ struct gpu_model::impl {
         };
 
         auto hc_pre = [&](const gguf_tensor *fn_t, const gguf_tensor *base_t, const gguf_tensor *scale_t,
-                          float *d_mixed, float *d_coeff, bool &has_hc) {
+                          float *d_mixed, float *d_coeff, bool &has_hc, const gguf_tensor *norm_w_t = nullptr,
+                          float *d_norm_out = nullptr, bool skip_joint_rms = false) {
             has_hc = (S > 1u && fn_t && base_t && scale_t);
             if (!has_hc) {
                 gpu_elem(q4_elem_copy, d_R, static_cast<int32_t>(S * E), nullptr, 0, d_mixed,
                          static_cast<int32_t>(E), static_cast<int32_t>(T), static_cast<int32_t>(E));
+                if (norm_w_t != nullptr && d_norm_out != nullptr) {
+                    rms_norm(d_mixed, d_norm_out, E, norm_w_t);
+                }
                 return;
             }
             float *d_flat = static_cast<float *>(d_glm53_flat_n_.ptr);
             float *d_mix = static_cast<float *>(d_glm53_mixes_.ptr);
-            {
+            if (!skip_joint_rms) {
                 q4a_glm53 jn{};
                 jn.op = q4_glm53_hc_joint_rms;
                 jn.T = static_cast<int32_t>(T);
@@ -23568,6 +25799,7 @@ struct gpu_model::impl {
                 gpu_glm53(jn);
             }
             gpu_mm_tensor(fn_t, d_flat, d_mix, T);
+            const bool fuse_norm = (!repeatable_ && norm_w_t != nullptr && d_norm_out != nullptr);
             {
                 q4a_glm53 pm{};
                 pm.op = q4_glm53_hc_pre_mix;
@@ -23576,17 +25808,23 @@ struct gpu_model::impl {
                 pm.HC = static_cast<int32_t>(S);
                 pm.sinkhorn_iters = static_cast<int32_t>(c.hc_sinkhorn_iters);
                 pm.hc_eps = c.hc_eps;
+                pm.eps = c.rms_eps;
                 pm.x = d_mix;
+                pm.x3 = fuse_norm ? upload_f32(norm_w_t) : nullptr;
                 pm.w = upload_f32(base_t);
                 pm.w2 = upload_f32(scale_t);
                 pm.state = d_R;
-                pm.out = d_mixed;
+                pm.out = fuse_norm ? d_norm_out : d_mixed;
                 pm.out2 = d_coeff;
                 gpu_glm53(pm);
             }
+            if (!fuse_norm && norm_w_t != nullptr && d_norm_out != nullptr) {
+                rms_norm(d_mixed, d_norm_out, E, norm_w_t);
+            }
         };
 
-        auto hc_post = [&](const float *d_block_out, const float *d_coeff, bool has_hc) {
+        auto hc_post = [&](const float *d_block_out, const float *d_coeff, bool has_hc,
+                           float *d_next_flat = nullptr) {
             if (!has_hc) {
                 gpu_elem(q4_elem_add, d_R, static_cast<int32_t>(S * E), d_block_out, static_cast<int32_t>(E), d_R,
                          static_cast<int32_t>(S * E), static_cast<int32_t>(T), static_cast<int32_t>(E));
@@ -23597,10 +25835,12 @@ struct gpu_model::impl {
             po.T = static_cast<int32_t>(T);
             po.E = static_cast<int32_t>(E);
             po.HC = static_cast<int32_t>(S);
+            po.eps = c.rms_eps;
             po.x = d_block_out;
             po.x2 = d_coeff;
             po.state = d_R;
             po.out = d_R;
+            po.out2 = (!repeatable_ ? d_next_flat : nullptr);
             gpu_glm53(po);
         };
 
@@ -23650,6 +25890,7 @@ struct gpu_model::impl {
             const int32_t gid_i = (il < glm53_pool_group_.size()) ? glm53_pool_group_[il] : -1;
             return gid_i >= 0 && expert_pool_.has_ram_experts(static_cast<uint32_t>(gid_i));
         };
+        bool next_flat_ready = false;
         auto emit_g53_one_layer = [&](uint32_t il) {
             check_cancel();
             layer_gpu_state &st = layers[il];
@@ -23657,8 +25898,8 @@ struct gpu_model::impl {
             // ---- Attention sub-block ----
             bool has_hc_a = false;
             hc_pre(role(il, glm53_hc_attn_fn), role(il, glm53_hc_attn_base), role(il, glm53_hc_attn_scale), d_mixed,
-                   d_coeff, has_hc_a);
-            rms_norm(d_mixed, d_cur, E, need(role(il, glm53_attn_norm), "glm53 attn_norm"));
+                   d_coeff, has_hc_a, need(role(il, glm53_attn_norm), "glm53 attn_norm"), d_cur, next_flat_ready);
+            next_flat_ready = false;
 
             if (c.layer_is_kda(il)) {
                 const uint32_t DK = c.kda_head_dim;
@@ -23749,23 +25990,44 @@ struct gpu_model::impl {
                         cv.state = (CK > 1u) ? static_cast<float *>(ring.ptr) : nullptr;
                         gpu_glm53(cv);
                     };
+                    const bool use_conv3 = (DK <= 128u && CK > 1u);
                     for (uint32_t t = 0; t < T; ++t) {
                         float *dq_t = d_q + static_cast<size_t>(t) * DI;
                         float *dk_t = d_k + static_cast<size_t>(t) * DI;
                         float *dv_t = d_v + static_cast<size_t>(t) * DI;
-                        conv_row(dq_t, cw_q, st.d_glm53_q_ring);
-                        conv_row(dk_t, cw_k, st.d_glm53_k_ring);
-                        conv_row(dv_t, cw_v, st.d_glm53_v_ring);
-                        q4a_glm53 l2{};
-                        l2.op = q4_glm53_kda_l2_heads;
-                        l2.T = 1;
-                        l2.H = static_cast<int32_t>(H);
-                        l2.DK = static_cast<int32_t>(DK);
-                        l2.eps = 1e-6f;
-                        l2.out = dq_t;
-                        gpu_glm53(l2);
-                        l2.out = dk_t;
-                        gpu_glm53(l2);
+                        if (use_conv3) {
+                            q4a_glm53 c3{};
+                            c3.op     = q4_glm53_kda_conv3_l2;
+                            c3.T      = 1;
+                            c3.H      = static_cast<int32_t>(H);
+                            c3.DK     = static_cast<int32_t>(DK);
+                            c3.CK     = static_cast<int32_t>(CK);
+                            c3.eps    = 1e-6f;
+                            c3.w      = cw_q;
+                            c3.w2     = cw_k;
+                            c3.x3     = cw_v;
+                            c3.out    = dq_t;
+                            c3.out2   = dk_t;
+                            c3.scores = dv_t;
+                            c3.state  = static_cast<float *>(st.d_glm53_q_ring.ptr);
+                            c3.state2 = static_cast<float *>(st.d_glm53_k_ring.ptr);
+                            c3.state3 = static_cast<float *>(st.d_glm53_v_ring.ptr);
+                            gpu_glm53(c3);
+                        } else {
+                            conv_row(dq_t, cw_q, st.d_glm53_q_ring);
+                            conv_row(dk_t, cw_k, st.d_glm53_k_ring);
+                            conv_row(dv_t, cw_v, st.d_glm53_v_ring);
+                            q4a_glm53 l2{};
+                            l2.op = q4_glm53_kda_l2_heads;
+                            l2.T = 1;
+                            l2.H = static_cast<int32_t>(H);
+                            l2.DK = static_cast<int32_t>(DK);
+                            l2.eps = 1e-6f;
+                            l2.out = dq_t;
+                            gpu_glm53(l2);
+                            l2.out = dk_t;
+                            gpu_glm53(l2);
+                        }
                         q4a_glm53 rc{};
                         rc.op = q4_glm53_kda_recurrence;
                         rc.T = 1;
@@ -23791,11 +26053,41 @@ struct gpu_model::impl {
                         }
                     }
                 } else {
-                    kda_conv_silu(d_q, DI, need(role(il, glm53_kda_conv_q), "glm53 conv_q"), st.d_glm53_q_ring);
-                    kda_conv_silu(d_k, DI, need(role(il, glm53_kda_conv_k), "glm53 conv_k"), st.d_glm53_k_ring);
-                    kda_conv_silu(d_v, DI, need(role(il, glm53_kda_conv_v), "glm53 conv_v"), st.d_glm53_v_ring);
+                    const uint32_t CK = c.ssm_conv_kernel;
+                    float *dq_use = d_q;
+                    float *dk_use = d_k;
+                    float *dv_use = d_v;
+                    if (DK <= 128u && CK > 1u) {
+                        q4a_glm53 c3{};
+                        c3.op     = q4_glm53_kda_conv3_l2;
+                        c3.T      = static_cast<int32_t>(T);
+                        c3.H      = static_cast<int32_t>(H);
+                        c3.DK     = static_cast<int32_t>(DK);
+                        c3.CK     = static_cast<int32_t>(CK);
+                        c3.eps    = 1e-6f;
+                        c3.w      = upload_f32(need(role(il, glm53_kda_conv_q), "glm53 conv_q"));
+                        c3.w2     = upload_f32(need(role(il, glm53_kda_conv_k), "glm53 conv_k"));
+                        c3.x3     = upload_f32(need(role(il, glm53_kda_conv_v), "glm53 conv_v"));
+                        if (T > 16u) {
+                            dq_use    = d_fb;
+                            dk_use    = d_gb;
+                            dv_use    = static_cast<float *>(d_glm53_gated_.ptr);
+                            c3.x      = d_q;
+                            c3.x2     = d_k;
+                            c3.x4     = d_v;
+                        }
+                        c3.out    = dq_use;
+                        c3.out2   = dk_use;
+                        c3.scores = dv_use;
+                        c3.state  = static_cast<float *>(st.d_glm53_q_ring.ptr);
+                        c3.state2 = static_cast<float *>(st.d_glm53_k_ring.ptr);
+                        c3.state3 = static_cast<float *>(st.d_glm53_v_ring.ptr);
+                        gpu_glm53(c3);
+                    } else {
+                        kda_conv_silu(d_q, DI, need(role(il, glm53_kda_conv_q), "glm53 conv_q"), st.d_glm53_q_ring);
+                        kda_conv_silu(d_k, DI, need(role(il, glm53_kda_conv_k), "glm53 conv_k"), st.d_glm53_k_ring);
+                        kda_conv_silu(d_v, DI, need(role(il, glm53_kda_conv_v), "glm53 conv_v"), st.d_glm53_v_ring);
 
-                    {
                         q4a_glm53 l2{};
                         l2.op = q4_glm53_kda_l2_heads;
                         l2.T = static_cast<int32_t>(T);
@@ -23813,9 +26105,9 @@ struct gpu_model::impl {
                     rc.T = static_cast<int32_t>(T);
                     rc.H = static_cast<int32_t>(H);
                     rc.DK = static_cast<int32_t>(DK);
-                    rc.x = d_q;
-                    rc.x2 = d_k;
-                    rc.x3 = d_v;
+                    rc.x = dq_use;
+                    rc.x2 = dk_use;
+                    rc.x3 = dv_use;
                     rc.x4 = d_g1;
                     rc.x5 = d_beta;
                     rc.state = static_cast<float *>(st.d_glm53_kda_s.ptr);
@@ -24044,13 +26336,16 @@ struct gpu_model::impl {
                 }
                 gpu_mm_tensor(need(role(il, glm53_mla_out), "glm53 mla_out"), d_ah, d_attn_out, T);
             }
-            hc_post(d_attn_out, d_coeff, has_hc_a);
+            const bool ffn_has_hc =
+                (S > 1u && role(il, glm53_hc_ffn_fn) && role(il, glm53_hc_ffn_base) && role(il, glm53_hc_ffn_scale));
+            const bool fuse_post_a = (!repeatable_ && has_hc_a && ffn_has_hc);
+            hc_post(d_attn_out, d_coeff, has_hc_a,
+                    fuse_post_a ? static_cast<float *>(d_glm53_flat_n_.ptr) : nullptr);
 
             // ---- FFN sub-block ----
             bool has_hc_f = false;
             hc_pre(role(il, glm53_hc_ffn_fn), role(il, glm53_hc_ffn_base), role(il, glm53_hc_ffn_scale), d_mixed,
-                   d_coeff, has_hc_f);
-            rms_norm(d_mixed, d_cur, E, need(role(il, glm53_ffn_norm), "glm53 ffn_norm"));
+                   d_coeff, has_hc_f, need(role(il, glm53_ffn_norm), "glm53 ffn_norm"), d_cur, fuse_post_a);
 
             if (c.layer_is_dense(il)) {
                 const uint32_t FFD = c.n_ff_dense;
@@ -24317,7 +26612,14 @@ struct gpu_model::impl {
                     }
                 }
             }
-            hc_post(d_ffn_out, d_coeff, has_hc_f);
+            const bool next_has_hc_a =
+                (il + 1u < hi && g53_layer_has_ram(il) == g53_layer_has_ram(il + 1u) && S > 1u &&
+                 role(il + 1u, glm53_hc_attn_fn) && role(il + 1u, glm53_hc_attn_base) &&
+                 role(il + 1u, glm53_hc_attn_scale));
+            const bool fuse_post_f = (!repeatable_ && has_hc_f && next_has_hc_a);
+            hc_post(d_ffn_out, d_coeff, has_hc_f,
+                    fuse_post_f ? static_cast<float *>(d_glm53_flat_n_.ptr) : nullptr);
+            next_flat_ready = fuse_post_f;
             if (!glm53_dflash_layers_.empty() && d_glm53_dflash_tap_.ptr != nullptr) {
                 for (size_t ti = 0; ti < glm53_dflash_layers_.size(); ++ti) {
                     if (glm53_dflash_layers_[ti] == static_cast<int32_t>(il)) {
@@ -24908,7 +27210,9 @@ struct gpu_model::impl {
     }
 
     void glm53_tp_hc_pre(uint32_t count, const gguf_tensor *fn_t, const gguf_tensor *base_t,
-                         const gguf_tensor *scale_t, float *d_mixed, float *d_coeff, bool &has_hc) {
+                         const gguf_tensor *scale_t, float *d_mixed, float *d_coeff, bool &has_hc,
+                         const gguf_tensor *norm_w_t = nullptr, float *d_norm_out = nullptr,
+                         bool skip_joint_rms = false) {
         const auto &c    = glm53_cfg_;
         const uint32_t S = c.hc_mult;
         float *d_R       = static_cast<float *>(d_streams_.ptr);
@@ -24916,11 +27220,14 @@ struct gpu_model::impl {
         if (!has_hc) {
             gpu_elem(q4_elem_copy, d_R, static_cast<int32_t>(S * E), nullptr, 0, d_mixed,
                      static_cast<int32_t>(E), static_cast<int32_t>(count), static_cast<int32_t>(E));
+            if (norm_w_t != nullptr && d_norm_out != nullptr) {
+                glm53_tp_rms_norm(d_mixed, d_norm_out, count, E, norm_w_t);
+            }
             return;
         }
         float *d_flat = static_cast<float *>(d_glm53_flat_n_.ptr);
         float *d_mix  = static_cast<float *>(d_glm53_mixes_.ptr);
-        {
+        if (!skip_joint_rms) {
             q4a_glm53 jn{};
             jn.op    = q4_glm53_hc_joint_rms;
             jn.T     = static_cast<int32_t>(count);
@@ -24932,6 +27239,7 @@ struct gpu_model::impl {
             gpu_glm53(jn);
         }
         gpu_mm_tensor(fn_t, d_flat, d_mix, count);
+        const bool fuse_norm = (!repeatable_ && norm_w_t != nullptr && d_norm_out != nullptr);
         {
             q4a_glm53 pm{};
             pm.op             = q4_glm53_hc_pre_mix;
@@ -24940,17 +27248,23 @@ struct gpu_model::impl {
             pm.HC             = static_cast<int32_t>(S);
             pm.sinkhorn_iters = static_cast<int32_t>(c.hc_sinkhorn_iters);
             pm.hc_eps         = c.hc_eps;
+            pm.eps            = c.rms_eps;
             pm.x              = d_mix;
+            pm.x3             = fuse_norm ? upload_f32(norm_w_t) : nullptr;
             pm.w              = upload_f32(base_t);
             pm.w2             = upload_f32(scale_t);
             pm.state          = d_R;
-            pm.out            = d_mixed;
+            pm.out            = fuse_norm ? d_norm_out : d_mixed;
             pm.out2           = d_coeff;
             gpu_glm53(pm);
         }
+        if (!fuse_norm && norm_w_t != nullptr && d_norm_out != nullptr) {
+            glm53_tp_rms_norm(d_mixed, d_norm_out, count, E, norm_w_t);
+        }
     }
 
-    void glm53_tp_hc_post(uint32_t count, const float *d_block_out, const float *d_coeff, bool has_hc) {
+    void glm53_tp_hc_post(uint32_t count, const float *d_block_out, const float *d_coeff, bool has_hc,
+                          float *d_next_flat = nullptr) {
         const uint32_t S = glm53_cfg_.hc_mult;
         float *d_R       = static_cast<float *>(d_streams_.ptr);
         if (!has_hc) {
@@ -24963,10 +27277,12 @@ struct gpu_model::impl {
         po.T     = static_cast<int32_t>(count);
         po.E     = static_cast<int32_t>(E);
         po.HC    = static_cast<int32_t>(S);
+        po.eps   = glm53_cfg_.rms_eps;
         po.x     = d_block_out;
         po.x2    = d_coeff;
         po.state = d_R;
         po.out   = d_R;
+        po.out2  = (!repeatable_ ? d_next_flat : nullptr);
         gpu_glm53(po);
     }
 
@@ -25001,8 +27317,8 @@ struct gpu_model::impl {
         float *d_attn_out    = static_cast<float *>(d_epi_act_.ptr);
 
         glm53_tp_hc_pre(count, role(il, glm53_hc_attn_fn), role(il, glm53_hc_attn_base),
-                        role(il, glm53_hc_attn_scale), d_mixed, d_coeff, has_hc_a);
-        glm53_tp_rms_norm(d_mixed, d_cur, count, E, need(role(il, glm53_attn_norm), "glm53 attn_norm"));
+                        role(il, glm53_hc_attn_scale), d_mixed, d_coeff, has_hc_a,
+                        need(role(il, glm53_attn_norm), "glm53 attn_norm"), d_cur, false);
 
         if (c.layer_is_kda(il)) {
             float *d_q    = static_cast<float *>(d_glm53_q_.ptr);
@@ -25092,7 +27408,7 @@ struct gpu_model::impl {
                     cv.state = (CK > 1u) ? static_cast<float *>(ring.ptr) : nullptr;
                     gpu_glm53(cv);
                 };
-                const bool use_conv3 = (DK <= 128u && CK > 1u && dev_info_.backend != "sycl");
+                const bool use_conv3 = (DK <= 128u && CK > 1u);
                 for (uint32_t t = 0; t < count; ++t) {
                     float *dq_t = d_q + static_cast<size_t>(t) * DI_l;
                     float *dk_t = d_k + static_cast<size_t>(t) * DI_l;
@@ -25184,7 +27500,10 @@ struct gpu_model::impl {
                     cv.state = (CK > 1u) ? static_cast<float *>(ring.ptr) : nullptr;
                     gpu_glm53(cv);
                 };
-                if (DK <= 128u && CK > 1u && dev_info_.backend != "sycl") {
+                float *dq_use = d_q;
+                float *dk_use = d_k;
+                float *dv_use = d_v;
+                if (DK <= 128u && CK > 1u) {
                     q4a_glm53 c3{};
                     c3.op     = q4_glm53_kda_conv3_l2;
                     c3.T      = static_cast<int32_t>(count);
@@ -25195,9 +27514,17 @@ struct gpu_model::impl {
                     c3.w      = upload_f32(need(role(il, glm53_kda_conv_q), "glm53 conv_q"));
                     c3.w2     = upload_f32(need(role(il, glm53_kda_conv_k), "glm53 conv_k"));
                     c3.x3     = upload_f32(need(role(il, glm53_kda_conv_v), "glm53 conv_v"));
-                    c3.out    = d_q;
-                    c3.out2   = d_k;
-                    c3.scores = d_v;
+                    if (count > 16u) {
+                        dq_use = d_fb;
+                        dk_use = d_gb;
+                        dv_use = static_cast<float *>(d_glm53_gated_.ptr);
+                        c3.x   = d_q;
+                        c3.x2  = d_k;
+                        c3.x4  = d_v;
+                    }
+                    c3.out    = dq_use;
+                    c3.out2   = dk_use;
+                    c3.scores = dv_use;
                     c3.state  = static_cast<float *>(st.d_glm53_q_ring.ptr);
                     c3.state2 = static_cast<float *>(st.d_glm53_k_ring.ptr);
                     c3.state3 = static_cast<float *>(st.d_glm53_v_ring.ptr);
@@ -25222,9 +27549,9 @@ struct gpu_model::impl {
                 rc.T     = static_cast<int32_t>(count);
                 rc.H     = static_cast<int32_t>(H_l);
                 rc.DK    = static_cast<int32_t>(DK);
-                rc.x     = d_q;
-                rc.x2    = d_k;
-                rc.x3    = d_v;
+                rc.x     = dq_use;
+                rc.x2    = dk_use;
+                rc.x3    = dv_use;
                 rc.x4    = d_g1;
                 rc.x5    = d_beta;
                 rc.state = static_cast<float *>(st.d_glm53_kda_s.ptr);
@@ -25459,10 +27786,15 @@ struct gpu_model::impl {
         float *d_attn_out   = static_cast<float *>(d_epi_act_.ptr);
         float *d_ffn_out    = static_cast<float *>(d_ffn_out_.ptr);
 
-        glm53_tp_hc_post(count, d_attn_out, d_coeff, has_hc_a);
+        const uint32_t S = c.hc_mult;
+        const bool ffn_has_hc =
+            (S > 1u && role(il, glm53_hc_ffn_fn) && role(il, glm53_hc_ffn_base) && role(il, glm53_hc_ffn_scale));
+        const bool fuse_post_a = (!repeatable_ && has_hc_a && ffn_has_hc);
+        glm53_tp_hc_post(count, d_attn_out, d_coeff, has_hc_a,
+                         fuse_post_a ? static_cast<float *>(d_glm53_flat_n_.ptr) : nullptr);
         glm53_tp_hc_pre(count, role(il, glm53_hc_ffn_fn), role(il, glm53_hc_ffn_base),
-                        role(il, glm53_hc_ffn_scale), d_mixed, d_coeff, has_hc_f);
-        glm53_tp_rms_norm(d_mixed, d_cur, count, E, need(role(il, glm53_ffn_norm), "glm53 ffn_norm"));
+                        role(il, glm53_hc_ffn_scale), d_mixed, d_coeff, has_hc_f,
+                        need(role(il, glm53_ffn_norm), "glm53 ffn_norm"), d_cur, fuse_post_a);
 
         if (c.layer_is_dense(il)) {
             const auto [f0, f_l] = glm53_ff_range(c.n_ff_dense, il, tp_r, tp_d);
@@ -26869,7 +29201,53 @@ struct gpu_model::impl {
             if (ds4_exl3_active_) {
                 init_ds4_exl3_exp_cache(lo, hi, NE_c);
             } else {
-                finalize_expert_pool();
+                uint64_t ds4_rt_headroom = 0ull;
+                const bool is_full_ds4 = (E >= 1024u && NE_c >= 16u);
+                if (dev_info_.backend != "emu" && is_full_ds4) {
+                    const q4_dev_info live_di = dev_ops_->info(dev_);
+                    const uint64_t avail_total =
+                        ledger_budget_active() ? ledger_remaining_bytes() : live_di.mem_free;
+                    auto hr_in = build_ds4_exl3_headroom_inputs(lo, hi, tp_n, ffs.len);
+                    if (hr_in.planned_max_context == 0u) {
+                        hr_in.planned_max_context = std::max<uint32_t>(need_seq, 2048u);
+                    }
+                    const auto hr = maya::policy::compute_ds4_exl3_ledger_headroom(hr_in, avail_total);
+                    // Account for deferred GGUF MoE scratch (d_ds4_he_, d_ds4_de_, d_ds4_eg_, d_ds4_eu_)
+                    // and Engram device staging buffers allocated in Step 4.
+                    const uint64_t chunk_u64 = std::max<uint64_t>(1ull, static_cast<uint64_t>(hr_in.prefill_chunk));
+                    const uint64_t moe_scr_b = LedgerTracker::sat_mul_u64(
+                        LedgerTracker::sat_mul_u64(chunk_u64, static_cast<uint64_t>(K_exp)),
+                        LedgerTracker::sat_mul_u64(
+                            LedgerTracker::sat_add_u64(LedgerTracker::sat_mul_u64(3ull, static_cast<uint64_t>(FF_c)),
+                                                       static_cast<uint64_t>(E)),
+                            sizeof(float)));
+                    uint64_t eg_scr_b = 0ull;
+                    if (!ds4_cfg_.engram_layers.empty() && ds4_eg_max_raw_bytes_ > 0u) {
+                        const uint64_t rows_pm = LedgerTracker::sat_mul_u64(chunk_u64, static_cast<uint64_t>(cols));
+                        const uint64_t n_eg_u64 = static_cast<uint64_t>(ds4_cfg_.engram_layers.size());
+                        const uint64_t raw_b = LedgerTracker::sat_mul_u64(
+                            LedgerTracker::sat_mul_u64(n_eg_u64, rows_pm),
+                            static_cast<uint64_t>(ds4_eg_max_raw_bytes_));
+                        const uint64_t stg_b = LedgerTracker::sat_mul_u64(
+                            2ull * std::max<uint64_t>(rows_pm, 64ull),
+                            static_cast<uint64_t>(ds4_eg_max_raw_bytes_));
+                        eg_scr_b = LedgerTracker::sat_add_u64(raw_b, stg_b);
+                    }
+                    ds4_rt_headroom = LedgerTracker::sat_add_u64(
+                        hr.total_headroom_bytes, LedgerTracker::sat_add_u64(moe_scr_b, eg_scr_b));
+                    if (!dev_info_.integrated && !tp_on) {
+                        const uint64_t min_single = maya::policy::adaptive_single_gpu_runtime_headroom(
+                            live_di.mem_free, vram_reserve_);
+                        ds4_rt_headroom = std::max(ds4_rt_headroom, min_single);
+                    }
+                    if (avail_total != UINT64_MAX) {
+                        const uint64_t max_cap = avail_total / 2ull;
+                        if (ds4_rt_headroom > max_cap) ds4_rt_headroom = max_cap;
+                    }
+                }
+                ExpertPoolFinalizeOpts ds4_fopts{};
+                ds4_fopts.runtime_headroom_bytes = ds4_rt_headroom;
+                finalize_expert_pool(ds4_fopts);
             }
 
             // 3. Initialize StepGraph.
@@ -27148,7 +29526,8 @@ struct gpu_model::impl {
     //     NUMA CPU lane by their owning rank.
     void prepare_ds4_exl3_moe_layer(uint32_t il, const float *d_x, const int32_t *d_sel, const float *d_wts,
                                     const float *d_sout, float *d_moe, uint32_t count, bool run_cpu_cold,
-                                    bool inline_shexp, std::vector<uint8_t> *can_gpu_out) {
+                                    bool inline_shexp, std::vector<uint8_t> *can_gpu_out,
+                                    Ds4TpSharedRouteT1 *shared_route = nullptr) {
         ds4_exl3_prepared_.reset();
         const uint32_t NE_c  = ds4_cfg_.n_expert;
         const uint32_t K_exp = std::min(ds4_cfg_.n_expert_used, NE_c);
@@ -27168,22 +29547,59 @@ struct gpu_model::impl {
         const bool use_cpu_for_cold = cpu_ram_lane_enabled_ && (force_cpu_ram_lane_env_ != 0);
         const bool need_cpu_x       = use_cpu_for_cold && (run_cpu_cold || (tp_on && !ffs.tp_sliced));
         ensure_ds4_exl3_cold_store();
+        // Multi-GPU TP defers Stage-B q4_queue_copy H2D dispatch to end-of-token so PCIe H2D NEVER
+        // collides with intra-layer TP AllReduce collectives!
+        poll_ds4_recent_async_promos(/*launch_h2d=*/!tp_on);
 
         // 1. Copy routing indices/weights (+ x for CPU cold experts) into preallocated PINNED host buffers.
+        //    RC4 Zero-Sync T=1: under non-repeatable sliced TP, rank 0 performs the single D2H + sync and
+        //    publishes sel/wts to shared_route; peer ranks 1..W-1 spin-wait on shared_route with 0 D2H and
+        //    0 stream syncs (eliminating (W-1)*n_layer GPU stream drains per token while preserving stream order).
         const size_t n_sel = static_cast<size_t>(count) * K_exp;
         const size_t te_n  = static_cast<size_t>(count) * E;
-        int32_t *sel_h = static_cast<int32_t *>(
-            ensure_buf(h_ds4_sel_pinned_, n_sel * sizeof(int32_t), q4_mem::host_pinned));
-        float *wts_h = static_cast<float *>(
-            ensure_buf(h_ds4_wts_pinned_, n_sel * sizeof(float), q4_mem::host_pinned));
-        float *h_x_p = nullptr;
-        dev_ops_->copy(launch_, sel_h, d_sel, n_sel * sizeof(int32_t));
-        dev_ops_->copy(launch_, wts_h, d_wts, n_sel * sizeof(float));
-        if (need_cpu_x) {
-            h_x_p = static_cast<float *>(ensure_buf(h_ds4_x_pinned_, te_n * sizeof(float), q4_mem::host_pinned));
-            dev_ops_->copy(launch_, h_x_p, d_x, te_n * sizeof(float));
+        const bool use_shared_t1 =
+            (shared_route != nullptr && !repeatable_ && count == 1u && tp_on && ffs.tp_sliced && K_exp <= 16u);
+        const int32_t *sel_h = nullptr;
+        const float   *wts_h = nullptr;
+        float         *h_x_p = nullptr;
+        if (use_shared_t1 && tp_r != 0u) {
+            uint32_t spins = 0u;
+            int st         = shared_route->state.load(std::memory_order_acquire);
+            while (st == 0) {
+                maya::exec::tp_pool_cpu_pause();
+                if ((++spins & 1023u) == 0u) {
+                    std::this_thread::yield();
+                }
+                st = shared_route->state.load(std::memory_order_acquire);
+            }
+            if (st < 0 || shared_route->k_exp != K_exp) {
+                throw std::runtime_error("gpu_model(ds4): rank-0 shared T=1 routing handoff failed");
+            }
+            sel_h = shared_route->sel;
+            wts_h = shared_route->wts;
+        } else {
+            int32_t *sel_buf = static_cast<int32_t *>(
+                ensure_buf(h_ds4_sel_pinned_, n_sel * sizeof(int32_t), q4_mem::host_pinned));
+            float *wts_buf = static_cast<float *>(
+                ensure_buf(h_ds4_wts_pinned_, n_sel * sizeof(float), q4_mem::host_pinned));
+            dev_ops_->copy(launch_, sel_buf, d_sel, n_sel * sizeof(int32_t));
+            dev_ops_->copy(launch_, wts_buf, d_wts, n_sel * sizeof(float));
+            if (need_cpu_x) {
+                h_x_p = static_cast<float *>(ensure_buf(h_ds4_x_pinned_, te_n * sizeof(float), q4_mem::host_pinned));
+                dev_ops_->copy(launch_, h_x_p, d_x, te_n * sizeof(float));
+            }
+            dev_ops_->sync(launch_);
+            sel_h = sel_buf;
+            wts_h = wts_buf;
+            if (use_shared_t1 && tp_r == 0u) {
+                shared_route->k_exp = K_exp;
+                for (uint32_t ki = 0u; ki < K_exp; ++ki) {
+                    shared_route->sel[ki] = sel_buf[ki];
+                    shared_route->wts[ki] = wts_buf[ki];
+                }
+                shared_route->state.store(1, std::memory_order_release);
+            }
         }
-        dev_ops_->sync(launch_);
 
         const gguf_tensor *sg_t = inline_shexp ? need(role(il, ds4_ffn_gate_shexp), "ds4 gate_shexp") : nullptr;
         const gguf_tensor *su_t = inline_shexp ? need(role(il, ds4_ffn_up_shexp), "ds4 up_shexp") : nullptr;
@@ -27215,7 +29631,14 @@ struct gpu_model::impl {
             can_gpu_out->assign(NE_c, 0u);
         }
         const bool has_any_gpu_slot =
-            (ds4_exl3_active_slots_ > 0u) || (ds4_exl3_stream_slots_[0].w1.p_trellis != nullptr);
+            (ds4_exl3_active_slots_ > 0u) || has_ds4_exl3_stream_slot();
+
+        const uint32_t layer_n_recent =
+            (il < ds4_exl3_layers_.size()) ? ds4_exl3_layers_[il].n_recent : 0u;
+        const uint32_t recent_win      = maya::policy::resolve_ds4_recent_win();
+        const uint32_t recent_need     = maya::policy::resolve_ds4_recent_need();
+        const uint32_t recent_fills    = maya::policy::resolve_ds4_recent_fills();
+        const uint32_t recent_step_cap = maya::policy::resolve_ds4_recent_step_cap();
 
         if (prep.fast_t1) {
             uint32_t eids[16];
@@ -27246,31 +29669,133 @@ struct gpu_model::impl {
                 ewts[j] = kw;
             }
 
-            uint32_t layer_promos = 0u;
-            const uint32_t max_layer_promos = maya::policy::ds4_exl3_decode_max_layer_promos(repeatable_, 1u, tp_on);
-            const uint64_t dispatch_epoch   = begin_ds4_exl3_dispatch_epoch();
+            const uint64_t dispatch_epoch = begin_ds4_exl3_dispatch_epoch();
             prep.t1_items.reserve(n_e);
+
+            // Phase 1: Check all resident VRAM hits FIRST and reserve their dispatch_epoch BEFORE any
+            // cold promotion so a cold expert can never evict another expert routed on the same token.
+            uint32_t miss_pos[16];
+            uint32_t step_cold[16];
+            uint32_t n_miss = 0u;
             for (uint32_t i = 0; i < n_e; ++i) {
                 const uint32_t ei = eids[i];
                 if (ewts[i] == 0.0f) continue;
                 if (tp_on && !ffs.tp_sliced && (ei % tp_n) != tp_r) continue;
-                const ds4_exl3_exp_slot *sl = try_get_or_admit_ds4_exl3_expert(
-                    il, ei, g_t, u_t, d_t, /*allow_evict=*/!use_cpu_for_cold, &layer_promos, max_layer_promos, 1ull,
-                    dispatch_epoch);
                 Ds4Exl3PreparedLayer::T1Item item{};
                 item.expert_id = ei;
                 item.weight    = ewts[i];
-                item.slot      = sl;
-                if (sl != nullptr) {
+                if (const ds4_exl3_exp_slot *hit = try_lookup_ds4_exl3_hit(il, ei, 1ull, dispatch_epoch)) {
+                    item.slot    = hit;
                     item.can_gpu = true;
-                } else if (!use_cpu_for_cold && has_any_gpu_slot) {
-                    item.can_gpu  = true;
-                    item.overflow = true;
-                }
-                if (can_gpu_out && item.can_gpu && ei < can_gpu_out->size()) {
-                    (*can_gpu_out)[ei] = 1u;
+                } else if (n_miss < 16u) {
+                    miss_pos[n_miss]  = static_cast<uint32_t>(prep.t1_items.size());
+                    step_cold[n_miss] = ei;
+                    ++n_miss;
                 }
                 prep.t1_items.push_back(item);
+            }
+
+            // Phase 2: Update per-layer decode hysteresis window & promote eligible cold misses
+            // into THIS layer's `recent` LRU pool only (>= DS4_RECENT_NEED hits in DS4_RECENT_WIN steps,
+            // capped at <= DS4_RECENT_FILLS fills/layer/step and global <= DS4_RECENT_STEP_CAP/token;
+            // 0 mutations when --repeatable).
+            if (!repeatable_ && il < ds4_exl3_layers_.size()) {
+                ds4_exl3_layers_[il].record_decode_cold(step_cold, n_miss, recent_win);
+            }
+            const uint32_t max_layer_promos = maya::policy::ds4_exl3_decode_max_layer_promos(
+                repeatable_, 1u, tp_on, layer_n_recent, recent_fills);
+            uint32_t eff_layer_promos = max_layer_promos;
+            if (recent_step_cap > 0u) {
+                const bool explicit_cap = (std::getenv("MAYA_DS4_RECENT_STEP_CAP") != nullptr &&
+                                           std::getenv("MAYA_DS4_RECENT_STEP_CAP")[0] != '\0') ||
+                                          (std::getenv("DS4_RECENT_STEP_CAP") != nullptr &&
+                                           std::getenv("DS4_RECENT_STEP_CAP")[0] != '\0');
+                const uint32_t eff_step_cap =
+                    explicit_cap ? recent_step_cap
+                                 : ((tp_n >= 4u) ? recent_step_cap : std::max<uint32_t>(1u, recent_step_cap / 2u));
+                const auto [st_lo, st_hi] = stage_bounds(n_layer);
+                const uint32_t n_stage    = (st_hi > st_lo) ? (st_hi - st_lo) : 0u;
+                const uint32_t win_layers = std::max<uint32_t>(eff_step_cap * 3u, 8u);
+                bool layer_in_window      = true;
+                if (n_stage > win_layers && il >= st_lo && il < st_hi) {
+                    const uint32_t stride = std::max<uint32_t>(eff_step_cap * 2u, 4u);
+                    const uint32_t w0     = static_cast<uint32_t>((ds4_recent_promo_step_idx_ * stride) % n_stage);
+                    const uint32_t rel    = (il - st_lo + n_stage - w0) % n_stage;
+                    layer_in_window       = (rel < win_layers);
+                }
+                const uint32_t step_rem = (layer_in_window && ds4_recent_step_promos_ < eff_step_cap)
+                                              ? (eff_step_cap - ds4_recent_step_promos_)
+                                              : 0u;
+                eff_layer_promos = std::min(eff_layer_promos, step_rem);
+            }
+            if (n_miss > 0u) {
+                if (use_cpu_for_cold) {
+                    if (!repeatable_ && eff_layer_promos > 0u && il < ds4_exl3_layers_.size() &&
+                        !ds4_exl3_layers_[il].recent_lru.empty()) {
+                        auto &lc = ds4_exl3_layers_[il];
+                        struct DecodePromoCand {
+                            uint32_t hits = 0;
+                            uint32_t pos  = 0;
+                            uint32_t ei   = 0;
+                        };
+                        DecodePromoCand cands[16];
+                        for (uint32_t m = 0u; m < n_miss; ++m) {
+                            const uint32_t ei = step_cold[m];
+                            cands[m]          = DecodePromoCand{lc.count_decode_cold_hits(ei, recent_win),
+                                                                miss_pos[m], ei};
+                        }
+                        std::sort(cands, cands + n_miss, [](const DecodePromoCand &a, const DecodePromoCand &b) {
+                            if (a.hits != b.hits) return a.hits > b.hits;
+                            return a.ei < b.ei;
+                        });
+                        const bool use_async_promo = ds4_async_promo_enabled();
+                        uint32_t layer_promos      = 0u;
+                        for (uint32_t m = 0u; m < n_miss && layer_promos < eff_layer_promos; ++m) {
+                            const bool allow_evict_valid = (cands[m].hits >= recent_need);
+                            if (use_async_promo) {
+                                // 2-stage async promo: run cold expert on CPU THIS token (0 stall on prepare),
+                                // fill recent slot via Stage-A host memcpy + Stage-B q4_queue_copy for next tokens!
+                                if (enqueue_ds4_recent_async_promo(
+                                        il, cands[m].ei, g_t, u_t, d_t, dispatch_epoch, allow_evict_valid)) {
+                                    lc.erase_decode_cold_eid(cands[m].ei);
+                                    ++layer_promos;
+                                    ++ds4_recent_step_promos_;
+                                }
+                            } else {
+                                const ds4_exl3_exp_slot *sl = try_promote_ds4_exl3_recent(
+                                    il, cands[m].ei, g_t, u_t, d_t, dispatch_epoch, allow_evict_valid);
+                                if (sl != nullptr) {
+                                    lc.erase_decode_cold_eid(cands[m].ei);
+                                    prep.t1_items[cands[m].pos].slot    = sl;
+                                    prep.t1_items[cands[m].pos].can_gpu = true;
+                                    ++layer_promos;
+                                    ++ds4_recent_step_promos_;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (uint32_t m = 0u; m < n_miss; ++m) {
+                        const uint32_t pos = miss_pos[m];
+                        const uint32_t ei  = step_cold[m];
+                        const ds4_exl3_exp_slot *sl =
+                            try_admit_ds4_exl3_overflow(il, ei, g_t, u_t, d_t, dispatch_epoch);
+                        if (sl != nullptr) {
+                            prep.t1_items[pos].slot    = sl;
+                            prep.t1_items[pos].can_gpu = true;
+                        } else if (has_any_gpu_slot) {
+                            prep.t1_items[pos].can_gpu  = true;
+                            prep.t1_items[pos].overflow = true;
+                        }
+                    }
+                }
+            }
+            if (can_gpu_out) {
+                for (const auto &item : prep.t1_items) {
+                    if (item.can_gpu && item.expert_id < can_gpu_out->size()) {
+                        (*can_gpu_out)[item.expert_id] = 1u;
+                    }
+                }
             }
             prep.active = true;
             return;
@@ -27299,15 +29824,15 @@ struct gpu_model::impl {
             });
         }
 
-        uint32_t layer_promos = 0u;
-        const uint32_t max_layer_promos = maya::policy::ds4_exl3_decode_max_layer_promos(repeatable_, count, tp_on);
-        const uint64_t dispatch_epoch   = begin_ds4_exl3_dispatch_epoch();
+        const uint32_t max_layer_promos = maya::policy::ds4_exl3_decode_max_layer_promos(
+            repeatable_, count, tp_on, layer_n_recent, recent_fills);
+        const uint64_t dispatch_epoch = begin_ds4_exl3_dispatch_epoch();
 
         // On prompt chunks (T >= 64), stream the heaviest cold experts (M >= stream_min_m) through
         // the double-buffered pinned ds4_exl3_stream_slots_ on GPU concurrently while the NUMA CPU lane
         // evaluates the lighter cold experts. Streaming is stateless and never mutates the hot LRU cache.
         const bool allow_gpu_stream =
-            (count >= 64u) && use_cpu_for_cold && (ds4_exl3_stream_slots_[0].w1.p_trellis != nullptr);
+            (count >= 64u) && use_cpu_for_cold && has_ds4_exl3_stream_slot();
         uint32_t stream_min_m = 8u;
         uint32_t max_stream_exps = std::max<uint32_t>(4u, NE_c / 2u);
         if (tp_n >= 4u) {
@@ -27328,43 +29853,161 @@ struct gpu_model::impl {
             const long v = std::strtol(msv, nullptr, 10);
             max_stream_exps = (v > 0) ? static_cast<uint32_t>(v) : 0u;
         }
-        uint32_t n_stream_exps = 0u;
+
+        // Phase 1: Check ALL resident VRAM hits FIRST and reserve their dispatch_epoch BEFORE any
+        // cold promotion so no active prompt resident can be evicted by another expert in the same step.
         prep.batch_items.reserve(ordered_exps.size());
+        std::vector<size_t>   miss_indices;
+        std::vector<uint32_t> miss_eids;
+        miss_indices.reserve(ordered_exps.size());
+        miss_eids.reserve(ordered_exps.size());
         for (exp_entry_t kvp : ordered_exps) {
             const auto &kv    = *kvp;
             const uint32_t ei = kv.first;
             if (tp_on && !ffs.tp_sliced && (ei % tp_n) != tp_r) continue;
-            const ds4_exl3_exp_slot *sl = try_get_or_admit_ds4_exl3_expert(
-                il, ei, g_t, u_t, d_t, /*allow_evict=*/!use_cpu_for_cold, &layer_promos, max_layer_promos,
-                static_cast<uint64_t>(kv.second.size()), dispatch_epoch);
             Ds4Exl3PreparedLayer::BatchItem item{};
             item.expert_id = ei;
             item.pairs     = &kv.second;
-            item.slot      = sl;
-            if (sl != nullptr) {
+            if (const ds4_exl3_exp_slot *hit = try_lookup_ds4_exl3_hit(
+                    il, ei, static_cast<uint64_t>(kv.second.size()), dispatch_epoch)) {
+                item.slot    = hit;
                 item.can_gpu = true;
-            } else if (allow_gpu_stream && kv.second.size() >= stream_min_m && n_stream_exps < max_stream_exps) {
-                item.can_gpu   = true;
-                item.is_stream = true;
-                ++n_stream_exps;
-            } else if (!use_cpu_for_cold && has_any_gpu_slot) {
-                item.can_gpu   = true;
-                item.is_stream = false;
-            }
-            if (can_gpu_out && item.can_gpu && ei < can_gpu_out->size()) {
-                (*can_gpu_out)[ei] = 1u;
+            } else {
+                miss_indices.push_back(prep.batch_items.size());
+                miss_eids.push_back(ei);
             }
             prep.batch_items.push_back(item);
+        }
+
+        // Phase 2: Bounded per-layer `recent`-only promotion (never evicts static slots or steals
+        // across layers; 0 promotions on warmup T < 64; M >= 4 & min(n_recent/2, 8) on T >= 64).
+        uint32_t layer_promos  = 0u;
+        uint32_t n_stream_exps = 0u;
+        if (count == 1u) {
+            if (!repeatable_ && il < ds4_exl3_layers_.size()) {
+                ds4_exl3_layers_[il].record_decode_cold(
+                    miss_eids.data(), static_cast<uint32_t>(miss_eids.size()), recent_win);
+            }
+            uint32_t eff_layer_promos = max_layer_promos;
+            if (recent_step_cap > 0u) {
+                const bool explicit_cap = (std::getenv("MAYA_DS4_RECENT_STEP_CAP") != nullptr &&
+                                           std::getenv("MAYA_DS4_RECENT_STEP_CAP")[0] != '\0') ||
+                                          (std::getenv("DS4_RECENT_STEP_CAP") != nullptr &&
+                                           std::getenv("DS4_RECENT_STEP_CAP")[0] != '\0');
+                const uint32_t eff_step_cap =
+                    explicit_cap ? recent_step_cap
+                                 : ((tp_n >= 4u) ? recent_step_cap : std::max<uint32_t>(1u, recent_step_cap / 2u));
+                const auto [st_lo, st_hi] = stage_bounds(n_layer);
+                const uint32_t n_stage    = (st_hi > st_lo) ? (st_hi - st_lo) : 0u;
+                const uint32_t win_layers = std::max<uint32_t>(eff_step_cap * 3u, 8u);
+                bool layer_in_window      = true;
+                if (n_stage > win_layers && il >= st_lo && il < st_hi) {
+                    const uint32_t stride = std::max<uint32_t>(eff_step_cap * 2u, 4u);
+                    const uint32_t w0     = static_cast<uint32_t>((ds4_recent_promo_step_idx_ * stride) % n_stage);
+                    const uint32_t rel    = (il - st_lo + n_stage - w0) % n_stage;
+                    layer_in_window       = (rel < win_layers);
+                }
+                const uint32_t step_rem = (layer_in_window && ds4_recent_step_promos_ < eff_step_cap)
+                                              ? (eff_step_cap - ds4_recent_step_promos_)
+                                              : 0u;
+                eff_layer_promos = std::min(eff_layer_promos, step_rem);
+            }
+            if (use_cpu_for_cold) {
+                if (!repeatable_ && eff_layer_promos > 0u && il < ds4_exl3_layers_.size() &&
+                    !ds4_exl3_layers_[il].recent_lru.empty() && !miss_indices.empty()) {
+                    auto &lc = ds4_exl3_layers_[il];
+                    struct Cand {
+                        uint32_t hits;
+                        size_t   idx;
+                        uint32_t ei;
+                    };
+                    std::vector<Cand> cands;
+                    cands.reserve(miss_indices.size());
+                    for (size_t m = 0u; m < miss_indices.size(); ++m) {
+                        const uint32_t ei = miss_eids[m];
+                        cands.push_back(Cand{lc.count_decode_cold_hits(ei, recent_win), miss_indices[m], ei});
+                    }
+                    std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) {
+                        if (a.hits != b.hits) return a.hits > b.hits;
+                        return a.ei < b.ei;
+                    });
+                    const bool use_async_promo = ds4_async_promo_enabled();
+                    for (const auto &cd : cands) {
+                        if (layer_promos >= eff_layer_promos) break;
+                        const bool allow_evict_valid = (cd.hits >= recent_need);
+                        if (use_async_promo) {
+                            if (enqueue_ds4_recent_async_promo(
+                                    il, cd.ei, g_t, u_t, d_t, dispatch_epoch, allow_evict_valid)) {
+                                lc.erase_decode_cold_eid(cd.ei);
+                                ++layer_promos;
+                                ++ds4_recent_step_promos_;
+                            }
+                        } else if (const ds4_exl3_exp_slot *sl = try_promote_ds4_exl3_recent(
+                                       il, cd.ei, g_t, u_t, d_t, dispatch_epoch, allow_evict_valid)) {
+                            lc.erase_decode_cold_eid(cd.ei);
+                            prep.batch_items[cd.idx].slot    = sl;
+                            prep.batch_items[cd.idx].can_gpu = true;
+                            ++layer_promos;
+                            ++ds4_recent_step_promos_;
+                        }
+                    }
+                }
+            } else {
+                for (size_t idx : miss_indices) {
+                    auto &item = prep.batch_items[idx];
+                    if (const ds4_exl3_exp_slot *sl =
+                            try_admit_ds4_exl3_overflow(il, item.expert_id, g_t, u_t, d_t, dispatch_epoch)) {
+                        item.slot    = sl;
+                        item.can_gpu = true;
+                    } else if (has_any_gpu_slot) {
+                        item.can_gpu   = true;
+                        item.is_stream = false;
+                    }
+                }
+            }
+        } else {
+            for (size_t idx : miss_indices) {
+                auto &item       = prep.batch_items[idx];
+                const uint32_t M = static_cast<uint32_t>(item.pairs->size());
+                const ds4_exl3_exp_slot *sl = nullptr;
+                if (!use_cpu_for_cold) {
+                    sl = try_admit_ds4_exl3_overflow(il, item.expert_id, g_t, u_t, d_t, dispatch_epoch);
+                }
+                if (sl != nullptr) {
+                    item.slot    = sl;
+                    item.can_gpu = true;
+                } else if (allow_gpu_stream && M >= stream_min_m && n_stream_exps < max_stream_exps) {
+                    item.can_gpu   = true;
+                    item.is_stream = true;
+                    ++n_stream_exps;
+                } else if (!use_cpu_for_cold && has_any_gpu_slot) {
+                    item.can_gpu   = true;
+                    item.is_stream = false;
+                }
+            }
+        }
+
+        if (can_gpu_out) {
+            for (const auto &item : prep.batch_items) {
+                if (item.can_gpu && item.expert_id < can_gpu_out->size()) {
+                    (*can_gpu_out)[item.expert_id] = 1u;
+                }
+            }
         }
         prep.active = true;
     }
 
-    void execute_ds4_exl3_moe_layer(const std::vector<uint8_t> *group_can_gpu) {
+    void execute_ds4_exl3_moe_layer(const std::vector<uint8_t> *group_can_gpu,
+                                    bool defer_cpu_wait = false, uint32_t late_cpu_bank = 0u) {
         if (!ds4_exl3_prepared_.active) {
             throw std::runtime_error("gpu_model(ds4): execute_ds4_exl3_moe_layer called without prepared state");
         }
+        if (ds4_late_cpu_pending_) {
+            ds4_tp_abort_late_cpu();
+            throw std::runtime_error("gpu_model(ds4): execute_ds4_exl3_moe_layer called with pending late CPU job");
+        }
         // Declare clear_prepared FIRST so reverse-order destruction clears prepared state strictly
-        // AFTER any async CPU worker join guard and local cpu_tasks destruction.
+        // AFTER any async CPU worker join guard on error unwind.
         auto clear_prepared = maya::exec::make_scope_exit([&]() noexcept {
             ds4_exl3_prepared_.reset();
         });
@@ -27394,6 +30037,8 @@ struct gpu_model::impl {
         const auto ffs       = ds4_compute_ff_shard(FF_c, tp_n, tp_r);
         const uint32_t FF_l  = ffs.len;
         const size_t te_n    = static_cast<size_t>(count) * E;
+        const bool defer_cpu = defer_cpu_wait && (count == 1u) && !repeatable_;
+        const uint32_t out_bank = defer_cpu ? (late_cpu_bank & 1u) : 0u;
 
         auto make_piece_ref = [&](uint32_t eid, uint32_t mat_idx, const q4::exl3_tensor_desc *desc)
             -> maya::exec::Exl3TrellisPieceRef {
@@ -27431,7 +30076,25 @@ struct gpu_model::impl {
             if (!specs.empty()) {
                 ensure_ds4_numa_cpu_lane();
                 auto *wpool = ds4_numa_cpu_lane_ ? ds4_numa_cpu_lane_->worker_pool() : nullptr;
-                (void) ds4_exl3_cold_store_->ensure_layer_experts(il, specs, wpool, /*release_mmap_pages=*/false);
+                const bool drop_cache = []() {
+                    const char *v = std::getenv("MAYA_DS4_LOAD_DROP_CACHE");
+                    return !v || !v[0] || std::atoi(v) != 0;
+                }();
+                const size_t added = ds4_exl3_cold_store_->ensure_layer_experts(
+                    il, specs, wpool, /*release_mmap_pages=*/drop_cache);
+                if (drop_cache && added > 0u) {
+                    for (const auto &sp : specs) {
+                        maya::exec::Exl3TrellisPieceRef tmp{};
+                        if (!ds4_exl3_cold_store_->lookup_piece(il, sp.expert_id, 0u, tmp)) continue;
+                        const uint32_t eid = sp.expert_id;
+                        const auto &p1     = g_t->exl3->pieces[eid];
+                        const auto &p3     = u_t->exl3->pieces[eid];
+                        const auto &p2     = d_t->exl3->pieces[eid];
+                        source.file().release_exl3_range_cache(p1.trellis_part, p1.trellis_off, p1.trellis_bytes);
+                        source.file().release_exl3_range_cache(p3.trellis_part, p3.trellis_off, p3.trellis_bytes);
+                        source.file().release_exl3_range_cache(p2.trellis_part, p2.trellis_off, p2.trellis_bytes);
+                    }
+                }
             }
         };
 
@@ -27470,9 +30133,9 @@ struct gpu_model::impl {
                 }
             };
 
-            // Declare cpu_tasks strictly BEFORE the unconditional RAII completion guard so unwinding
-            // ALWAYS joins the async CPU worker before cpu_tasks is destroyed!
-            std::vector<maya::exec::Exl3CpuExpertTask> cpu_tasks;
+            // Store CPU tasks in member ds4_late_cpu_tasks_ so defer_cpu_wait (DS4_MOE_LATE_PART)
+            // never references a stack local after execute_ds4_exl3_moe_layer returns!
+            ds4_late_cpu_tasks_.clear();
             bool cpu_launched = false;
             auto cpu_async_guard = maya::exec::make_scope_exit([&]() noexcept {
                 if (cpu_launched) {
@@ -27481,11 +30144,12 @@ struct gpu_model::impl {
                         (void) ds4_cpu_async_.wait();
                     } catch (...) {
                     }
+                    ds4_late_cpu_tasks_.clear();
                 }
             });
 
             const bool has_any_gpu_slot =
-                (ds4_exl3_active_slots_ > 0u) || (ds4_exl3_stream_slots_[0].w1.p_trellis != nullptr);
+                (ds4_exl3_active_slots_ > 0u) || has_ds4_exl3_stream_slot();
             const bool owns_cpu_fallback = run_cpu_cold || (tp_on && !ffs.tp_sliced);
             std::vector<uint32_t> cold_eids_t1;
             std::vector<std::pair<uint32_t, float>> overflow_gpu_t1;
@@ -27520,7 +30184,7 @@ struct gpu_model::impl {
                     maya::exec::Exl3CpuExpertTask tk{};
                     tk.expert_id = item.expert_id;
                     tk.token_weights.emplace_back(0u, item.weight);
-                    cpu_tasks.push_back(std::move(tk));
+                    ds4_late_cpu_tasks_.push_back(std::move(tk));
                 } else if (group_can_gpu == nullptr) {
                     throw std::runtime_error(
                         "gpu_model(ds4): EXL3 decode routed expert has no execution destination");
@@ -27528,7 +30192,7 @@ struct gpu_model::impl {
             }
             if (!cold_eids_t1.empty()) {
                 populate_cold_experts_numa(cold_eids_t1);
-                for (auto &tk : cpu_tasks) {
+                for (auto &tk : ds4_late_cpu_tasks_) {
                     tk.w1 = make_piece_ref(tk.expert_id, 0u, g_t->exl3);
                     tk.w3 = make_piece_ref(tk.expert_id, 1u, u_t->exl3);
                     tk.w2 = make_piece_ref(tk.expert_id, 2u, d_t->exl3);
@@ -27537,24 +30201,28 @@ struct gpu_model::impl {
 
             // Launch 40-core NUMA CPU cold experts FIRST before GPU shared & routed experts!
             float *h_cpu_out_p = nullptr;
-            if (!cpu_tasks.empty()) {
+            if (!ds4_late_cpu_tasks_.empty()) {
                 ensure_ds4_numa_cpu_lane();
                 if (!h_x_p) {
                     h_x_p = static_cast<float *>(ensure_buf(h_ds4_x_pinned_, te_n * sizeof(float), q4_mem::host_pinned));
                     dev_ops_->copy(launch_, h_x_p, d_x, te_n * sizeof(float));
                     dev_ops_->sync(launch_);
                 }
+                if (!defer_cpu) {
+                    wait_pinned_ev(h_ds4_late_cpu_ev_[out_bank]);
+                }
                 h_cpu_out_p = static_cast<float *>(
-                    ensure_buf(h_ds4_cpu_out_pinned_, te_n * sizeof(float), q4_mem::host_pinned));
+                    ensure_buf(h_ds4_cpu_out_pinned_[out_bank], te_n * sizeof(float), q4_mem::host_pinned));
                 std::memset(h_cpu_out_p, 0, te_n * sizeof(float));
                 auto *lane_ptr               = ds4_numa_cpu_lane_.get();
+                const auto *tasks_ptr        = &ds4_late_cpu_tasks_;
                 const float slim             = ds4_cfg_.swiglu_limit;
                 const uint32_t test_delay_ms = test_ds4_cpu_async_delay_ms_;
-                ds4_cpu_async_.submit([lane_ptr, &cpu_tasks, h_x_p, h_cpu_out_p, this, FF_c, slim, test_delay_ms]() {
+                ds4_cpu_async_.submit([lane_ptr, tasks_ptr, h_x_p, h_cpu_out_p, this, FF_c, slim, test_delay_ms]() {
                     if (test_delay_ms > 0u) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(test_delay_ms));
                     }
-                    return lane_ptr->eval_exl3_trellis_experts(cpu_tasks, h_x_p, 1u, E, FF_c, slim, h_cpu_out_p);
+                    return lane_ptr->eval_exl3_trellis_experts(*tasks_ptr, h_x_p, 1u, E, FF_c, slim, h_cpu_out_p);
                 });
                 cpu_launched = true;
             }
@@ -27659,8 +30327,8 @@ struct gpu_model::impl {
             emit_moe_arr(w64_slots, nw64);
             emit_moe_arr(w32_slots, nw32);
             if (!overflow_gpu_t1.empty()) {
-                const bool has_stream_slot = (ds4_exl3_stream_slots_[0].w1.p_trellis != nullptr);
-                const uint32_t n_ring      = (ds4_exl3_stream_slots_[1].w1.p_trellis != nullptr) ? 2u : 1u;
+                const uint32_t n_ring      = ds4_exl3_stream_slot_count();
+                const bool has_stream_slot = (n_ring > 0u);
                 uint32_t sidx              = 0u;
                 const auto *cs             = ds4_exl3_cold_store_.get();
                 for (const auto &ov : overflow_gpu_t1) {
@@ -27679,6 +30347,7 @@ struct gpu_model::impl {
                         upload_exl3_piece_slice_into(d_t->exl3->pieces[ei], d_t->exl3->n_in, d_t->exl3->n_out,
                                                      ffs.off, ffs.len, 0u, d_t->exl3->n_out, sslot.w2,
                                                      false, true, true, cs, il, ei, 2u);
+                        ds4_stream_dirty_on_launch_ = true;
                         sl_ov = &sslot;
                     } else {
                         sl_ov = &fetch_ds4_exl3_expert(il, ei, g_t, u_t, d_t);
@@ -27689,15 +30358,24 @@ struct gpu_model::impl {
             }
 
             if (cpu_launched) {
-                cpu_launched = false;
-                const uint64_t n_eval = ds4_cpu_async_.wait();
-                cpu_async_guard.dismiss();
-                ds4_exl3_exp_cpu_evals_ += n_eval;
-                if (n_eval > 0u) {
-                    float *d_cp = ensure_f32(d_ds4_cpu_part_, te_n);
-                    dev_ops_->copy(launch_, d_cp, h_cpu_out_p, te_n * sizeof(float));
-                    gpu_elem(q4_elem_add, d_moe, static_cast<int32_t>(te_n), d_cp, static_cast<int32_t>(te_n), d_moe,
-                             static_cast<int32_t>(te_n), 1, static_cast<int32_t>(te_n));
+                if (defer_cpu) {
+                    ds4_late_cpu_pending_ = true;
+                    ds4_late_cpu_bank_    = out_bank;
+                    ds4_late_cpu_te_n_    = te_n;
+                    cpu_launched          = false;
+                    cpu_async_guard.dismiss();
+                } else {
+                    cpu_launched = false;
+                    const uint64_t n_eval = ds4_cpu_async_.wait();
+                    cpu_async_guard.dismiss();
+                    ds4_late_cpu_tasks_.clear();
+                    ds4_exl3_exp_cpu_evals_ += n_eval;
+                    if (n_eval > 0u) {
+                        float *d_cp = ensure_f32(d_ds4_cpu_part_, te_n);
+                        dev_ops_->copy(launch_, d_cp, h_cpu_out_p, te_n * sizeof(float));
+                        gpu_elem(q4_elem_add, d_moe, static_cast<int32_t>(te_n), d_cp, static_cast<int32_t>(te_n), d_moe,
+                                 static_cast<int32_t>(te_n), 1, static_cast<int32_t>(te_n));
+                    }
                 }
             }
             return;
@@ -27708,9 +30386,8 @@ struct gpu_model::impl {
             const std::vector<std::pair<uint32_t, float>> *pairs     = nullptr;
             uint32_t                                       expert_id = 0u;
         };
-        // Declare cpu_tasks strictly BEFORE the unconditional RAII completion guard so unwinding
-        // ALWAYS joins the async CPU worker before cpu_tasks is destroyed!
-        std::vector<maya::exec::Exl3CpuExpertTask> cpu_tasks;
+        // Store CPU tasks in member ds4_late_cpu_tasks_ so defer_cpu_wait never references a stack local.
+        ds4_late_cpu_tasks_.clear();
         bool cpu_launched = false;
         auto cpu_async_guard = maya::exec::make_scope_exit([&]() noexcept {
             if (cpu_launched) {
@@ -27719,11 +30396,12 @@ struct gpu_model::impl {
                     (void) ds4_cpu_async_.wait();
                 } catch (...) {
                 }
+                ds4_late_cpu_tasks_.clear();
             }
         });
 
         const bool has_any_gpu_slot =
-            (ds4_exl3_active_slots_ > 0u) || (ds4_exl3_stream_slots_[0].w1.p_trellis != nullptr);
+            (ds4_exl3_active_slots_ > 0u) || has_ds4_exl3_stream_slot();
         const bool owns_cpu_fallback = run_cpu_cold || (tp_on && !ffs.tp_sliced);
         std::vector<vram_job> vram_jobs;
         vram_jobs.reserve(prep.batch_items.size());
@@ -27747,7 +30425,7 @@ struct gpu_model::impl {
                         "gpu_model(ds4): EXL3 batch routed expert has no valid GPU slot");
                 }
                 if (item.is_stream) {
-                    if (ds4_exl3_stream_slots_[0].w1.p_trellis == nullptr) {
+                    if (!has_ds4_exl3_stream_slot()) {
                         throw std::runtime_error(
                             "gpu_model(ds4): EXL3 streamed routed expert has no stream slot");
                     }
@@ -27763,7 +30441,7 @@ struct gpu_model::impl {
                 maya::exec::Exl3CpuExpertTask tk{};
                 tk.expert_id     = item.expert_id;
                 tk.token_weights = *item.pairs;
-                cpu_tasks.push_back(std::move(tk));
+                ds4_late_cpu_tasks_.push_back(std::move(tk));
             } else if (group_can_gpu == nullptr) {
                 throw std::runtime_error(
                     "gpu_model(ds4): EXL3 batch routed expert has no execution destination");
@@ -27771,7 +30449,7 @@ struct gpu_model::impl {
         }
         if (!cold_eids_batch.empty()) {
             populate_cold_experts_numa(cold_eids_batch);
-            for (auto &tk : cpu_tasks) {
+            for (auto &tk : ds4_late_cpu_tasks_) {
                 tk.w1 = make_piece_ref(tk.expert_id, 0u, g_t->exl3);
                 tk.w3 = make_piece_ref(tk.expert_id, 1u, u_t->exl3);
                 tk.w2 = make_piece_ref(tk.expert_id, 2u, d_t->exl3);
@@ -27780,24 +30458,28 @@ struct gpu_model::impl {
 
         // 2. IMMEDIATELY launch NUMA-pinned AVX-512/AVX2 CPU cold experts BEFORE GPU shared expert & VRAM hot experts!
         float *h_cpu_out_p = nullptr;
-        if (!cpu_tasks.empty()) {
+        if (!ds4_late_cpu_tasks_.empty()) {
             ensure_ds4_numa_cpu_lane();
             if (!h_x_p) {
                 h_x_p = static_cast<float *>(ensure_buf(h_ds4_x_pinned_, te_n * sizeof(float), q4_mem::host_pinned));
                 dev_ops_->copy(launch_, h_x_p, d_x, te_n * sizeof(float));
                 dev_ops_->sync(launch_);
             }
+            if (!defer_cpu) {
+                wait_pinned_ev(h_ds4_late_cpu_ev_[out_bank]);
+            }
             h_cpu_out_p = static_cast<float *>(
-                ensure_buf(h_ds4_cpu_out_pinned_, te_n * sizeof(float), q4_mem::host_pinned));
+                ensure_buf(h_ds4_cpu_out_pinned_[out_bank], te_n * sizeof(float), q4_mem::host_pinned));
             std::memset(h_cpu_out_p, 0, te_n * sizeof(float));
             auto *lane_ptr               = ds4_numa_cpu_lane_.get();
+            const auto *tasks_ptr        = &ds4_late_cpu_tasks_;
             const float slim             = ds4_cfg_.swiglu_limit;
             const uint32_t test_delay_ms = test_ds4_cpu_async_delay_ms_;
-            ds4_cpu_async_.submit([lane_ptr, &cpu_tasks, h_x_p, h_cpu_out_p, count, this, FF_c, slim, test_delay_ms]() {
+            ds4_cpu_async_.submit([lane_ptr, tasks_ptr, h_x_p, h_cpu_out_p, count, this, FF_c, slim, test_delay_ms]() {
                 if (test_delay_ms > 0u) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(test_delay_ms));
                 }
-                return lane_ptr->eval_exl3_trellis_experts(cpu_tasks, h_x_p, count, E, FF_c, slim, h_cpu_out_p);
+                return lane_ptr->eval_exl3_trellis_experts(*tasks_ptr, h_x_p, count, E, FF_c, slim, h_cpu_out_p);
             });
             cpu_launched = true;
         }
@@ -27905,8 +30587,8 @@ struct gpu_model::impl {
             emit_moe_group(w64_slots);
             emit_moe_group(w32_slots);
             if (!overflow_t1_fallback.empty()) {
-                const bool has_stream_slot = (ds4_exl3_stream_slots_[0].w1.p_trellis != nullptr);
-                const uint32_t n_ring      = (ds4_exl3_stream_slots_[1].w1.p_trellis != nullptr) ? 2u : 1u;
+                const uint32_t n_ring      = ds4_exl3_stream_slot_count();
+                const bool has_stream_slot = (n_ring > 0u);
                 uint32_t sidx              = 0u;
                 const auto *cs             = ds4_exl3_cold_store_.get();
                 for (const auto &ov : overflow_t1_fallback) {
@@ -27925,6 +30607,7 @@ struct gpu_model::impl {
                         upload_exl3_piece_slice_into(d_t->exl3->pieces[ei], d_t->exl3->n_in, d_t->exl3->n_out,
                                                      ffs.off, ffs.len, 0u, d_t->exl3->n_out, sslot.w2,
                                                      false, true, true, cs, il, ei, 2u);
+                        ds4_stream_dirty_on_launch_ = true;
                         sl_ov = &sslot;
                     } else {
                         sl_ov = &fetch_ds4_exl3_expert(il, ei, g_t, u_t, d_t);
@@ -27960,47 +30643,32 @@ struct gpu_model::impl {
                 dev_ops_->fill(launch_, d_moe, 0, static_cast<size_t>(count) * E * sizeof(float));
             }
 
-            // Batch all VRAM-resident experts (job.slot != nullptr) into grouped TC prefill launches
-            // (5 launches per chunk instead of 12 launches per expert), then run any streamed cold jobs.
+            // Batch BOTH VRAM-resident experts (job.slot != nullptr) AND multi-slot streamed cold experts
+            // (job.slot == nullptr when stream slots are available) into grouped TC prefill launches
+            // (5 launches per batch instead of 12 launches per expert; RC5 double-buffered half-ring overlap).
             std::vector<size_t> resident_idx;
+            std::vector<size_t> stream_cold_idx;
             std::vector<size_t> stream_idx_list;
             resident_idx.reserve(vram_jobs.size());
             const char *gpf_env = std::getenv("MAYA_DS4_EXL3_GROUPED_PF");
             const bool grouped_pf_enabled =
                 !(gpf_env && (std::strcmp(gpf_env, "0") == 0 || std::strcmp(gpf_env, "off") == 0));
             const bool can_group_pf = grouped_pf_enabled && (count > 1u && (E & 127u) == 0u && (FF_l & 127u) == 0u);
+            const uint32_t n_stream_avail = ds4_exl3_stream_slot_count();
             for (size_t ji = 0; ji < vram_jobs.size(); ++ji) {
                 if (can_group_pf && vram_jobs[ji].slot != nullptr) {
                     resident_idx.push_back(ji);
+                } else if (can_group_pf && vram_jobs[ji].slot == nullptr && n_stream_avail > 0u) {
+                    stream_cold_idx.push_back(ji);
                 } else {
                     stream_idx_list.push_back(ji);
                 }
             }
 
-            if (!resident_idx.empty()) {
-                // Bucket resident experts by (all_mul1_all3, is_w64) while preserving all 3 codebooks (P0-7).
-                // Pure-MUL1 experts stay on the specialised MUL1 fast path; 3INST / MCG / mixed codebooks run
-                // on the general CB_MUL1=false kernel with per-piece cb_1, cb_3, cb_2.
+            if (!resident_idx.empty() || !stream_cold_idx.empty()) {
                 auto cb_supported = [](uint8_t cb) -> bool {
                     return cb == q4::EXL3_CB_3INST || cb == q4::EXL3_CB_MCG || cb == q4::EXL3_CB_MUL1;
                 };
-                std::vector<size_t> buckets[4];
-                for (size_t ji : resident_idx) {
-                    const auto &sl = *vram_jobs[ji].slot;
-                    if (!cb_supported(sl.w1.codebook) || !cb_supported(sl.w3.codebook) || !cb_supported(sl.w2.codebook) ||
-                        sl.w1.k2 < 2u || sl.w1.k2 > 16u || sl.w3.k2 < 2u || sl.w3.k2 > 16u ||
-                        sl.w2.k2 < 2u || sl.w2.k2 > 16u) {
-                        stream_idx_list.push_back(ji);
-                        continue;
-                    }
-                    const bool pure_mul1 = (sl.w1.codebook == q4::EXL3_CB_MUL1 &&
-                                            sl.w3.codebook == q4::EXL3_CB_MUL1 &&
-                                            sl.w2.codebook == q4::EXL3_CB_MUL1);
-                    const uint32_t cb_b  = pure_mul1 ? 0u : 1u;
-                    const uint32_t w64_b =
-                        (sl.w1.k2 > 8u || sl.w3.k2 > 8u || sl.w2.k2 > 8u) ? 2u : 0u;
-                    buckets[cb_b | w64_b].push_back(ji);
-                }
                 // Reuse already-allocated idle attention & EXL3 scratch buffers (d_ds4_q_, d_exl3_xrot_,
                 // d_exl3_yrot_, d_ds4_o_) during MoE prefill so 16 GiB GPUs spend 0 extra VRAM on grouped prefill!
                 const size_t cap_q_f    = d_ds4_q_.bytes / sizeof(float);
@@ -28014,190 +30682,366 @@ struct gpu_model::impl {
                 const uint32_t max_chunk_m = use_idle_alias ? alias_m : 64u;
                 auto align16 = [](size_t v) -> size_t { return (v + 15u) & ~size_t(15u); };
 
-                for (uint32_t bk = 0u; bk < 4u; ++bk) {
-                    const auto &bvec = buckets[bk];
-                    if (bvec.empty()) continue;
-                    size_t pos_b = 0u;
-                    while (pos_b < bvec.size()) {
-                        size_t end_b = pos_b;
-                        uint32_t chunk_rows = 0u;
-                        uint32_t max_k2_gu  = 0u;
-                        uint32_t max_k2_dn  = 0u;
-                        bool     all_mul1_gu = true;
-                        bool     all_mul1_dn = true;
-                        while (end_b < bvec.size()) {
-                            const auto &job = vram_jobs[bvec[end_b]];
-                            const uint32_t m_e = static_cast<uint32_t>(job.pairs->size());
-                            if (end_b > pos_b && chunk_rows + m_e > max_chunk_m) break;
-                            if (end_b == pos_b && use_idle_alias && m_e > max_chunk_m) {
-                                // Single expert exceeds idle alias capacity: skip grouping this job and stream it.
-                                break;
-                            }
-                            chunk_rows += m_e;
-                            max_k2_gu = std::max(max_k2_gu, std::max(job.slot->w1.k2, job.slot->w3.k2));
-                            max_k2_dn = std::max(max_k2_dn, job.slot->w2.k2);
-                            if (job.slot->w1.codebook != q4::EXL3_CB_MUL1 ||
-                                job.slot->w3.codebook != q4::EXL3_CB_MUL1) {
-                                all_mul1_gu = false;
-                            }
-                            if (job.slot->w2.codebook != q4::EXL3_CB_MUL1) {
-                                all_mul1_dn = false;
-                            }
-                            ++end_b;
-                        }
-                        const uint32_t n_exp = static_cast<uint32_t>(end_b - pos_b);
-                        if (n_exp == 0u || chunk_rows == 0u) {
-                            stream_idx_list.push_back(bvec[pos_b]);
-                            ++pos_b;
+                struct GroupedPfItem {
+                    const ds4_exl3_exp_slot                       *slot                = nullptr;
+                    const std::vector<std::pair<uint32_t, float>> *pairs               = nullptr;
+                    uint32_t                                       expert_id           = 0u;
+                    size_t                                         orig_ji             = 0u;
+                    bool                                           verify_resident_key = true;
+                };
+
+                auto emit_grouped_pf_items = [&](const std::vector<GroupedPfItem> &items) {
+                    if (items.empty()) return;
+                    // Bucket experts by (all_mul1_all3, is_w64) while preserving all 3 codebooks (P0-7).
+                    std::vector<size_t> buckets[4];
+                    for (size_t ii = 0u; ii < items.size(); ++ii) {
+                        const auto &sl = *items[ii].slot;
+                        if (!cb_supported(sl.w1.codebook) || !cb_supported(sl.w3.codebook) ||
+                            !cb_supported(sl.w2.codebook) ||
+                            sl.w1.k2 < 2u || sl.w1.k2 > 16u || sl.w3.k2 < 2u || sl.w3.k2 > 16u ||
+                            sl.w2.k2 < 2u || sl.w2.k2 > 16u) {
+                            stream_idx_list.push_back(items[ii].orig_ji);
                             continue;
                         }
+                        const bool pure_mul1 = (sl.w1.codebook == q4::EXL3_CB_MUL1 &&
+                                                sl.w3.codebook == q4::EXL3_CB_MUL1 &&
+                                                sl.w2.codebook == q4::EXL3_CB_MUL1);
+                        const uint32_t cb_b  = pure_mul1 ? 0u : 1u;
+                        const uint32_t w64_b =
+                            (sl.w1.k2 > 8u || sl.w3.k2 > 8u || sl.w2.k2 > 8u) ? 2u : 0u;
+                        buckets[cb_b | w64_b].push_back(ii);
+                    }
 
-                        std::vector<maya::exl3::Exl3MoePrefillExpert> h_exps(n_exp);
-                        std::vector<int32_t>  h_tok_idx(chunk_rows);
-                        std::vector<float>    h_tok_wt(chunk_rows);
-                        std::vector<int32_t>  h_row_exp(chunk_rows);
-                        std::vector<uint32_t> h_tile_map;
-                        std::vector<std::vector<uint32_t>> tok_acc(count);
+                    for (uint32_t bk = 0u; bk < 4u; ++bk) {
+                        const auto &bvec = buckets[bk];
+                        if (bvec.empty()) continue;
+                        size_t pos_b = 0u;
+                        while (pos_b < bvec.size()) {
+                            size_t end_b = pos_b;
+                            uint32_t chunk_rows = 0u;
+                            uint32_t max_k2_gu  = 0u;
+                            uint32_t max_k2_dn  = 0u;
+                            bool     all_mul1_gu = true;
+                            bool     all_mul1_dn = true;
+                            while (end_b < bvec.size()) {
+                                const auto &it = items[bvec[end_b]];
+                                const uint32_t m_e = static_cast<uint32_t>(it.pairs->size());
+                                if (end_b > pos_b && chunk_rows + m_e > max_chunk_m) break;
+                                if (end_b == pos_b && use_idle_alias && m_e > max_chunk_m) {
+                                    // Single expert exceeds idle alias capacity: skip grouping this job and stream it.
+                                    break;
+                                }
+                                chunk_rows += m_e;
+                                max_k2_gu = std::max(max_k2_gu, std::max(it.slot->w1.k2, it.slot->w3.k2));
+                                max_k2_dn = std::max(max_k2_dn, it.slot->w2.k2);
+                                if (it.slot->w1.codebook != q4::EXL3_CB_MUL1 ||
+                                    it.slot->w3.codebook != q4::EXL3_CB_MUL1) {
+                                    all_mul1_gu = false;
+                                }
+                                if (it.slot->w2.codebook != q4::EXL3_CB_MUL1) {
+                                    all_mul1_dn = false;
+                                }
+                                ++end_b;
+                            }
+                            const uint32_t n_exp = static_cast<uint32_t>(end_b - pos_b);
+                            if (n_exp == 0u || chunk_rows == 0u) {
+                                stream_idx_list.push_back(items[bvec[pos_b]].orig_ji);
+                                ++pos_b;
+                                continue;
+                            }
 
-                        uint32_t cur_row = 0u;
-                        for (uint32_t ei_l = 0u; ei_l < n_exp; ++ei_l) {
-                            const auto &job   = vram_jobs[bvec[pos_b + ei_l]];
-                            const auto &sl    = *job.slot;
-                            const uint64_t want_key = (static_cast<uint64_t>(il) << 32) | static_cast<uint64_t>(job.expert_id);
-                            if (!sl.valid || sl.key != want_key) {
-                                throw std::runtime_error("gpu_model(ds4): queued EXL3 grouped prefill slot key mismatch");
+                            std::vector<maya::exl3::Exl3MoePrefillExpert> h_exps(n_exp);
+                            std::vector<int32_t>  h_tok_idx(chunk_rows);
+                            std::vector<float>    h_tok_wt(chunk_rows);
+                            std::vector<int32_t>  h_row_exp(chunk_rows);
+                            std::vector<uint32_t> h_tile_map;
+                            std::vector<std::vector<uint32_t>> tok_acc(count);
+
+                            uint32_t cur_row = 0u;
+                            for (uint32_t ei_l = 0u; ei_l < n_exp; ++ei_l) {
+                                const auto &it    = items[bvec[pos_b + ei_l]];
+                                const auto &sl    = *it.slot;
+                                if (it.verify_resident_key) {
+                                    const uint64_t want_key =
+                                        (static_cast<uint64_t>(il) << 32) | static_cast<uint64_t>(it.expert_id);
+                                    if (!sl.valid || sl.key != want_key) {
+                                        throw std::runtime_error(
+                                            "gpu_model(ds4): queued EXL3 grouped prefill slot key mismatch");
+                                    }
+                                } else if (!sl.w1.p_trellis || !sl.w3.p_trellis || !sl.w2.p_trellis) {
+                                    throw std::runtime_error(
+                                        "gpu_model(ds4): streamed EXL3 grouped prefill slot is null");
+                                }
+                                const auto &pairs = *it.pairs;
+                                auto &ex          = h_exps[ei_l];
+                                ex.w1_trellis = static_cast<const uint8_t *>(sl.w1.p_trellis);
+                                ex.w1_suh     = static_cast<const uint16_t *>(sl.w1.p_suh);
+                                ex.w1_svh     = static_cast<const uint16_t *>(sl.w1.p_svh);
+                                ex.w3_trellis = static_cast<const uint8_t *>(sl.w3.p_trellis);
+                                ex.w3_suh     = static_cast<const uint16_t *>(sl.w3.p_suh);
+                                ex.w3_svh     = static_cast<const uint16_t *>(sl.w3.p_svh);
+                                ex.w2_trellis = static_cast<const uint8_t *>(sl.w2.p_trellis);
+                                ex.w2_suh     = static_cast<const uint16_t *>(sl.w2.p_suh);
+                                ex.w2_svh     = static_cast<const uint16_t *>(sl.w2.p_svh);
+                                ex.k2_1       = sl.w1.k2;
+                                ex.k2_3       = sl.w3.k2;
+                                ex.k2_2       = sl.w2.k2;
+                                ex.cb_1       = sl.w1.codebook;
+                                ex.cb_3       = sl.w3.codebook;
+                                ex.cb_2       = sl.w2.codebook;
+                                ex.row_begin  = cur_row;
+                                ex.row_count  = static_cast<uint32_t>(pairs.size());
+                                const uint32_t n_mt = (ex.row_count + 15u) / 16u;
+                                for (uint32_t mt = 0u; mt < n_mt; ++mt) {
+                                    h_tile_map.push_back((ei_l << 16u) | mt);
+                                }
+                                for (const auto &pr : pairs) {
+                                    h_tok_idx[cur_row] = static_cast<int32_t>(pr.first);
+                                    h_tok_wt[cur_row]  = pr.second;
+                                    h_row_exp[cur_row] = static_cast<int32_t>(ei_l);
+                                    tok_acc[pr.first].push_back(cur_row);
+                                    ++cur_row;
+                                }
                             }
-                            const auto &pairs = *job.pairs;
-                            auto &ex          = h_exps[ei_l];
-                            ex.w1_trellis = static_cast<const uint8_t *>(sl.w1.p_trellis);
-                            ex.w1_suh     = static_cast<const uint16_t *>(sl.w1.p_suh);
-                            ex.w1_svh     = static_cast<const uint16_t *>(sl.w1.p_svh);
-                            ex.w3_trellis = static_cast<const uint8_t *>(sl.w3.p_trellis);
-                            ex.w3_suh     = static_cast<const uint16_t *>(sl.w3.p_suh);
-                            ex.w3_svh     = static_cast<const uint16_t *>(sl.w3.p_svh);
-                            ex.w2_trellis = static_cast<const uint8_t *>(sl.w2.p_trellis);
-                            ex.w2_suh     = static_cast<const uint16_t *>(sl.w2.p_suh);
-                            ex.w2_svh     = static_cast<const uint16_t *>(sl.w2.p_svh);
-                            ex.k2_1       = sl.w1.k2;
-                            ex.k2_3       = sl.w3.k2;
-                            ex.k2_2       = sl.w2.k2;
-                            ex.cb_1       = sl.w1.codebook;
-                            ex.cb_3       = sl.w3.codebook;
-                            ex.cb_2       = sl.w2.codebook;
-                            ex.row_begin  = cur_row;
-                            ex.row_count  = static_cast<uint32_t>(pairs.size());
-                            const uint32_t n_mt = (ex.row_count + 15u) / 16u;
-                            for (uint32_t mt = 0u; mt < n_mt; ++mt) {
-                                h_tile_map.push_back((ei_l << 16u) | mt);
+
+                            std::vector<uint32_t> h_tok_off(static_cast<size_t>(count) + 1u, 0u);
+                            std::vector<uint32_t> h_tok_rows;
+                            h_tok_rows.reserve(chunk_rows);
+                            for (uint32_t t = 0u; t < count; ++t) {
+                                h_tok_off[t] = static_cast<uint32_t>(h_tok_rows.size());
+                                for (uint32_t r_id : tok_acc[t]) {
+                                    h_tok_rows.push_back(r_id);
+                                }
                             }
-                            for (const auto &pr : pairs) {
-                                h_tok_idx[cur_row] = static_cast<int32_t>(pr.first);
-                                h_tok_wt[cur_row]  = pr.second;
-                                h_row_exp[cur_row] = static_cast<int32_t>(ei_l);
-                                tok_acc[pr.first].push_back(cur_row);
-                                ++cur_row;
+                            h_tok_off[count] = static_cast<uint32_t>(h_tok_rows.size());
+
+                            const size_t off_exps     = 0u;
+                            const size_t off_tok_idx  = align16(off_exps + h_exps.size() * sizeof(maya::exl3::Exl3MoePrefillExpert));
+                            const size_t off_tok_wt   = align16(off_tok_idx + h_tok_idx.size() * sizeof(int32_t));
+                            const size_t off_row_exp  = align16(off_tok_wt + h_tok_wt.size() * sizeof(float));
+                            const size_t off_tile_map = align16(off_row_exp + h_row_exp.size() * sizeof(int32_t));
+                            const size_t off_tok_off  = align16(off_tile_map + h_tile_map.size() * sizeof(uint32_t));
+                            const size_t off_tok_rows = align16(off_tok_off + h_tok_off.size() * sizeof(uint32_t));
+                            const size_t total_meta   = align16(off_tok_rows + h_tok_rows.size() * sizeof(uint32_t));
+
+                            std::vector<uint8_t> meta_h(total_meta, 0u);
+                            std::memcpy(meta_h.data() + off_exps, h_exps.data(),
+                                        h_exps.size() * sizeof(maya::exl3::Exl3MoePrefillExpert));
+                            std::memcpy(meta_h.data() + off_tok_idx, h_tok_idx.data(),
+                                        h_tok_idx.size() * sizeof(int32_t));
+                            std::memcpy(meta_h.data() + off_tok_wt, h_tok_wt.data(),
+                                        h_tok_wt.size() * sizeof(float));
+                            std::memcpy(meta_h.data() + off_row_exp, h_row_exp.data(),
+                                        h_row_exp.size() * sizeof(int32_t));
+                            std::memcpy(meta_h.data() + off_tile_map, h_tile_map.data(),
+                                        h_tile_map.size() * sizeof(uint32_t));
+                            std::memcpy(meta_h.data() + off_tok_off, h_tok_off.data(),
+                                        h_tok_off.size() * sizeof(uint32_t));
+                            std::memcpy(meta_h.data() + off_tok_rows, h_tok_rows.data(),
+                                        h_tok_rows.size() * sizeof(uint32_t));
+
+                            uint8_t *d_meta = static_cast<uint8_t *>(ensure_buf(d_exl3_moe_pf_meta_, total_meta));
+                            dev_ops_->copy(launch_, d_meta, meta_h.data(), total_meta);
+
+                            float *d_xr_gu = use_idle_alias
+                                                 ? static_cast<float *>(d_ds4_q_.ptr)
+                                                 : ensure_f32(d_exl3_moe_xrot_gu_, static_cast<size_t>(chunk_rows) * 2u * E);
+                            float *d_yr_gu = use_idle_alias
+                                                 ? static_cast<float *>(d_exl3_xrot_.ptr)
+                                                 : ensure_f32(d_exl3_moe_yrot_gu_, static_cast<size_t>(chunk_rows) * 2u * FF_l);
+                            float *d_xr_dn = use_idle_alias
+                                                 ? static_cast<float *>(d_exl3_yrot_.ptr)
+                                                 : ensure_f32(d_exl3_moe_xrot_dn_, static_cast<size_t>(chunk_rows) * FF_l);
+                            float *d_yr_dn = use_idle_alias
+                                                 ? static_cast<float *>(d_ds4_o_.ptr)
+                                                 : ensure_f32(d_exl3_moe_yrot_dn_, static_cast<size_t>(chunk_rows) * E);
+
+                            maya::exl3::Exl3MoeGroupedPrefill gp{};
+                            gp.d_x         = d_x;
+                            gp.d_xrot_gu   = d_xr_gu;
+                            gp.d_yrot_gu   = d_yr_gu;
+                            gp.d_xrot_dn   = d_xr_dn;
+                            gp.d_yrot_dn   = d_yr_dn;
+                            gp.d_y_out     = d_moe;
+                            gp.d_experts   = reinterpret_cast<const maya::exl3::Exl3MoePrefillExpert *>(d_meta + off_exps);
+                            gp.d_tok_idx   = reinterpret_cast<const int32_t *>(d_meta + off_tok_idx);
+                            gp.d_tok_wt    = reinterpret_cast<const float *>(d_meta + off_tok_wt);
+                            gp.d_row_exp   = reinterpret_cast<const int32_t *>(d_meta + off_row_exp);
+                            gp.d_tile_map  = reinterpret_cast<const uint32_t *>(d_meta + off_tile_map);
+                            gp.d_tok_off   = reinterpret_cast<const uint32_t *>(d_meta + off_tok_off);
+                            gp.d_tok_rows  = reinterpret_cast<const uint32_t *>(d_meta + off_tok_rows);
+                            gp.T           = count;
+                            gp.M_tot       = chunk_rows;
+                            gp.n_exp       = n_exp;
+                            gp.n_m_tiles   = static_cast<uint32_t>(h_tile_map.size());
+                            gp.E           = E;
+                            gp.FF          = FF_l;
+                            gp.swiglu_lim  = ds4_cfg_.swiglu_limit;
+                            gp.add_to_out  = true;
+                            gp.all_w32_gu  = (max_k2_gu <= 8u);
+                            gp.all_w32_dn  = (max_k2_dn <= 8u);
+                            gp.all_mul1_gu = all_mul1_gu;
+                            gp.all_mul1_dn = all_mul1_dn;
+                            gp.h_experts   = h_exps.data();
+                            gp.h_tok_off   = h_tok_off.data();
+                            gp.h_tile_map  = h_tile_map.data();
+                            gp.h_tok_idx   = h_tok_idx.data();
+                            gp.h_row_exp   = h_row_exp.data();
+                            gp.h_tok_rows  = h_tok_rows.data();
+
+                            maya::exl3::Exl3MoeT1Batch mb{};
+                            mb.grouped_prefill = &gp;
+                            q4a_ds4 mba{};
+                            mba.op             = q4_ds4_exl3_trellis_moe_t1;
+                            mba.exl3_moe_batch = &mb;
+                            gpu_ds4(mba);
+                            ++ds4_exl3_grouped_pf_launches_;
+                            ds4_exl3_grouped_pf_min_chunk_ = std::min(ds4_exl3_grouped_pf_min_chunk_, chunk_rows);
+                            ds4_exl3_grouped_pf_max_chunk_ = std::max(ds4_exl3_grouped_pf_max_chunk_, chunk_rows);
+                            if (ds4_exl3_grouped_pf_input_sizes_.size() < 256u) {
+                                ds4_exl3_grouped_pf_input_sizes_.push_back(count);
+                            }
+
+                            pos_b = end_b;
+                        }
+                    }
+                };
+
+                // 3a. Resident VRAM experts first (zero weight transfers).
+                if (!resident_idx.empty()) {
+                    std::vector<GroupedPfItem> res_items;
+                    res_items.reserve(resident_idx.size());
+                    for (size_t ji : resident_idx) {
+                        const auto &job = vram_jobs[ji];
+                        res_items.push_back(GroupedPfItem{job.slot, job.pairs, job.expert_id, ji, true});
+                    }
+                    emit_grouped_pf_items(res_items);
+                }
+
+                // 3b. RC5 Multi-Slot Streamed Cold Experts via Grouped TC Prefill (5 launches/batch instead
+                //     of 12*B launches, with double-buffered half-ring q4_queue_copy / launch_ overlap!).
+                if (!stream_cold_idx.empty()) {
+                    std::vector<size_t> s_buckets[4];
+                    for (size_t ji : stream_cold_idx) {
+                        const auto &job   = vram_jobs[ji];
+                        const uint32_t ei = job.expert_id;
+                        const auto &p1    = g_t->exl3->pieces[ei];
+                        const auto &p3    = u_t->exl3->pieces[ei];
+                        const auto &p2    = d_t->exl3->pieces[ei];
+                        const uint32_t me = static_cast<uint32_t>(job.pairs->size());
+                        if (!cb_supported(p1.codebook) || !cb_supported(p3.codebook) || !cb_supported(p2.codebook) ||
+                            p1.k2 < 2u || p1.k2 > 16u || p3.k2 < 2u || p3.k2 > 16u || p2.k2 < 2u || p2.k2 > 16u ||
+                            (use_idle_alias && me > max_chunk_m)) {
+                            stream_idx_list.push_back(ji);
+                            continue;
+                        }
+                        const bool pure_mul1 = (p1.codebook == q4::EXL3_CB_MUL1 &&
+                                                p3.codebook == q4::EXL3_CB_MUL1 &&
+                                                p2.codebook == q4::EXL3_CB_MUL1);
+                        const uint32_t cb_b  = pure_mul1 ? 0u : 1u;
+                        const uint32_t w64_b = (p1.k2 > 8u || p3.k2 > 8u || p2.k2 > 8u) ? 2u : 0u;
+                        s_buckets[cb_b | w64_b].push_back(ji);
+                    }
+
+                    const uint32_t batch_cap =
+                        (!repeatable_ && n_stream_avail >= 2u) ? (n_stream_avail / 2u) : n_stream_avail;
+                    std::vector<std::vector<size_t>> stream_batches;
+                    for (uint32_t bk = 0u; bk < 4u; ++bk) {
+                        const auto &bv = s_buckets[bk];
+                        for (size_t off = 0u; off < bv.size(); off += batch_cap) {
+                            const size_t n_b = std::min<size_t>(batch_cap, bv.size() - off);
+                            stream_batches.emplace_back(bv.begin() + static_cast<ptrdiff_t>(off),
+                                                        bv.begin() + static_cast<ptrdiff_t>(off + n_b));
+                        }
+                    }
+
+                    if (!stream_batches.empty()) {
+                        const bool use_copy_overlap =
+                            (!repeatable_ && n_stream_avail >= 2u && stream_batches.size() >= 2u);
+                        const auto *cs = ds4_exl3_cold_store_.get();
+                        if (use_copy_overlap) {
+                            if (ds4_stream_dirty_on_launch_) {
+                                dev_ops_->sync(launch_);
+                                ds4_stream_dirty_on_launch_ = false;
+                            }
+                            q4_launch copy_l = launch_;
+                            copy_l.queue     = q4_queue_copy;
+                            bool overlap_err = true;
+                            auto overlap_guard = maya::exec::make_scope_exit([&]() noexcept {
+                                if (!overlap_err) return;
+                                try {
+                                    sync_compute_and_copy_queues();
+                                } catch (...) {
+                                }
+                                for (int b = 0; b < 2; ++b) {
+                                    wait_pinned_ev_noexcept(ds4_stream_comp_ev_[b]);
+                                    wait_pinned_ev_noexcept(ds4_stream_copy_ev_[b]);
+                                }
+                            });
+                            const uint32_t half_ring = n_stream_avail / 2u;
+                            for (size_t bi = 0u; bi < stream_batches.size(); ++bi) {
+                                const auto &batch        = stream_batches[bi];
+                                const uint32_t h         = static_cast<uint32_t>(bi & 1u);
+                                const uint32_t slot_base = h * half_ring;
+                                wait_pinned_ev(ds4_stream_comp_ev_[h]);
+                                wait_pinned_ev(ds4_stream_copy_ev_[h]);
+                                std::vector<GroupedPfItem> gitems;
+                                gitems.reserve(batch.size());
+                                for (size_t si = 0u; si < batch.size(); ++si) {
+                                    const size_t ji   = batch[si];
+                                    const auto &job   = vram_jobs[ji];
+                                    const uint32_t ei = job.expert_id;
+                                    auto &sslot       = ds4_exl3_stream_slots_[slot_base + static_cast<uint32_t>(si)];
+                                    upload_exl3_piece_slice_into(g_t->exl3->pieces[ei], g_t->exl3->n_in, g_t->exl3->n_out,
+                                                                 0u, g_t->exl3->n_in, ffs.off, ffs.len, sslot.w1,
+                                                                 false, /*preallocated=*/true, /*async_stage=*/true,
+                                                                 cs, il, ei, 0u, &copy_l);
+                                    upload_exl3_piece_slice_into(u_t->exl3->pieces[ei], u_t->exl3->n_in, u_t->exl3->n_out,
+                                                                 0u, u_t->exl3->n_in, ffs.off, ffs.len, sslot.w3,
+                                                                 false, /*preallocated=*/true, /*async_stage=*/true,
+                                                                 cs, il, ei, 1u, &copy_l);
+                                    upload_exl3_piece_slice_into(d_t->exl3->pieces[ei], d_t->exl3->n_in, d_t->exl3->n_out,
+                                                                 ffs.off, ffs.len, 0u, d_t->exl3->n_out, sslot.w2,
+                                                                 false, /*preallocated=*/true, /*async_stage=*/true,
+                                                                 cs, il, ei, 2u, &copy_l);
+                                    ++ds4_exl3_grouped_pf_streamed_;
+                                    gitems.push_back(GroupedPfItem{&sslot, job.pairs, ei, ji, false});
+                                }
+                                record_pinned_ev_on(ds4_stream_copy_ev_[h], copy_l);
+                                dev_ops_->event_wait(launch_, ds4_stream_copy_ev_[h].handle);
+                                emit_grouped_pf_items(gitems);
+                                record_pinned_ev(ds4_stream_comp_ev_[h]);
+                            }
+                            overlap_err = false;
+                            overlap_guard.dismiss();
+                        } else {
+                            for (const auto &batch : stream_batches) {
+                                std::vector<GroupedPfItem> gitems;
+                                gitems.reserve(batch.size());
+                                for (size_t si = 0u; si < batch.size(); ++si) {
+                                    const size_t ji   = batch[si];
+                                    const auto &job   = vram_jobs[ji];
+                                    const uint32_t ei = job.expert_id;
+                                    auto &sslot       = ds4_exl3_stream_slots_[si];
+                                    upload_exl3_piece_slice_into(g_t->exl3->pieces[ei], g_t->exl3->n_in, g_t->exl3->n_out,
+                                                                 0u, g_t->exl3->n_in, ffs.off, ffs.len, sslot.w1,
+                                                                 false, /*preallocated=*/true, /*async_stage=*/true,
+                                                                 cs, il, ei, 0u);
+                                    upload_exl3_piece_slice_into(u_t->exl3->pieces[ei], u_t->exl3->n_in, u_t->exl3->n_out,
+                                                                 0u, u_t->exl3->n_in, ffs.off, ffs.len, sslot.w3,
+                                                                 false, /*preallocated=*/true, /*async_stage=*/true,
+                                                                 cs, il, ei, 1u);
+                                    upload_exl3_piece_slice_into(d_t->exl3->pieces[ei], d_t->exl3->n_in, d_t->exl3->n_out,
+                                                                 ffs.off, ffs.len, 0u, d_t->exl3->n_out, sslot.w2,
+                                                                 false, /*preallocated=*/true, /*async_stage=*/true,
+                                                                 cs, il, ei, 2u);
+                                    ++ds4_exl3_grouped_pf_streamed_;
+                                    gitems.push_back(GroupedPfItem{&sslot, job.pairs, ei, ji, false});
+                                }
+                                ds4_stream_dirty_on_launch_ = true;
+                                emit_grouped_pf_items(gitems);
                             }
                         }
-
-                        std::vector<uint32_t> h_tok_off(static_cast<size_t>(count) + 1u, 0u);
-                        std::vector<uint32_t> h_tok_rows;
-                        h_tok_rows.reserve(chunk_rows);
-                        for (uint32_t t = 0u; t < count; ++t) {
-                            h_tok_off[t] = static_cast<uint32_t>(h_tok_rows.size());
-                            for (uint32_t r_id : tok_acc[t]) {
-                                h_tok_rows.push_back(r_id);
-                            }
-                        }
-                        h_tok_off[count] = static_cast<uint32_t>(h_tok_rows.size());
-
-                        const size_t off_exps     = 0u;
-                        const size_t off_tok_idx  = align16(off_exps + h_exps.size() * sizeof(maya::exl3::Exl3MoePrefillExpert));
-                        const size_t off_tok_wt   = align16(off_tok_idx + h_tok_idx.size() * sizeof(int32_t));
-                        const size_t off_row_exp  = align16(off_tok_wt + h_tok_wt.size() * sizeof(float));
-                        const size_t off_tile_map = align16(off_row_exp + h_row_exp.size() * sizeof(int32_t));
-                        const size_t off_tok_off  = align16(off_tile_map + h_tile_map.size() * sizeof(uint32_t));
-                        const size_t off_tok_rows = align16(off_tok_off + h_tok_off.size() * sizeof(uint32_t));
-                        const size_t total_meta   = align16(off_tok_rows + h_tok_rows.size() * sizeof(uint32_t));
-
-                        std::vector<uint8_t> meta_h(total_meta, 0u);
-                        std::memcpy(meta_h.data() + off_exps, h_exps.data(),
-                                    h_exps.size() * sizeof(maya::exl3::Exl3MoePrefillExpert));
-                        std::memcpy(meta_h.data() + off_tok_idx, h_tok_idx.data(),
-                                    h_tok_idx.size() * sizeof(int32_t));
-                        std::memcpy(meta_h.data() + off_tok_wt, h_tok_wt.data(),
-                                    h_tok_wt.size() * sizeof(float));
-                        std::memcpy(meta_h.data() + off_row_exp, h_row_exp.data(),
-                                    h_row_exp.size() * sizeof(int32_t));
-                        std::memcpy(meta_h.data() + off_tile_map, h_tile_map.data(),
-                                    h_tile_map.size() * sizeof(uint32_t));
-                        std::memcpy(meta_h.data() + off_tok_off, h_tok_off.data(),
-                                    h_tok_off.size() * sizeof(uint32_t));
-                        std::memcpy(meta_h.data() + off_tok_rows, h_tok_rows.data(),
-                                    h_tok_rows.size() * sizeof(uint32_t));
-
-                        uint8_t *d_meta = static_cast<uint8_t *>(ensure_buf(d_exl3_moe_pf_meta_, total_meta));
-                        dev_ops_->copy(launch_, d_meta, meta_h.data(), total_meta);
-
-                        float *d_xr_gu = use_idle_alias
-                                             ? static_cast<float *>(d_ds4_q_.ptr)
-                                             : ensure_f32(d_exl3_moe_xrot_gu_, static_cast<size_t>(chunk_rows) * 2u * E);
-                        float *d_yr_gu = use_idle_alias
-                                             ? static_cast<float *>(d_exl3_xrot_.ptr)
-                                             : ensure_f32(d_exl3_moe_yrot_gu_, static_cast<size_t>(chunk_rows) * 2u * FF_l);
-                        float *d_xr_dn = use_idle_alias
-                                             ? static_cast<float *>(d_exl3_yrot_.ptr)
-                                             : ensure_f32(d_exl3_moe_xrot_dn_, static_cast<size_t>(chunk_rows) * FF_l);
-                        float *d_yr_dn = use_idle_alias
-                                             ? static_cast<float *>(d_ds4_o_.ptr)
-                                             : ensure_f32(d_exl3_moe_yrot_dn_, static_cast<size_t>(chunk_rows) * E);
-
-                        maya::exl3::Exl3MoeGroupedPrefill gp{};
-                        gp.d_x         = d_x;
-                        gp.d_xrot_gu   = d_xr_gu;
-                        gp.d_yrot_gu   = d_yr_gu;
-                        gp.d_xrot_dn   = d_xr_dn;
-                        gp.d_yrot_dn   = d_yr_dn;
-                        gp.d_y_out     = d_moe;
-                        gp.d_experts   = reinterpret_cast<const maya::exl3::Exl3MoePrefillExpert *>(d_meta + off_exps);
-                        gp.d_tok_idx   = reinterpret_cast<const int32_t *>(d_meta + off_tok_idx);
-                        gp.d_tok_wt    = reinterpret_cast<const float *>(d_meta + off_tok_wt);
-                        gp.d_row_exp   = reinterpret_cast<const int32_t *>(d_meta + off_row_exp);
-                        gp.d_tile_map  = reinterpret_cast<const uint32_t *>(d_meta + off_tile_map);
-                        gp.d_tok_off   = reinterpret_cast<const uint32_t *>(d_meta + off_tok_off);
-                        gp.d_tok_rows  = reinterpret_cast<const uint32_t *>(d_meta + off_tok_rows);
-                        gp.T           = count;
-                        gp.M_tot       = chunk_rows;
-                        gp.n_exp       = n_exp;
-                        gp.n_m_tiles   = static_cast<uint32_t>(h_tile_map.size());
-                        gp.E           = E;
-                        gp.FF          = FF_l;
-                        gp.swiglu_lim  = ds4_cfg_.swiglu_limit;
-                        gp.add_to_out  = true;
-                        gp.all_w32_gu  = (max_k2_gu <= 8u);
-                        gp.all_w32_dn  = (max_k2_dn <= 8u);
-                        gp.all_mul1_gu = all_mul1_gu;
-                        gp.all_mul1_dn = all_mul1_dn;
-                        gp.h_experts   = h_exps.data();
-                        gp.h_tok_off   = h_tok_off.data();
-                        gp.h_tile_map  = h_tile_map.data();
-                        gp.h_tok_idx   = h_tok_idx.data();
-                        gp.h_row_exp   = h_row_exp.data();
-                        gp.h_tok_rows  = h_tok_rows.data();
-
-                        maya::exl3::Exl3MoeT1Batch mb{};
-                        mb.grouped_prefill = &gp;
-                        q4a_ds4 mba{};
-                        mba.op             = q4_ds4_exl3_trellis_moe_t1;
-                        mba.exl3_moe_batch = &mb;
-                        gpu_ds4(mba);
-                        ++ds4_exl3_grouped_pf_launches_;
-                        ds4_exl3_grouped_pf_min_chunk_ = std::min(ds4_exl3_grouped_pf_min_chunk_, chunk_rows);
-                        ds4_exl3_grouped_pf_max_chunk_ = std::max(ds4_exl3_grouped_pf_max_chunk_, chunk_rows);
-                        if (ds4_exl3_grouped_pf_input_sizes_.size() < 256u) {
-                            ds4_exl3_grouped_pf_input_sizes_.push_back(count);
-                        }
-
-                        pos_b = end_b;
                     }
                 }
             }
@@ -28236,9 +31080,9 @@ struct gpu_model::impl {
 
             // Execute double-buffered streamed heavy cold experts (and any non-grouped jobs) on GPU.
             // Count true cold transfers (job.slot == nullptr) separately from ungrouped resident fallbacks (P1-4).
-            const bool has_stream_slot = (ds4_exl3_stream_slots_[0].w1.p_trellis != nullptr);
-            const uint32_t n_ring = (ds4_exl3_stream_slots_[1].w1.p_trellis != nullptr) ? 2u : 1u;
-            uint32_t stream_idx   = 0u;
+            const uint32_t n_ring      = ds4_exl3_stream_slot_count();
+            const bool has_stream_slot = (n_ring > 0u);
+            uint32_t stream_idx        = 0u;
             for (size_t si = 0; si < stream_idx_list.size(); ++si) {
                 const auto &job   = vram_jobs[stream_idx_list[si]];
                 const ds4_exl3_exp_slot *sl_ptr = job.slot;
@@ -28261,6 +31105,7 @@ struct gpu_model::impl {
                                                      ffs.off, ffs.len, 0u, d_t->exl3->n_out, sslot.w2,
                                                      false, /*preallocated=*/true, /*async_stage=*/true,
                                                      cs, il, ei, 2u);
+                        ds4_stream_dirty_on_launch_ = true;
                         sl_ptr = &sslot;
                     } else {
                         sl_ptr = &fetch_ds4_exl3_expert(il, ei, g_t, u_t, d_t);
@@ -28378,17 +31223,74 @@ struct gpu_model::impl {
             }
         }
 
-        // 4. Join persistent NUMA CPU lane, upload tiny [T, E] pinned partial, and accumulate into d_moe.
+        // 4. Join persistent NUMA CPU lane (or transfer ownership if defer_cpu is active for DS4_MOE_LATE_PART).
         if (cpu_launched) {
-            cpu_launched = false;
-            const uint64_t evals = ds4_cpu_async_.wait();
-            cpu_async_guard.dismiss();
-            ds4_exl3_exp_cpu_evals_ += evals;
-            if (evals > 0u) {
-                float *d_cp = ensure_f32(d_ds4_cpu_part_, te_n);
-                dev_ops_->copy(launch_, d_cp, h_cpu_out_p, te_n * sizeof(float));
-                gpu_elem(q4_elem_add, d_moe, static_cast<int32_t>(E), d_cp, static_cast<int32_t>(E),
-                         d_moe, static_cast<int32_t>(E), static_cast<int32_t>(count), static_cast<int32_t>(E));
+            if (defer_cpu) {
+                ds4_late_cpu_pending_ = true;
+                ds4_late_cpu_bank_    = out_bank;
+                ds4_late_cpu_te_n_    = te_n;
+                cpu_launched          = false;
+                cpu_async_guard.dismiss();
+            } else {
+                cpu_launched = false;
+                const uint64_t evals = ds4_cpu_async_.wait();
+                cpu_async_guard.dismiss();
+                ds4_late_cpu_tasks_.clear();
+                ds4_exl3_exp_cpu_evals_ += evals;
+                if (evals > 0u) {
+                    float *d_cp = ensure_f32(d_ds4_cpu_part_, te_n);
+                    dev_ops_->copy(launch_, d_cp, h_cpu_out_p, te_n * sizeof(float));
+                    gpu_elem(q4_elem_add, d_moe, static_cast<int32_t>(E), d_cp, static_cast<int32_t>(E),
+                             d_moe, static_cast<int32_t>(E), static_cast<int32_t>(count), static_cast<int32_t>(E));
+                }
+            }
+        }
+
+        // 5. End-of-prefill (T >= 16) hot-expert warmup into layer `il`'s `recent` pool.
+        //    Runs strictly AFTER all layer-`il` GPU MoE kernels on `launch_` have been enqueued and
+        //    CPU cold experts have joined, so stream-ordered H2D fills onto `launch_` never alias any
+        //    in-flight compute and never get blocked by Phase-1 `dispatch_epoch` reservations.
+        if (!repeatable_ && count >= 16u && use_cpu_for_cold && il < ds4_exl3_layers_.size()) {
+            const uint32_t layer_n_recent = ds4_exl3_layers_[il].n_recent;
+            const uint32_t warm_cap       = maya::policy::resolve_ds4_prefill_warm_recent();
+            const uint32_t warm_budget    = maya::policy::ds4_exl3_decode_max_layer_promos(
+                repeatable_, count, tp_on, layer_n_recent, /*decode_fills=*/1u, warm_cap);
+            if (warm_budget > 0u && !ds4_exl3_layers_[il].recent_lru.empty()) {
+                auto &lru = ds4_exl3_layers_[il].recent_lru;
+                // Re-touch resident `recent` hits in ASCENDING frequency order (reverse of
+                // `prep.batch_items`, which is sorted by pairs.size() DESC, expert_id ASC)
+                // so unhit (M=0) and lowest-M residents sit at the LRU back and hottest
+                // residents stay protected at the MRU front.
+                for (size_t i = prep.batch_items.size(); i-- > 0u;) {
+                    const auto &item = prep.batch_items[i];
+                    if (item.pairs == nullptr || item.pairs->empty()) continue;
+                    const uint64_t key = (static_cast<uint64_t>(il) << 32) | static_cast<uint64_t>(item.expert_id);
+                    auto mit = ds4_exl3_exp_map_.find(key);
+                    if (mit != ds4_exl3_exp_map_.end() && mit->second.has_lru) {
+                        lru.splice(lru.begin(), lru, mit->second.lru_it);
+                    }
+                }
+                auto is_borrowed_key = [&](uint64_t k) noexcept -> bool {
+                    for (const auto &bs : ds4_exl3_borrowed_saved_) {
+                        if (bs.key == k) return true;
+                    }
+                    return false;
+                };
+                // Fresh epoch prevents newly warmed experts from evicting each other while allowing
+                // eviction of LRU `recent` slots from this prompt (statics remain permanently pinned).
+                const uint64_t warm_epoch = begin_ds4_exl3_dispatch_epoch();
+                uint32_t warmed           = 0u;
+                for (const auto &item : prep.batch_items) {
+                    if (warmed >= warm_budget) break;
+                    if (item.pairs == nullptr || item.pairs->size() < 4u) continue;
+                    const uint64_t key = (static_cast<uint64_t>(il) << 32) | static_cast<uint64_t>(item.expert_id);
+                    if (ds4_exl3_exp_map_.find(key) != ds4_exl3_exp_map_.end()) continue;
+                    if (is_borrowed_key(key)) continue;
+                    if (try_promote_ds4_exl3_recent(il, item.expert_id, g_t, u_t, d_t, warm_epoch,
+                                                    /*allow_evict_valid=*/true) != nullptr) {
+                        ++warmed;
+                    }
+                }
             }
         }
     }
@@ -28488,6 +31390,10 @@ struct gpu_model::impl {
                        uint32_t eg_total_rows = 0u, uint32_t xfer_slot = 0u,
                        const float *embd_override = nullptr) {
         T = count;
+        if (count == 1u) {
+            ds4_recent_step_promos_ = 0u;
+            ++ds4_recent_promo_step_idx_;
+        }
         const uint32_t HC_c = ds4_cfg_.hc_mult;
         const uint32_t QR   = ds4_cfg_.q_lora_rank;
         const uint32_t ROT_c = ds4_cfg_.n_rot;
@@ -29085,7 +31991,7 @@ struct gpu_model::impl {
             {
                 q4a_ds4 sa{};
                 sa.op          = q4_ds4_sparse_attn;
-                sa.mode        = (!repeatable_ && (T >= 4u || H >= 16u)) ? 1 : 0;
+                sa.mode        = (!repeatable_ && T >= 4u) ? 1 : 0;
                 sa.T           = static_cast<int32_t>(T);
                 sa.H           = static_cast<int32_t>(H);
                 sa.D           = static_cast<int32_t>(HD);
@@ -29984,6 +32890,11 @@ struct gpu_model::impl {
             }
         }
         invalidate_ds4_tp_work_owner();
+        if (count == 1u) {
+            ds4_recent_step_promos_ = 0u;
+            ++ds4_recent_promo_step_idx_;
+        }
+        ds4_tp_finish_async_promos_before_step(count);
         auto begin_rb = maya::exec::make_scope_exit([&]() noexcept {
             clear_ds4_pending_step_state();
         });
@@ -30554,7 +33465,7 @@ struct gpu_model::impl {
         {
             q4a_ds4 sa{};
             sa.op          = q4_ds4_sparse_attn;
-            sa.mode        = (!repeatable_ && (T >= 4u || H_l >= 16u)) ? 1 : 0;
+            sa.mode        = (!repeatable_ && T >= 4u) ? 1 : 0;
             sa.T           = static_cast<int32_t>(T);
             sa.H           = static_cast<int32_t>(H_l);
             sa.D           = static_cast<int32_t>(HD);
@@ -31046,7 +33957,12 @@ struct gpu_model::impl {
             }
             if (!sel_valid.empty()) {
                 expert_pool_.prepare_disk_experts(*dev_ops_, launch_, gid, sel_valid.data(), sel_valid.size());
+                expert_pool_.note_selection_lookups(gid, sel_valid.data(), sel_valid.size());
             }
+        } else if (tp_on) {
+            expert_pool_.note_selection_lookups(gid, sel_valid.data(), sel_valid.size());
+        } else if (expert_pool_.all_vram(gid)) {
+            expert_pool_.record_lookup_summary(n_sel, 0u, 0u);
         }
         float *d_he          = static_cast<float *>(d_ds4_he_.ptr);
         const q4_wdesc &w0   = expert_pool_.wdesc(gid, 0);
@@ -31148,8 +34064,32 @@ struct gpu_model::impl {
         std::swap(ds4_tp_cur_h_, ds4_tp_alt_h_);
     }
 
+    bool ds4_tp_late_part_allowed() const {
+        if (repeatable_ || !ds4_exl3_active_ || !ds4_tp_active()) return false;
+        const auto ffs = ds4_compute_ff_shard(ds4_cfg_.n_ff, tp_cfg_.tp_degree, tp_cfg_.tp_rank);
+        if (!ffs.tp_sliced) return false;
+        const char *v = std::getenv("MAYA_DS4_MOE_LATE_PART");
+        if (!v || !v[0]) v = std::getenv("DS4_MOE_LATE_PART");
+        if (v && v[0]) {
+            return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "false") != 0;
+        }
+        return true;
+    }
+
+    uint32_t ds4_expert_top_k() const noexcept {
+        return ds4_real_ ? std::min(ds4_cfg_.n_expert_used, ds4_cfg_.n_expert) : 0u;
+    }
+
     void ds4_tp_layer_ffn_prepare(uint32_t il, uint32_t count, bool run_cpu_cold,
-                                  std::vector<uint8_t> &can_gpu_out) {
+                                  std::vector<uint8_t> &can_gpu_out,
+                                  Ds4TpSharedRouteT1 *shared_route = nullptr) {
+        const uint32_t tp_r_early = ds4_tp_active() ? tp_cfg_.tp_rank : 0u;
+        auto shared_fail_guard = maya::exec::make_scope_exit([&]() noexcept {
+            if (shared_route != nullptr && tp_r_early == 0u &&
+                shared_route->state.load(std::memory_order_relaxed) == 0) {
+                shared_route->state.store(-1, std::memory_order_release);
+            }
+        });
         validate_ds4_tp_step_binding("ds4_tp_layer_ffn_prepare", count);
         if (il < ds4_tp_step_stage_lo_ || il >= ds4_tp_step_stage_hi_ ||
             il != ds4_tp_step_next_layer_ || ds4_tp_step_layer_phase_ != 1u) {
@@ -31178,12 +34118,14 @@ struct gpu_model::impl {
         float *d_wts   = static_cast<float *>(d_router_wts_.ptr);
         float *d_moe   = static_cast<float *>(d_ffn_out_.ptr);
         prepare_ds4_exl3_moe_layer(il, d_x, d_sel, d_wts, /*d_sout=*/nullptr, d_moe, count, run_cpu_cold,
-                                   /*inline_shexp=*/run_shexp, &can_gpu_out);
+                                   /*inline_shexp=*/run_shexp, &can_gpu_out, shared_route);
         ds4_tp_step_layer_phase_ = 3u;
         rank_guard.dismiss();
+        shared_fail_guard.dismiss();
     }
 
-    float *ds4_tp_layer_ffn_execute(uint32_t il, uint32_t count, const std::vector<uint8_t> &group_can_gpu) {
+    float *ds4_tp_layer_ffn_execute(uint32_t il, uint32_t count, const std::vector<uint8_t> &group_can_gpu,
+                                    bool defer_cpu_wait = false, uint32_t late_cpu_bank = 0u) {
         validate_ds4_tp_step_binding("ds4_tp_layer_ffn_execute", count);
         if (il < ds4_tp_step_stage_lo_ || il >= ds4_tp_step_stage_hi_ ||
             il != ds4_tp_step_next_layer_ || ds4_tp_step_layer_phase_ != 3u ||
@@ -31193,14 +34135,70 @@ struct gpu_model::impl {
         }
         ds4_tp_step_device_mutated_ = true;
         auto rank_guard = maya::exec::make_scope_exit([&]() noexcept {
+            ds4_tp_abort_late_cpu();
             clear_ds4_pending_step_state();
             retire_all_verify_windows();
             active_slot_poisoned_ = true;
         });
-        execute_ds4_exl3_moe_layer(&group_can_gpu);
+        execute_ds4_exl3_moe_layer(&group_can_gpu, defer_cpu_wait, late_cpu_bank);
         ds4_tp_step_layer_phase_ = 2u;
         rank_guard.dismiss();
         return static_cast<float *>(d_ffn_out_.ptr);
+    }
+
+    const float *ds4_tp_finish_late_cpu(size_t te_n, uint32_t bank) {
+        if (!ds4_late_cpu_pending_) return nullptr;
+        auto finish_cleanup = maya::exec::make_scope_exit([&]() noexcept {
+            ds4_late_cpu_pending_ = false;
+            ds4_late_cpu_tasks_.clear();
+            ds4_late_cpu_te_n_    = 0u;
+        });
+        const uint32_t exp_bank = ds4_late_cpu_bank_;
+        const size_t   exp_te_n = ds4_late_cpu_te_n_;
+        const uint64_t n_eval   = ds4_cpu_async_.wait();
+        ds4_exl3_exp_cpu_evals_ += n_eval;
+        if (n_eval == 0u) return nullptr;
+        if ((bank & 1u) != (exp_bank & 1u) || te_n != exp_te_n) {
+            throw std::runtime_error("gpu_model(ds4): late CPU bank/size mismatch");
+        }
+        return static_cast<const float *>(h_ds4_cpu_out_pinned_[exp_bank & 1u].ptr);
+    }
+
+    void ds4_tp_abort_late_cpu() noexcept {
+        if (ds4_late_cpu_pending_) {
+            try {
+                (void) ds4_cpu_async_.wait();
+            } catch (...) {
+            }
+            ds4_late_cpu_pending_ = false;
+            ds4_late_cpu_tasks_.clear();
+            ds4_late_cpu_te_n_    = 0u;
+        }
+    }
+
+    void ds4_tp_add_late_cpu_part(const float *h_cpu_out, uint32_t count, uint32_t bank) {
+        if (h_cpu_out == nullptr || count == 0u) return;
+        validate_ds4_tp_step_binding("ds4_tp_add_late_cpu_part", count);
+        if (ds4_tp_step_layer_phase_ != 2u) {
+            throw std::runtime_error(
+                "gpu_model(ds4): ds4_tp_add_late_cpu_part requires completed ffn before post_ffn");
+        }
+        const uint32_t b  = bank & 1u;
+        const size_t te_n = static_cast<size_t>(count) * E;
+        float *d_cp       = ensure_f32(d_ds4_cpu_part_, te_n);
+        float *d_moe      = static_cast<float *>(d_ffn_out_.ptr);
+        dev_ops_->copy(launch_, d_cp, h_cpu_out, te_n * sizeof(float));
+        record_pinned_ev(h_ds4_late_cpu_ev_[b]);
+        gpu_elem(q4_elem_add, d_moe, static_cast<int32_t>(te_n), d_cp, static_cast<int32_t>(te_n), d_moe,
+                 static_cast<int32_t>(te_n), 1, static_cast<int32_t>(te_n));
+    }
+
+    void ds4_tp_wait_late_cpu_bank(uint32_t bank, bool throw_on_err = true) {
+        if (throw_on_err) {
+            wait_pinned_ev(h_ds4_late_cpu_ev_[bank & 1u]);
+        } else {
+            wait_pinned_ev_noexcept(h_ds4_late_cpu_ev_[bank & 1u]);
+        }
     }
 
     float *ds4_tp_layer_ffn(uint32_t il, uint32_t count, bool run_cpu_cold) {
@@ -31367,7 +34365,8 @@ struct gpu_model::impl {
 
     void ds4_tp_emit_head_only(uint32_t count, bool all_logits, bool want_argmax, bool want_logits,
                                uint32_t *argmax_out, std::vector<float> *logits_out,
-                               std::vector<int32_t> *argmax_all_out) {
+                               std::vector<int32_t> *argmax_all_out,
+                               const std::function<void()> &after_head_enqueue = nullptr) {
         if (test_fail_ds4_tp_head_after_ >= 0) {
             if (test_fail_ds4_tp_head_after_ == 0) {
                 test_fail_ds4_tp_head_after_ = -1;
@@ -31405,12 +34404,14 @@ struct gpu_model::impl {
                     throw std::runtime_error("gpu_model(ds4): backend argmax_rows unavailable");
                 }
                 ++stats_.gpu_launches;
+                if (after_head_enqueue) after_head_enqueue();
                 std::vector<int32_t> h_arg(count);
                 dev_ops_->sync(launch_);
                 dev_ops_->copy(launch_, h_arg.data(), d_out, static_cast<size_t>(count) * sizeof(int32_t));
                 dev_ops_->sync(launch_);
                 if (argmax_all_out) *argmax_all_out = std::move(h_arg);
             } else {
+                if (after_head_enqueue) after_head_enqueue();
                 std::vector<float> all(static_cast<size_t>(count) * V);
                 dev_ops_->sync(launch_);
                 dev_ops_->copy(launch_, all.data(), d_log, all.size() * sizeof(float));
@@ -31434,7 +34435,8 @@ struct gpu_model::impl {
             }
         } else {
             const uint32_t head_rows = (stage_first_ && !stage_last_) ? 1u : count;
-            run_stage_head(head_rows, want_argmax, want_logits, argmax_out, logits_out, /*publish_xs2_tap=*/false);
+            run_stage_head(head_rows, want_argmax, want_logits, argmax_out, logits_out, /*publish_xs2_tap=*/false,
+                           after_head_enqueue);
             wrote_xs2_h = (dspark_xs2_.active && dspark_xs2_.d_last_h.ptr != nullptr && count > 0u);
         }
         ds4_tp_win_wrote_xs2_h_ = wrote_xs2_h;
@@ -31568,7 +34570,10 @@ struct gpu_model::impl {
                 }
             } else {
                 const uint32_t head_rows = (stage_first_ && !stage_last_) ? 1u : count;
-                run_stage_head(head_rows, want_argmax, want_logits, argmax_out, logits_out, /*publish_xs2_tap=*/false);
+                run_stage_head(head_rows, want_argmax, want_logits, argmax_out, logits_out, /*publish_xs2_tap=*/false,
+                               [&]() {
+                                   if (count == 1u) ds4_tp_dispatch_async_promos();
+                               });
                 wrote_xs2_h = (dspark_xs2_.active && dspark_xs2_.d_last_h.ptr != nullptr && count > 0u);
                 if (dspark_xs2_.active && !record_window && count > 0u) {
                     mark_dspark_xs2_tap_valid(position + count - 1u);
@@ -31586,6 +34591,9 @@ struct gpu_model::impl {
         clear_ds4_pending_step_state();
         position += count;
         ++steps;
+        if (count == 1u) {
+            ds4_tp_dispatch_async_promos();
+        }
         finish_poison.dismiss();
     }
 
@@ -31615,21 +34623,69 @@ struct gpu_model::impl {
             argmax_out->clear();
             argmax_out->reserve(count);
         }
+        bool used_batched_dspark = false;
         try {
-            for (uint32_t t = 0; t < count; ++t) {
-                if (argmax_out && !logits_out) {
-                    argmax_out->push_back(static_cast<int32_t>(forward_argmax_ik2_real(tokens[t])));
-                } else {
-                    std::vector<float> row = forward_ik2_real(&tokens[t], 1u);
-                    if (argmax_out) {
-                        int32_t best = 0;
-                        float mx = row[0];
-                        for (uint32_t v = 1; v < V; ++v) {
-                            if (row[v] > mx) { mx = row[v]; best = static_cast<int32_t>(v); }
+            if (count > 1u && dspark_.active && !box_index_enabled_ && !repeatable_ &&
+                count <= dspark_.block_size && dspark_.d_toks.ptr != nullptr &&
+                dspark_.d_par.ptr != nullptr) {
+                preload_ik2_weights_and_buffers(position + count, std::max(count, dspark_.block_size));
+                dspark_ensure_tap_ld(count);
+                Ik2ArenaStepGuard arena_guard{this};
+                int32_t *h_par = static_cast<int32_t *>(dspark_.h_par.ptr);
+                h_par[0] = static_cast<int32_t>(pos0);
+                h_par[1] = static_cast<int32_t>(tokens[0]);
+                dev_ops_->copy(launch_, dspark_.d_par.ptr, h_par, 2u * sizeof(int32_t));
+                std::vector<int32_t> h_toks(count);
+                for (uint32_t t = 0; t < count; ++t) h_toks[t] = static_cast<int32_t>(tokens[t]);
+                dev_ops_->copy(launch_, dspark_.d_toks.ptr, h_toks.data(),
+                               static_cast<size_t>(count) * sizeof(int32_t));
+                const auto *d_pos_ptr = static_cast<const int32_t *>(dspark_.d_par.ptr);
+                const auto *d_tok_ptr = static_cast<const int32_t *>(dspark_.d_toks.ptr);
+                emit_ik2_verify_tk(count, d_tok_ptr, d_pos_ptr);
+                int32_t *h_arg = static_cast<int32_t *>(dspark_.h_verify_argmax.ptr);
+                dev_ops_->copy(launch_, h_arg, d_argmax_out_.ptr,
+                               static_cast<size_t>(count) * sizeof(int32_t));
+                if (logits_out) {
+                    logits_out->resize(static_cast<size_t>(count) * V);
+                    dev_ops_->copy(launch_, logits_out->data(), d_logits_.ptr,
+                                   static_cast<size_t>(count) * V * sizeof(float));
+                }
+                dspark_write_context(0, count, pos0);
+                dspark_set_f_rnn(count - 1u);
+                sync_ik2_launch();
+                arena_guard.commit();
+                if (argmax_out) {
+                    for (uint32_t t = 0; t < count; ++t) {
+                        if (h_arg[t] < 0 || static_cast<uint32_t>(h_arg[t]) >= V) {
+                            throw std::runtime_error("gpu_model(ik2): invalid batched verify argmax");
                         }
-                        argmax_out->push_back(best);
+                        argmax_out->push_back(h_arg[t]);
                     }
-                    if (logits_out) logits_out->insert(logits_out->end(), row.begin(), row.end());
+                }
+                if (logits_out) {
+                    for (float l : *logits_out) {
+                        if (!std::isfinite(l)) throw std::runtime_error("gpu_model(ik2): non-finite logits");
+                    }
+                }
+                position += count;
+                steps += count;
+                used_batched_dspark = true;
+            } else {
+                for (uint32_t t = 0; t < count; ++t) {
+                    if (argmax_out && !logits_out) {
+                        argmax_out->push_back(static_cast<int32_t>(forward_argmax_ik2_real(tokens[t])));
+                    } else {
+                        std::vector<float> row = forward_ik2_real(&tokens[t], 1u);
+                        if (argmax_out) {
+                            int32_t best = 0;
+                            float mx = row[0];
+                            for (uint32_t v = 1; v < V; ++v) {
+                                if (row[v] > mx) { mx = row[v]; best = static_cast<int32_t>(v); }
+                            }
+                            argmax_out->push_back(best);
+                        }
+                        if (logits_out) logits_out->insert(logits_out->end(), row.begin(), row.end());
+                    }
                 }
             }
         } catch (...) {
@@ -31664,6 +34720,8 @@ struct gpu_model::impl {
             nc_win_active_          = true;
             nc_win_pos0_            = pos0;
             nc_win_T_               = count;
+            ik2_win_conv_recorded_  = used_batched_dspark && (dspark_.conv_rec_count > 0);
+            ik2_win_conv_slot_      = active_slot_;
             nc_win_tokens_          = std::move(staged_win_tokens);
             clear_dspark_xs2_tap();
         } else {
@@ -32423,9 +35481,19 @@ struct gpu_model::impl {
         }
         if (stage_holds_head_) {
             // Single-row logits buffer for prefill/decode; all_logits verify/ppl paths grow on demand.
-            const uint32_t logits_rows = need_all_logits ? std::max<uint32_t>(1u, max_t) : 1u;
+            // Pre-size TP/DFly2 all_logits scratch to at least 16 rows before trunk graph capture/replay
+            // so varying draft lengths (2..16) never reallocate post-replay and invalidate active TP graphs.
+            const uint32_t logits_rows = need_all_logits
+                                             ? std::max<uint32_t>((tp_on || dfly2_.active) ? 16u : 1u, max_t)
+                                             : 1u;
             ensure_f32(d_logits_, static_cast<size_t>(logits_rows) * c.V);
             ensure_f32(d_nc_mtp_h_all_, static_cast<size_t>(std::max<uint32_t>(1u, max_t)) * E_c);
+            if (need_all_logits) {
+                ensure_buf(d_verify_argmax_scr_, static_cast<size_t>(logits_rows) * 65536u);
+                ensure_buf(d_verify_argmax_out_, static_cast<size_t>(logits_rows) * sizeof(int32_t));
+                ensure_buf(h_verify_argmax_out_, static_cast<size_t>(logits_rows) * sizeof(int32_t),
+                           q4_mem::host_pinned);
+            }
             if (stage_last_ && dfly2_.active) {
                 const uint32_t scap = std::max<uint32_t>(8u, max_t);
                 if (scap > dfly2_.snap_cap || !dfly2_.d_snap_h.ptr) {
@@ -36518,6 +39586,9 @@ struct gpu_model::impl {
             if (ss.d_ik_cache.ptr) dev_ops_->fill(launch_, ss.d_ik_cache.ptr, 0, ss.d_ik_cache.bytes);
         }
         ds4_ctoks_.clear();
+        for (auto &lc : ds4_exl3_layers_) {
+            lc.clear_decode_hist();
+        }
         if (dev_ops_ != nullptr) {
             nc_mtp_k_store_.clear(*dev_ops_, launch_);
             nc_mtp_v_store_.clear(*dev_ops_, launch_);
@@ -36576,8 +39647,18 @@ struct gpu_model::impl {
             }
             h_hy4_tp_pos_ev_[r] = {};
         }
+        ds4_tp_abort_late_cpu();
+        drain_ds4_recent_async_promos(/*commit_ready=*/false, /*shutdown_worker=*/false);
+        ds4_recent_step_promos_    = 0u;
+        ds4_recent_promo_step_idx_ = 0u;
         for (int s = 0; s < 2; ++s) wait_pinned_ev_noexcept(h_emb_ev_[s]);
         for (int s = 0; s < 6; ++s) wait_pinned_ev_noexcept(h_exl3_stage_ev_[s]);
+        for (int b = 0; b < 2; ++b) {
+            wait_pinned_ev_noexcept(h_ds4_late_cpu_ev_[b]);
+            wait_pinned_ev_noexcept(ds4_stream_copy_ev_[b]);
+            wait_pinned_ev_noexcept(ds4_stream_comp_ev_[b]);
+        }
+        ds4_stream_dirty_on_launch_ = false;
         wait_pinned_ev_noexcept(h_hy4_eg_ev_);
         wait_pinned_ev_noexcept(h_ds4_eg_ev_);
         h_hy4_eg_unfenced_     = false;
@@ -37060,6 +40141,9 @@ struct gpu_model::impl {
             }
             g.expert_bytes_per_layer = sharded_b / g.n_layer;
             g.dense_bytes_total      = repl_b + (256ull << 20);  // +256 MiB small norms/HC/scratch margin
+        } else if (nc_real_ && g.n_layer > 0u) {
+            nc_tp_byte_split(g.n_layer, g.expert_bytes_per_layer, g.dense_bytes_total);
+            g.dense_bytes_total += emb_b + head_b;
         } else if (glm53_real_ && g.n_layer > 0u) {
             // Exact TP sharded vs replicated byte accounting for glm53 (tok_embd is decoded on host).
             const auto &c = glm53_cfg_;
@@ -37390,7 +40474,8 @@ struct gpu_model::impl {
         return static_cast<size_t>(HC > 1u ? (HC + 1u) : 1u) * E * sizeof(float);
     }
 
-    void prepare_stage_step(const uint32_t *tokens, uint32_t count, bool bind_tp_finish = false) {
+    void prepare_stage_step(const uint32_t *tokens, uint32_t count, bool bind_tp_finish = false,
+                            bool need_all_logits = false) {
         require_not_poisoned("prepare_stage_step");
         if (!tokens || count == 0) throw std::runtime_error("gpu_model: empty stage input");
         const uint32_t kMaxPos = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
@@ -37449,7 +40534,7 @@ struct gpu_model::impl {
             // hy4_tp_step_pending_ ONLY when explicitly prepared for TP finish (bind_tp_finish=true)
             // so ordinary non-TP Hy4 layer splitting completes and saves cleanly across steps!
             hy4_pending_consumer_active_ = false;
-            preload_hy4_weights_and_buffers(position + count, count);
+            preload_hy4_weights_and_buffers(position + count, count, 0u, need_all_logits);
             stage_hy4_engram(position, count, tokens);
             if (bind_tp_finish) {
                 auto tp_rb = maya::exec::make_scope_exit([&]() noexcept {
@@ -38350,7 +41435,8 @@ struct gpu_model::impl {
 
 
     void run_stage_head(uint32_t count, bool want_argmax, bool want_logits, uint32_t *argmax_out,
-                        std::vector<float> *logits_out, bool publish_xs2_tap = true) {
+                        std::vector<float> *logits_out, bool publish_xs2_tap = true,
+                        const std::function<void()> &after_head_enqueue = nullptr) {
         require_not_poisoned("run_stage_head");
         if (!stage_holds_head_) {
             throw std::runtime_error("gpu_model: run_stage_head called on stage that does not hold LM head");
@@ -38358,7 +41444,7 @@ struct gpu_model::impl {
         if (count == 0u) return;
         const uint32_t row_idx = count - 1u;
         const uint32_t nv      = hy4_real_ ? hy4_cfg_.V : V;
-        float *d_log           = static_cast<float *>(d_logits_.ptr);
+        float *d_log           = ensure_f32(d_logits_, nv);
         bool wrote_xs2_h       = false;
 
         if (nc_real_) {
@@ -38469,7 +41555,12 @@ struct gpu_model::impl {
                 a.out    = d_cur;
                 gpu_hy4(a);
             }
-            if (dfly2_.active && dfly2_.d_snap_h.ptr) {
+            if (dfly2_.active) {
+                if (!dfly2_.d_snap_h.ptr || dfly2_.snap_cap == 0u) {
+                    const uint32_t scap = std::max<uint32_t>(8u, dfly2_.snap_cap);
+                    ensure_f32(dfly2_.d_snap_h, static_cast<size_t>(scap) * E_c);
+                    dfly2_.snap_cap = scap;
+                }
                 gpu_elem(q4_elem_copy, d_cur, static_cast<int32_t>(E_c), nullptr, 0,
                          static_cast<float *>(dfly2_.d_snap_h.ptr), static_cast<int32_t>(E_c), 1,
                          static_cast<int32_t>(E_c));
@@ -38482,11 +41573,20 @@ struct gpu_model::impl {
             throw std::runtime_error("gpu_model: run_stage_head not supported for this module");
         }
 
+        bool dispatched_after_head = false;
+        auto fire_after_head = [&]() {
+            if (!dispatched_after_head && after_head_enqueue) {
+                dispatched_after_head = true;
+                after_head_enqueue();
+            }
+        };
+
         if (want_argmax) {
             void *d_scr    = ensure_buf(d_verify_argmax_scr_, 65536u);
             int32_t *d_out = static_cast<int32_t *>(ensure_buf(d_verify_argmax_out_, sizeof(int32_t)));
             if (dev_ops_->argmax_rows(launch_, d_log, 1, static_cast<int32_t>(nv), d_scr, d_out)) {
                 ++stats_.gpu_launches;
+                fire_after_head();
                 int32_t best = 0;
                 dev_ops_->sync(launch_);
                 dev_ops_->copy(launch_, &best, d_out, sizeof(int32_t));
@@ -38494,6 +41594,7 @@ struct gpu_model::impl {
                 if (best < 0) throw std::runtime_error("gpu_model: non-finite logits in run_stage_head argmax");
                 if (argmax_out) *argmax_out = static_cast<uint32_t>(best);
             } else {
+                fire_after_head();
                 std::vector<float> tmp(nv);
                 dev_ops_->sync(launch_);
                 dev_ops_->copy(launch_, tmp.data(), d_log, static_cast<size_t>(nv) * sizeof(float));
@@ -38511,6 +41612,7 @@ struct gpu_model::impl {
             }
         }
         if (want_logits && logits_out) {
+            fire_after_head();
             logits_out->resize(nv);
             dev_ops_->sync(launch_);
             dev_ops_->copy(launch_, logits_out->data(), d_log, static_cast<size_t>(nv) * sizeof(float));
@@ -38519,6 +41621,7 @@ struct gpu_model::impl {
                 if (!std::isfinite(l)) throw std::runtime_error("gpu_model: non-finite logits");
             }
         }
+        fire_after_head();
         // Finding 20: Unified post-success XS2 tap publication for separate lead-stage head.
         if (publish_xs2_tap && wrote_xs2_h && !nc_win_active_ && !gen_win_active_ && position > 0u) {
             if (!want_argmax && !(want_logits && logits_out)) {
@@ -38538,11 +41641,12 @@ struct gpu_model::impl {
         const auto &c          = hy4_cfg_;
         const uint32_t E_c     = c.E, HC_c = c.HC, HE = HC_c * E_c, nv = c.V;
         const float *d_streams = static_cast<const float *>(d_streams_.ptr);
-        float *d_hn_all        = static_cast<float *>(d_nc_mtp_h_all_.ptr);
-        float *d_log           = static_cast<float *>(d_logits_.ptr);
+        float *d_hn_all        = ensure_f32(d_nc_mtp_h_all_, static_cast<size_t>(count) * E_c);
+        float *d_log           = ensure_f32(d_logits_, static_cast<size_t>(count) * nv);
         const bool fast_hc     = (!repeatable_ && c.out_hc_fn->ne[0] == static_cast<int64_t>(HE) &&
                                   c.out_hc_fn->ne[1] == static_cast<int64_t>(HC_c));
-        float *d_dots          = static_cast<float *>(d_hy4_hc_dots_.ptr);
+        float *d_dots          = fast_hc ? ensure_f32(d_hy4_hc_dots_, static_cast<size_t>(count) * HC_c)
+                                         : static_cast<float *>(d_hy4_hc_dots_.ptr);
         if (fast_hc) {
             gpu_mm_tensor(c.out_hc_fn, d_streams, d_dots, count);
         }
@@ -38563,7 +41667,12 @@ struct gpu_model::impl {
             a.out    = d_hn_all;
             gpu_hy4(a);
         }
-        if (dfly2_.active && dfly2_.d_snap_h.ptr && count <= dfly2_.snap_cap) {
+        if (dfly2_.active) {
+            if (count > dfly2_.snap_cap || !dfly2_.d_snap_h.ptr) {
+                const uint32_t scap = std::max<uint32_t>(8u, count);
+                ensure_f32(dfly2_.d_snap_h, static_cast<size_t>(scap) * E_c);
+                dfly2_.snap_cap = scap;
+            }
             gpu_elem(q4_elem_copy, d_hn_all, static_cast<int32_t>(E_c), nullptr, 0,
                      static_cast<float *>(dfly2_.d_snap_h.ptr), static_cast<int32_t>(E_c),
                      static_cast<int32_t>(count), static_cast<int32_t>(E_c));
@@ -38648,7 +41757,7 @@ struct gpu_model::impl {
     }
 
     void hy4_tp_begin_step(const uint32_t *tokens, uint32_t count, const float *predecoded_emb = nullptr,
-                           uint32_t logical_count = 0u) {
+                           uint32_t logical_count = 0u, bool need_all_logits = false) {
         require_not_poisoned("hy4_tp_begin_step");
         // Finding 44: Never allow a new begin while a prior pending step has not been finished or reset!
         if (hy4_tp_step_pending_) {
@@ -38684,7 +41793,7 @@ struct gpu_model::impl {
         // strictly at committed length while staging padded rows provisionally for Engram lookup.
         reserve_history_commit(position, log_cnt, active_slot_tokens_.size() == position);
         hy4_tp_step_tokens_.assign(tokens, tokens + log_cnt);
-        preload_hy4_weights_and_buffers(position + count, count);
+        preload_hy4_weights_and_buffers(position + count, count, 0u, need_all_logits);
         if (tp_cfg_.tp_rank == 0u) {
             stage_hy4_engram(position, count, tokens);
         }
@@ -41514,6 +44623,19 @@ struct gpu_model::impl {
                 return;
             }
             if (keep_count < nc_win_T_) {
+                if (ik2_real_ && ik2_win_conv_recorded_ && dspark_.active && dspark_.conv_rec_count > 0 &&
+                    ik2_win_conv_slot_ == active_slot_ && keep_count > 0u) {
+                    q4a_ik2 rb{};
+                    rb.op = q4_ik2_conv_rollback;
+                    rb.n_states = dspark_.conv_rec_count;
+                    rb.taps = static_cast<int32_t>(ik2_cfg_.conv_taps);
+                    rb.pos0 = static_cast<int32_t>(keep_count);
+                    rb.aux_ptr = dspark_.d_conv_rec_table.ptr;
+                    gpu_ik2(rb);
+                    dspark_set_f_rnn(keep_count - 1u);
+                    position = keep_pos;
+                    trim_prefix_tracking_to(keep_pos);
+                } else {
                 const bool saved_ablate = ablate_active_;
                 const bool rec_ablate   = win_ablate_active_;
                 const uint64_t rec_sdig = win_steer_digest_;
@@ -41549,6 +44671,7 @@ struct gpu_model::impl {
                     }
                 }
                 trim_prefix_tracking_to(keep_pos);
+                }
             } else {
                 const bool wrote_xs2 = ds4_tp_win_wrote_xs2_h_;
                 if (wrote_xs2 && dspark_xs2_.active && keep_pos > 0u) {
@@ -43167,6 +46290,21 @@ struct gpu_model::impl {
         std::swap(dspark_xs2_.h_owner_lifetime, sc.dspark_h_owner_lifetime);
         std::swap(dspark_xs2_.h_prefix_ver, sc.dspark_h_prefix_ver);
         std::swap(dspark_xs2_.h_pos, sc.dspark_h_pos);
+        if (dspark_.active && !dspark_.layers.empty()) {
+            const size_t n_dl = dspark_.layers.size();
+            if (sc.dspark_kc.size() != n_dl) sc.dspark_kc.resize(n_dl);
+            if (sc.dspark_vc.size() != n_dl) sc.dspark_vc.resize(n_dl);
+            if (sc.dspark_cap.size() != n_dl) sc.dspark_cap.resize(n_dl, 0u);
+            for (size_t li = 0; li < n_dl; ++li) {
+                std::swap(dspark_.layers[li].d_kc, sc.dspark_kc[li]);
+                std::swap(dspark_.layers[li].d_vc, sc.dspark_vc[li]);
+                std::swap(dspark_.layers[li].cap, sc.dspark_cap[li]);
+            }
+            std::swap(dspark_.d_f_rnn, sc.dspark_f_rnn);
+            std::swap(dspark_.d_conv_rec_table, sc.dspark_conv_rec_table);
+            std::swap(dspark_.conv_rec_count, sc.dspark_conv_rec_count);
+            ik2_win_conv_recorded_ = false;
+        }
         std::swap(dfly2_.d_snap_h, sc.dfly2_d_snap_h);
         std::swap(dfly2_.snap_p0, sc.dfly2_snap_p0);
         std::swap(dfly2_.snap_T, sc.dfly2_snap_T);
@@ -43389,6 +46527,21 @@ struct gpu_model::impl {
         std::swap(dspark_xs2_.h_owner_lifetime, sc.dspark_h_owner_lifetime);
         std::swap(dspark_xs2_.h_prefix_ver, sc.dspark_h_prefix_ver);
         std::swap(dspark_xs2_.h_pos, sc.dspark_h_pos);
+        if (dspark_.active && !dspark_.layers.empty()) {
+            const size_t n_dl = dspark_.layers.size();
+            if (sc.dspark_kc.size() != n_dl) sc.dspark_kc.resize(n_dl);
+            if (sc.dspark_vc.size() != n_dl) sc.dspark_vc.resize(n_dl);
+            if (sc.dspark_cap.size() != n_dl) sc.dspark_cap.resize(n_dl, 0u);
+            for (size_t li = 0; li < n_dl; ++li) {
+                std::swap(dspark_.layers[li].d_kc, sc.dspark_kc[li]);
+                std::swap(dspark_.layers[li].d_vc, sc.dspark_vc[li]);
+                std::swap(dspark_.layers[li].cap, sc.dspark_cap[li]);
+            }
+            std::swap(dspark_.d_f_rnn, sc.dspark_f_rnn);
+            std::swap(dspark_.d_conv_rec_table, sc.dspark_conv_rec_table);
+            std::swap(dspark_.conv_rec_count, sc.dspark_conv_rec_count);
+            ik2_win_conv_recorded_ = false;
+        }
         std::swap(dfly2_.d_snap_h, sc.dfly2_d_snap_h);
         std::swap(dfly2_.snap_p0, sc.dfly2_snap_p0);
         std::swap(dfly2_.snap_T, sc.dfly2_snap_T);
@@ -44464,9 +47617,7 @@ struct gpu_model::impl {
         if (nc_real_) {
             if (!nc_cfg_.is_paired_moe_slot(il) && nc_cfg_.kind(il) == 'M') {
                 const uint32_t NH   = nc_cfg_.gdp_n_v_heads;
-                const uint32_t nh_l = nc_tp_active()
-                                          ? nc_shard_range(NH, tp_cfg_.tp_rank, tp_cfg_.tp_degree).second
-                                          : NH;
+                const uint32_t nh_l = nc_tp_active() ? nc_gdp_heads(il, tp_cfg_.tp_rank, tp_cfg_.tp_degree).second : NH;
                 const uint32_t QKD  = nc_cfg_.gdp_qk_head_dim;
                 const uint32_t VD   = nc_cfg_.gdp_v_head_dim;
                 const uint32_t HH   = nc_cfg_.gdp_num_householder;
@@ -47580,7 +50731,8 @@ struct Ds4CoordRecord {
     std::function<void(const Ds4RingRollbackPoint &rp)>                              restore_rings;
     std::function<void(uint32_t count, bool all_logits, bool want_argmax, bool want_logits,
                        uint32_t *argmax_out, std::vector<float> *logits_out,
-                       std::vector<int32_t> *argmax_all_out)>                        emit_head_only;
+                       std::vector<int32_t> *argmax_all_out,
+                       const std::function<void()> &after_head_enqueue)>             emit_head_only;
     std::function<void(uint32_t count)>                                              commit_advance;
     std::function<void(const uint32_t *tokens, uint32_t count)>                      validate_tokens;
     std::function<void(std::vector<uint8_t> &out)>                                   save_outer_fixed;
@@ -48472,8 +51624,10 @@ Ds4CoordRecord make_ds4_coord_record_for_impl(gpu_model *owner, ImplT *im) {
     };
     rec.emit_head_only = [im](uint32_t count, bool all_logits, bool want_argmax, bool want_logits,
                               uint32_t *argmax_out, std::vector<float> *logits_out,
-                              std::vector<int32_t> *argmax_all_out) {
-        im->ds4_tp_emit_head_only(count, all_logits, want_argmax, want_logits, argmax_out, logits_out, argmax_all_out);
+                              std::vector<int32_t> *argmax_all_out,
+                              const std::function<void()> &after_head_enqueue) {
+        im->ds4_tp_emit_head_only(count, all_logits, want_argmax, want_logits, argmax_out, logits_out, argmax_all_out,
+                                  after_head_enqueue);
     };
     rec.commit_advance = [im](uint32_t count) {
         if (im->ds4_tp_step_pending_ && im->ds4_tp_step_tokens_.size() == count) {
@@ -48494,6 +51648,9 @@ Ds4CoordRecord make_ds4_coord_record_for_impl(gpu_model *owner, ImplT *im) {
         im->clear_ds4_pending_step_state();
         im->position += count;
         ++im->steps;
+        if (count == 1u) {
+            im->ds4_tp_dispatch_async_promos();
+        }
     };
     rec.validate_tokens = [im](const uint32_t *tokens, uint32_t count) {
         for (uint32_t t = 0u; t < count; ++t) {
@@ -49086,9 +52243,10 @@ void gpu_model::compute_tp_head_argmax(const float *d_hidden_normed, float &loca
     impl_->require_model_usable("compute_tp_head_argmax");
     impl_->compute_tp_head_argmax(d_hidden_normed, local_max_val, local_best_id);
 }
-void gpu_model::prepare_stage_step(const uint32_t *tokens, uint32_t count, bool bind_tp_finish) {
+void gpu_model::prepare_stage_step(const uint32_t *tokens, uint32_t count, bool bind_tp_finish,
+                                   bool need_all_logits) {
     impl_->require_model_usable("prepare_stage_step");
-    impl_->prepare_stage_step(tokens, count, bind_tp_finish);
+    impl_->prepare_stage_step(tokens, count, bind_tp_finish, need_all_logits);
 }
 void gpu_model::run_stage_t1(uint32_t token, bool want_argmax, bool want_logits, uint32_t *argmax_out,
                              std::vector<float> *logits_out) {
@@ -49345,6 +52503,11 @@ void gpu_model::attach_dspark(const std::string &dspark_path) {
 }
 bool gpu_model::has_dspark() const { return impl_->dspark_.active; }
 bool gpu_model::has_dspark_xs2() const { return impl_->dspark_xs2_.active; }
+int32_t gpu_model::draft_dspark(uint32_t last_token, int32_t n_max,
+                                std::vector<int32_t> &tokens_out, std::vector<float> &p_out) {
+    impl_->require_model_usable("draft_dspark");
+    return impl_->draft_dspark_propose(last_token, n_max, tokens_out, p_out);
+}
 bool gpu_model::dspark_auto_yielded() const { return impl_->dspark_auto_yielded_; }
 const std::string &gpu_model::dspark_yield_reason() const { return impl_->dspark_yield_reason_; }
 uint32_t gpu_model::dspark_block_size() const {
@@ -49789,9 +52952,9 @@ uint64_t gpu_model::hy4_tp_host_emb_decodes() const {
     return impl_->hy4_tp_host_emb_decodes_.load(std::memory_order_relaxed);
 }
 void gpu_model::hy4_tp_begin_step(const uint32_t *tokens, uint32_t count, const float *predecoded_emb,
-                                  uint32_t logical_count) {
+                                  uint32_t logical_count, bool need_all_logits) {
     impl_->require_model_usable("hy4_tp_begin_step");
-    impl_->hy4_tp_begin_step(tokens, count, predecoded_emb, logical_count);
+    impl_->hy4_tp_begin_step(tokens, count, predecoded_emb, logical_count, need_all_logits);
 }
 gpu_model::hy4_eg_slice_info gpu_model::hy4_tp_engram_bufs(uint32_t count, bool ensure_scales) {
     impl_->require_model_usable("hy4_tp_engram_bufs");
@@ -50080,6 +53243,31 @@ uint32_t gpu_model::ds4_exl3_active_vram_slots() const { return impl_->ds4_exl3_
 uint32_t gpu_model::ds4_exl3_borrowed_slots() const { return impl_->ds4_exl3_borrowed_slots_; }
 uint32_t gpu_model::ds4_exl3_stream_slot_count() const { return impl_->ds4_exl3_stream_slot_count(); }
 std::vector<uint64_t> gpu_model::ds4_exl3_resident_keys() const { return impl_->ds4_exl3_resident_keys(); }
+std::vector<uint64_t> gpu_model::ds4_exl3_static_resident_keys() const {
+    return impl_->ds4_exl3_static_resident_keys();
+}
+std::vector<uint64_t> gpu_model::ds4_exl3_recent_resident_keys() const {
+    return impl_->ds4_exl3_recent_resident_keys();
+}
+std::vector<uint64_t> gpu_model::ds4_exl3_layer_recent_lru_keys(uint32_t il) const {
+    return impl_->ds4_exl3_layer_recent_lru_keys(il);
+}
+uint32_t gpu_model::ds4_exl3_layer_vram_slots(uint32_t il) const {
+    return (il < impl_->ds4_exl3_layers_.size()) ? impl_->ds4_exl3_layers_[il].n_slots : 0u;
+}
+uint32_t gpu_model::ds4_exl3_layer_static_slots(uint32_t il) const {
+    return (il < impl_->ds4_exl3_layers_.size()) ? impl_->ds4_exl3_layers_[il].n_static : 0u;
+}
+uint32_t gpu_model::ds4_exl3_layer_recent_slots(uint32_t il) const {
+    return (il < impl_->ds4_exl3_layers_.size()) ? impl_->ds4_exl3_layers_[il].n_recent : 0u;
+}
+size_t gpu_model::ds4_exl3_layer_slot_bytes(uint32_t il) const {
+    return (il < impl_->ds4_exl3_layers_.size()) ? impl_->ds4_exl3_layers_[il].slot_bytes : 0u;
+}
+uint64_t gpu_model::ds4_exl3_exp_promotions() const { return impl_->ds4_exl3_exp_promos_; }
+uint32_t gpu_model::ds4_exl3_async_promo_in_flight() const {
+    return static_cast<uint32_t>(impl_->ds4_async_filling_sids_.size());
+}
 void gpu_model::sync_ds4_exl3_vram_slots_cap(uint32_t aligned_slots) {
     impl_->require_model_usable("sync_ds4_exl3_vram_slots_cap");
     impl_->sync_ds4_exl3_vram_slots_cap(aligned_slots);
@@ -50101,6 +53289,11 @@ uint64_t gpu_model::ds4_exl3_cold_store_experts() const {
 }
 uint64_t gpu_model::ds4_exl3_cold_store_bytes() const {
     return impl_->ds4_exl3_cold_store_ ? impl_->ds4_exl3_cold_store_->used_bytes() : 0ull;
+}
+bool gpu_model::ds4_exl3_cold_store_has_expert(uint32_t il, uint32_t eid) const {
+    if (!impl_->ds4_exl3_cold_store_) return false;
+    maya::exec::Exl3TrellisPieceRef tmp{};
+    return impl_->ds4_exl3_cold_store_->lookup_piece(il, eid, 0u, tmp);
 }
 uint32_t gpu_model::ds4_tp_borrow_plan_slots(uint64_t requested_bytes) const {
     return impl_->ds4_tp_borrow_plan_slots(requested_bytes);
@@ -50143,15 +53336,54 @@ float *gpu_model::ds4_tp_layer_attn(uint32_t il, uint32_t count, uint32_t pos0) 
 bool gpu_model::ds4_tp_layer_is_exl3_sliced(uint32_t il) const {
     return impl_->ds4_tp_layer_is_exl3_sliced(il);
 }
+bool gpu_model::is_repeatable() const noexcept {
+    return impl_ ? impl_->repeatable_ : false;
+}
+maya::exec::ExpertWorkerPool *gpu_model::ds4_numa_worker_pool() noexcept {
+    if (!impl_) return nullptr;
+    if (!impl_->ds4_numa_cpu_lane_ && impl_->ds4_exl3_active_ &&
+        impl_->cpu_ram_lane_enabled_ && impl_->force_cpu_ram_lane_env_ != 0) {
+        try {
+            impl_->ensure_ds4_numa_cpu_lane();
+        } catch (...) {
+            return nullptr;
+        }
+    }
+    return impl_->ds4_numa_cpu_lane_ ? impl_->ds4_numa_cpu_lane_->worker_pool() : nullptr;
+}
+bool gpu_model::ds4_tp_late_part_allowed() const {
+    return impl_ ? impl_->ds4_tp_late_part_allowed() : false;
+}
+uint32_t gpu_model::ds4_expert_top_k() const {
+    return impl_ ? impl_->ds4_expert_top_k() : 0u;
+}
 void gpu_model::ds4_tp_layer_ffn_prepare(uint32_t il, uint32_t count, bool run_cpu_cold,
-                                         std::vector<uint8_t> &can_gpu_out) {
+                                         std::vector<uint8_t> &can_gpu_out,
+                                         Ds4TpSharedRouteT1 *shared_route) {
     impl_->require_model_usable("ds4_tp_layer_ffn_prepare");
-    impl_->ds4_tp_layer_ffn_prepare(il, count, run_cpu_cold, can_gpu_out);
+    impl_->ds4_tp_layer_ffn_prepare(il, count, run_cpu_cold, can_gpu_out, shared_route);
 }
 float *gpu_model::ds4_tp_layer_ffn_execute(uint32_t il, uint32_t count,
-                                           const std::vector<uint8_t> &group_can_gpu) {
+                                           const std::vector<uint8_t> &group_can_gpu,
+                                           bool defer_cpu_wait, uint32_t late_cpu_bank) {
     impl_->require_model_usable("ds4_tp_layer_ffn_execute");
-    return impl_->ds4_tp_layer_ffn_execute(il, count, group_can_gpu);
+    return impl_->ds4_tp_layer_ffn_execute(il, count, group_can_gpu, defer_cpu_wait, late_cpu_bank);
+}
+const float *gpu_model::ds4_tp_finish_late_cpu(size_t te_n, uint32_t bank) {
+    impl_->require_model_usable("ds4_tp_finish_late_cpu");
+    return impl_->ds4_tp_finish_late_cpu(te_n, bank);
+}
+void gpu_model::ds4_tp_abort_late_cpu() noexcept {
+    if (impl_) impl_->ds4_tp_abort_late_cpu();
+}
+void gpu_model::ds4_tp_add_late_cpu_part(const float *h_cpu_out, uint32_t count, uint32_t bank) {
+    impl_->require_model_usable("ds4_tp_add_late_cpu_part");
+    impl_->ds4_tp_add_late_cpu_part(h_cpu_out, count, bank);
+}
+void gpu_model::ds4_tp_wait_late_cpu_bank(uint32_t bank, bool throw_on_err) {
+    if (!impl_) return;
+    if (throw_on_err) impl_->require_model_usable("ds4_tp_wait_late_cpu_bank");
+    impl_->ds4_tp_wait_late_cpu_bank(bank, throw_on_err);
 }
 float *gpu_model::ds4_tp_layer_ffn(uint32_t il, uint32_t count, bool run_cpu_cold) {
     impl_->require_model_usable("ds4_tp_layer_ffn");
@@ -50172,6 +53404,9 @@ void gpu_model::ds4_tp_finish_step(uint32_t count, bool emit_head, bool all_logi
     impl_->require_model_usable("ds4_tp_finish_step");
     impl_->ds4_tp_finish_step(count, emit_head, all_logits, want_argmax, want_logits, argmax_out, logits_out,
                               argmax_all_out, record_window, tokens);
+}
+void gpu_model::ds4_tp_dispatch_async_promos() noexcept {
+    if (impl_) impl_->ds4_tp_dispatch_async_promos();
 }
 
 bool gpu_model::weights_preloaded() const { return impl_->weights_preloaded(); }
@@ -50722,9 +53957,10 @@ void run_hy4_tp_step(q4_dev_ops &ops,
     tp_ranks[0]->hy4_tp_decode_tokens_host(exec_toks, exec_count, emb_ptr);
     pool.run(n_prep, [&, emb_ptr, emb_elems](size_t idx) {
         if (idx < W) {
-            tp_ranks[idx]->hy4_tp_begin_step(exec_toks, exec_count, emb_elems > 0u ? emb_ptr : nullptr, count);
+            tp_ranks[idx]->hy4_tp_begin_step(exec_toks, exec_count, emb_elems > 0u ? emb_ptr : nullptr, count,
+                                             all_logits);
         } else if (head_helper != nullptr) {
-            head_helper->prepare_stage_step(tokens, count, /*bind_tp_finish=*/true);
+            head_helper->prepare_stage_step(tokens, count, /*bind_tp_finish=*/true, all_logits);
         }
     });
     const auto tp_t1 = hy4_prof ? clk::now() : clk::time_point{};
@@ -51028,6 +54264,46 @@ void run_hy4_tp_step(q4_dev_ops &ops,
         recover_hy4_tp_group();
         throw;
     }
+}
+
+uint32_t Ds4TpConsensusT1::exchange(uint32_t my_mask, uint32_t n_ranks, uint64_t timeout_ms) {
+    can_gpu_mask.fetch_and(my_mask, std::memory_order_acq_rel);
+    const uint32_t prev = arrived.fetch_add(1u, std::memory_order_acq_rel);
+    if (prev + 1u < n_ranks) {
+        uint32_t spins = 0u;
+        std::chrono::steady_clock::time_point t0{};
+        bool have_t0 = false;
+        while (arrived.load(std::memory_order_acquire) < n_ranks) {
+            if (aborted.load(std::memory_order_acquire) != 0) {
+                throw std::runtime_error(
+                    "gpu_model(ds4): fused T=1 FFN consensus aborted by sibling rank failure");
+            }
+            maya::exec::tp_pool_cpu_pause();
+            if ((++spins & 1023u) == 0u) {
+                std::this_thread::yield();
+                if (timeout_ms > 0ull) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!have_t0) {
+                        t0      = now;
+                        have_t0 = true;
+                    } else {
+                        const auto waited =
+                            std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count();
+                        if (waited >= static_cast<int64_t>(timeout_ms)) {
+                            aborted.store(1, std::memory_order_release);
+                            throw std::runtime_error(
+                                "gpu_model(ds4): fused T=1 FFN consensus watchdog timeout");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (aborted.load(std::memory_order_acquire) != 0) {
+        throw std::runtime_error(
+            "gpu_model(ds4): fused T=1 FFN consensus aborted by sibling rank failure");
+    }
+    return can_gpu_mask.load(std::memory_order_acquire);
 }
 
 void run_ds4_multigroup_tp_step(q4_dev_ops &ops,
@@ -51389,20 +54665,22 @@ void run_ds4_multigroup_tp_step(q4_dev_ops &ops,
         }
     } else {
         std::vector<Ds4RingRollbackPoint> pts(all_models.size());
-        for (size_t i = 0u; i < all_models.size(); ++i) {
-            std::function<void()> clear_fn;
-            std::function<Ds4RingRollbackPoint()> bak_fn;
-            {
-                std::lock_guard<std::mutex> lk(g_ds4_pre_ix_mtx);
+        std::vector<std::function<void()>> clear_fns(all_models.size());
+        std::vector<std::function<Ds4RingRollbackPoint()>> bak_fns(all_models.size());
+        {
+            std::lock_guard<std::mutex> lk(g_ds4_pre_ix_mtx);
+            for (size_t i = 0u; i < all_models.size(); ++i) {
                 auto it = g_ds4_coord_records.find(all_models[i]);
                 if (it != g_ds4_coord_records.end()) {
-                    clear_fn = it->second.clear_verify_window;
-                    bak_fn   = it->second.backup_rings;
+                    clear_fns[i] = it->second.clear_verify_window;
+                    bak_fns[i]   = it->second.backup_rings;
                 }
             }
-            if (clear_fn) clear_fn();
-            if (bak_fn) pts[i] = bak_fn();
         }
+        pool.run(all_models.size(), [&](size_t i) {
+            if (clear_fns[i]) clear_fns[i]();
+            if (bak_fns[i]) pts[i] = bak_fns[i]();
+        });
         rollback_guard.ring_points = std::move(pts);
     }
 
@@ -51417,12 +54695,28 @@ void run_ds4_multigroup_tp_step(q4_dev_ops &ops,
     }
 
     double prof_xfer_ms = 0.0, prof_s0_ms = 0.0, prof_tp_attn_ms = 0.0, prof_tp_ffn_ms = 0.0, prof_tp_ar_ms = 0.0,
-           prof_tp_post_ms = 0.0, prof_head_ms = 0.0;
+           prof_tp_ar_fp64_ms = 0.0, prof_tp_late_cpu_ms = 0.0, prof_tp_post_ms = 0.0, prof_head_ms = 0.0;
     auto ms_since = [](std::chrono::steady_clock::time_point t0) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     };
 
     // 4. Execute each stage group sequentially; within each TP group (W >= 2), all W ranks run in parallel!
+    // Unconditional RAII guard declared AFTER rollback_guard so unwind joins any in-flight late CPU worker
+    // and drains/frees per-rank bank H2D events BEFORE rollback_guard restores device rings.
+    bool any_stage_used_late_part = false;
+    auto late_cpu_cleanup_guard = maya::exec::make_scope_exit([&]() noexcept {
+        for (const auto &st : stages) {
+            if (!st.ranks.empty() && st.ranks[0]) {
+                st.ranks[0]->ds4_tp_abort_late_cpu();
+            }
+            for (auto *mr : st.ranks) {
+                if (mr) {
+                    mr->ds4_tp_wait_late_cpu_bank(0u, /*throw_on_err=*/false);
+                    mr->ds4_tp_wait_late_cpu_bank(1u, /*throw_on_err=*/false);
+                }
+            }
+        }
+    });
     for (size_t s = 0; s < stages.size(); ++s) {
         const auto &st = stages[s];
         const size_t W = st.ranks.size();
@@ -51480,38 +54774,43 @@ void run_ds4_multigroup_tp_step(q4_dev_ops &ops,
             // directly on cached compute streams (10.9 us host / 13.8 us GPU vs 37.6/43.0 us graphed!).
             const bool use_ar_graph = (count == 1u) && (ar_nf > 16384u) && !exact_fp64 && !ar_graph_env_off &&
                                       st.ranks[0]->graph_capture_enabled();
+            bool stage_all_non_rep = !exact_fp64;
+            for (auto *mr : st.ranks) {
+                if (mr->is_repeatable()) stage_all_non_rep = false;
+            }
+            const bool stage_zero_sync_route = (count == 1u) && stage_all_non_rep;
+            const bool stage_late_part_ok    = (count == 1u) && stage_all_non_rep && st.ranks[0]->ds4_tp_late_part_allowed();
+            const bool force_pre_ix_fp64_env =
+                (maya::policy::parse_tri_flag(std::getenv("MAYA_DS4_PRE_IX_FP64")) == 1);
+            const bool fused_t1_ffn_env_off =
+                (maya::policy::parse_tri_flag(std::getenv("MAYA_DS4_FUSED_T1_FFN")) == 0);
+            bool stage_fused_t1_ffn_ok = stage_zero_sync_route && !fused_t1_ffn_env_off;
+            if (stage_fused_t1_ffn_ok) {
+                for (auto *mr : st.ranks) {
+                    const uint32_t tk = mr->ds4_expert_top_k();
+                    if (tk == 0u || tk > 16u) {
+                        stage_fused_t1_ffn_ok = false;
+                        break;
+                    }
+                }
+            }
+            maya::exec::ExpertWorkerPool *ar_pool = st.ranks[0]->ds4_numa_worker_pool();
             std::vector<float *> ar_mut(W, nullptr);
             std::vector<const float *> ar_in(W, nullptr);
-            std::vector<std::vector<float>> ar_fp64_host;
             const std::vector<uint8_t> pre_ix_mask = lookup_ds4_pre_ix_mask(st.ranks[0]);
-            auto do_all_reduce = [&](uint32_t ar_il, bool is_ffn, bool force_exact_fp64) {
+            auto do_all_reduce = [&](uint32_t ar_il, bool is_ffn, bool force_exact_fp64, bool late_cpu_active) {
                 const auto tar0 = std::chrono::steady_clock::now();
                 if (exact_fp64) {
                     st.comm->all_reduce_sum(ar_mut, ar_nf, /*broadcast=*/true);
                 } else if (force_exact_fp64) {
-                    // Preserve FP32 / ExactFp64 precision across pre-indexer AllReduce boundaries
-                    // (never downcast pre-indexer residual updates to BF16/Q8; fixes #2334 long-context recall).
-                    if (ar_fp64_host.size() != W) ar_fp64_host.resize(W);
-                    const size_t nbytes = static_cast<size_t>(ar_nf) * sizeof(float);
-                    for (size_t r = 0; r < W; ++r) {
-                        if (ar_fp64_host[r].size() < ar_nf) ar_fp64_host[r].resize(ar_nf);
-                        ops.copy(q4_launch{st.devs[r], q4_queue_compute, {}}, ar_fp64_host[r].data(), ar_mut[r],
-                                 nbytes);
-                    }
-                    for (size_t r = 0; r < W; ++r) {
-                        ops.sync(q4_launch{st.devs[r], q4_queue_compute, {}});
-                    }
-                    for (uint64_t i = 0; i < ar_nf; ++i) {
-                        double acc = 0.0;
-                        for (size_t r = 0; r < W; ++r) acc += static_cast<double>(ar_fp64_host[r][i]);
-                        ar_fp64_host[0][i] = static_cast<float>(acc);
-                    }
-                    for (size_t r = 0; r < W; ++r) {
-                        ops.copy(q4_launch{st.devs[r], q4_queue_compute, {}}, ar_mut[r], ar_fp64_host[0].data(),
-                                 nbytes);
-                    }
-                    for (size_t r = 0; r < W; ++r) {
-                        ops.sync(q4_launch{st.devs[r], q4_queue_compute, {}});
+                    // Exact IEEE FP32 zero-sync GPU AllReduce for T=1 pre-indexer boundaries (ar_nf <= 8192),
+                    // with automatic fallback to double-buffered pinned FP64 AR for T > 1 or unsupported backends,
+                    // and explicit MAYA_DS4_PRE_IX_FP64=1 A/B escape hatch.
+                    maya::exec::ExpertWorkerPool *use_pool = (is_ffn && late_cpu_active) ? nullptr : ar_pool;
+                    if (force_pre_ix_fp64_env) {
+                        st.comm->all_reduce_fp64_pinned(ar_mut, ar_nf, /*broadcast=*/true, use_pool);
+                    } else {
+                        st.comm->all_reduce_fp32_fast(ar_mut, ar_nf, /*broadcast=*/true, use_pool);
                     }
                     {
                         std::lock_guard<std::mutex> lk(g_ds4_pre_ix_mtx);
@@ -51535,9 +54834,16 @@ void run_ds4_multigroup_tp_step(q4_dev_ops &ops,
                         }
                     }
                 }
-                if (want_timing) prof_tp_ar_ms += ms_since(tar0);
+                if (want_timing) {
+                    const double ar_dt = ms_since(tar0);
+                    prof_tp_ar_ms += ar_dt;
+                    if (exact_fp64 || force_exact_fp64) {
+                        prof_tp_ar_fp64_ms += ar_dt;
+                    }
+                }
             };
 
+            bool bank_in_flight[2] = {false, false};
             if (st.layer_begin < st.layer_end) {
                 const auto ta0 = std::chrono::steady_clock::now();
                 pool.run(W, [&](size_t r) { ar_mut[r] = st.ranks[r]->ds4_tp_layer_attn(st.layer_begin, count, pos0); });
@@ -51545,7 +54851,7 @@ void run_ds4_multigroup_tp_step(q4_dev_ops &ops,
             }
             for (uint32_t il = st.layer_begin; il < st.layer_end; ++il) {
                 const bool keep_pre_ix_fp32 = (il < pre_ix_mask.size() && pre_ix_mask[il] != 0u);
-                do_all_reduce(il, /*is_ffn=*/false, keep_pre_ix_fp32);
+                do_all_reduce(il, /*is_ffn=*/false, keep_pre_ix_fp32, /*late_cpu_active=*/false);
                 const auto tf0 = std::chrono::steady_clock::now();
                 bool use_sliced_exl3_consensus = true;
                 for (size_t r = 0; r < W; ++r) {
@@ -51554,46 +54860,135 @@ void run_ds4_multigroup_tp_step(q4_dev_ops &ops,
                         break;
                     }
                 }
+                const bool layer_late_part = use_sliced_exl3_consensus && stage_late_part_ok;
+                const uint32_t late_bank   = il & 1u;
                 if (use_sliced_exl3_consensus) {
-                    std::vector<std::vector<uint8_t>> rank_can_gpu(W);
-                    // Phase 1: per-rank FFN pre + local EXL3 expert classification.
-                    pool.run(W, [&](size_t r) {
-                        st.ranks[r]->ds4_tp_layer_ffn_prepare(il, count, /*run_cpu_cold=*/(r == 0u),
-                                                              rank_can_gpu[r]);
-                    });
-                    // Serial coordinator consensus (zero deadlock risk): every rank must be able to run `ei`
-                    // on GPU; otherwise rank 0 runs the full expert on CPU and all ranks suppress GPU slices.
-                    size_t n_exp_consensus = 0u;
-                    for (size_t r = 0; r < W; ++r) {
-                        n_exp_consensus = std::max(n_exp_consensus, rank_can_gpu[r].size());
-                    }
-                    std::vector<uint8_t> group_can_gpu(n_exp_consensus, 1u);
-                    for (size_t r = 0; r < W; ++r) {
-                        for (size_t ei = 0; ei < n_exp_consensus; ++ei) {
-                            if (ei >= rank_can_gpu[r].size() || rank_can_gpu[r][ei] == 0u) {
-                                group_can_gpu[ei] = 0u;
+                    if (stage_fused_t1_ffn_ok) {
+                        const bool wait_bank = layer_late_part && bank_in_flight[late_bank];
+                        if (layer_late_part) any_stage_used_late_part = true;
+                        Ds4TpSharedRouteT1 shared_route{};
+                        Ds4TpConsensusT1   consensus{};
+                        // Single-barrier T=1 FFN: prepare + parallel late-bank drain + atomic consensus +
+                        // execute inside ONE pool.run(W, ...) (eliminates 40 threadpool barriers/token).
+                        // Draining late_bank BEFORE consensus.exchange guarantees every rank finishes reading
+                        // rank 0's h_ds4_cpu_out_pinned_[late_bank] before rank 0 can overwrite it in execute.
+                        pool.run(W, [&](size_t r) {
+                            bool rank_ok = false;
+                            auto abort_guard = maya::exec::make_scope_exit([&]() noexcept {
+                                if (r == 0u && shared_route.state.load(std::memory_order_relaxed) == 0) {
+                                    shared_route.state.store(-1, std::memory_order_release);
+                                }
+                                if (!rank_ok) {
+                                    consensus.aborted.store(1, std::memory_order_release);
+                                }
+                            });
+                            std::vector<uint8_t> my_can_gpu;
+                            st.ranks[r]->ds4_tp_layer_ffn_prepare(il, count, /*run_cpu_cold=*/(r == 0u),
+                                                                  my_can_gpu, &shared_route);
+                            if (wait_bank) {
+                                st.ranks[r]->ds4_tp_wait_late_cpu_bank(late_bank, /*throw_on_err=*/true);
+                            }
+                            const uint32_t n_sel = shared_route.k_exp;
+                            if (shared_route.state.load(std::memory_order_acquire) != 1 || n_sel > 16u) {
+                                throw std::runtime_error(
+                                    "gpu_model(ds4): fused T=1 FFN consensus missing published shared route");
+                            }
+                            uint32_t my_mask = 0u;
+                            for (uint32_t k = 0u; k < n_sel; ++k) {
+                                const int32_t ei = shared_route.sel[k];
+                                if (ei >= 0 && static_cast<size_t>(ei) < my_can_gpu.size() &&
+                                    my_can_gpu[static_cast<size_t>(ei)] != 0u) {
+                                    my_mask |= (1u << k);
+                                }
+                            }
+                            const uint32_t agreed_mask =
+                                consensus.exchange(my_mask, static_cast<uint32_t>(W));
+                            std::fill(my_can_gpu.begin(), my_can_gpu.end(), uint8_t{0});
+                            for (uint32_t k = 0u; k < n_sel; ++k) {
+                                if ((agreed_mask & (1u << k)) != 0u) {
+                                    const int32_t ei = shared_route.sel[k];
+                                    if (ei >= 0 && static_cast<size_t>(ei) < my_can_gpu.size()) {
+                                        my_can_gpu[static_cast<size_t>(ei)] = 1u;
+                                    }
+                                }
+                            }
+                            ar_mut[r] = st.ranks[r]->ds4_tp_layer_ffn_execute(
+                                il, count, my_can_gpu, /*defer_cpu_wait=*/(layer_late_part && r == 0u), late_bank);
+                            rank_ok = true;
+                        });
+                        if (wait_bank) {
+                            bank_in_flight[late_bank] = false;
+                        }
+                    } else {
+                        std::vector<std::vector<uint8_t>> rank_can_gpu(W);
+                        Ds4TpSharedRouteT1 shared_route{};
+                        Ds4TpSharedRouteT1 *shared_ptr = stage_zero_sync_route ? &shared_route : nullptr;
+                        // Phase 1: per-rank FFN pre + local EXL3 expert classification (0-sync ranks 1..W-1 on T=1).
+                        pool.run(W, [&](size_t r) {
+                            auto route_fail_guard = maya::exec::make_scope_exit([&]() noexcept {
+                                if (shared_ptr != nullptr && r == 0u &&
+                                    shared_ptr->state.load(std::memory_order_relaxed) == 0) {
+                                    shared_ptr->state.store(-1, std::memory_order_release);
+                                }
+                            });
+                            st.ranks[r]->ds4_tp_layer_ffn_prepare(il, count, /*run_cpu_cold=*/(r == 0u),
+                                                                  rank_can_gpu[r], shared_ptr);
+                        });
+                        // Serial coordinator consensus (zero deadlock risk): every rank must be able to run `ei`
+                        // on GPU; otherwise rank 0 runs the full expert on CPU and all ranks suppress GPU slices.
+                        size_t n_exp_consensus = 0u;
+                        for (size_t r = 0; r < W; ++r) {
+                            n_exp_consensus = std::max(n_exp_consensus, rank_can_gpu[r].size());
+                        }
+                        std::vector<uint8_t> group_can_gpu(n_exp_consensus, 1u);
+                        for (size_t r = 0; r < W; ++r) {
+                            for (size_t ei = 0; ei < n_exp_consensus; ++ei) {
+                                if (ei >= rank_can_gpu[r].size() || rank_can_gpu[r][ei] == 0u) {
+                                    group_can_gpu[ei] = 0u;
+                                }
                             }
                         }
+                        if (layer_late_part && bank_in_flight[late_bank]) {
+                            for (size_t r = 0; r < W; ++r) {
+                                st.ranks[r]->ds4_tp_wait_late_cpu_bank(late_bank, /*throw_on_err=*/true);
+                            }
+                            bank_in_flight[late_bank] = false;
+                        }
+                        if (layer_late_part) any_stage_used_late_part = true;
+                        // Phase 2: execute agreed GPU slices + launch rank-0 CPU cold tasks (deferred when late_part).
+                        pool.run(W, [&](size_t r) {
+                            ar_mut[r] = st.ranks[r]->ds4_tp_layer_ffn_execute(
+                                il, count, group_can_gpu, /*defer_cpu_wait=*/(layer_late_part && r == 0u), late_bank);
+                        });
                     }
-                    // Phase 2: execute agreed GPU slices + rank-0 CPU cold tasks.
-                    pool.run(W, [&](size_t r) {
-                        ar_mut[r] = st.ranks[r]->ds4_tp_layer_ffn_execute(il, count, group_can_gpu);
-                    });
                 } else {
                     pool.run(W, [&](size_t r) {
                         ar_mut[r] = st.ranks[r]->ds4_tp_layer_ffn(il, count, /*run_cpu_cold=*/(r == 0u));
                     });
                 }
                 if (want_timing) prof_tp_ffn_ms += ms_since(tf0);
-                do_all_reduce(il, /*is_ffn=*/true, keep_pre_ix_fp32);
+                // When DS4_MOE_LATE_PART is active, run FFN AllReduce on GPU partials IN PARALLEL with
+                // rank 0's NUMA CPU cold-expert execution, then join CPU partial and fuse into post_ffn!
+                do_all_reduce(il, /*is_ffn=*/true, keep_pre_ix_fp32, /*late_cpu_active=*/layer_late_part);
+                const auto tlc0 = std::chrono::steady_clock::now();
+                const float *h_late_cpu_out =
+                    layer_late_part ? st.ranks[0]->ds4_tp_finish_late_cpu(static_cast<size_t>(ar_nf), late_bank)
+                                    : nullptr;
+                if (want_timing && layer_late_part) prof_tp_late_cpu_ms += ms_since(tlc0);
                 const bool has_next = (il + 1u < st.layer_end);
                 const auto tp0 = std::chrono::steady_clock::now();
                 pool.run(W, [&](size_t r) {
+                    if (h_late_cpu_out != nullptr) {
+                        st.ranks[r]->ds4_tp_add_late_cpu_part(h_late_cpu_out, count, late_bank);
+                    }
                     st.ranks[r]->ds4_tp_layer_post_ffn(il, count);
                     if (has_next) {
                         ar_mut[r] = st.ranks[r]->ds4_tp_layer_attn(il + 1u, count, pos0);
                     }
                 });
+                if (h_late_cpu_out != nullptr) {
+                    bank_in_flight[late_bank] = true;
+                }
                 if (want_timing) prof_tp_post_ms += ms_since(tp0);
             }
             const auto &cs = st.comm->stats();
@@ -51628,22 +55023,53 @@ void run_ds4_multigroup_tp_step(q4_dev_ops &ops,
         }
     }
 
-    // 6. Compute LM head on head rank FIRST (preserving group rollback point through final head output, P1-1),
-    //    then commit position/steps atomically across all ranks!
+    // 6. Compute LM head on head rank FIRST (preserving group rollback point through final head output, P1-1).
+    //    Stage-B DS4_RECENT q4_queue_copy H2D fills are dispatched right AFTER lm_head GPU launch (before
+    //    lm_head sync, overlapping 100% with lm_head + sampling + HTTP with ZERO head bubble and ZERO
+    //    collision with any intra-layer TP AllReduce!), then late-CPU H2D bank events drain and commit!
+    bool promos_dispatched = false;
+    auto dispatch_tp_promos_once = [&]() {
+        if (promos_dispatched || count != 1u) return;
+        promos_dispatched = true;
+        bool any_promo_pending = false;
+        for (auto *m : all_models) {
+            if (m->ds4_exl3_async_promo_in_flight() > 0u) {
+                any_promo_pending = true;
+                break;
+            }
+        }
+        if (any_promo_pending) {
+            pool.run(all_models.size(), [&](size_t i) {
+                all_models[i]->ds4_tp_dispatch_async_promos();
+            });
+        }
+    };
     {
-        std::function<void(uint32_t, bool, bool, bool, uint32_t *, std::vector<float> *, std::vector<int32_t> *)> hfn;
+        std::function<void(uint32_t, bool, bool, bool, uint32_t *, std::vector<float> *, std::vector<int32_t> *,
+                           const std::function<void()> &)> hfn;
         {
             std::lock_guard<std::mutex> lk(g_ds4_pre_ix_mtx);
             auto it = g_ds4_coord_records.find(head_m);
             if (it != g_ds4_coord_records.end()) hfn = it->second.emit_head_only;
         }
         if (hfn) {
-            hfn(count, all_logits, want_argmax, want_logits, argmax_out, logits_out, argmax_all_out);
+            hfn(count, all_logits, want_argmax, want_logits, argmax_out, logits_out, argmax_all_out,
+                dispatch_tp_promos_once);
         } else {
             head_m->ds4_tp_finish_step(count, /*emit_head=*/true, all_logits, want_argmax, want_logits,
                                        argmax_out, logits_out, argmax_all_out, false, nullptr);
         }
     }
+    dispatch_tp_promos_once();
+    if (any_stage_used_late_part) {
+        for (const auto &st : stages) {
+            for (auto *mr : st.ranks) {
+                mr->ds4_tp_wait_late_cpu_bank(0u, /*throw_on_err=*/true);
+                mr->ds4_tp_wait_late_cpu_bank(1u, /*throw_on_err=*/true);
+            }
+        }
+    }
+    late_cpu_cleanup_guard.dismiss();
     for (auto *m : all_models) {
         std::function<void(uint32_t)> cfn;
         {
@@ -51669,10 +55095,11 @@ void run_ds4_multigroup_tp_step(q4_dev_ops &ops,
         for (auto *m : all_models) tot_launches += m->stats().gpu_launches;
         std::fprintf(stderr,
                      "[DS4-TIMING] T=%u pos0=%u prepop=%.1fms run=%.1fms (%.2f tok/s) "
-                     "[s0=%.1f xfer=%.1f tp_attn=%.1f tp_ffn=%.1f tp_ar=%.1f tp_post=%.1f head=%.1f] "
+                     "[s0=%.1f xfer=%.1f tp_attn=%.1f tp_ffn=%.1f tp_ar=%.1f ar_fp64=%.1f late_cpu=%.1f tp_post=%.1f head=%.1f] "
                      "slots=%llu hits=%llu cpu=%llu launches=%llu\n",
                      count, pos0, prepop_ms, run_ms, (run_ms > 0.0 ? (double) count * 1000.0 / run_ms : 0.0),
-                     prof_s0_ms, prof_xfer_ms, prof_tp_attn_ms, prof_tp_ffn_ms, prof_tp_ar_ms, prof_tp_post_ms,
+                     prof_s0_ms, prof_xfer_ms, prof_tp_attn_ms, prof_tp_ffn_ms, prof_tp_ar_ms,
+                     prof_tp_ar_fp64_ms, prof_tp_late_cpu_ms, prof_tp_post_ms,
                      prof_head_ms, static_cast<unsigned long long>(tot_slots),
                      static_cast<unsigned long long>(tot_hits), static_cast<unsigned long long>(tot_cpu),
                      static_cast<unsigned long long>(tot_launches));

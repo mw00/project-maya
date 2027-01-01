@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // sycl/q4s_dec_helpers.h - Coalesced SG=16 vector-load decode helpers for Intel Xe2 / Arc GPUs:
@@ -638,6 +639,367 @@ inline void iq2_xxs_2row_dot_sg16(const sycl::sub_group & sg, int l16, const uin
                                 [&](int) { return x + bi * 256; }, a1);
         acc0 = a0[0];
         acc1 = a1[0];
+    }
+}
+
+inline void k4_sc_pair(uint32_t sw0, uint32_t sw1, uint32_t sw2, int j64, int & sc0, int & mn0, int & sc1, int & mn1) {
+    if (j64 == 0) {
+        sc0 = (int) (sw0 & 63u);
+        mn0 = (int) (sw1 & 63u);
+        sc1 = (int) ((sw0 >> 8) & 63u);
+        mn1 = (int) ((sw1 >> 8) & 63u);
+    } else if (j64 == 1) {
+        sc0 = (int) ((sw0 >> 16) & 63u);
+        mn0 = (int) ((sw1 >> 16) & 63u);
+        sc1 = (int) ((sw0 >> 24) & 63u);
+        mn1 = (int) ((sw1 >> 24) & 63u);
+    } else if (j64 == 2) {
+        sc0 = (int) ((sw2 & 15u) | ((sw0 >> 2) & 0x30u));
+        mn0 = (int) (((sw2 >> 4) & 15u) | ((sw1 >> 2) & 0x30u));
+        sc1 = (int) (((sw2 >> 8) & 15u) | ((sw0 >> 10) & 0x30u));
+        mn1 = (int) (((sw2 >> 12) & 15u) | ((sw1 >> 10) & 0x30u));
+    } else {
+        sc0 = (int) (((sw2 >> 16) & 15u) | ((sw0 >> 18) & 0x30u));
+        mn0 = (int) (((sw2 >> 20) & 15u) | ((sw1 >> 18) & 0x30u));
+        sc1 = (int) (((sw2 >> 24) & 15u) | ((sw0 >> 26) & 0x30u));
+        mn1 = (int) (((sw2 >> 28) & 15u) | ((sw1 >> 26) & 0x30u));
+    }
+}
+
+inline void ld_u32x2(const uint8_t * p, bool a8, uint32_t & a, uint32_t & b) {
+    if (a8) {
+        const sycl::uint2 v = *reinterpret_cast<const sycl::uint2 *>(p);
+        a                   = v.x();
+        b                   = v.y();
+    } else {
+        a = q4d_le32(p);
+        b = q4d_le32(p + 4);
+    }
+}
+
+inline float iq3_dot8_vals(uint32_t g0, uint32_t g1, uint32_t sgn,
+                           float x0, float x1, float x2, float x3, float x4, float x5, float x6, float x7) {
+    float s = iq_signed_byte32(g0, sgn, 0, 0) * x0;
+    s       = q4_fma(iq_signed_byte32(g0, sgn, 1, 1), x1, s);
+    s       = q4_fma(iq_signed_byte32(g0, sgn, 2, 2), x2, s);
+    s       = q4_fma(iq_signed_byte32(g0, sgn, 3, 3), x3, s);
+    s       = q4_fma(iq_signed_byte32(g1, sgn, 0, 4), x4, s);
+    s       = q4_fma(iq_signed_byte32(g1, sgn, 1, 5), x5, s);
+    s       = q4_fma(iq_signed_byte32(g1, sgn, 2, 6), x6, s);
+    s       = q4_fma(iq_signed_byte32(g1, sgn, 3, 7), x7, s);
+    return s;
+}
+
+inline void iq2_s_2row_dot_sg16(const sycl::sub_group & sg, int l16, const uint8_t * row0, const uint8_t * row1,
+                                int n_in, bool xa16, const uint64_t * sm_iq2, const float * x,
+                                float & acc0, float & acc1) {
+    const int nb = n_in >> 8;
+    const int ib = l16 >> 1;
+    const int l0 = (l16 & 1) * 2;
+    const int rr = l0 >> 1;
+    for (int bi = 0; bi < nb; ++bi) {
+        const float * xp = x + bi * 256 + l16 * 16;
+        float         x0, x1, x2, x3, x4, x5, x6, x7;
+        float         y0, y1, y2, y3, y4, y5, y6, y7;
+        ld4_f32(xp, xa16, x0, x1, x2, x3);
+        ld4_f32(xp + 4, xa16, x4, x5, x6, x7);
+        ld4_f32(xp + 8, xa16, y0, y1, y2, y3);
+        ld4_f32(xp + 12, xa16, y4, y5, y6, y7);
+        auto dot_one = [&](const uint8_t * b, float & acc) {
+            const uint32_t dh  = (l16 == 0) ? q4d_le16(b) : 0u;
+            const float    d   = q4_f16_to_f32((uint16_t) sycl::select_from_group(sg, dh, 0));
+            const uint32_t qh  = b[66 + ib];
+            const uint32_t sc  = ((uint32_t) b[74 + ib] >> (4 * rr)) & 15u;
+            const float    db  = d * (0.5f + (float) sc) * 0.25f;
+            const uint32_t q01 = q4d_le16(b + 2 + 4 * ib + l0);
+            const uint32_t s01 = q4d_le16(b + 34 + 4 * ib + l0);
+            const uint32_t i0  = (q01 & 0xffu) | ((qh << (8 - 2 * l0)) & 0x300u);
+            const uint32_t i1  = (q01 >> 8) | ((qh << (8 - 2 * (l0 + 1))) & 0x300u);
+            const float    s   = iq2_dot8_vals(sm_iq2[i0], s01 & 0xffu, x0, x1, x2, x3, x4, x5, x6, x7) +
+                                 iq2_dot8_vals(sm_iq2[i1], s01 >> 8, y0, y1, y2, y3, y4, y5, y6, y7);
+            acc = q4_fma(db, s, acc);
+        };
+        dot_one(row0 + (uint64_t) bi * 82u, acc0);
+        dot_one(row1 + (uint64_t) bi * 82u, acc1);
+    }
+}
+
+inline void iq3_xxs_2row_dot_sg16(const sycl::sub_group & sg, int l16, const uint8_t * row0, const uint8_t * row1,
+                                  int n_in, bool xa16, const uint32_t * sm_iq3, const uint32_t * sm_sgn,
+                                  const float * x, float & acc0, float & acc1) {
+    const int nb = n_in >> 8;
+    const int ib = l16 >> 1;
+    const int l0 = (l16 & 1) * 2;
+    for (int bi = 0; bi < nb; ++bi) {
+        const float * xp = x + bi * 256 + l16 * 16;
+        float         x0, x1, x2, x3, x4, x5, x6, x7;
+        float         y0, y1, y2, y3, y4, y5, y6, y7;
+        ld4_f32(xp, xa16, x0, x1, x2, x3);
+        ld4_f32(xp + 4, xa16, x4, x5, x6, x7);
+        ld4_f32(xp + 8, xa16, y0, y1, y2, y3);
+        ld4_f32(xp + 12, xa16, y4, y5, y6, y7);
+        auto dot_one = [&](const uint8_t * b, float & acc) {
+            const uint32_t dh  = (l16 == 0) ? q4d_le16(b) : 0u;
+            const float    d   = q4_f16_to_f32((uint16_t) sycl::select_from_group(sg, dh, 0));
+            const uint32_t aux = q4d_le32(b + 66 + 4 * ib);
+            const float    db  = d * (0.5f + (float) (aux >> 28)) * 0.5f;
+            const uint32_t sg0 = sm_sgn[(aux >> (7 * l0)) & 127u];
+            const uint32_t sg1 = sm_sgn[(aux >> (7 * (l0 + 1))) & 127u];
+            const uint32_t q4  = q4d_le32(b + 2 + 8 * ib + 2 * l0);
+            const float    s   = iq3_dot8_vals(sm_iq3[q4 & 0xffu], sm_iq3[(q4 >> 8) & 0xffu], sg0,
+                                               x0, x1, x2, x3, x4, x5, x6, x7) +
+                                 iq3_dot8_vals(sm_iq3[(q4 >> 16) & 0xffu], sm_iq3[q4 >> 24], sg1,
+                                               y0, y1, y2, y3, y4, y5, y6, y7);
+            acc = q4_fma(db, s, acc);
+        };
+        dot_one(row0 + (uint64_t) bi * 98u, acc0);
+        dot_one(row1 + (uint64_t) bi * 98u, acc1);
+    }
+}
+
+inline void iq3_s_2row_dot_sg16(const sycl::sub_group & sg, int l16, const uint8_t * row0, const uint8_t * row1,
+                                int n_in, bool xa16, const uint32_t * sm_iq3, const float * x,
+                                float & acc0, float & acc1) {
+    const int nb = n_in >> 8;
+    const int ib = l16 >> 1;
+    const int p  = ib >> 1;
+    const int t  = ib & 1;
+    const int l0 = (l16 & 1) * 2;
+    for (int bi = 0; bi < nb; ++bi) {
+        const float * xp = x + bi * 256 + l16 * 16;
+        float         x0, x1, x2, x3, x4, x5, x6, x7;
+        float         y0, y1, y2, y3, y4, y5, y6, y7;
+        ld4_f32(xp, xa16, x0, x1, x2, x3);
+        ld4_f32(xp + 4, xa16, x4, x5, x6, x7);
+        ld4_f32(xp + 8, xa16, y0, y1, y2, y3);
+        ld4_f32(xp + 12, xa16, y4, y5, y6, y7);
+        auto dot_one = [&](const uint8_t * b, float & acc) {
+            const uint32_t dh  = (l16 == 0) ? q4d_le16(b) : 0u;
+            const float    d   = q4_f16_to_f32((uint16_t) sycl::select_from_group(sg, dh, 0));
+            const uint32_t sc  = ((uint32_t) b[106 + p] >> (4 * t)) & 15u;
+            const float    db  = d * (float) (int) (1u + 2u * sc);
+            const uint32_t hb  = b[66 + ib];
+            const uint32_t q4  = q4d_le32(b + 2 + 8 * ib + 2 * l0);
+            const uint32_t s01 = q4d_le16(b + 74 + 4 * ib + l0);
+            const uint32_t i0a = (q4 & 0xffu) | ((hb << (8 - 2 * l0)) & 256u);
+            const uint32_t i0b = ((q4 >> 8) & 0xffu) | ((hb << (7 - 2 * l0)) & 256u);
+            const uint32_t i1a = ((q4 >> 16) & 0xffu) | ((hb << (6 - 2 * l0)) & 256u);
+            const uint32_t i1b = (q4 >> 24) | ((hb << (5 - 2 * l0)) & 256u);
+            const float    s   = iq3_dot8_vals(sm_iq3[i0a], sm_iq3[i0b], s01 & 0xffu, x0, x1, x2, x3, x4, x5, x6, x7) +
+                                 iq3_dot8_vals(sm_iq3[i1a], sm_iq3[i1b], s01 >> 8, y0, y1, y2, y3, y4, y5, y6, y7);
+            acc = q4_fma(db, s, acc);
+        };
+        dot_one(row0 + (uint64_t) bi * 110u, acc0);
+        dot_one(row1 + (uint64_t) bi * 110u, acc1);
+    }
+}
+
+inline void iq4_xs_2row_dot_sg16(const sycl::sub_group & sg, int l16, const uint8_t * row0, const uint8_t * row1,
+                                 int n_in, bool xa16, const float * x, float & acc0, float & acc1) {
+    const int nb = n_in >> 8;
+    const int ib = l16 >> 1;
+    const int h  = l16 & 1;
+    for (int bi = 0; bi < nb; ++bi) {
+        const float * xp = x + bi * 256 + ib * 32 + h * 8;
+        float         l0, l1, l2, l3, l4, l5, l6, l7;
+        float         h0, h1, h2, h3, h4, h5, h6, h7;
+        ld4_f32(xp, xa16, l0, l1, l2, l3);
+        ld4_f32(xp + 4, xa16, l4, l5, l6, l7);
+        ld4_f32(xp + 16, xa16, h0, h1, h2, h3);
+        ld4_f32(xp + 20, xa16, h4, h5, h6, h7);
+        auto dot_one = [&](const uint8_t * b, float & acc) {
+            const uint32_t hdr = (l16 == 0) ? q4d_le32(b) : 0u;
+            const uint32_t h0w = sycl::select_from_group(sg, hdr, 0);
+            const float    d   = q4_f16_to_f32((uint16_t) (h0w & 0xffffu));
+            const uint32_t shi = h0w >> 16;
+            const uint32_t ls  = (((uint32_t) b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15u) | (((shi >> (2 * ib)) & 3u) << 4);
+            const float    dl  = d * (float) ((int) ls - 32);
+            const uint32_t q0  = q4d_le32(b + 8 + 16 * ib + 8 * h);
+            const uint32_t q1  = q4d_le32(b + 8 + 16 * ib + 8 * h + 4);
+            float          s   = (float) mq::grids.curveLevels[q0 & 15u] * l0;
+            s                  = q4_fma((float) mq::grids.curveLevels[(q0 >> 8) & 15u], l1, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[(q0 >> 16) & 15u], l2, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[(q0 >> 24) & 15u], l3, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[q1 & 15u], l4, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[(q1 >> 8) & 15u], l5, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[(q1 >> 16) & 15u], l6, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[(q1 >> 24) & 15u], l7, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[(q0 >> 4) & 15u], h0, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[(q0 >> 12) & 15u], h1, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[(q0 >> 20) & 15u], h2, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[q0 >> 28], h3, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[(q1 >> 4) & 15u], h4, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[(q1 >> 12) & 15u], h5, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[(q1 >> 20) & 15u], h6, s);
+            s                  = q4_fma((float) mq::grids.curveLevels[q1 >> 28], h7, s);
+            acc                = q4_fma(dl, s, acc);
+        };
+        dot_one(row0 + (uint64_t) bi * 136u, acc0);
+        dot_one(row1 + (uint64_t) bi * 136u, acc1);
+    }
+}
+
+inline void q4_k_2row_dot_sg16(const sycl::sub_group & sg, int l16, const uint8_t * row0, const uint8_t * row1,
+                               int n_in, bool xa16, const float * x, float & acc0, float & acc1) {
+    const int  nb  = n_in >> 8;
+    const int  j64 = l16 >> 2;
+    const int  o   = (l16 & 3) * 8;
+    const bool a4  = (((uintptr_t) row0 | (uintptr_t) row1) & 3u) == 0u;
+    const bool a8  = (((uintptr_t) row0 | (uintptr_t) row1) & 7u) == 0u;
+    for (int bi = 0; bi < nb; ++bi) {
+        const uint8_t * b0   = row0 + (uint64_t) bi * 144u;
+        const uint8_t * b1   = row1 + (uint64_t) bi * 144u;
+        const uint32_t  hdr0 = l16 < 4 ? (a4 ? *reinterpret_cast<const uint32_t *>(b0 + 4 * l16) : q4d_le32(b0 + 4 * l16)) : 0u;
+        const uint32_t  hdr1 = l16 < 4 ? (a4 ? *reinterpret_cast<const uint32_t *>(b1 + 4 * l16) : q4d_le32(b1 + 4 * l16)) : 0u;
+        uint32_t        q4a0, q4b0, q4a1, q4b1;
+        ld_u32x2(b0 + 16 + 8 * l16, a8, q4a0, q4b0);
+        ld_u32x2(b1 + 16 + 8 * l16, a8, q4a1, q4b1);
+
+        const float * xlo = x + bi * 256 + 64 * j64 + o;
+        float         l0, l1, l2, l3, l4, l5, l6, l7;
+        float         h0, h1, h2, h3, h4, h5, h6, h7;
+        ld4_f32(xlo, xa16, l0, l1, l2, l3);
+        ld4_f32(xlo + 4, xa16, l4, l5, l6, l7);
+        ld4_f32(xlo + 32, xa16, h0, h1, h2, h3);
+        ld4_f32(xlo + 36, xa16, h4, h5, h6, h7);
+        const float sl = ((l0 + l1) + (l2 + l3)) + ((l4 + l5) + (l6 + l7));
+        const float sh = ((h0 + h1) + (h2 + h3)) + ((h4 + h5) + (h6 + h7));
+
+        auto dot_row = [&](uint32_t hdr, uint32_t q4a, uint32_t q4b, float & acc) {
+            const uint32_t dm  = sycl::select_from_group(sg, hdr, 0);
+            const uint32_t sw0 = sycl::select_from_group(sg, hdr, 1);
+            const uint32_t sw1 = sycl::select_from_group(sg, hdr, 2);
+            const uint32_t sw2 = sycl::select_from_group(sg, hdr, 3);
+            const float    d   = q4_f16_to_f32((uint16_t) (dm & 0xffffu));
+            const float    dmn = q4_f16_to_f32((uint16_t) (dm >> 16));
+            int            sc0, mn0, sc1, mn1;
+            k4_sc_pair(sw0, sw1, sw2, j64, sc0, mn0, sc1, mn1);
+            float slo = (float) (q4a & 15u) * l0;
+            slo       = q4_fma((float) ((q4a >> 8) & 15u), l1, slo);
+            slo       = q4_fma((float) ((q4a >> 16) & 15u), l2, slo);
+            slo       = q4_fma((float) ((q4a >> 24) & 15u), l3, slo);
+            slo       = q4_fma((float) (q4b & 15u), l4, slo);
+            slo       = q4_fma((float) ((q4b >> 8) & 15u), l5, slo);
+            slo       = q4_fma((float) ((q4b >> 16) & 15u), l6, slo);
+            slo       = q4_fma((float) ((q4b >> 24) & 15u), l7, slo);
+            float shi = (float) ((q4a >> 4) & 15u) * h0;
+            shi       = q4_fma((float) ((q4a >> 12) & 15u), h1, shi);
+            shi       = q4_fma((float) ((q4a >> 20) & 15u), h2, shi);
+            shi       = q4_fma((float) ((q4a >> 28) & 15u), h3, shi);
+            shi       = q4_fma((float) ((q4b >> 4) & 15u), h4, shi);
+            shi       = q4_fma((float) ((q4b >> 12) & 15u), h5, shi);
+            shi       = q4_fma((float) ((q4b >> 20) & 15u), h6, shi);
+            shi       = q4_fma((float) ((q4b >> 28) & 15u), h7, shi);
+            acc       = q4_fma(d * (float) sc0, slo, acc);
+            acc       = q4_fma(-(dmn * (float) mn0), sl, acc);
+            acc       = q4_fma(d * (float) sc1, shi, acc);
+            acc       = q4_fma(-(dmn * (float) mn1), sh, acc);
+        };
+        dot_row(hdr0, q4a0, q4b0, acc0);
+        dot_row(hdr1, q4a1, q4b1, acc1);
+    }
+}
+
+inline void q5_k_2row_dot_sg16(const sycl::sub_group & sg, int l16, const uint8_t * row0, const uint8_t * row1,
+                               int n_in, bool xa16, const float * x, float & acc0, float & acc1) {
+    const int  nb  = n_in >> 8;
+    const int  j64 = l16 >> 2;
+    const int  o   = (l16 & 3) * 8;
+    const int  s0i = 2 * j64;
+    const int  s1i = s0i + 1;
+    const int  qi  = (l16 & 3) * 2;
+    const bool a4  = (((uintptr_t) row0 | (uintptr_t) row1) & 3u) == 0u;
+    const bool a8  = (((uintptr_t) row0 | (uintptr_t) row1) & 7u) == 0u;
+    for (int bi = 0; bi < nb; ++bi) {
+        const float * xlo = x + bi * 256 + 64 * j64 + o;
+        float         l0, l1, l2, l3, l4, l5, l6, l7;
+        float         h0, h1, h2, h3, h4, h5, h6, h7;
+        ld4_f32(xlo, xa16, l0, l1, l2, l3);
+        ld4_f32(xlo + 4, xa16, l4, l5, l6, l7);
+        ld4_f32(xlo + 32, xa16, h0, h1, h2, h3);
+        ld4_f32(xlo + 36, xa16, h4, h5, h6, h7);
+        const float sl = ((l0 + l1) + (l2 + l3)) + ((l4 + l5) + (l6 + l7));
+        const float sh = ((h0 + h1) + (h2 + h3)) + ((h4 + h5) + (h6 + h7));
+        auto dot_row = [&](const uint8_t * b, float & acc) {
+            const uint32_t hdr  = l16 < 4 ? (a4 ? *reinterpret_cast<const uint32_t *>(b + 4 * l16) : q4d_le32(b + 4 * l16)) : 0u;
+            const uint32_t dm   = sycl::select_from_group(sg, hdr, 0);
+            const uint32_t sw0  = sycl::select_from_group(sg, hdr, 1);
+            const uint32_t sw1  = sycl::select_from_group(sg, hdr, 2);
+            const uint32_t sw2  = sycl::select_from_group(sg, hdr, 3);
+            const uint32_t qh_w = l16 < 8 ? (a4 ? *reinterpret_cast<const uint32_t *>(b + 16 + 4 * l16) : q4d_le32(b + 16 + 4 * l16)) : 0u;
+            const uint32_t qha  = sycl::select_from_group(sg, qh_w, qi);
+            const uint32_t qhb  = sycl::select_from_group(sg, qh_w, qi + 1);
+            uint32_t       q4a, q4b;
+            ld_u32x2(b + 48 + 8 * l16, a8, q4a, q4b);
+            const float d   = q4_f16_to_f32((uint16_t) (dm & 0xffffu));
+            const float dmn = q4_f16_to_f32((uint16_t) (dm >> 16));
+            int         sc0, mn0, sc1, mn1;
+            k4_sc_pair(sw0, sw1, sw2, j64, sc0, mn0, sc1, mn1);
+            float slo = (float) ((q4a & 15u) + (((qha >> s0i) & 1u) << 4)) * l0;
+            slo       = q4_fma((float) (((q4a >> 8) & 15u) + (((qha >> (8 + s0i)) & 1u) << 4)), l1, slo);
+            slo       = q4_fma((float) (((q4a >> 16) & 15u) + (((qha >> (16 + s0i)) & 1u) << 4)), l2, slo);
+            slo       = q4_fma((float) (((q4a >> 24) & 15u) + (((qha >> (24 + s0i)) & 1u) << 4)), l3, slo);
+            slo       = q4_fma((float) ((q4b & 15u) + (((qhb >> s0i) & 1u) << 4)), l4, slo);
+            slo       = q4_fma((float) (((q4b >> 8) & 15u) + (((qhb >> (8 + s0i)) & 1u) << 4)), l5, slo);
+            slo       = q4_fma((float) (((q4b >> 16) & 15u) + (((qhb >> (16 + s0i)) & 1u) << 4)), l6, slo);
+            slo       = q4_fma((float) (((q4b >> 24) & 15u) + (((qhb >> (24 + s0i)) & 1u) << 4)), l7, slo);
+            float shi = (float) (((q4a >> 4) & 15u) + (((qha >> s1i) & 1u) << 4)) * h0;
+            shi       = q4_fma((float) (((q4a >> 12) & 15u) + (((qha >> (8 + s1i)) & 1u) << 4)), h1, shi);
+            shi       = q4_fma((float) (((q4a >> 20) & 15u) + (((qha >> (16 + s1i)) & 1u) << 4)), h2, shi);
+            shi       = q4_fma((float) (((q4a >> 28) & 15u) + (((qha >> (24 + s1i)) & 1u) << 4)), h3, shi);
+            shi       = q4_fma((float) (((q4b >> 4) & 15u) + (((qhb >> s1i) & 1u) << 4)), h4, shi);
+            shi       = q4_fma((float) (((q4b >> 12) & 15u) + (((qhb >> (8 + s1i)) & 1u) << 4)), h5, shi);
+            shi       = q4_fma((float) (((q4b >> 20) & 15u) + (((qhb >> (16 + s1i)) & 1u) << 4)), h6, shi);
+            shi       = q4_fma((float) (((q4b >> 28) & 15u) + (((qhb >> (24 + s1i)) & 1u) << 4)), h7, shi);
+            acc       = q4_fma(d * (float) sc0, slo, acc);
+            acc       = q4_fma(-(dmn * (float) mn0), sl, acc);
+            acc       = q4_fma(d * (float) sc1, shi, acc);
+            acc       = q4_fma(-(dmn * (float) mn1), sh, acc);
+        };
+        dot_row(row0 + (uint64_t) bi * 176u, acc0);
+        dot_row(row1 + (uint64_t) bi * 176u, acc1);
+    }
+}
+
+inline void q6_k_2row_dot_sg16(const sycl::sub_group & sg, int l16, const uint8_t * row0, const uint8_t * row1,
+                               int n_in, bool xa16, const float * x, float & acc0, float & acc1) {
+    const int nb     = n_in >> 8;
+    const int h      = l16 >> 3;
+    const int qq     = (l16 >> 1) & 3;
+    const int l_base = (l16 & 1) * 16;
+    const int ql_off = 64 * h + ((qq & 1) << 5) + l_base;
+    const int qh_off = 128 + 32 * h + l_base;
+    const int lo_sh  = (qq >> 1) << 2;
+    const int hi_sh  = 2 * qq;
+    for (int bi = 0; bi < nb; ++bi) {
+        const float * xp = x + bi * 256 + l16 * 16;
+        float         xv[16];
+        ld4_f32(xp + 0, xa16, xv[0], xv[1], xv[2], xv[3]);
+        ld4_f32(xp + 4, xa16, xv[4], xv[5], xv[6], xv[7]);
+        ld4_f32(xp + 8, xa16, xv[8], xv[9], xv[10], xv[11]);
+        ld4_f32(xp + 12, xa16, xv[12], xv[13], xv[14], xv[15]);
+        auto dot_row = [&](const uint8_t * b, float & acc) {
+            const uint32_t  d_u16 = (l16 == 0) ? q4d_le16(b + 208) : 0u;
+            const float     d     = q4_f16_to_f32((uint16_t) sycl::select_from_group(sg, d_u16, 0));
+            const float     ds    = d * (float) (int) (int8_t) b[192 + l16];
+            const uint8_t * qlp   = b + ql_off;
+            const uint8_t * qhp   = b + qh_off;
+            float           s     = 0.0f;
+            Q4_UNROLL
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t ql4 = q4d_le32(qlp + 4 * k);
+                const uint32_t qh4 = q4d_le32(qhp + 4 * k);
+                Q4_UNROLL
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t lo = (ql4 >> (8 * j + lo_sh)) & 15u;
+                    const uint32_t hi = (qh4 >> (8 * j + hi_sh)) & 3u;
+                    s                 = q4_fma((float) ((int) (lo | (hi << 4)) - 32), xv[4 * k + j], s);
+                }
+            }
+            acc = q4_fma(ds, s, acc);
+        };
+        dot_row(row0 + (uint64_t) bi * 210u, acc0);
+        dot_row(row1 + (uint64_t) bi * 210u, acc1);
     }
 }
 

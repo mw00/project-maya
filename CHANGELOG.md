@@ -6,6 +6,37 @@ newer, update via the signed CLI updater (`./maya.sh update --index <signed-inde
 On legacy `v1.2.x` checkouts (`v1.2.48` and earlier), update via Settings › About and updates or `git pull` then
 `./setup.sh` (`START-MAYA.bat`).
 
+## [2.0.1] - 2027-01-01
+
+### Engine Performance and Context (`maya-core`)
+- **Speed catch-up across NVIDIA CUDA, AMD ROCm/HIP, Intel Arc SYCL, and hybrid CPU/RAM offload.** Delivers major
+  prefill and decode speedups across Mistral 5 Nano, GLM-5.3-Flash, DeepSeek-V4.1-Flash, Qwen4-35B-A3B,
+  Inkling-2-Mini, and Hy4.1-Flash, with stronger multi-GPU scaling, faster GPU+RAM offload, and improved speculative
+  drafting across single and concurrent requests.
+- **Full 1M maximum context across all 6 models.** Unlocks up to 1,048,576-token maximum context across all six
+  built-in model families (subject to available VRAM and system RAM).
+- **Unified speculative drafting.** Consolidates speculative drafting controls under the shared `maya-core` runtime
+  with safer defaults across prefill, decode, and parallel sessions.
+- **Volta (`sm_70`) stability and Docker monolith build.** Fixes a Volta CUDA misaligned-address crash and tail-warp
+  issue on `IQ2_XXS` models, and updates `docs/DOCKER.md` to build a self-contained single-binary engine
+  (`-DMAYA_MONOLITH=ON`).
+
+### Application, Web UI, TUI, and Installers (`maya_app/`, `packaging/`)
+- **Restored `v1.2.48` Web UI design and interactive terminal setup (`#1111`).** Restores the concise `v1.2.48`
+  browser interface across all six languages, brings back the interactive `./maya.sh` terminal UI, fixes desktop setup
+  window sizing and scrolling, adds automatic header-based reuse of existing local GGUF folders, and wires real
+  resumable Hugging Face weight downloads into the TUI, GUI, and web server.
+- **Linux and Windows installer reliability (`#2468`).** Adds a pure-Python Ed25519 verification fallback in the Linux
+  standalone installer for systems with older `cryptography` packages (Ubuntu 22.04/24.04, Debian 12), and adds visible
+  Windows installer failure dialogs with a persistent `%TEMP%\MayaEngine-install-error.log` plus longer GPU probe
+  timeouts with retry.
+
+### Community Bugfixes
+- Fixes 0-tensor metadata-only split GGUF loading (`#2456`, `#2461`), clarifies `v2` hardware/plan exports vs legacy
+  benchmark reporting in `CONTRIBUTING.md` (`#2457`), extends progress-aware startup ready timeouts for large offloaded
+  models (`#2458`), reserves runtime VRAM headroom during expert placement (`#2459`), fixes GCC 11 and MSVC compilation
+  in the external drafter (`#2460`), and fixes `vram_hit` offload telemetry reporting (`#2465`).
+
 ## v2.0.0 - 2026-12-31
 
 **MayaEngine (`maya-core`)** unifies Project Maya onto a single modular C++ inference engine and unified `maya_app`

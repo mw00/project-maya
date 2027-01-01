@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/packs.md
+# Spec: docs/maya-core/spec/web-ui.md
 """Unified CLI entry point for ``maya_app`` driving ``maya-core`` end-to-end.
 
 Subcommands and modes:
@@ -513,7 +515,7 @@ class LaunchSpec:
     command: Tuple[str, ...]
     env: Tuple[Tuple[str, str], ...]
     parallel: int = 1
-    ready_timeout: float = 60.0
+    ready_timeout: float = 600.0
     auto_restart: bool = True
     max_restarts: int = 3
     dialect: Optional[str] = None
@@ -574,7 +576,7 @@ def build_launch_spec(
     extra_engine_args: Sequence[str] = (),
     base_env: Optional[Mapping[str, str]] = None,
     parallel: int = 1,
-    ready_timeout: float = 60.0,
+    ready_timeout: float = 600.0,
     auto_restart: bool = True,
     max_restarts: int = 3,
     dialect: Optional[str] = None,
@@ -1217,7 +1219,7 @@ def _infer_model_family_from_path(model_path: str) -> str:
         return ""
     try:
         mp = Path(mp_str)
-        if mp.exists() and not mp.is_symlink():
+        if mp.exists() and (not mp.is_symlink() or mp.suffix.lower() in (".gguf", ".gguf_file")):
             fmt_kind, ident = registry.inspect_model_file_identity(mp)
             if fmt_kind in ("gguf", "fitq", "safetensors") and ident:
                 return registry.validate_model_variant(metadata=ident, require_positive_evidence=False)
@@ -1231,7 +1233,7 @@ def _current_app_version() -> str:
     """Return authoritative maya_app.__version__ dynamically."""
     from . import __version__ as _app_ver
 
-    return str(_app_ver or "2.0.0").strip() or "2.0.0"
+    return str(_app_ver or "2.0.1").strip() or "2.0.1"
 
 
 _DRAFTER_MODE_ONLY_TOKENS = frozenset({"on", "off", "none", "auto", "true", "false", "builtin"})
@@ -1269,7 +1271,7 @@ def _validate_external_drafter_path(
             "maya-core requires a GGUF drafter (or a DSpark XS2 .json/.bin pair for --dspark)"
         )
     p = Path(val)
-    if p.is_symlink():
+    if p.is_symlink() and p.suffix.lower() not in (".gguf", ".gguf_file"):
         raise ValueError(f"{flag} file path cannot be a symlink ({p.name!r})")
     if not p.exists():
         if require_existing:
@@ -1556,7 +1558,7 @@ def validate_assembled_engine_args(
         for comp_flag, comp_vals in (("--ple", ple_paths_seen), ("--engram-table", engram_paths_seen)):
             for cv in comp_vals:
                 cp = Path(cv)
-                if cp.is_symlink():
+                if cp.is_symlink() and cp.suffix.lower() not in (".gguf", ".gguf_file"):
                     raise ValueError(f"{comp_flag} file path cannot be a symlink ({cp.name!r})")
                 if not cp.exists() or not cp.is_file():
                     raise ValueError(f"{comp_flag} file {cp.name!r} was not found on disk")
@@ -1567,7 +1569,7 @@ def validate_assembled_engine_args(
                     raise ValueError(f"{comp_flag} file {cp.name!r} cannot be accessed: {exc}") from exc
         for mmp in mmproj_paths_seen:
             mp_c = Path(mmp)
-            if mp_c.is_symlink():
+            if mp_c.is_symlink() and mp_c.suffix.lower() not in (".gguf", ".gguf_file"):
                 raise ValueError(f"--mmproj path cannot be a symlink ({mp_c.name!r})")
             if not mp_c.exists():
                 raise ValueError(f"--mmproj file {mp_c.name!r} was not found on disk")
@@ -2052,7 +2054,7 @@ def create_unified_runtime_server(
     extra_engine_args: Sequence[str] = (),
     base_env: Optional[Mapping[str, str]] = None,
     parallel: int = 1,
-    ready_timeout: float = 60.0,
+    ready_timeout: float = 600.0,
     auto_restart: bool = True,
     max_restarts: int = 3,
     explicit_dialect: Optional[str] = None,
@@ -2411,13 +2413,23 @@ def build_plan(
             )
         engine_env = runtime_parity.build_sycl_env(sel_gpus, base_env=env)
     if decision.target == "maya_app" and core_path is not None:
-        extra_engine = [
-            *cfg_extra_args,
-            *[
-                t for t in decision.translation.passthrough
-                if t not in ("--lazy-load", "--strict-scope", "--no-web-ui", "--no-loop-guard", "--no-auto-restart")
-            ],
-        ]
+        filtered_passthrough: List[str] = []
+        pi = 0
+        pt = list(decision.translation.passthrough)
+        while pi < len(pt):
+            tok = pt[pi]
+            if tok in ("--lazy-load", "--strict-scope", "--no-web-ui", "--no-loop-guard", "--no-auto-restart"):
+                pi += 1
+                continue
+            if tok == "--ready-timeout":
+                pi += 2
+                continue
+            if tok.startswith("--ready-timeout="):
+                pi += 1
+                continue
+            filtered_passthrough.append(tok)
+            pi += 1
+        extra_engine = [*cfg_extra_args, *filtered_passthrough]
         spec = build_launch_spec(
             core_path,
             opts,
@@ -2659,7 +2671,7 @@ def _build_serve_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-loop-guard", action="store_true", help="Disable generation loop guard")
     ap.add_argument("--no-auto-restart", action="store_true", help="Disable automatic engine restart on crash")
     ap.add_argument("--max-restarts", type=int, default=3, help="Maximum automatic engine restarts on crash")
-    ap.add_argument("--ready-timeout", type=float, default=60.0, help="Engine READY timeout in seconds")
+    ap.add_argument("--ready-timeout", type=float, default=600.0, help="Engine READY stall timeout in seconds")
     ap.add_argument("--lazy-load", action="store_true", help="Start HTTP server immediately and load model on first request (#1682)")
     ap.add_argument("--control-api-key", default=None, help="Separate API key authorizing control endpoints and control sessions (P0-S1)")
     return ap
@@ -2946,7 +2958,7 @@ def _cmd_install(args: Sequence[str], *, data_dir: Path, env: Optional[Mapping[s
     ap.add_argument("--pack", action="append", default=[], help="Backend pack ID to install (repeatable)")
     ap.add_argument("--module", action="append", default=[], help="Module ID (or id@version) to install (repeatable)")
     ap.add_argument("--version", default=None, help="Optional specific release version to install")
-    ap.add_argument("--model-dir", default=None, help="Import an existing local model directory")
+    ap.add_argument("--model-dir", default=None, help="Import a local GGUF file or model directory")
     ap.add_argument("--model-id", default=None, help="Optional model ID override for --model-dir")
     ap.add_argument("--allow-loopback", action="store_true", help="Allow loopback HTTP test servers (testing only)")
     ap.add_argument("--allow-dry-run-index", action="store_true", help="Allow non-production index (testing only)")
@@ -3244,7 +3256,9 @@ def _cmd_setup(
     ap.add_argument("--quant", dest="quant_id", default=None, help="Optional quant ID to select inside --model-dir")
     ap.add_argument("--backend", default=None, help="Optional backend override (use --cpu for explicit CPU opt-in)")
     ap.add_argument("--cpu", action="store_true", help="Explicitly opt into CPU execution backend (A17)")
-    ap.add_argument("--headless", action="store_true", help="Run setup without GUI prompts")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--headless", action="store_true", help="Run setup without prompts")
+    modes.add_argument("--gui", action="store_true", help="Open the graphical setup wizard")
     ap.add_argument("--dry-run", action="store_true", help="Inspect setup plan without modifying disk or running probes")
     ap.add_argument("--allow-loopback", action="store_true", help="Allow loopback HTTP test servers (testing only)")
     ap.add_argument("--allow-dry-run-index", action="store_true", help="Allow non-production bundle (testing only)")
@@ -3315,6 +3329,24 @@ def _cmd_setup(
             )
         )
         return 0
+
+    from . import tui_setup
+
+    if ns.gui or (not ns.headless and tui_setup.interactive()):
+        if ns.gui:
+            from . import launch as _launch
+
+            gui_args = ["--from" if arg == "--offline" else arg for arg in args]
+            return _launch.main(["wizard", *gui_args], paths=eff_paths)
+        return tui_setup.run_setup(install.bootstrap.BootstrapOptions(
+            paths=eff_paths, data_dir=eff_data_dir, index_url=ns.index_url,
+            from_bundle=Path(ns.from_zip) if ns.from_zip else None, version=ns.core_version,
+            model_dir=Path(ns.model_dir) if ns.model_dir else None, model_id=ns.model_id, quant_id=ns.quant_id,
+            backend="cpu" if ns.cpu else req_backend, allow_cpu=ns.cpu,
+            packs=tuple(ns.pack) if ns.pack else None, modules=tuple(ns.module) if ns.module else None,
+            public_key=_read_public_key_arg(ns.public_key) if ns.public_key else None,
+            production=not ns.allow_dry_run_index, allow_loopback_urls=ns.allow_loopback, probe_binary=not ns.no_probe,
+        ))
 
     # A17 / N02: Route combined --from/--offline + (--model-dir / --model / --quant / --backend / --cpu)
     # through the unified BootstrapRunner, passing --core-version & --index through and reading ONE BootstrapResult contract!
@@ -3563,13 +3595,13 @@ def main(
         _print_help()
         return 0
     if raw_argv and raw_argv[0] == "--version":
-        print("MayaEngine 2.0.0")
+        print("MayaEngine 2.0.1")
         return 0
     if not raw_argv and bench_export_dest is None:
         # Unified empty-invocation behavior across maya.sh, START-MAYA.bat, __main__.py, cli.py, and launch.py (P0-01).
         from . import launch as _launch
 
-        return _launch.main(["launch"], paths=resolved_paths)
+        return _launch.main([], paths=resolved_paths)
 
     if bench_export_dest is not None and "--bench" not in raw_argv:
         try:
@@ -3638,7 +3670,7 @@ def main(
     # Shorthand: `maya_app --from <zip> ...` -> `setup --from <zip> ...`, `maya_app --dry-run ...` -> `launch --dry-run ...` (P0-08).
     if raw_argv[0] == "--from" or raw_argv[0].startswith("--from="):
         return _cmd_setup(raw_argv, repo_root=root, paths=resolved_paths, legacy_runner=legacy_runner, env=env)
-    if raw_argv[0] == "--dry-run":
+    if raw_argv[0] in ("--dry-run", "--gui", "--headless"):
         from . import launch as _launch
 
         return _launch.main(["launch", *raw_argv], paths=resolved_paths)

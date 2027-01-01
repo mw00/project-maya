@@ -893,7 +893,8 @@ class TestP1S3S4S5C10405AndP2(unittest.TestCase):
             self.assertIn("danger", res.content)
 
     def test_p2_version_hygiene_coverage_and_agent_bench_breakdown(self) -> None:
-        self.assertEqual(maya_app.__version__, "2.0.0")
+        version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(maya_app.__version__, version)
         code = (
             "import json, sys; from pathlib import Path; sys.path.insert(0, '.'); "
             "from tools import check_legacy_retirement as clr, agent_bench as ab; "

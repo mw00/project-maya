@@ -295,7 +295,7 @@ void gpu_trellis_mm(int device_id, void *stream, const uint8_t *d_trellis, const
     const bool     is_mul1 = (codebook == 2u);
     const bool     w32     = (k2 <= 8u);
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    if (T >= 8u) {
+    if (T >= 4u) {
         static q4g_cuda_cap_cache tc_cap;
         if (tc_cap.query(&q4g_exl3_trellis_tc_entry<256, true, true>, 70, 0u, q4g_peer_context_generation())) {
             const unsigned gx = (unsigned) ((n_tiles + 3u) / 4u);

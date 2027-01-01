@@ -44,7 +44,9 @@
 
 namespace {
 
-constexpr size_t kFast1kMaxFloats = 16384u;
+constexpr size_t kFast1kMaxFloats     = 16384u;
+constexpr size_t kFast1kFp32MaxFloats = kFast1kMaxFloats / 2u;  // 8192u (32 KB/rank, reuses existing fast_1k buf)
+constexpr size_t kFast1kFlagStrideU64 = 8u;                      // 64B cache-line spacing for host-mapped flags
 
 struct q4a_tp_allreduce_1k {
     const float * d_in                        = nullptr;
@@ -61,6 +63,14 @@ struct q4a_tp_allreduce_1k {
     uint32_t      n                           = 0;
     int32_t       my_rank                     = 0;
     int32_t       n_ranks                     = 0;
+    uint32_t      single_write_shared         = 0;        // 1 => host-mapped shared buf (1 write + 1 flag + ld.cv)
+    uint32_t      local_flag_stride           = 1;        // 1 in P2P VRAM mode, 8 (64B) in host-mapped mode
+};
+
+struct q4a_tp_allreduce_1k_fused {
+    q4a_tp_allreduce_1k base{};
+    q4a_tp_2pc_header   commit_hdr{};
+    float *             d_final_dst = nullptr;
 };
 
 constexpr uint32_t kProbeHostMagicBase = 0x51a7c300u;
@@ -272,17 +282,253 @@ Q4_DEV void q4g_tp_st_wt_u16(uint16_t *p, uint16_t v) {
 #endif
 }
 
-// R31 / A04 / N05: Portable fast-1k P2P push-barrier reduction (CUDA, HIP, and Q4_GPU_EMU).
-// Writes ONLY to staged output `a.d_out` (never caller destination directly); separate 2PC commit publishes.
+// L2-bypassing system-coherent loads for zero-copy host-mapped peer buffers:
+// GPU L2 is NOT snooped by peer GPUs' PCIe writes to host RAM, so host-mapped reads MUST use
+// ld.global.cv (not ld.global.cg) to guarantee fresh reads across bank reuse.
+Q4_DEV uint2 q4g_tp_ldcv_u2(const uint2 *p) {
+#if defined(__CUDA_ARCH__)
+    uint2 out;
+    asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];" : "=r"(out.x), "=r"(out.y) : "l"(p) : "memory");
+    return out;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    volatile const uint32_t *vp = reinterpret_cast<volatile const uint32_t *>(p);
+    uint2 out;
+    out.x = vp[0];
+    out.y = vp[1];
+    return out;
+#else
+    const uint32_t *up = reinterpret_cast<const uint32_t *>(p);
+    uint2 out;
+    out.x = up[0];
+    out.y = up[1];
+    return out;
+#endif
+}
+
+Q4_DEV uint16_t q4g_tp_ldcv_u16(const uint16_t *p) {
+#if defined(__CUDA_ARCH__)
+    uint16_t out;
+    asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(out) : "l"(p) : "memory");
+    return out;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return *reinterpret_cast<volatile const uint16_t *>(p);
+#else
+    return *p;
+#endif
+}
+
+Q4_DEV float4 q4g_tp_ldcg_f4(const float4 *p) {
+#if defined(__CUDA_ARCH__)
+    float4 out;
+    asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(out.x), "=f"(out.y), "=f"(out.z), "=f"(out.w)
+                 : "l"(p)
+                 : "memory");
+    return out;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    volatile const float *vp = reinterpret_cast<volatile const float *>(p);
+    float4 out;
+    out.x = vp[0];
+    out.y = vp[1];
+    out.z = vp[2];
+    out.w = vp[3];
+    return out;
+#else
+    const float *fp = reinterpret_cast<const float *>(p);
+    float4 out;
+    out.x = fp[0];
+    out.y = fp[1];
+    out.z = fp[2];
+    out.w = fp[3];
+    return out;
+#endif
+}
+
+Q4_DEV float q4g_tp_ldcg_f32(const float *p) {
+#if defined(__CUDA_ARCH__)
+    float out;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(out) : "l"(p) : "memory");
+    return out;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return *reinterpret_cast<volatile const float *>(p);
+#else
+    return *p;
+#endif
+}
+
+Q4_DEV float4 q4g_tp_ldcv_f4(const float4 *p) {
+#if defined(__CUDA_ARCH__)
+    float4 out;
+    asm volatile("ld.global.cv.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(out.x), "=f"(out.y), "=f"(out.z), "=f"(out.w)
+                 : "l"(p)
+                 : "memory");
+    return out;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    volatile const float *vp = reinterpret_cast<volatile const float *>(p);
+    float4 out;
+    out.x = vp[0];
+    out.y = vp[1];
+    out.z = vp[2];
+    out.w = vp[3];
+    return out;
+#else
+    const float *fp = reinterpret_cast<const float *>(p);
+    float4 out;
+    out.x = fp[0];
+    out.y = fp[1];
+    out.z = fp[2];
+    out.w = fp[3];
+    return out;
+#endif
+}
+
+Q4_DEV float q4g_tp_ldcv_f32(const float *p) {
+#if defined(__CUDA_ARCH__)
+    float out;
+    asm volatile("ld.global.cv.f32 %0, [%1];" : "=f"(out) : "l"(p) : "memory");
+    return out;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return *reinterpret_cast<volatile const float *>(p);
+#else
+    return *p;
+#endif
+}
+
+Q4_DEV void q4g_tp_st_wt_f4(float4 *p, float4 v) {
+#if defined(__CUDA_ARCH__)
+    asm volatile("st.global.wt.v4.f32 [%0], {%1, %2, %3, %4};"
+                 :
+                 : "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+                 : "memory");
+#elif defined(__HIP_DEVICE_COMPILE__)
+    volatile float *vp = reinterpret_cast<volatile float *>(p);
+    vp[0] = v.x;
+    vp[1] = v.y;
+    vp[2] = v.z;
+    vp[3] = v.w;
+#else
+    float *fp = reinterpret_cast<float *>(p);
+    fp[0] = v.x;
+    fp[1] = v.y;
+    fp[2] = v.z;
+    fp[3] = v.w;
+#endif
+}
+
+Q4_DEV void q4g_tp_st_wt_f32(float *p, float v) {
+#if defined(__CUDA_ARCH__)
+    asm volatile("st.global.wt.f32 [%0], %1;" : : "l"(p), "f"(v) : "memory");
+#elif defined(__HIP_DEVICE_COMPILE__)
+    *reinterpret_cast<volatile float *>(p) = v;
+#else
+    *p = v;
+#endif
+}
+
+// 16-byte coalesced PCIe burst helpers (8 BF16s per transaction) for fast-1k BF16 AllReduce.
+Q4_DEV uint4 q4g_tp_ldcg_u4(const uint4 *p) {
+#if defined(__CUDA_ARCH__)
+    uint4 out;
+    asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+                 : "l"(p)
+                 : "memory");
+    return out;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    volatile const uint32_t *vp = reinterpret_cast<volatile const uint32_t *>(p);
+    uint4 out;
+    out.x = vp[0];
+    out.y = vp[1];
+    out.z = vp[2];
+    out.w = vp[3];
+    return out;
+#else
+    const uint32_t *up = reinterpret_cast<const uint32_t *>(p);
+    uint4 out;
+    out.x = up[0];
+    out.y = up[1];
+    out.z = up[2];
+    out.w = up[3];
+    return out;
+#endif
+}
+
+Q4_DEV uint4 q4g_tp_ldcv_u4(const uint4 *p) {
+#if defined(__CUDA_ARCH__)
+    uint4 out;
+    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+                 : "l"(p)
+                 : "memory");
+    return out;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    volatile const uint32_t *vp = reinterpret_cast<volatile const uint32_t *>(p);
+    uint4 out;
+    out.x = vp[0];
+    out.y = vp[1];
+    out.z = vp[2];
+    out.w = vp[3];
+    return out;
+#else
+    const uint32_t *up = reinterpret_cast<const uint32_t *>(p);
+    uint4 out;
+    out.x = up[0];
+    out.y = up[1];
+    out.z = up[2];
+    out.w = up[3];
+    return out;
+#endif
+}
+
+Q4_DEV void q4g_tp_st_wt_u4(uint4 *p, uint4 v) {
+#if defined(__CUDA_ARCH__)
+    asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :
+                 : "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+#elif defined(__HIP_DEVICE_COMPILE__)
+    volatile uint32_t *vp = reinterpret_cast<volatile uint32_t *>(p);
+    vp[0] = v.x;
+    vp[1] = v.y;
+    vp[2] = v.z;
+    vp[3] = v.w;
+#else
+    uint32_t *up = reinterpret_cast<uint32_t *>(p);
+    up[0] = v.x;
+    up[1] = v.y;
+    up[2] = v.z;
+    up[3] = v.w;
+#endif
+}
+
+// R31 / A04 / N05: Portable fast-1k BF16 P2P / zero-copy host-mapped push-barrier Phase-1 reduction.
+// Uses 16-byte coalesced uint4 PCIe bursts (8 BF16s/tx) when 16B-aligned with uint2/uint16_t tail fallback,
+// writes ONLY to bank-isolated `a.d_out` (never caller destination directly), and optionally overlaps
+// follower 2PC OK vote with reduction when called from the fused 1-kernel entry.
 template <int NT>
-__global__ void Q4_LAUNCH_BOUNDS(NT) q4g_tp_allreduce_1k_entry(const q4a_tp_allreduce_1k a) {
-    Q4_DYNAMIC_SMEM(unsigned char, lds);
-    const q4_item  it       = q4_item();
-    const uint32_t tid      = (uint32_t) it.tid();
-    const uint32_t n        = a.n;
-    const bool     aligned4 = ((((uintptr_t) a.d_in | (uintptr_t) a.d_out | (uintptr_t) a.d_res) & 15u) == 0u);
+Q4_DEV bool q4g_tp_fast_1k_phase1_bf16(const q4_item & it, unsigned char * lds, const q4a_tp_allreduce_1k & a,
+                                       const q4a_tp_2pc_header * commit_hdr, bool * out_vote_sent) {
+    const uint32_t   tid          = (uint32_t) it.tid();
+    const uint32_t   n            = a.n;
     uint32_t * const s_fault_peer = reinterpret_cast<uint32_t *>(lds);
+    uint32_t * const s_abort      = reinterpret_cast<uint32_t *>(lds + 4);
     if (tid == 0u) *s_fault_peer = 0xffffffffu;
+
+    uintptr_t ptr_bits = (uintptr_t) a.d_in | (uintptr_t) a.d_out | (uintptr_t) a.d_res;
+    if (a.single_write_shared != 0u) {
+        ptr_bits |= (uintptr_t) a.peer_buf[0];
+        for (int32_t p = 0; p < a.n_ranks; ++p) ptr_bits |= (uintptr_t) a.local_buf[p];
+    } else {
+        for (int32_t p = 0; p < a.n_ranks; ++p) {
+            ptr_bits |= (uintptr_t) a.peer_buf[p] | (uintptr_t) a.local_buf[p];
+        }
+    }
+    const bool     aligned16 = ((ptr_bits & 15u) == 0u);
+    const uint32_t n8        = aligned16 ? (n >> 3) : 0u;
+    const uint32_t n4        = aligned16 ? (n >> 2) : 0u;
+    const uint32_t tail4_lo  = n8 << 1;
+    const uint32_t tail0     = n4 << 2;
 
     if (a.seq == 0ull) {
         if (tid == 0u) {
@@ -290,91 +536,510 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4g_tp_allreduce_1k_entry(const q4a_tp_allr
                                  q4k_tp_algo_fast_1k, q4k_tp_fault_bad_gen);
         }
         q4_sync(it);
-        return;
-    }
-
-    const uint32_t n4    = aligned4 ? (n >> 2) : 0u;
-    const uint32_t tail0 = n4 << 2;
-
-    if (n4 > 0u) {
-        const float4 *in4 = reinterpret_cast<const float4 *>(a.d_in);
-        for (uint32_t i = tid; i < n4; i += (uint32_t) NT) {
-            const float4 v = in4[i];
-            uint2 pk;
-            pk.x = (uint32_t) q4_f32_to_bf16(v.x) | ((uint32_t) q4_f32_to_bf16(v.y) << 16);
-            pk.y = (uint32_t) q4_f32_to_bf16(v.z) | ((uint32_t) q4_f32_to_bf16(v.w) << 16);
-            for (int32_t p = 0; p < a.n_ranks; ++p) {
-                q4g_tp_st_wt_u2(reinterpret_cast<uint2 *>(a.peer_buf[p]) + i, pk);
+    } else {
+        if (a.single_write_shared != 0u) {
+            if (n8 > 0u) {
+                const float4 *in4 = reinterpret_cast<const float4 *>(a.d_in);
+                uint4 *dst4       = reinterpret_cast<uint4 *>(a.peer_buf[0]);
+                for (uint32_t i = tid; i < n8; i += (uint32_t) NT) {
+                    const float4 v0 = in4[(i << 1) + 0u];
+                    const float4 v1 = in4[(i << 1) + 1u];
+                    uint4 pk;
+                    pk.x = (uint32_t) q4_f32_to_bf16(v0.x) | ((uint32_t) q4_f32_to_bf16(v0.y) << 16);
+                    pk.y = (uint32_t) q4_f32_to_bf16(v0.z) | ((uint32_t) q4_f32_to_bf16(v0.w) << 16);
+                    pk.z = (uint32_t) q4_f32_to_bf16(v1.x) | ((uint32_t) q4_f32_to_bf16(v1.y) << 16);
+                    pk.w = (uint32_t) q4_f32_to_bf16(v1.z) | ((uint32_t) q4_f32_to_bf16(v1.w) << 16);
+                    q4g_tp_st_wt_u4(dst4 + i, pk);
+                }
+            }
+            if (n4 > tail4_lo) {
+                const float4 *in4 = reinterpret_cast<const float4 *>(a.d_in);
+                uint2 *dst2       = reinterpret_cast<uint2 *>(a.peer_buf[0]);
+                for (uint32_t i = tail4_lo + tid; i < n4; i += (uint32_t) NT) {
+                    const float4 v = in4[i];
+                    uint2 pk;
+                    pk.x = (uint32_t) q4_f32_to_bf16(v.x) | ((uint32_t) q4_f32_to_bf16(v.y) << 16);
+                    pk.y = (uint32_t) q4_f32_to_bf16(v.z) | ((uint32_t) q4_f32_to_bf16(v.w) << 16);
+                    q4g_tp_st_wt_u2(dst2 + i, pk);
+                }
+            }
+            for (uint32_t i = tail0 + tid; i < n; i += (uint32_t) NT) {
+                q4g_tp_st_wt_u16(a.peer_buf[0] + i, q4_f32_to_bf16(a.d_in[i]));
+            }
+        } else {
+            if (n8 > 0u) {
+                const float4 *in4 = reinterpret_cast<const float4 *>(a.d_in);
+                for (uint32_t i = tid; i < n8; i += (uint32_t) NT) {
+                    const float4 v0 = in4[(i << 1) + 0u];
+                    const float4 v1 = in4[(i << 1) + 1u];
+                    uint4 pk;
+                    pk.x = (uint32_t) q4_f32_to_bf16(v0.x) | ((uint32_t) q4_f32_to_bf16(v0.y) << 16);
+                    pk.y = (uint32_t) q4_f32_to_bf16(v0.z) | ((uint32_t) q4_f32_to_bf16(v0.w) << 16);
+                    pk.z = (uint32_t) q4_f32_to_bf16(v1.x) | ((uint32_t) q4_f32_to_bf16(v1.y) << 16);
+                    pk.w = (uint32_t) q4_f32_to_bf16(v1.z) | ((uint32_t) q4_f32_to_bf16(v1.w) << 16);
+                    for (int32_t p = 0; p < a.n_ranks; ++p) {
+                        q4g_tp_st_wt_u4(reinterpret_cast<uint4 *>(a.peer_buf[p]) + i, pk);
+                    }
+                }
+            }
+            if (n4 > tail4_lo) {
+                const float4 *in4 = reinterpret_cast<const float4 *>(a.d_in);
+                for (uint32_t i = tail4_lo + tid; i < n4; i += (uint32_t) NT) {
+                    const float4 v = in4[i];
+                    uint2 pk;
+                    pk.x = (uint32_t) q4_f32_to_bf16(v.x) | ((uint32_t) q4_f32_to_bf16(v.y) << 16);
+                    pk.y = (uint32_t) q4_f32_to_bf16(v.z) | ((uint32_t) q4_f32_to_bf16(v.w) << 16);
+                    for (int32_t p = 0; p < a.n_ranks; ++p) {
+                        q4g_tp_st_wt_u2(reinterpret_cast<uint2 *>(a.peer_buf[p]) + i, pk);
+                    }
+                }
+            }
+            for (uint32_t i = tail0 + tid; i < n; i += (uint32_t) NT) {
+                const uint16_t b = q4_f32_to_bf16(a.d_in[i]);
+                for (int32_t p = 0; p < a.n_ranks; ++p) {
+                    q4g_tp_st_wt_u16(a.peer_buf[p] + i, b);
+                }
             }
         }
-    }
-    for (uint32_t i = tail0 + tid; i < n; i += (uint32_t) NT) {
-        const uint16_t b = q4_f32_to_bf16(a.d_in[i]);
-        for (int32_t p = 0; p < a.n_ranks; ++p) {
-            q4g_tp_st_wt_u16(a.peer_buf[p] + i, b);
-        }
-    }
 
-    const uint64_t wait_limit = (a.timeout_ticks > 0ull) ? a.timeout_ticks : (1ULL << 32);
+        const uint64_t wait_limit  = (a.timeout_ticks > 0ull) ? a.timeout_ticks : (1ULL << 32);
+        const uint32_t flag_stride = (a.local_flag_stride > 0u) ? a.local_flag_stride : 1u;
 
-    q4k_tp_threadfence_system();
-    q4_sync(it);
-    if (tid < (uint32_t) a.n_ranks) {
-        q4k_tp_st_release_sys_u64(a.peer_flag[tid], a.seq);
-    }
-    if (tid < (uint32_t) a.n_ranks) {
-        const uint64_t *lf = a.local_flag + tid;
-        const uint64_t  t0 = q4k_tp_clock64();
-        while (q4k_tp_ld_acquire_sys_u64(lf) < a.seq) {
-            if ((uint64_t) (q4k_tp_clock64() - t0) >= wait_limit) {
-                q4k_tp_atomic_min_u32(s_fault_peer, tid);
-                break;
+        q4k_tp_threadfence_system();
+        q4_sync(it);
+        if (a.single_write_shared != 0u) {
+            if (tid == 0u) {
+                q4k_tp_st_release_sys_u64(a.peer_flag[0], a.seq);
             }
+        } else if (tid < (uint32_t) a.n_ranks) {
+            q4k_tp_st_release_sys_u64(a.peer_flag[tid], a.seq);
         }
-    }
-    q4_sync(it);
-    if (*s_fault_peer != 0xffffffffu) {
-        if (tid == 0u) {
-            q4k_tp_publish_fault(a.d_fault, a.d_fault_winner, a.seq, (uint32_t) a.my_rank, *s_fault_peer, 0u,
-                                 q4k_tp_algo_fast_1k, q4k_tp_fault_timeout);
+        if (tid < (uint32_t) a.n_ranks) {
+            if (a.single_write_shared == 0u || (int32_t) tid != a.my_rank) {
+                const uint64_t *lf = a.local_flag + (size_t) tid * (size_t) flag_stride;
+                const uint64_t  t0 = q4k_tp_clock64();
+                while (q4k_tp_ld_acquire_sys_u64(lf) < a.seq) {
+                    if ((uint64_t) (q4k_tp_clock64() - t0) >= wait_limit) {
+                        q4k_tp_atomic_min_u32(s_fault_peer, tid);
+                        break;
+                    }
+                }
+            }
         }
         q4_sync(it);
+        if (*s_fault_peer != 0xffffffffu) {
+            if (tid == 0u) {
+                q4k_tp_publish_fault(a.d_fault, a.d_fault_winner, a.seq, (uint32_t) a.my_rank, *s_fault_peer, 0u,
+                                     q4k_tp_algo_fast_1k, q4k_tp_fault_timeout);
+            }
+            q4_sync(it);
+        }
+    }
+
+    const bool prior_fault = q4k_tp_cta_check_abort(it, s_abort, a.d_fault_winner);
+    const bool aborted     = (a.seq == 0ull) || (*s_fault_peer != 0xffffffffu) || prior_fault;
+    if (aborted) {
+        return false;
+    }
+
+    q4k_tp_threadfence_system();
+    if (commit_hdr != nullptr && out_vote_sent != nullptr && tid == 0u) {
+        *out_vote_sent = q4k_tp_2pc_post_ok_vote_lane0(*commit_hdr, a.seq);
+    }
+
+    if (a.single_write_shared != 0u) {
+        if (n8 > 0u) {
+            const float4 *in4  = reinterpret_cast<const float4 *>(a.d_in);
+            float4 *out4       = reinterpret_cast<float4 *>(a.d_out);
+            const float4 *res4 = a.d_res ? reinterpret_cast<const float4 *>(a.d_res) : nullptr;
+            for (uint32_t i = tid; i < n8; i += (uint32_t) NT) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+                for (int32_t p = 0; p < a.n_ranks; ++p) {
+                    if (p == a.my_rank) {
+                        const float4 v0 = in4[(i << 1) + 0u];
+                        const float4 v1 = in4[(i << 1) + 1u];
+                        a0 = a0 + q4_bf16_to_f32(q4_f32_to_bf16(v0.x));
+                        a1 = a1 + q4_bf16_to_f32(q4_f32_to_bf16(v0.y));
+                        a2 = a2 + q4_bf16_to_f32(q4_f32_to_bf16(v0.z));
+                        a3 = a3 + q4_bf16_to_f32(q4_f32_to_bf16(v0.w));
+                        a4 = a4 + q4_bf16_to_f32(q4_f32_to_bf16(v1.x));
+                        a5 = a5 + q4_bf16_to_f32(q4_f32_to_bf16(v1.y));
+                        a6 = a6 + q4_bf16_to_f32(q4_f32_to_bf16(v1.z));
+                        a7 = a7 + q4_bf16_to_f32(q4_f32_to_bf16(v1.w));
+                    } else {
+                        const uint4 pk = q4g_tp_ldcv_u4(reinterpret_cast<const uint4 *>(a.local_buf[p]) + i);
+                        a0 = a0 + q4_bf16_to_f32((uint16_t) (pk.x & 0xffffu));
+                        a1 = a1 + q4_bf16_to_f32((uint16_t) (pk.x >> 16));
+                        a2 = a2 + q4_bf16_to_f32((uint16_t) (pk.y & 0xffffu));
+                        a3 = a3 + q4_bf16_to_f32((uint16_t) (pk.y >> 16));
+                        a4 = a4 + q4_bf16_to_f32((uint16_t) (pk.z & 0xffffu));
+                        a5 = a5 + q4_bf16_to_f32((uint16_t) (pk.z >> 16));
+                        a6 = a6 + q4_bf16_to_f32((uint16_t) (pk.w & 0xffffu));
+                        a7 = a7 + q4_bf16_to_f32((uint16_t) (pk.w >> 16));
+                    }
+                }
+                if (res4 != nullptr) {
+                    const float4 rv0 = res4[(i << 1) + 0u];
+                    const float4 rv1 = res4[(i << 1) + 1u];
+                    a0 = a0 + rv0.x;
+                    a1 = a1 + rv0.y;
+                    a2 = a2 + rv0.z;
+                    a3 = a3 + rv0.w;
+                    a4 = a4 + rv1.x;
+                    a5 = a5 + rv1.y;
+                    a6 = a6 + rv1.z;
+                    a7 = a7 + rv1.w;
+                }
+                out4[(i << 1) + 0u] = make_float4(a0, a1, a2, a3);
+                out4[(i << 1) + 1u] = make_float4(a4, a5, a6, a7);
+            }
+        }
+        if (n4 > tail4_lo) {
+            const float4 *in4  = reinterpret_cast<const float4 *>(a.d_in);
+            float4 *out4       = reinterpret_cast<float4 *>(a.d_out);
+            const float4 *res4 = a.d_res ? reinterpret_cast<const float4 *>(a.d_res) : nullptr;
+            for (uint32_t i = tail4_lo + tid; i < n4; i += (uint32_t) NT) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (int32_t p = 0; p < a.n_ranks; ++p) {
+                    if (p == a.my_rank) {
+                        const float4 v = in4[i];
+                        a0 = a0 + q4_bf16_to_f32(q4_f32_to_bf16(v.x));
+                        a1 = a1 + q4_bf16_to_f32(q4_f32_to_bf16(v.y));
+                        a2 = a2 + q4_bf16_to_f32(q4_f32_to_bf16(v.z));
+                        a3 = a3 + q4_bf16_to_f32(q4_f32_to_bf16(v.w));
+                    } else {
+                        const uint2 pk = q4g_tp_ldcv_u2(reinterpret_cast<const uint2 *>(a.local_buf[p]) + i);
+                        a0 = a0 + q4_bf16_to_f32((uint16_t) (pk.x & 0xffffu));
+                        a1 = a1 + q4_bf16_to_f32((uint16_t) (pk.x >> 16));
+                        a2 = a2 + q4_bf16_to_f32((uint16_t) (pk.y & 0xffffu));
+                        a3 = a3 + q4_bf16_to_f32((uint16_t) (pk.y >> 16));
+                    }
+                }
+                if (res4 != nullptr) {
+                    const float4 rv = res4[i];
+                    a0 = a0 + rv.x;
+                    a1 = a1 + rv.y;
+                    a2 = a2 + rv.z;
+                    a3 = a3 + rv.w;
+                }
+                out4[i] = make_float4(a0, a1, a2, a3);
+            }
+        }
+        for (uint32_t i = tail0 + tid; i < n; i += (uint32_t) NT) {
+            float acc = 0.0f;
+            for (int32_t p = 0; p < a.n_ranks; ++p) {
+                const uint16_t bv = (p == a.my_rank) ? q4_f32_to_bf16(a.d_in[i]) : q4g_tp_ldcv_u16(a.local_buf[p] + i);
+                acc = acc + q4_bf16_to_f32(bv);
+            }
+            if (a.d_res != nullptr) {
+                acc = acc + a.d_res[i];
+            }
+            a.d_out[i] = acc;
+        }
+    } else {
+        if (n8 > 0u) {
+            float4 *out4       = reinterpret_cast<float4 *>(a.d_out);
+            const float4 *res4 = a.d_res ? reinterpret_cast<const float4 *>(a.d_res) : nullptr;
+            for (uint32_t i = tid; i < n8; i += (uint32_t) NT) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+                for (int32_t p = 0; p < a.n_ranks; ++p) {
+                    const uint4 pk = q4g_tp_ldcg_u4(reinterpret_cast<const uint4 *>(a.local_buf[p]) + i);
+                    a0 = a0 + q4_bf16_to_f32((uint16_t) (pk.x & 0xffffu));
+                    a1 = a1 + q4_bf16_to_f32((uint16_t) (pk.x >> 16));
+                    a2 = a2 + q4_bf16_to_f32((uint16_t) (pk.y & 0xffffu));
+                    a3 = a3 + q4_bf16_to_f32((uint16_t) (pk.y >> 16));
+                    a4 = a4 + q4_bf16_to_f32((uint16_t) (pk.z & 0xffffu));
+                    a5 = a5 + q4_bf16_to_f32((uint16_t) (pk.z >> 16));
+                    a6 = a6 + q4_bf16_to_f32((uint16_t) (pk.w & 0xffffu));
+                    a7 = a7 + q4_bf16_to_f32((uint16_t) (pk.w >> 16));
+                }
+                if (res4 != nullptr) {
+                    const float4 rv0 = res4[(i << 1) + 0u];
+                    const float4 rv1 = res4[(i << 1) + 1u];
+                    a0 = a0 + rv0.x;
+                    a1 = a1 + rv0.y;
+                    a2 = a2 + rv0.z;
+                    a3 = a3 + rv0.w;
+                    a4 = a4 + rv1.x;
+                    a5 = a5 + rv1.y;
+                    a6 = a6 + rv1.z;
+                    a7 = a7 + rv1.w;
+                }
+                out4[(i << 1) + 0u] = make_float4(a0, a1, a2, a3);
+                out4[(i << 1) + 1u] = make_float4(a4, a5, a6, a7);
+            }
+        }
+        if (n4 > tail4_lo) {
+            float4 *out4       = reinterpret_cast<float4 *>(a.d_out);
+            const float4 *res4 = a.d_res ? reinterpret_cast<const float4 *>(a.d_res) : nullptr;
+            for (uint32_t i = tail4_lo + tid; i < n4; i += (uint32_t) NT) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (int32_t p = 0; p < a.n_ranks; ++p) {
+                    const uint2 pk = q4g_tp_ldcg_u2(reinterpret_cast<const uint2 *>(a.local_buf[p]) + i);
+                    a0 = a0 + q4_bf16_to_f32((uint16_t) (pk.x & 0xffffu));
+                    a1 = a1 + q4_bf16_to_f32((uint16_t) (pk.x >> 16));
+                    a2 = a2 + q4_bf16_to_f32((uint16_t) (pk.y & 0xffffu));
+                    a3 = a3 + q4_bf16_to_f32((uint16_t) (pk.y >> 16));
+                }
+                if (res4 != nullptr) {
+                    const float4 rv = res4[i];
+                    a0 = a0 + rv.x;
+                    a1 = a1 + rv.y;
+                    a2 = a2 + rv.z;
+                    a3 = a3 + rv.w;
+                }
+                out4[i] = make_float4(a0, a1, a2, a3);
+            }
+        }
+        for (uint32_t i = tail0 + tid; i < n; i += (uint32_t) NT) {
+            float acc = 0.0f;
+            for (int32_t p = 0; p < a.n_ranks; ++p) {
+                acc = acc + q4_bf16_to_f32(q4g_tp_ldcg_u16(a.local_buf[p] + i));
+            }
+            if (a.d_res != nullptr) {
+                acc = acc + a.d_res[i];
+            }
+            a.d_out[i] = acc;
+        }
+    }
+    return true;
+}
+
+// Exact IEEE FP32 wire fast-1k P2P / zero-copy host-mapped push-barrier Phase-1 reduction (24-bit mantissa,
+// zero BF16 rounding, fixed ascending rank order 0..n_ranks-1, same 2PC staged publication contract).
+template <int NT>
+Q4_DEV bool q4g_tp_fast_1k_phase1_fp32(const q4_item & it, unsigned char * lds, const q4a_tp_allreduce_1k & a,
+                                       const q4a_tp_2pc_header * commit_hdr, bool * out_vote_sent) {
+    const uint32_t   tid          = (uint32_t) it.tid();
+    const uint32_t   n            = a.n;
+    uint32_t * const s_fault_peer = reinterpret_cast<uint32_t *>(lds);
+    uint32_t * const s_abort      = reinterpret_cast<uint32_t *>(lds + 4);
+    if (tid == 0u) *s_fault_peer = 0xffffffffu;
+
+    uintptr_t ptr_bits = (uintptr_t) a.d_in | (uintptr_t) a.d_out | (uintptr_t) a.d_res;
+    if (a.single_write_shared != 0u) {
+        ptr_bits |= (uintptr_t) a.peer_buf[0];
+        for (int32_t p = 0; p < a.n_ranks; ++p) ptr_bits |= (uintptr_t) a.local_buf[p];
+    } else {
+        for (int32_t p = 0; p < a.n_ranks; ++p) {
+            ptr_bits |= (uintptr_t) a.peer_buf[p] | (uintptr_t) a.local_buf[p];
+        }
+    }
+    const bool     aligned16 = ((ptr_bits & 15u) == 0u);
+    const uint32_t n4        = aligned16 ? (n >> 2) : 0u;
+    const uint32_t tail0     = n4 << 2;
+
+    if (a.seq == 0ull) {
+        if (tid == 0u) {
+            q4k_tp_publish_fault(a.d_fault, a.d_fault_winner, 0ull, (uint32_t) a.my_rank, 0xffffffffu, 0u,
+                                 q4k_tp_algo_fast_1k, q4k_tp_fault_bad_gen);
+        }
+        q4_sync(it);
+    } else {
+        if (a.single_write_shared != 0u) {
+            if (n4 > 0u) {
+                const float4 *in4 = reinterpret_cast<const float4 *>(a.d_in);
+                float4 *dst4      = reinterpret_cast<float4 *>(a.peer_buf[0]);
+                for (uint32_t i = tid; i < n4; i += (uint32_t) NT) {
+                    q4g_tp_st_wt_f4(dst4 + i, in4[i]);
+                }
+            }
+            for (uint32_t i = tail0 + tid; i < n; i += (uint32_t) NT) {
+                q4g_tp_st_wt_f32(reinterpret_cast<float *>(a.peer_buf[0]) + i, a.d_in[i]);
+            }
+        } else {
+            if (n4 > 0u) {
+                const float4 *in4 = reinterpret_cast<const float4 *>(a.d_in);
+                for (uint32_t i = tid; i < n4; i += (uint32_t) NT) {
+                    const float4 v = in4[i];
+                    for (int32_t p = 0; p < a.n_ranks; ++p) {
+                        q4g_tp_st_wt_f4(reinterpret_cast<float4 *>(a.peer_buf[p]) + i, v);
+                    }
+                }
+            }
+            for (uint32_t i = tail0 + tid; i < n; i += (uint32_t) NT) {
+                const float v = a.d_in[i];
+                for (int32_t p = 0; p < a.n_ranks; ++p) {
+                    q4g_tp_st_wt_f32(reinterpret_cast<float *>(a.peer_buf[p]) + i, v);
+                }
+            }
+        }
+
+        const uint64_t wait_limit  = (a.timeout_ticks > 0ull) ? a.timeout_ticks : (1ULL << 32);
+        const uint32_t flag_stride = (a.local_flag_stride > 0u) ? a.local_flag_stride : 1u;
+
+        q4k_tp_threadfence_system();
+        q4_sync(it);
+        if (a.single_write_shared != 0u) {
+            if (tid == 0u) {
+                q4k_tp_st_release_sys_u64(a.peer_flag[0], a.seq);
+            }
+        } else if (tid < (uint32_t) a.n_ranks) {
+            q4k_tp_st_release_sys_u64(a.peer_flag[tid], a.seq);
+        }
+        if (tid < (uint32_t) a.n_ranks) {
+            if (a.single_write_shared == 0u || (int32_t) tid != a.my_rank) {
+                const uint64_t *lf = a.local_flag + (size_t) tid * (size_t) flag_stride;
+                const uint64_t  t0 = q4k_tp_clock64();
+                while (q4k_tp_ld_acquire_sys_u64(lf) < a.seq) {
+                    if ((uint64_t) (q4k_tp_clock64() - t0) >= wait_limit) {
+                        q4k_tp_atomic_min_u32(s_fault_peer, tid);
+                        break;
+                    }
+                }
+            }
+        }
+        q4_sync(it);
+        if (*s_fault_peer != 0xffffffffu) {
+            if (tid == 0u) {
+                q4k_tp_publish_fault(a.d_fault, a.d_fault_winner, a.seq, (uint32_t) a.my_rank, *s_fault_peer, 0u,
+                                     q4k_tp_algo_fast_1k, q4k_tp_fault_timeout);
+            }
+            q4_sync(it);
+        }
+    }
+
+    const bool prior_fault = q4k_tp_cta_check_abort(it, s_abort, a.d_fault_winner);
+    const bool aborted     = (a.seq == 0ull) || (*s_fault_peer != 0xffffffffu) || prior_fault;
+    if (aborted) {
+        return false;
+    }
+
+    q4k_tp_threadfence_system();
+    if (commit_hdr != nullptr && out_vote_sent != nullptr && tid == 0u) {
+        *out_vote_sent = q4k_tp_2pc_post_ok_vote_lane0(*commit_hdr, a.seq);
+    }
+
+    if (a.single_write_shared != 0u) {
+        if (n4 > 0u) {
+            const float4 *in4  = reinterpret_cast<const float4 *>(a.d_in);
+            float4 *out4       = reinterpret_cast<float4 *>(a.d_out);
+            const float4 *res4 = a.d_res ? reinterpret_cast<const float4 *>(a.d_res) : nullptr;
+            for (uint32_t i = tid; i < n4; i += (uint32_t) NT) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (int32_t p = 0; p < a.n_ranks; ++p) {
+                    const float4 v =
+                        (p == a.my_rank) ? in4[i] : q4g_tp_ldcv_f4(reinterpret_cast<const float4 *>(a.local_buf[p]) + i);
+                    a0 = a0 + v.x;
+                    a1 = a1 + v.y;
+                    a2 = a2 + v.z;
+                    a3 = a3 + v.w;
+                }
+                if (res4 != nullptr) {
+                    const float4 rv = res4[i];
+                    a0 = a0 + rv.x;
+                    a1 = a1 + rv.y;
+                    a2 = a2 + rv.z;
+                    a3 = a3 + rv.w;
+                }
+                out4[i] = make_float4(a0, a1, a2, a3);
+            }
+        }
+        for (uint32_t i = tail0 + tid; i < n; i += (uint32_t) NT) {
+            float acc = 0.0f;
+            for (int32_t p = 0; p < a.n_ranks; ++p) {
+                const float v = (p == a.my_rank) ? a.d_in[i] : q4g_tp_ldcv_f32(reinterpret_cast<const float *>(a.local_buf[p]) + i);
+                acc = acc + v;
+            }
+            if (a.d_res != nullptr) {
+                acc = acc + a.d_res[i];
+            }
+            a.d_out[i] = acc;
+        }
+    } else {
+        if (n4 > 0u) {
+            float4 *out4       = reinterpret_cast<float4 *>(a.d_out);
+            const float4 *res4 = a.d_res ? reinterpret_cast<const float4 *>(a.d_res) : nullptr;
+            for (uint32_t i = tid; i < n4; i += (uint32_t) NT) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (int32_t p = 0; p < a.n_ranks; ++p) {
+                    const float4 v = q4g_tp_ldcg_f4(reinterpret_cast<const float4 *>(a.local_buf[p]) + i);
+                    a0 = a0 + v.x;
+                    a1 = a1 + v.y;
+                    a2 = a2 + v.z;
+                    a3 = a3 + v.w;
+                }
+                if (res4 != nullptr) {
+                    const float4 rv = res4[i];
+                    a0 = a0 + rv.x;
+                    a1 = a1 + rv.y;
+                    a2 = a2 + rv.z;
+                    a3 = a3 + rv.w;
+                }
+                out4[i] = make_float4(a0, a1, a2, a3);
+            }
+        }
+        for (uint32_t i = tail0 + tid; i < n; i += (uint32_t) NT) {
+            float acc = 0.0f;
+            for (int32_t p = 0; p < a.n_ranks; ++p) {
+                acc = acc + q4g_tp_ldcg_f32(reinterpret_cast<const float *>(a.local_buf[p]) + i);
+            }
+            if (a.d_res != nullptr) {
+                acc = acc + a.d_res[i];
+            }
+            a.d_out[i] = acc;
+        }
+    }
+    return true;
+}
+
+// A04 / R31: Inline 2PC commit copy executed inside the fused fast-1k block.
+// Waits for all Phase-1 writes to `d_stage`, runs authoritative `q4k_tp_2pc_agree`, and publishes
+// `d_stage -> d_final_dst` ONLY on mutually exclusive 2PC COMMIT.
+template <int NT>
+Q4_DEV void q4g_tp_fast_1k_commit_copy(const q4_item & it, unsigned char * lds, const q4a_tp_2pc_header & hdr,
+                                       bool vote_sent, float * d_final_dst, const float * d_stage, uint32_t n) {
+    q4_sync(it);
+    if (!q4k_tp_2pc_agree(it, lds, hdr, vote_sent)) return;
+    if (n == 0u || d_final_dst == nullptr || d_stage == nullptr) return;
+    const uint32_t tid = (uint32_t) it.tid();
+    if ((((uintptr_t) d_final_dst | (uintptr_t) d_stage) & 15u) == 0u) {
+        const uint32_t       n4 = n >> 2;
+        float4 * const       d4 = reinterpret_cast<float4 *>(d_final_dst);
+        const float4 * const s4 = reinterpret_cast<const float4 *>(d_stage);
+        for (uint32_t v = tid; v < n4; v += (uint32_t) NT) {
+            d4[v] = s4[v];
+        }
+        for (uint32_t i = (n4 << 2) + tid; i < n; i += (uint32_t) NT) {
+            d_final_dst[i] = d_stage[i];
+        }
         return;
     }
-    q4k_tp_threadfence_system();
+    for (uint32_t i = tid; i < n; i += (uint32_t) NT) {
+        d_final_dst[i] = d_stage[i];
+    }
+}
 
-    if (n4 > 0u) {
-        float4 *out4       = reinterpret_cast<float4 *>(a.d_out);
-        const float4 *res4 = a.d_res ? reinterpret_cast<const float4 *>(a.d_res) : nullptr;
-        for (uint32_t i = tid; i < n4; i += (uint32_t) NT) {
-            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-            for (int32_t p = 0; p < a.n_ranks; ++p) {
-                const uint2 pk = q4g_tp_ldcg_u2(reinterpret_cast<const uint2 *>(a.local_buf[p]) + i);
-                a0 = a0 + q4_bf16_to_f32((uint16_t) (pk.x & 0xffffu));
-                a1 = a1 + q4_bf16_to_f32((uint16_t) (pk.x >> 16));
-                a2 = a2 + q4_bf16_to_f32((uint16_t) (pk.y & 0xffffu));
-                a3 = a3 + q4_bf16_to_f32((uint16_t) (pk.y >> 16));
-            }
-            if (res4 != nullptr) {
-                const float4 rv = res4[i];
-                a0 = a0 + rv.x;
-                a1 = a1 + rv.y;
-                a2 = a2 + rv.z;
-                a3 = a3 + rv.w;
-            }
-            out4[i] = make_float4(a0, a1, a2, a3);
-        }
-    }
-    for (uint32_t i = tail0 + tid; i < n; i += (uint32_t) NT) {
-        float acc = 0.0f;
-        for (int32_t p = 0; p < a.n_ranks; ++p) {
-            acc = acc + q4_bf16_to_f32(q4g_tp_ldcg_u16(a.local_buf[p] + i));
-        }
-        if (a.d_res != nullptr) {
-            acc = acc + a.d_res[i];
-        }
-        a.d_out[i] = acc;
-    }
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4g_tp_allreduce_1k_entry(const q4a_tp_allreduce_1k a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    (void) q4g_tp_fast_1k_phase1_bf16<NT>(q4_item(), lds, a, nullptr, nullptr);
+}
+
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4g_tp_allreduce_1k_fp32_entry(const q4a_tp_allreduce_1k a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    (void) q4g_tp_fast_1k_phase1_fp32<NT>(q4_item(), lds, a, nullptr, nullptr);
+}
+
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4g_tp_allreduce_1k_fused_entry(const q4a_tp_allreduce_1k_fused af) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item it        = q4_item();
+    bool          vote_sent = false;
+    (void) q4g_tp_fast_1k_phase1_bf16<NT>(it, lds, af.base, &af.commit_hdr, &vote_sent);
+    q4g_tp_fast_1k_commit_copy<NT>(it, lds, af.commit_hdr, vote_sent, af.d_final_dst, af.base.d_out, af.base.n);
+}
+
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4g_tp_allreduce_1k_fp32_fused_entry(const q4a_tp_allreduce_1k_fused af) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item it        = q4_item();
+    bool          vote_sent = false;
+    (void) q4g_tp_fast_1k_phase1_fp32<NT>(it, lds, af.base, &af.commit_hdr, &vote_sent);
+    q4g_tp_fast_1k_commit_copy<NT>(it, lds, af.commit_hdr, vote_sent, af.d_final_dst, af.base.d_out, af.base.n);
 }
 
 template <int NT>
@@ -680,6 +1345,24 @@ bool q4g_tp_large_dma_enabled(int n_ranks) {
 
 bool q4g_tp_large_q8_enabled(int n_ranks) {
     return q4g_tp_parse_bool_env("MAYA_TP_LARGE_Q8", n_ranks >= 5);
+}
+
+// Parse MAYA_TP_AR_FAST_HOSTMAP=auto|1|0:
+//   0 => force original GPU-BAR P2P fast-1k path
+//   1 => force zero-copy host-mapped fast-1k when host_map_supported
+//   2 => auto (default: ON when is_multi_numa && n >= 5 && host_map_supported; n <= 4 P2P uint4 beats hostmap under AVX-512 DRAM load)
+[[maybe_unused]] int q4g_tp_fast_hostmap_mode() {
+    const char * e = std::getenv("MAYA_TP_AR_FAST_HOSTMAP");
+    if (e == nullptr || *e == '\0' || q4g_tp_ascii_ieq(e, "auto")) return 2;
+    if (q4g_tp_ascii_ieq(e, "1") || q4g_tp_ascii_ieq(e, "on") || q4g_tp_ascii_ieq(e, "yes") ||
+        q4g_tp_ascii_ieq(e, "true")) {
+        return 1;
+    }
+    if (q4g_tp_ascii_ieq(e, "0") || q4g_tp_ascii_ieq(e, "off") || q4g_tp_ascii_ieq(e, "no") ||
+        q4g_tp_ascii_ieq(e, "false")) {
+        return 0;
+    }
+    return 2;
 }
 
 int q4g_tp_device_numa_node(int dev) {
@@ -3658,6 +4341,9 @@ void q4g_tp_allreduce_check() {
     q4g_check_kernel(&q4g_tp_reduce_bf16_entry<q4k_tp_nt>, q4k_tp_nt, "q4g_tp_reduce_bf16<256>");
     q4g_check_kernel(&q4g_tp_unpack_bf16_entry<q4k_tp_nt>, q4k_tp_nt, "q4g_tp_unpack_bf16<256>");
     q4g_check_kernel(&q4g_tp_allreduce_1k_entry<512>, 512, "q4g_tp_allreduce_1k<512>");
+    q4g_check_kernel(&q4g_tp_allreduce_1k_fp32_entry<512>, 512, "q4g_tp_allreduce_1k_fp32<512>");
+    q4g_check_kernel(&q4g_tp_allreduce_1k_fused_entry<512>, 512, "q4g_tp_allreduce_1k_fused<512>");
+    q4g_check_kernel(&q4g_tp_allreduce_1k_fp32_fused_entry<512>, 512, "q4g_tp_allreduce_1k_fp32_fused<512>");
     q4g_check_kernel(&q4g_tp_pack_q8s512_entry<q4k_tp_nt>, q4k_tp_nt, "q4g_tp_pack_q8s512<256>");
     q4g_check_kernel(&q4g_tp_unpack_q8s512_entry<q4k_tp_nt>, q4k_tp_nt, "q4g_tp_unpack_q8s512<256>");
     q4g_check_kernel(&q4g_tp_rs_scatter_bf16_entry<q4k_tp_nt>, q4k_tp_nt, "q4g_tp_rs_scatter_bf16<256>");
@@ -3965,13 +4651,54 @@ struct TpA2aCommunicator::Impl {
     };
 
     struct PendingFastOp {
-        size_t   n_floats     = 0u;
-        uint64_t wb           = 0u;
-        uint64_t generation   = 0u;
-        bool     has_residual = false;
-        int      bank         = 0;
-        int      ev_set       = 0;
+        size_t     n_floats     = 0u;
+        uint64_t   wb           = 0u;
+        uint64_t   generation   = 0u;
+        WireFormat wire_fmt     = WireFormat::Bf16;
+        bool       has_residual = false;
+        int        bank         = 0;
+        int        ev_set       = 0;
     };
+
+    struct FastHostLayout {
+        size_t buf_bytes       = 0u;
+        size_t off_flag        = 0u;
+        size_t flag_bytes      = 0u;
+        size_t off_votes       = 0u;
+        size_t votes_bytes     = 0u;
+        size_t off_coord_dec   = 0u;
+        size_t coord_dec_bytes = 0u;
+        size_t off_acks        = 0u;
+        size_t acks_bytes      = 0u;
+        size_t off_peer_dec    = 0u;
+        size_t peer_dec_bytes  = 0u;
+        size_t total_bytes     = 0u;
+    };
+
+    static FastHostLayout compute_fast_host_layout(int n_ranks, bool include_2pc) noexcept {
+        auto align64 = [](size_t v) noexcept -> size_t { return (v + 63u) & ~size_t(63u); };
+        FastHostLayout l{};
+        l.buf_bytes  = align64((size_t) n_ranks * kFast1kMaxFloats * sizeof(uint16_t));
+        l.off_flag   = l.buf_bytes;
+        l.flag_bytes = align64((size_t) q4k_tp_max_ranks * kFast1kFlagStrideU64 * sizeof(uint64_t));
+        size_t cur   = l.off_flag + l.flag_bytes;
+        if (include_2pc) {
+            l.off_votes       = cur;
+            l.votes_bytes     = align64((size_t) q4k_tp_2pc_slots * (size_t) q4k_tp_max_ranks * sizeof(uint64_t));
+            cur              += l.votes_bytes;
+            l.off_coord_dec   = cur;
+            l.coord_dec_bytes = align64((size_t) q4k_tp_2pc_slots * sizeof(uint64_t));
+            cur              += l.coord_dec_bytes;
+            l.off_acks        = cur;
+            l.acks_bytes      = align64((size_t) q4k_tp_2pc_slots * (size_t) q4k_tp_max_ranks * sizeof(uint64_t));
+            cur              += l.acks_bytes;
+            l.off_peer_dec    = cur;
+            l.peer_dec_bytes  = align64((size_t) n_ranks * (size_t) q4k_tp_2pc_slots * sizeof(uint64_t));
+            cur              += l.peer_dec_bytes;
+        }
+        l.total_bytes = cur;
+        return l;
+    }
 
     uint64_t                      instance_id      = 0;
     std::atomic<uint64_t>         alloc_gen{1u};
@@ -4028,6 +4755,8 @@ struct TpA2aCommunicator::Impl {
     uint64_t                      send_bank_waits         = 0u;
     // R31: Double-buffered fast-1k ping-pong completion events per bank.
     std::vector<q4g_event_t>      fast_bank_done_ev[2][2];
+    q4g_stream_t                  fast_bank_done_stream[2][2][q4k_tp_max_ranks]     = {};
+    bool                          has_fast_bank_done_stream[2][2][q4k_tp_max_ranks] = {};
     int                           fast_bank_active_set[2] = { 0, 0 };
     bool                          fast_bank_pending[2]    = { false, false };
     uint64_t                      fast_bank_waits         = 0u;
@@ -4055,8 +4784,19 @@ struct TpA2aCommunicator::Impl {
     std::vector<uint64_t *>       d_fast_coord_decisions[2];  // [2][0] [16] authoritative CAS decision words
     std::vector<uint64_t *>       d_fast_commit_acks[2];      // [2][0] A04: [16 * q4k_tp_max_ranks] slot retirement acks
     std::vector<uint64_t *>       d_fast_commit_decisions[2]; // [2][N] [16]
-    uint64_t                      fast_seq        = 0;
-    bool                          fast_1k_enabled = false;
+    // Cross-NUMA zero-copy host-mapped fast-1k backing store (one mapped host alloc per bank, 64B sub-aligned).
+    uint8_t *                     h_fast_host_mem[2]          = { nullptr, nullptr };
+    FastHostLayout                fast_host_layout{};
+    std::vector<uint16_t *>       d_fast_host_buf[2];         // [2][N] device-mapped view of shared buf
+    std::vector<uint64_t *>       d_fast_host_flag[2];        // [2][N] device-mapped view of shared 64B-padded flags
+    std::vector<uint64_t *>       d_fast_host_votes[2];       // [2][N] device-mapped view of shared 2PC votes
+    std::vector<uint64_t *>       d_fast_host_coord_dec[2];   // [2][N] device-mapped view of shared 2PC coord decisions
+    std::vector<uint64_t *>       d_fast_host_acks[2];        // [2][N] device-mapped view of shared 2PC acks
+    std::vector<uint64_t *>       d_fast_host_peer_dec[2];    // [2][N] device-mapped view of shared 2PC peer decisions
+    uint64_t                      fast_seq                = 0;
+    bool                          fast_1k_enabled         = false;
+    bool                          fast_1k_host_mapped     = false;
+    bool                          fast_1k_host_mapped_2pc = false;
     std::vector<uint16_t *>       d_rs_recv[2];           // [2][N] double-buffered RS-AG recv on devices[r]
     uint32_t                      rs_chunk_cap = 0;       // per-rank chunk stride (multiple of 8)
     uint32_t                      rs_slot      = 0;
@@ -5042,33 +5782,6 @@ struct TpA2aCommunicator::Impl {
         }
     }
 
-    // R34: Record immutable fast-1k checkpoint event every 16 calls so rapid >4-call bursts never stall on
-    // rerecorded 2-bank ping-pong handles!
-    void maybe_record_fast_retire_checkpoint(size_t tail_after, void *const * rank_streams) {
-        if ((tail_after & 15u) != 0u) return;
-        const size_t cp_idx = (tail_after >> 4) - 1u;
-        const size_t n      = devices.size();
-        q4g_event_t  evs[q4k_tp_max_ranks] = {};
-        {
-            std::lock_guard<std::mutex> alk(rank_agree_mu);
-            if (cp_idx < fast_retire_cp_head || (cp_idx - fast_retire_cp_head) >= kMaxRetireCheckpoints) return;
-            for (size_t r = 0u; r < n; ++r) evs[r] = fast_retire_cps[cp_idx % kMaxRetireCheckpoints].ev[r];
-        }
-        for (size_t r = 0u; r < n; ++r) {
-            if (evs[r] == nullptr) continue;
-            Q4G_CHECK(Q4G(SetDevice)(devices[r]));
-            Q4G_CHECK(Q4G(EventRecord)(evs[r], static_cast<q4g_stream_t>(rank_streams[r])));
-        }
-        std::lock_guard<std::mutex> alk(rank_agree_mu);
-        if (cp_idx >= fast_retire_cp_head && (cp_idx - fast_retire_cp_head) < kMaxRetireCheckpoints) {
-            auto & cp     = fast_retire_cps[cp_idx % kMaxRetireCheckpoints];
-            cp.generation = (fast_retire_cp_gen_seq << 32) | (uint64_t) cp_idx;
-            cp.op_end_idx = tail_after;
-            cp.armed      = true;
-            if (fast_retire_cp_tail <= cp_idx) fast_retire_cp_tail = cp_idx + 1u;
-        }
-    }
-
     // R34 / R43: Non-blocking retirement of verified complete fast-1k ops using immutable fast_retire_cps checkpoints.
     // Snapshots metadata under rank_agree_mu and performs ALL EventQuery & poll_live_fault calls OUTSIDE rank_agree_mu!
     void try_retire_completed_fast_ops_locked() {
@@ -5146,7 +5859,7 @@ struct TpA2aCommunicator::Impl {
                 stats.peer_wire_bytes += pf.wb;
                 LastCallInfo lc{};
                 lc.algo            = ExecutedAlgo::P2pFast1k;
-                lc.wire_fmt        = WireFormat::Bf16;
+                lc.wire_fmt        = pf.wire_fmt;
                 lc.wire_bytes      = pf.wb;
                 lc.peer_wire_bytes = pf.wb;
                 lc.n_floats        = pf.n_floats;
@@ -5278,7 +5991,7 @@ struct TpA2aCommunicator::Impl {
             stats.peer_wire_bytes += pf.wb;
             LastCallInfo lc{};
             lc.algo            = ExecutedAlgo::P2pFast1k;
-            lc.wire_fmt        = WireFormat::Bf16;
+            lc.wire_fmt        = pf.wire_fmt;
             lc.wire_bytes      = pf.wb;
             lc.peer_wire_bytes = pf.wb;
             lc.n_floats        = pf.n_floats;
@@ -5537,7 +6250,32 @@ struct TpA2aCommunicator::Impl {
         send_bank_pending[1] = false;
         fast_bank_pending[0] = false;
         fast_bank_pending[1] = false;
+        clear_fast_bank_stream_tracking();
         return true;
+    }
+
+    void clear_fast_bank_stream_tracking() noexcept {
+        for (int b = 0; b < 2; ++b) {
+            for (int s = 0; s < 2; ++s) {
+                for (int r = 0; r < q4k_tp_max_ranks; ++r) {
+                    fast_bank_done_stream[b][s][r]     = nullptr;
+                    has_fast_bank_done_stream[b][s][r] = false;
+                }
+            }
+        }
+    }
+
+    void reset_fast_host_ctrl_on_host() noexcept {
+        if (!fast_1k_host_mapped) return;
+        for (int sl = 0; sl < 2; ++sl) {
+            if (h_fast_host_mem[sl] != nullptr && fast_host_layout.total_bytes > fast_host_layout.off_flag) {
+                std::memset(h_fast_host_mem[sl] + fast_host_layout.off_flag, 0,
+                            fast_host_layout.total_bytes - fast_host_layout.off_flag);
+            }
+        }
+#if !defined(__SANITIZE_THREAD__)
+        std::atomic_thread_fence(std::memory_order_release);
+#endif
     }
 
     // A07 / R50: Wait for prior readers on send bank `bank` WITHOUT clearing send_bank_pending early (n >= 1!).
@@ -5574,39 +6312,6 @@ struct TpA2aCommunicator::Impl {
         }
         send_bank_active_set[bank] = next;
         send_bank_pending[bank]    = true;
-    }
-
-    // R31: Wait for prior fast-1k bank consumers before reusing stage/flag/vote/decision storage on bank `bank`.
-    void wait_fast_bank_if_needed(int bank, void *const * rank_streams) {
-        if (bank < 0 || bank > 1 || !fast_bank_pending[bank]) return;
-        const int n = (int) devices.size();
-        if (n <= 1) return;
-        const int cur = fast_bank_active_set[bank];
-        for (int r = 0; r < n; ++r) {
-            Q4G_CHECK(Q4G(SetDevice)(devices[(size_t) r]));
-            q4g_stream_t cs = static_cast<q4g_stream_t>(rank_streams[r]);
-            for (int p = 0; p < n; ++p) {
-                if (fast_bank_done_ev[bank][cur][(size_t) p] != nullptr) {
-                    Q4G_CHECK(Q4G(StreamWaitEvent)(cs, fast_bank_done_ev[bank][cur][(size_t) p], 0));
-                }
-            }
-        }
-        ++fast_bank_waits;
-    }
-
-    int record_fast_bank_done(int bank, void *const * rank_streams) {
-        const int n    = (int) devices.size();
-        const int next = fast_bank_active_set[bank] ^ 1;
-        for (int r = 0; r < n; ++r) {
-            Q4G_CHECK(Q4G(SetDevice)(devices[(size_t) r]));
-            q4g_stream_t cs = static_cast<q4g_stream_t>(rank_streams[r]);
-            if (fast_bank_done_ev[bank][next][(size_t) r] != nullptr) {
-                Q4G_CHECK(Q4G(EventRecord)(fast_bank_done_ev[bank][next][(size_t) r], cs));
-            }
-        }
-        fast_bank_active_set[bank] = next;
-        fast_bank_pending[bank]    = true;
-        return next;
     }
 
     void ensure_host_summer_buffers(int n0, int n1, int primary) {
@@ -5816,6 +6521,18 @@ struct TpA2aCommunicator::Impl {
                 push_host(h_fault);
                 h_fault = nullptr;
             }
+            for (int sl = 0; sl < 2; ++sl) {
+                if (h_fast_host_mem[sl] != nullptr) {
+                    push_host(h_fast_host_mem[sl]);
+                    h_fast_host_mem[sl] = nullptr;
+                }
+                std::fill(d_fast_host_buf[sl].begin(), d_fast_host_buf[sl].end(), nullptr);
+                std::fill(d_fast_host_flag[sl].begin(), d_fast_host_flag[sl].end(), nullptr);
+                std::fill(d_fast_host_votes[sl].begin(), d_fast_host_votes[sl].end(), nullptr);
+                std::fill(d_fast_host_coord_dec[sl].begin(), d_fast_host_coord_dec[sl].end(), nullptr);
+                std::fill(d_fast_host_acks[sl].begin(), d_fast_host_acks[sl].end(), nullptr);
+                std::fill(d_fast_host_peer_dec[sl].begin(), d_fast_host_peer_dec[sl].end(), nullptr);
+            }
             const int d0 = devices.empty() ? -1 : devices[0];
             for (size_t r = 0; r < h_partials_buf.size(); ++r) {
                 push_numa_host((r < devices.size()) ? devices[r] : d0, h_partials_buf[r]);
@@ -5827,7 +6544,10 @@ struct TpA2aCommunicator::Impl {
             if (teardown_qnode != nullptr) {
                 q4g_tp_quarantine_push_node(teardown_qnode.release());
             }
-            fast_1k_enabled   = false;
+            fast_1k_enabled         = false;
+            fast_1k_host_mapped     = false;
+            fast_1k_host_mapped_2pc = false;
+            clear_fast_bank_stream_tracking();
             device_sync_ready = false;
             all_fault_ready   = false;
             rs_recv_ready     = false;
@@ -5954,7 +6674,21 @@ struct TpA2aCommunicator::Impl {
                 d_fault[(size_t) r] = nullptr;
             }
         }
-        fast_1k_enabled      = false;
+        fast_1k_enabled         = false;
+        fast_1k_host_mapped     = false;
+        fast_1k_host_mapped_2pc = false;
+        for (int sl = 0; sl < 2; ++sl) {
+            if (h_fast_host_mem[sl] != nullptr) {
+                (void) q4g_free_host(h_fast_host_mem[sl]);
+                h_fast_host_mem[sl] = nullptr;
+            }
+            std::fill(d_fast_host_buf[sl].begin(), d_fast_host_buf[sl].end(), nullptr);
+            std::fill(d_fast_host_flag[sl].begin(), d_fast_host_flag[sl].end(), nullptr);
+            std::fill(d_fast_host_votes[sl].begin(), d_fast_host_votes[sl].end(), nullptr);
+            std::fill(d_fast_host_coord_dec[sl].begin(), d_fast_host_coord_dec[sl].end(), nullptr);
+            std::fill(d_fast_host_acks[sl].begin(), d_fast_host_acks[sl].end(), nullptr);
+            std::fill(d_fast_host_peer_dec[sl].begin(), d_fast_host_peer_dec[sl].end(), nullptr);
+        }
         device_sync_ready    = false;
         all_fault_ready      = false;
         if (h_fault != nullptr) {
@@ -5968,6 +6702,7 @@ struct TpA2aCommunicator::Impl {
         send_bank_pending[1] = false;
         fast_bank_pending[0] = false;
         fast_bank_pending[1] = false;
+        clear_fast_bank_stream_tracking();
         for (auto & hb : h_partials_buf) {
             q4g_tp_free_numa_pinned(hb);
         }
@@ -6252,7 +6987,7 @@ struct TpA2aCommunicator::Impl {
         // R32 / R38: Own canary quarantine node in std::unique_ptr with capacity for ALL dependent storage!
         std::unique_ptr<TpQuarantinedResources> cqnode(new TpQuarantinedResources{});
         cqnode->dev_ptrs.reserve((size_t) n * 32u + 32u);
-        cqnode->host_ptrs.reserve(4u);
+        cqnode->host_ptrs.reserve(8u);
         cqnode->streams.reserve((size_t) n);
         cqnode->events.reserve((size_t) n * 4u);
         cqnode->watch_streams.reserve((size_t) n);
@@ -6427,18 +7162,43 @@ struct TpA2aCommunicator::Impl {
                     const uint64_t fseq = fast_seq + 1u;
                     const int      slot = (int) (fseq & 1u);
                     const size_t   csl  = (size_t) (fseq & (q4k_tp_2pc_slots - 1u));
-                    for (int sr = 0; sr < n; ++sr) {
-                        for (int dr = 0; dr < n; ++dr) {
-                            uint16_t * dst_bf = d_fast_buf[slot][(size_t) dr] + (size_t) sr * kFast1kMaxFloats;
+                    if (fast_1k_host_mapped && h_fast_host_mem[slot] != nullptr) {
+                        uint16_t * hbuf  = reinterpret_cast<uint16_t *>(h_fast_host_mem[slot]);
+                        uint64_t * hflag = reinterpret_cast<uint64_t *>(h_fast_host_mem[slot] + fast_host_layout.off_flag);
+                        for (int sr = 0; sr < n; ++sr) {
+                            uint16_t * dst_bf = hbuf + (size_t) sr * kFast1kMaxFloats;
                             for (size_t i = 0; i < kTestN; ++i) dst_bf[i] = q4::fp32_to_bf16(td[(size_t) sr][i]);
+                            hflag[(size_t) sr * kFast1kFlagStrideU64] = fseq;
                         }
-                        for (int p = 0; p < n; ++p) d_fast_flag[slot][(size_t) sr][p] = fseq;
-                        d_fast_commit_decisions[slot][(size_t) sr][csl] = q4k_tp_2pc_commit_token(fseq);
-                        d_fast_commit_votes[slot][0][csl * (size_t) q4k_tp_max_ranks + (size_t) sr] =
-                            q4k_tp_2pc_ok_vote(fseq);
-                        d_fast_commit_acks[slot][0][csl * (size_t) q4k_tp_max_ranks + (size_t) sr] = fseq;
+                    } else {
+                        for (int sr = 0; sr < n; ++sr) {
+                            for (int dr = 0; dr < n; ++dr) {
+                                uint16_t * dst_bf = d_fast_buf[slot][(size_t) dr] + (size_t) sr * kFast1kMaxFloats;
+                                for (size_t i = 0; i < kTestN; ++i) dst_bf[i] = q4::fp32_to_bf16(td[(size_t) sr][i]);
+                            }
+                            for (int p = 0; p < n; ++p) d_fast_flag[slot][(size_t) sr][p] = fseq;
+                        }
                     }
-                    d_fast_coord_decisions[slot][0][csl] = q4k_tp_2pc_commit_token(fseq);
+                    if (fast_1k_host_mapped_2pc && h_fast_host_mem[slot] != nullptr) {
+                        uint64_t * hvotes = reinterpret_cast<uint64_t *>(h_fast_host_mem[slot] + fast_host_layout.off_votes);
+                        uint64_t * hcoord = reinterpret_cast<uint64_t *>(h_fast_host_mem[slot] + fast_host_layout.off_coord_dec);
+                        uint64_t * hacks  = reinterpret_cast<uint64_t *>(h_fast_host_mem[slot] + fast_host_layout.off_acks);
+                        uint64_t * hpeer  = reinterpret_cast<uint64_t *>(h_fast_host_mem[slot] + fast_host_layout.off_peer_dec);
+                        for (int sr = 0; sr < n; ++sr) {
+                            hpeer[(size_t) sr * (size_t) q4k_tp_2pc_slots + csl] = q4k_tp_2pc_commit_token(fseq);
+                            hvotes[csl * (size_t) q4k_tp_max_ranks + (size_t) sr] = q4k_tp_2pc_ok_vote(fseq);
+                            hacks[csl * (size_t) q4k_tp_max_ranks + (size_t) sr]  = fseq;
+                        }
+                        hcoord[csl] = q4k_tp_2pc_commit_token(fseq);
+                    } else {
+                        for (int sr = 0; sr < n; ++sr) {
+                            d_fast_commit_decisions[slot][(size_t) sr][csl] = q4k_tp_2pc_commit_token(fseq);
+                            d_fast_commit_votes[slot][0][csl * (size_t) q4k_tp_max_ranks + (size_t) sr] =
+                                q4k_tp_2pc_ok_vote(fseq);
+                            d_fast_commit_acks[slot][0][csl * (size_t) q4k_tp_max_ranks + (size_t) sr] = fseq;
+                        }
+                        d_fast_coord_decisions[slot][0][csl] = q4k_tp_2pc_commit_token(fseq);
+                    }
 #endif
                     if (!owner.try_all_reduce_fast_1k(sv.data(), ctd.data(), td.data(), kTestN, nullptr)) {
                         test_ok = false;
@@ -6646,6 +7406,20 @@ struct TpA2aCommunicator::Impl {
                 if (cqnode->host_ptrs.size() < cqnode->host_ptrs.capacity()) cqnode->host_ptrs.push_back(h_fault);
                 h_fault = nullptr;
             }
+            for (int sl = 0; sl < 2; ++sl) {
+                if (h_fast_host_mem[sl] != nullptr && cqnode != nullptr) {
+                    if (cqnode->host_ptrs.size() < cqnode->host_ptrs.capacity()) {
+                        cqnode->host_ptrs.push_back(h_fast_host_mem[sl]);
+                    }
+                    h_fast_host_mem[sl] = nullptr;
+                }
+                std::fill(d_fast_host_buf[sl].begin(), d_fast_host_buf[sl].end(), nullptr);
+                std::fill(d_fast_host_flag[sl].begin(), d_fast_host_flag[sl].end(), nullptr);
+                std::fill(d_fast_host_votes[sl].begin(), d_fast_host_votes[sl].end(), nullptr);
+                std::fill(d_fast_host_coord_dec[sl].begin(), d_fast_host_coord_dec[sl].end(), nullptr);
+                std::fill(d_fast_host_acks[sl].begin(), d_fast_host_acks[sl].end(), nullptr);
+                std::fill(d_fast_host_peer_dec[sl].begin(), d_fast_host_peer_dec[sl].end(), nullptr);
+            }
             if (h_in != nullptr && cqnode != nullptr) {
                 if (cqnode->host_ptrs.size() < cqnode->host_ptrs.capacity()) cqnode->host_ptrs.push_back(h_in);
                 h_in = nullptr;
@@ -6657,11 +7431,14 @@ struct TpA2aCommunicator::Impl {
             if (cqnode != nullptr) {
                 q4g_tp_quarantine_push_node(cqnode.release());
             }
-            bar_ready         = false;
-            device_sync_ready = false;
-            fast_1k_enabled   = false;
-            hier_enabled      = false;
-            all_fault_ready   = false;
+            bar_ready               = false;
+            device_sync_ready       = false;
+            fast_1k_enabled         = false;
+            fast_1k_host_mapped     = false;
+            fast_1k_host_mapped_2pc = false;
+            hier_enabled            = false;
+            all_fault_ready         = false;
+            clear_fast_bank_stream_tracking();
         };
 
         const bool any_outstanding = (stream_outstanding_mask != 0u);
@@ -6780,12 +7557,18 @@ struct TpA2aCommunicator::Impl {
                     for (int sl = 0; sl < 2; ++sl) {
                         if ((size_t) r < d_fast_flag[sl].size() && d_fast_flag[sl][(size_t) r]) {
                             Q4G_CHECK(Q4G(MemsetAsync)(d_fast_flag[sl][(size_t) r], 0, fast_flag_bytes, rs));
+                        }
+                        if ((size_t) r < d_fast_commit_decisions[sl].size() && d_fast_commit_decisions[sl][(size_t) r]) {
                             Q4G_CHECK(Q4G(MemsetAsync)(d_fast_commit_decisions[sl][(size_t) r], 0, decs_bytes, rs));
-                            if (r == 0) {
-                                Q4G_CHECK(Q4G(MemsetAsync)(d_fast_commit_votes[sl][0], 0, votes_bytes, rs));
-                                Q4G_CHECK(Q4G(MemsetAsync)(d_fast_coord_decisions[sl][0], 0, decs_bytes, rs));
-                                Q4G_CHECK(Q4G(MemsetAsync)(d_fast_commit_acks[sl][0], 0, votes_bytes, rs));
-                            }
+                        }
+                        if (r == 0 && !d_fast_commit_votes[sl].empty() && d_fast_commit_votes[sl][0]) {
+                            Q4G_CHECK(Q4G(MemsetAsync)(d_fast_commit_votes[sl][0], 0, votes_bytes, rs));
+                        }
+                        if (r == 0 && !d_fast_coord_decisions[sl].empty() && d_fast_coord_decisions[sl][0]) {
+                            Q4G_CHECK(Q4G(MemsetAsync)(d_fast_coord_decisions[sl][0], 0, decs_bytes, rs));
+                        }
+                        if (r == 0 && !d_fast_commit_acks[sl].empty() && d_fast_commit_acks[sl][0]) {
+                            Q4G_CHECK(Q4G(MemsetAsync)(d_fast_commit_acks[sl][0], 0, votes_bytes, rs));
                         }
                     }
                 }
@@ -6819,9 +7602,11 @@ struct TpA2aCommunicator::Impl {
             bar_last_credited_step_epoch = 0u;
             for (int r = 0; r < n; ++r) bar_rank_last_seq_off[r].store(-1, std::memory_order_relaxed);
         } else if (kind == CanaryKind::Fast1k) {
+            reset_fast_host_ctrl_on_host();
             fast_seq             = 0u;
             fast_bank_pending[0] = false;
             fast_bank_pending[1] = false;
+            clear_fast_bank_stream_tracking();
         } else {
             for (int r = 0; r < n; ++r) sync_host_logical_seq[r] = 0u;
         }
@@ -7679,6 +8464,12 @@ TpA2aCommunicator::TpA2aCommunicator(std::vector<int> device_ids,
         impl_->d_fast_coord_decisions[sl].assign((size_t) n, nullptr);
         impl_->d_fast_commit_acks[sl].assign((size_t) n, nullptr);
         impl_->d_fast_commit_decisions[sl].assign((size_t) n, nullptr);
+        impl_->d_fast_host_buf[sl].assign((size_t) n, nullptr);
+        impl_->d_fast_host_flag[sl].assign((size_t) n, nullptr);
+        impl_->d_fast_host_votes[sl].assign((size_t) n, nullptr);
+        impl_->d_fast_host_coord_dec[sl].assign((size_t) n, nullptr);
+        impl_->d_fast_host_acks[sl].assign((size_t) n, nullptr);
+        impl_->d_fast_host_peer_dec[sl].assign((size_t) n, nullptr);
         impl_->d_rs_recv[sl].assign((size_t) n, nullptr);
         impl_->d_sync_recv[sl].assign((size_t) n, nullptr);
     }
@@ -8099,24 +8890,123 @@ TpA2aCommunicator::TpA2aCommunicator(std::vector<int> device_ids,
             const size_t fast_slot_b = (size_t) n * kFast1kMaxFloats * sizeof(uint16_t);
             const size_t flag_b      = (size_t) q4k_tp_max_ranks * sizeof(uint64_t);
             const size_t stage_b     = kFast1kMaxFloats * sizeof(float);
+
+            bool host_map_supported = impl_->all_fault_ready;
+            if (host_map_supported) {
+                for (int r = 0; r < n; ++r) {
+                    q4g_device_prop_t pr{};
+                    if (Q4G(GetDeviceProperties)(&pr, impl_->devices[(size_t) r]) != Q4G(Success) ||
+                        pr.canMapHostMemory == 0) {
+                        (void) Q4G(GetLastError)();
+                        host_map_supported = false;
+                        break;
+                    }
+                }
+            }
+            const int  hm_mode = q4g_tp_fast_hostmap_mode();
+            bool       use_host_map =
+                host_map_supported && ((hm_mode == 1) || (hm_mode == 2 && impl_->is_multi_numa && n >= 5));
+            bool all_host_native_atomic_ok = false;
+#    if defined(Q4_GPU_CUDA)
+            if (use_host_map && !impl_->use_non_atomic_2pc) {
+                all_host_native_atomic_ok = true;
+                for (int r = 0; r < n; ++r) {
+                    int host_atom = 0;
+                    if (cudaDeviceGetAttribute(&host_atom, cudaDevAttrHostNativeAtomicSupported,
+                                               impl_->devices[(size_t) r]) != cudaSuccess ||
+                        host_atom == 0) {
+                        (void) cudaGetLastError();
+                        all_host_native_atomic_ok = false;
+                        break;
+                    }
+                }
+            }
+#    endif
+            bool use_host_map_2pc = use_host_map && (impl_->use_non_atomic_2pc || all_host_native_atomic_ok);
+
+            if (use_host_map) {
+                const Impl::FastHostLayout layout = Impl::compute_fast_host_layout(n, use_host_map_2pc);
+                bool hm_ok = true;
+                for (int sl = 0; sl < 2 && hm_ok; ++sl) {
+                    void * hm_raw = nullptr;
+                    if (Q4G(SetDevice)(impl_->devices[0]) != Q4G(Success) ||
+                        q4g_malloc_host_mapped(&hm_raw, layout.total_bytes) != Q4G(Success) || hm_raw == nullptr) {
+                        (void) Q4G(GetLastError)();
+                        hm_ok = false;
+                        break;
+                    }
+                    impl_->h_fast_host_mem[sl] = static_cast<uint8_t *>(hm_raw);
+                    std::memset(impl_->h_fast_host_mem[sl], 0, layout.total_bytes);
+                    for (int r = 0; r < n && hm_ok; ++r) {
+                        void * dp_base = nullptr;
+                        if (Q4G(SetDevice)(impl_->devices[(size_t) r]) != Q4G(Success) ||
+                            q4g_host_device_ptr(&dp_base, impl_->h_fast_host_mem[sl]) != Q4G(Success) ||
+                            dp_base == nullptr) {
+                            (void) Q4G(GetLastError)();
+                            hm_ok = false;
+                            break;
+                        }
+                        uint8_t * base = static_cast<uint8_t *>(dp_base);
+                        impl_->d_fast_host_buf[sl][(size_t) r]  = reinterpret_cast<uint16_t *>(base);
+                        impl_->d_fast_host_flag[sl][(size_t) r] = reinterpret_cast<uint64_t *>(base + layout.off_flag);
+                        if (use_host_map_2pc) {
+                            impl_->d_fast_host_votes[sl][(size_t) r] =
+                                reinterpret_cast<uint64_t *>(base + layout.off_votes);
+                            impl_->d_fast_host_coord_dec[sl][(size_t) r] =
+                                reinterpret_cast<uint64_t *>(base + layout.off_coord_dec);
+                            impl_->d_fast_host_acks[sl][(size_t) r] =
+                                reinterpret_cast<uint64_t *>(base + layout.off_acks);
+                            impl_->d_fast_host_peer_dec[sl][(size_t) r] =
+                                reinterpret_cast<uint64_t *>(base + layout.off_peer_dec);
+                        }
+                    }
+                }
+                if (hm_ok) {
+                    impl_->fast_host_layout        = layout;
+                    impl_->fast_1k_host_mapped     = true;
+                    impl_->fast_1k_host_mapped_2pc = use_host_map_2pc;
+                } else {
+                    for (int sl = 0; sl < 2; ++sl) {
+                        if (impl_->h_fast_host_mem[sl] != nullptr) {
+                            (void) q4g_free_host(impl_->h_fast_host_mem[sl]);
+                            impl_->h_fast_host_mem[sl] = nullptr;
+                        }
+                        std::fill(impl_->d_fast_host_buf[sl].begin(), impl_->d_fast_host_buf[sl].end(), nullptr);
+                        std::fill(impl_->d_fast_host_flag[sl].begin(), impl_->d_fast_host_flag[sl].end(), nullptr);
+                        std::fill(impl_->d_fast_host_votes[sl].begin(), impl_->d_fast_host_votes[sl].end(), nullptr);
+                        std::fill(impl_->d_fast_host_coord_dec[sl].begin(), impl_->d_fast_host_coord_dec[sl].end(), nullptr);
+                        std::fill(impl_->d_fast_host_acks[sl].begin(), impl_->d_fast_host_acks[sl].end(), nullptr);
+                        std::fill(impl_->d_fast_host_peer_dec[sl].begin(), impl_->d_fast_host_peer_dec[sl].end(), nullptr);
+                    }
+                    use_host_map     = false;
+                    use_host_map_2pc = false;
+                }
+            }
+
             for (int sl = 0; sl < 2; ++sl) {
                 for (int r = 0; r < n; ++r) {
                     Q4G_CHECK(Q4G(SetDevice)(impl_->devices[r]));
-                    Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_buf[sl][r]), fast_slot_b));
-                    Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_flag[sl][r]), flag_b));
                     Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_stage[sl][r]), stage_b));
-                    Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_commit_decisions[sl][r]), decs_bytes));
-                    if (r == 0) {
-                        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_commit_votes[sl][0]), votes_bytes));
-                        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_coord_decisions[sl][0]), decs_bytes));
-                        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_commit_acks[sl][0]), votes_bytes));
-                        Q4G_CHECK(Q4G(MemsetAsync)(impl_->d_fast_commit_votes[sl][0], 0, votes_bytes, impl_->streams[0]));
-                        Q4G_CHECK(Q4G(MemsetAsync)(impl_->d_fast_coord_decisions[sl][0], 0, decs_bytes, impl_->streams[0]));
-                        Q4G_CHECK(Q4G(MemsetAsync)(impl_->d_fast_commit_acks[sl][0], 0, votes_bytes, impl_->streams[0]));
+                    if (!use_host_map) {
+                        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_buf[sl][r]), fast_slot_b));
+                        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_flag[sl][r]), flag_b));
+                        Q4G_CHECK(Q4G(MemsetAsync)(impl_->d_fast_flag[sl][r], 0, flag_b, impl_->streams[r]));
                     }
-                    Q4G_CHECK(Q4G(MemsetAsync)(impl_->d_fast_flag[sl][r], 0, flag_b, impl_->streams[r]));
-                    Q4G_CHECK(Q4G(MemsetAsync)(impl_->d_fast_commit_decisions[sl][r], 0, decs_bytes, impl_->streams[r]));
-                    Q4G_CHECK(Q4G(StreamSynchronize)(impl_->streams[r]));
+                    if (!use_host_map_2pc) {
+                        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_commit_decisions[sl][r]), decs_bytes));
+                        if (r == 0) {
+                            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_commit_votes[sl][0]), votes_bytes));
+                            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_coord_decisions[sl][0]), decs_bytes));
+                            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_commit_acks[sl][0]), votes_bytes));
+                            Q4G_CHECK(Q4G(MemsetAsync)(impl_->d_fast_commit_votes[sl][0], 0, votes_bytes, impl_->streams[0]));
+                            Q4G_CHECK(Q4G(MemsetAsync)(impl_->d_fast_coord_decisions[sl][0], 0, decs_bytes, impl_->streams[0]));
+                            Q4G_CHECK(Q4G(MemsetAsync)(impl_->d_fast_commit_acks[sl][0], 0, votes_bytes, impl_->streams[0]));
+                        }
+                        Q4G_CHECK(Q4G(MemsetAsync)(impl_->d_fast_commit_decisions[sl][r], 0, decs_bytes, impl_->streams[r]));
+                    }
+                    if (!use_host_map || !use_host_map_2pc) {
+                        Q4G_CHECK(Q4G(StreamSynchronize)(impl_->streams[r]));
+                    }
                 }
             }
             impl_->fast_1k_enabled = true;
@@ -8612,196 +9502,369 @@ void TpA2aCommunicator::all_reduce(const std::vector<const float *> &rank_in,
     commit_deferred_credit_locked(*impl_, tok);
 }
 
+template <class ImplT>
+bool try_all_reduce_fast_1k_impl(ImplT & impl,
+                                 void *const * rank_streams,
+                                 const float *const * rank_in,
+                                 float *const * rank_out,
+                                 size_t n_floats,
+                                 const float *const * rank_residual,
+                                 bool fp32_wire,
+                                 const char * where) {
+    std::unique_lock<q4g_rw_mutex> slk(impl.submit_mu);
+    if (impl.active_group_gen != 0u) return false;
+    // R43: Propagate observed faults / quarantine immediately on fast path before any more enqueues!
+    BarrierFaultInfo fi{};
+    if (impl.poll_live_fault(&fi) || impl.quarantined.load(std::memory_order_acquire) ||
+        impl.fault_latched.load(std::memory_order_acquire) ||
+        impl.needs_refill_latched.load(std::memory_order_acquire) || impl.canary_unretired) {
+        throw std::runtime_error(std::string("TpA2aCommunicator::") + where + ": communicator is faulted or quarantined");
+    }
+    const size_t max_fast_floats = fp32_wire ? kFast1kFp32MaxFloats : kFast1kMaxFloats;
+    if (!impl.all_fault_ready || !impl.fast_1k_enabled || !rank_streams || !rank_in || !rank_out ||
+        n_floats == 0u || n_floats > max_fast_floats || n_floats > impl.max_floats) {
+        return false;
+    }
+    const int n = (int) impl.devices.size();
+    // R39: Validate EVERY rank's input and output pointer on the host BEFORE changing sequence or launching ANY rank!
+    for (int r = 0; r < n; ++r) {
+        if (rank_in[r] == nullptr || rank_out[r] == nullptr) {
+            {
+                std::lock_guard<std::mutex> alk(impl.rank_agree_mu);
+                impl.last_call = LastCallInfo{};
+            }
+            throw std::invalid_argument(std::string("TpA2aCommunicator::") + where + ": null rank_in or rank_out pointer");
+        }
+    }
+    // R31: Reject capture on fast path until replay allocates a fresh generation (NEVER credit a skipped capturing stream!).
+    // On CUDA, non-default streams carry their own context so cudaStreamIsCapturing requires no SetDevice.
+    for (int r = 0; r < n; ++r) {
+        q4g_stream_t cs = static_cast<q4g_stream_t>(rank_streams[r]);
+#if !defined(Q4_GPU_CUDA) || defined(Q4_GPU_EMU)
+        Q4G_CHECK(Q4G(SetDevice)(impl.devices[(size_t) r]));
+#else
+        if (reinterpret_cast<uintptr_t>(cs) <= 2u) {
+            Q4G_CHECK(Q4G(SetDevice)(impl.devices[(size_t) r]));
+        }
+#endif
+        if (q4g_tp_stream_is_capturing_checked(cs)) {
+            return false;
+        }
+    }
+    // R34: Amortize EventQuery retirement polling across every 4 calls (or near ring capacity) whenever an
+    // immutable checkpoint is armed, eliminating redundant per-call SetDevice/EventQuery overhead while
+    // preserving immediate retirement on sync_all() and flush_rank_accounting().
+    bool   need_retire_poll = false;
+    size_t pending_cnt      = 0u;
+    {
+        std::lock_guard<std::mutex> alk(impl.rank_agree_mu);
+        pending_cnt = impl.pending_fast_tail - impl.pending_fast_head;
+        if (impl.fast_retire_cp_head < impl.fast_retire_cp_tail) {
+            const bool near_cap = (pending_cnt >= ImplT::kMaxPendingRankOps - 32u);
+            const bool periodic = ((impl.fast_seq & 3u) == 0u);
+            need_retire_poll    = near_cap || periodic || impl.test_fail_retire_query_fatal;
+        }
+    }
+    if (need_retire_poll) {
+        try {
+            impl.try_retire_completed_fast_ops_locked();
+        } catch (...) {
+            (void) impl.abort_group_locked(true);
+            throw;
+        }
+        // R43: Re-check fault immediately after retirement poll so a newly observed fault blocks further enqueues!
+        if (impl.poll_live_fault(&fi) || impl.quarantined.load(std::memory_order_acquire) ||
+            impl.fault_latched.load(std::memory_order_acquire)) {
+            throw std::runtime_error(std::string("TpA2aCommunicator::") + where + ": fault observed prior to enqueue");
+        }
+        {
+            std::lock_guard<std::mutex> alk(impl.rank_agree_mu);
+            pending_cnt = impl.pending_fast_tail - impl.pending_fast_head;
+        }
+    }
+    if (pending_cnt >= ImplT::kMaxPendingRankOps) {
+        throw std::runtime_error(std::string("TpA2aCommunicator::") + where +
+                                 ": pending accounting capacity exceeded; call sync_all()");
+    }
+    // B02: Acquire live peer admission lease before peer submission.
+    q4g_peer_admission_lease peer_lease;
+    if (impl.devices.size() > 1u) {
+        peer_lease = q4g_peer_acquire_admission_lease(impl.mesh_ctx_gen);
+        if (!peer_lease.ok()) {
+            impl.quarantined.store(true, std::memory_order_release);
+            impl.invalidate_all_graphs();
+            throw std::runtime_error(std::string("TpA2aCommunicator::") + where +
+                                     ": peer context generation invalidated");
+        }
+    }
+    const uint64_t next_seq       = impl.fast_seq + 1u;
+    const int      bank           = (int) (next_seq & 1u);
+    const bool     need_bank_wait = (n > 1) && impl.fast_bank_pending[bank];
+    const int      cur_ev_set     = impl.fast_bank_active_set[bank];
+    const int      next_ev_set    = cur_ev_set ^ 1;
+
+    // Pre-fetch optional every-16th immutable retirement checkpoint event handles so recording folds
+    // directly into the single per-rank SetDevice loop below with zero extra SetDevice passes.
+    size_t      tail_after = 0u;
+    size_t      cp_idx     = 0u;
+    bool        want_cp    = false;
+    q4g_event_t cp_evs[q4k_tp_max_ranks] = {};
+    {
+        std::lock_guard<std::mutex> alk(impl.rank_agree_mu);
+        tail_after = impl.pending_fast_tail + 1u;
+        if ((tail_after & 15u) == 0u) {
+            cp_idx = (tail_after >> 4) - 1u;
+            if (cp_idx >= impl.fast_retire_cp_head &&
+                (cp_idx - impl.fast_retire_cp_head) < ImplT::kMaxRetireCheckpoints) {
+                for (int r = 0; r < n; ++r) {
+                    cp_evs[r] = impl.fast_retire_cps[cp_idx % ImplT::kMaxRetireCheckpoints].ev[r];
+                }
+                want_cp = true;
+            }
+        }
+    }
+
+    for (int r = 0; r < n; ++r) {
+        impl.record_touched_stream(r, static_cast<q4g_stream_t>(rank_streams[r]));
+    }
+    impl.fast_seq = next_seq;
+#if defined(Q4_GPU_EMU)
+    const bool has_2pc_test_hooks =
+        (impl.test_2pc_pre_decide != nullptr) || (impl.test_2pc_post_vote != nullptr) ||
+        (impl.test_2pc_pre_copy != nullptr);
+    // In synchronous CPU-EMU, rank 0 executes before ranks 1..n-1 launch; mirror peer wire buffers,
+    // arrival flags, and 2PC tokens for bank `bank` so all ranks run reduce & 2PC commit cleanly.
+    if (n > 1) {
+        const size_t csl = (size_t) (next_seq & (q4k_tp_2pc_slots - 1u));
+        if (impl.fast_1k_host_mapped && impl.h_fast_host_mem[bank] != nullptr) {
+            uint16_t * hbuf  = reinterpret_cast<uint16_t *>(impl.h_fast_host_mem[bank]);
+            uint64_t * hflag = reinterpret_cast<uint64_t *>(impl.h_fast_host_mem[bank] + impl.fast_host_layout.off_flag);
+            for (int sr = 0; sr < n; ++sr) {
+                uint16_t * dst_raw = hbuf + (size_t) sr * kFast1kMaxFloats;
+                if (fp32_wire) {
+                    std::memcpy(dst_raw, rank_in[sr], n_floats * sizeof(float));
+                } else {
+                    for (size_t i = 0; i < n_floats; ++i) dst_raw[i] = q4::fp32_to_bf16(rank_in[sr][i]);
+                }
+                hflag[(size_t) sr * kFast1kFlagStrideU64] = next_seq;
+            }
+        } else {
+            for (int sr = 0; sr < n; ++sr) {
+                for (int dr = 0; dr < n; ++dr) {
+                    uint16_t * dst_raw = impl.d_fast_buf[bank][(size_t) dr] + (size_t) sr * kFast1kMaxFloats;
+                    if (fp32_wire) {
+                        std::memcpy(dst_raw, rank_in[sr], n_floats * sizeof(float));
+                    } else {
+                        for (size_t i = 0; i < n_floats; ++i) dst_raw[i] = q4::fp32_to_bf16(rank_in[sr][i]);
+                    }
+                }
+                for (int p = 0; p < n; ++p) impl.d_fast_flag[bank][(size_t) sr][p] = next_seq;
+            }
+        }
+        if (impl.fast_1k_host_mapped_2pc && impl.h_fast_host_mem[bank] != nullptr) {
+            uint64_t * hvotes =
+                reinterpret_cast<uint64_t *>(impl.h_fast_host_mem[bank] + impl.fast_host_layout.off_votes);
+            uint64_t * hcoord =
+                reinterpret_cast<uint64_t *>(impl.h_fast_host_mem[bank] + impl.fast_host_layout.off_coord_dec);
+            uint64_t * hacks =
+                reinterpret_cast<uint64_t *>(impl.h_fast_host_mem[bank] + impl.fast_host_layout.off_acks);
+            uint64_t * hpeer =
+                reinterpret_cast<uint64_t *>(impl.h_fast_host_mem[bank] + impl.fast_host_layout.off_peer_dec);
+            for (int sr = 0; sr < n; ++sr) {
+                hpeer[(size_t) sr * (size_t) q4k_tp_2pc_slots + csl] = q4k_tp_2pc_commit_token(next_seq);
+                hvotes[csl * (size_t) q4k_tp_max_ranks + (size_t) sr] = q4k_tp_2pc_ok_vote(next_seq);
+                hacks[csl * (size_t) q4k_tp_max_ranks + (size_t) sr]  = next_seq;
+            }
+            hcoord[csl] = q4k_tp_2pc_commit_token(next_seq);
+        } else {
+            for (int sr = 0; sr < n; ++sr) {
+                impl.d_fast_commit_decisions[bank][(size_t) sr][csl] = q4k_tp_2pc_commit_token(next_seq);
+                impl.d_fast_commit_votes[bank][0][csl * (size_t) q4k_tp_max_ranks + (size_t) sr] =
+                    q4k_tp_2pc_ok_vote(next_seq);
+                if (!impl.d_fast_commit_acks[bank].empty() && impl.d_fast_commit_acks[bank][0] != nullptr) {
+                    impl.d_fast_commit_acks[bank][0][csl * (size_t) q4k_tp_max_ranks + (size_t) sr] = next_seq;
+                }
+            }
+            impl.d_fast_coord_decisions[bank][0][csl] = q4k_tp_2pc_commit_token(next_seq);
+        }
+    }
+#endif
+    void (*k_fused)(const q4a_tp_allreduce_1k_fused) =
+        fp32_wire ? &q4g_tp_allreduce_1k_fp32_fused_entry<512> : &q4g_tp_allreduce_1k_fused_entry<512>;
+
+    try {
+        // Single per-rank SetDevice loop: bank wait (reading cur_ev_set) -> stream-switch order ->
+        // fused 1-kernel reduce+2PC launch -> bank done EventRecord (writing next_ev_set) ->
+        // optional every-16th retirement checkpoint EventRecord.
+        for (int r = 0; r < n; ++r) {
+            Q4G_CHECK(Q4G(SetDevice)(impl.devices[(size_t) r]));
+            q4g_stream_t cs = static_cast<q4g_stream_t>(rank_streams[r]);
+
+            // R31: Wait for prior consumers of bank `bank` BEFORE reusing stage/flag/vote/decision storage!
+            if (need_bank_wait) {
+                for (int p = 0; p < n; ++p) {
+                    if (p == r && impl.has_fast_bank_done_stream[bank][cur_ev_set][r] &&
+                        impl.fast_bank_done_stream[bank][cur_ev_set][r] == cs) {
+                        continue;
+                    }
+                    if (impl.fast_bank_done_ev[bank][cur_ev_set][(size_t) p] != nullptr) {
+                        Q4G_CHECK(Q4G(StreamWaitEvent)(cs, impl.fast_bank_done_ev[bank][cur_ev_set][(size_t) p], 0));
+                    }
+                }
+            }
+
+            impl.order_rank_stream_switch(r, cs, false);
+            impl.maybe_fail_launch_rank(r);
+            impl.gpu_launches.fetch_add(1u, std::memory_order_relaxed);
+
+            // A04 / R31: Phase 1 writes to bank-isolated d_fast_stage[bank][r]; inline 2PC commit publishes
+            // to rank_out[r] ONLY on authoritative atomic COMMIT!
+            q4a_tp_allreduce_1k_fused af{};
+            af.base.d_in           = rank_in[r];
+            af.base.d_res          = rank_residual ? rank_residual[r] : nullptr;
+            af.base.d_out          = impl.d_fast_stage[bank][(size_t) r];
+            af.base.d_fault        = impl.d_fault[(size_t) r];
+            af.base.d_fault_winner = impl.d_fault_winner[(size_t) r];
+            af.base.timeout_ticks  = impl.fast_1k_timeout_ticks;
+            af.base.seq            = next_seq;
+            af.base.n              = (uint32_t) n_floats;
+            af.base.my_rank        = r;
+            af.base.n_ranks        = n;
+            if (impl.fast_1k_host_mapped) {
+                af.base.single_write_shared = 1u;
+                af.base.local_flag_stride   = (uint32_t) kFast1kFlagStrideU64;
+                af.base.local_flag          = impl.d_fast_host_flag[bank][(size_t) r];
+                af.base.peer_flag[0]        = impl.d_fast_host_flag[bank][(size_t) r] + (size_t) r * kFast1kFlagStrideU64;
+                af.base.peer_buf[0]         = impl.d_fast_host_buf[bank][(size_t) r] + (size_t) r * kFast1kMaxFloats;
+                for (int p = 0; p < n; ++p) {
+                    af.base.local_buf[p] = impl.d_fast_host_buf[bank][(size_t) r] + (size_t) p * kFast1kMaxFloats;
+                }
+            } else {
+                af.base.single_write_shared = 0u;
+                af.base.local_flag_stride   = 1u;
+                af.base.local_flag          = impl.d_fast_flag[bank][(size_t) r];
+                for (int p = 0; p < n; ++p) {
+                    af.base.peer_buf[p]  = impl.d_fast_buf[bank][(size_t) p] + (size_t) r * kFast1kMaxFloats;
+                    af.base.local_buf[p] = impl.d_fast_buf[bank][(size_t) r] + (size_t) p * kFast1kMaxFloats;
+                    af.base.peer_flag[p] = impl.d_fast_flag[bank][(size_t) p] + r;
+                }
+            }
+
+            af.commit_hdr.explicit_gen   = next_seq;
+            af.commit_hdr.d_fault        = impl.d_fault[(size_t) r];
+            af.commit_hdr.d_fault_winner = impl.d_fault_winner[(size_t) r];
+            af.commit_hdr.timeout_ticks  = impl.fast_1k_timeout_ticks;
+            af.commit_hdr.algo_id        = q4k_tp_algo_fast_1k;
+            af.commit_hdr.non_atomic_2pc = impl.use_non_atomic_2pc ? 1u : 0u;
+            af.commit_hdr.my_rank        = r;
+            af.commit_hdr.n_ranks        = n;
+            if (impl.fast_1k_host_mapped_2pc) {
+                af.commit_hdr.coord_votes     = impl.d_fast_host_votes[bank][(size_t) r];
+                af.commit_hdr.coord_decisions = impl.d_fast_host_coord_dec[bank][(size_t) r];
+                af.commit_hdr.coord_acks      = impl.d_fast_host_acks[bank][(size_t) r];
+                for (int p = 0; p < n; ++p) {
+                    af.commit_hdr.peer_decisions[p] =
+                        impl.d_fast_host_peer_dec[bank][(size_t) r] + (size_t) p * (size_t) q4k_tp_2pc_slots;
+                }
+            } else {
+                af.commit_hdr.coord_votes     = impl.d_fast_commit_votes[bank][0];
+                af.commit_hdr.coord_decisions = impl.d_fast_coord_decisions[bank][0];
+                af.commit_hdr.coord_acks      = impl.d_fast_commit_acks[bank][0];
+                for (int p = 0; p < n; ++p) {
+                    af.commit_hdr.peer_decisions[p] = impl.d_fast_commit_decisions[bank][(size_t) p];
+                }
+            }
+            af.d_final_dst = rank_out[r];
+
+#if defined(Q4_GPU_EMU)
+            if (has_2pc_test_hooks) {
+                void (*k_split)(const q4a_tp_allreduce_1k) =
+                    fp32_wire ? &q4g_tp_allreduce_1k_fp32_entry<512> : &q4g_tp_allreduce_1k_entry<512>;
+                Q4_LAUNCH(k_split, dim3(1u, 1u, 1u), dim3(512u), q4k_tp_sync_lds_bytes, cs, af.base);
+                Q4G_CHECK(Q4G(GetLastError)());
+                q4a_tp_commit_stage_f32 ca{};
+                ca.hdr                     = af.commit_hdr;
+                ca.hdr.emu_pre_decide_hook = impl.test_2pc_pre_decide;
+                ca.hdr.emu_post_vote_hook  = impl.test_2pc_post_vote;
+                ca.hdr.emu_pre_copy_hook   = impl.test_2pc_pre_copy;
+                ca.hdr.emu_hook_ud         = impl.test_2pc_hook_ud;
+                ca.dst                     = rank_out[r];
+                ca.stage_src               = impl.d_fast_stage[bank][(size_t) r];
+                ca.n                       = (uint32_t) n_floats;
+                launch_commit_stage_f32(cs, ca);
+            } else {
+                Q4_LAUNCH(k_fused, dim3(1u, 1u, 1u), dim3(512u), q4k_tp_sync_lds_bytes, cs, af);
+                Q4G_CHECK(Q4G(GetLastError)());
+            }
+#else
+            Q4_LAUNCH(k_fused, dim3(1u, 1u, 1u), dim3(512u), q4k_tp_sync_lds_bytes, cs, af);
+            Q4G_CHECK(Q4G(GetLastError)());
+#endif
+
+            if (impl.fast_bank_done_ev[bank][next_ev_set][(size_t) r] != nullptr) {
+                Q4G_CHECK(Q4G(EventRecord)(impl.fast_bank_done_ev[bank][next_ev_set][(size_t) r], cs));
+                impl.fast_bank_done_stream[bank][next_ev_set][r]     = cs;
+                impl.has_fast_bank_done_stream[bank][next_ev_set][r] = true;
+            }
+            if (want_cp && cp_evs[r] != nullptr) {
+                Q4G_CHECK(Q4G(EventRecord)(cp_evs[r], cs));
+            }
+        }
+        if (need_bank_wait) ++impl.fast_bank_waits;
+        impl.fast_bank_active_set[bank] = next_ev_set;
+        impl.fast_bank_pending[bank]    = true;
+    } catch (...) {
+        peer_lease.release();
+        (void) impl.abort_group_locked(true);
+        throw;
+    }
+
+    const uint64_t wb = fp32_wire
+                            ? ((uint64_t) n * (uint64_t) n_floats * sizeof(float))
+                            : ((uint64_t) n * (uint64_t) (n - 1) * (uint64_t) n_floats * sizeof(uint16_t));
+    typename ImplT::PendingFastOp pf{};
+    pf.n_floats     = n_floats;
+    pf.wb           = wb;
+    pf.generation   = impl.alloc_gen.load(std::memory_order_acquire);
+    pf.wire_fmt     = fp32_wire ? WireFormat::Fp32 : WireFormat::Bf16;
+    pf.has_residual = (rank_residual != nullptr);
+    pf.bank         = bank;
+    pf.ev_set       = next_ev_set;
+    {
+        std::lock_guard<std::mutex> alk(impl.rank_agree_mu);
+        impl.pending_fast_ops[impl.pending_fast_tail % ImplT::kMaxPendingRankOps] = pf;
+        ++impl.pending_fast_tail;
+        // R34: Publish immutable checkpoint only after every rank's EventRecord succeeded!
+        if (want_cp && cp_idx >= impl.fast_retire_cp_head &&
+            (cp_idx - impl.fast_retire_cp_head) < ImplT::kMaxRetireCheckpoints) {
+            auto & cp     = impl.fast_retire_cps[cp_idx % ImplT::kMaxRetireCheckpoints];
+            cp.generation = (impl.fast_retire_cp_gen_seq << 32) | (uint64_t) cp_idx;
+            cp.op_end_idx = tail_after;
+            cp.armed      = true;
+            if (impl.fast_retire_cp_tail <= cp_idx) impl.fast_retire_cp_tail = cp_idx + 1u;
+        }
+    }
+    return true;
+}
+
 bool TpA2aCommunicator::try_all_reduce_fast_1k(void *const *rank_streams,
                                                const float *const *rank_in,
                                                float *const *rank_out,
                                                size_t n_floats,
                                                const float *const *rank_residual) {
     if (!impl_) return false;
-    std::unique_lock<q4g_rw_mutex> slk(impl_->submit_mu);
-    if (impl_->active_group_gen != 0u) return false;
-    // R43: Propagate observed faults / quarantine immediately on fast path before any more enqueues!
-    BarrierFaultInfo fi{};
-    if (impl_->poll_live_fault(&fi) || impl_->quarantined.load(std::memory_order_acquire) ||
-        impl_->fault_latched.load(std::memory_order_acquire) ||
-        impl_->needs_refill_latched.load(std::memory_order_acquire) || impl_->canary_unretired) {
-        throw std::runtime_error("TpA2aCommunicator::try_all_reduce_fast_1k: communicator is faulted or quarantined");
-    }
-    if (!impl_->all_fault_ready || !impl_->fast_1k_enabled || !rank_streams || !rank_in || !rank_out ||
-        n_floats == 0u || n_floats > kFast1kMaxFloats || n_floats > impl_->max_floats) {
-        return false;
-    }
-    const int n = (int) impl_->devices.size();
-    // R39: Validate EVERY rank's input and output pointer on the host BEFORE changing sequence or launching ANY rank!
-    for (int r = 0; r < n; ++r) {
-        if (rank_in[r] == nullptr || rank_out[r] == nullptr) {
-            {
-                std::lock_guard<std::mutex> alk(impl_->rank_agree_mu);
-                impl_->last_call = LastCallInfo{};
-            }
-            throw std::invalid_argument("TpA2aCommunicator::try_all_reduce_fast_1k: null rank_in or rank_out pointer");
-        }
-    }
-    // R31: Reject capture on fast path until replay allocates a fresh generation (NEVER credit a skipped capturing stream!).
-    for (int r = 0; r < n; ++r) {
-        Q4G_CHECK(Q4G(SetDevice)(impl_->devices[(size_t) r]));
-        q4g_stream_t cs = static_cast<q4g_stream_t>(rank_streams[r]);
-        if (q4g_tp_stream_is_capturing_checked(cs)) {
-            return false;
-        }
-    }
-    // R34: Retire verified complete fast ops via immutable checkpoints before checking pending ring capacity.
-    try {
-        impl_->try_retire_completed_fast_ops_locked();
-    } catch (...) {
-        (void) impl_->abort_group_locked(true);
-        throw;
-    }
-    // R43: Re-check fault immediately after retirement poll so a newly observed fault blocks further enqueues!
-    if (impl_->poll_live_fault(&fi) || impl_->quarantined.load(std::memory_order_acquire) ||
-        impl_->fault_latched.load(std::memory_order_acquire)) {
-        throw std::runtime_error("TpA2aCommunicator::try_all_reduce_fast_1k: fault observed prior to enqueue");
-    }
-    {
-        std::lock_guard<std::mutex> alk(impl_->rank_agree_mu);
-        if ((impl_->pending_fast_tail - impl_->pending_fast_head) >= Impl::kMaxPendingRankOps) {
-            throw std::runtime_error(
-                "TpA2aCommunicator::try_all_reduce_fast_1k: pending accounting capacity exceeded; call sync_all()");
-        }
-    }
-    // B02: Acquire live peer admission lease before peer submission.
-    q4g_peer_admission_lease peer_lease;
-    if (impl_->devices.size() > 1u) {
-        peer_lease = q4g_peer_acquire_admission_lease(impl_->mesh_ctx_gen);
-        if (!peer_lease.ok()) {
-            impl_->quarantined.store(true, std::memory_order_release);
-            impl_->invalidate_all_graphs();
-            throw std::runtime_error(
-                "TpA2aCommunicator::try_all_reduce_fast_1k: peer context generation invalidated");
-        }
-    }
-    const uint64_t next_seq = impl_->fast_seq + 1u;
-    const int      bank     = (int) (next_seq & 1u);
-    void (*k)(const q4a_tp_allreduce_1k) = &q4g_tp_allreduce_1k_entry<512>;
+    return try_all_reduce_fast_1k_impl(*impl_, rank_streams, rank_in, rank_out, n_floats, rank_residual,
+                                       /*fp32_wire=*/false, "try_all_reduce_fast_1k");
+}
 
-    // R31: Wait for prior consumers of bank `bank` BEFORE reusing its output stage, flags, votes, or decisions!
-    impl_->wait_fast_bank_if_needed(bank, rank_streams);
-    for (int r = 0; r < n; ++r) {
-        impl_->record_touched_stream(r, static_cast<q4g_stream_t>(rank_streams[r]));
-    }
-    impl_->fast_seq = next_seq;
-#if defined(Q4_GPU_EMU)
-    // In synchronous CPU-EMU, rank 0 executes before ranks 1..n-1 launch; mirror peer BF16 buffers,
-    // arrival flags, and 2PC tokens for bank `bank` so all ranks run both reduce & 2PC commit kernels cleanly.
-    if (n > 1) {
-        const size_t csl = (size_t) (next_seq & (q4k_tp_2pc_slots - 1u));
-        for (int sr = 0; sr < n; ++sr) {
-            for (int dr = 0; dr < n; ++dr) {
-                uint16_t * dst_bf = impl_->d_fast_buf[bank][(size_t) dr] + (size_t) sr * kFast1kMaxFloats;
-                for (size_t i = 0; i < n_floats; ++i) dst_bf[i] = q4::fp32_to_bf16(rank_in[sr][i]);
-            }
-            for (int p = 0; p < n; ++p) impl_->d_fast_flag[bank][(size_t) sr][p] = next_seq;
-            impl_->d_fast_commit_decisions[bank][(size_t) sr][csl] = q4k_tp_2pc_commit_token(next_seq);
-            impl_->d_fast_commit_votes[bank][0][csl * (size_t) q4k_tp_max_ranks + (size_t) sr] =
-                q4k_tp_2pc_ok_vote(next_seq);
-            if (!impl_->d_fast_commit_acks[bank].empty() && impl_->d_fast_commit_acks[bank][0] != nullptr) {
-                impl_->d_fast_commit_acks[bank][0][csl * (size_t) q4k_tp_max_ranks + (size_t) sr] = next_seq;
-            }
-        }
-        impl_->d_fast_coord_decisions[bank][0][csl] = q4k_tp_2pc_commit_token(next_seq);
-    }
-#endif
-    int launched = 0;
-    int ev_set   = 0;
-    try {
-        for (int r = 0; r < n; ++r) {
-            Q4G_CHECK(Q4G(SetDevice)(impl_->devices[(size_t) r]));
-            q4g_stream_t cs = static_cast<q4g_stream_t>(rank_streams[r]);
-            impl_->order_rank_stream_switch(r, cs, false);
-            impl_->maybe_fail_launch_rank(r);
-            impl_->gpu_launches.fetch_add(1u, std::memory_order_relaxed);
-
-            // A04 / R31: Phase 1 writes to bank-isolated d_fast_stage[bank][r]; Phase 2 2PC commit publishes
-            // to rank_out[r] ONLY on authoritative atomic COMMIT!
-            q4a_tp_allreduce_1k a{};
-            a.d_in           = rank_in[r];
-            a.d_res          = rank_residual ? rank_residual[r] : nullptr;
-            a.d_out          = impl_->d_fast_stage[bank][(size_t) r];
-            a.local_flag     = impl_->d_fast_flag[bank][(size_t) r];
-            a.d_fault        = impl_->d_fault[(size_t) r];
-            a.d_fault_winner = impl_->d_fault_winner[(size_t) r];
-            a.timeout_ticks  = impl_->fast_1k_timeout_ticks;
-            a.seq            = next_seq;
-            a.n              = (uint32_t) n_floats;
-            a.my_rank        = r;
-            a.n_ranks        = n;
-            for (int p = 0; p < n; ++p) {
-                a.peer_buf[p]  = impl_->d_fast_buf[bank][(size_t) p] + (size_t) r * kFast1kMaxFloats;
-                a.local_buf[p] = impl_->d_fast_buf[bank][(size_t) r] + (size_t) p * kFast1kMaxFloats;
-                a.peer_flag[p] = impl_->d_fast_flag[bank][(size_t) p] + r;
-            }
-            Q4_LAUNCH(k, dim3(1u, 1u, 1u), dim3(512u), sizeof(uint32_t), cs, a);
-            Q4G_CHECK(Q4G(GetLastError)());
-            ++launched;
-
-            q4a_tp_commit_stage_f32 ca{};
-            ca.hdr.explicit_gen    = next_seq;
-            ca.hdr.coord_votes     = impl_->d_fast_commit_votes[bank][0];
-            ca.hdr.coord_decisions = impl_->d_fast_coord_decisions[bank][0];
-            ca.hdr.coord_acks      = impl_->d_fast_commit_acks[bank][0];
-            ca.hdr.d_fault         = impl_->d_fault[(size_t) r];
-            ca.hdr.d_fault_winner  = impl_->d_fault_winner[(size_t) r];
-            ca.hdr.timeout_ticks   = impl_->fast_1k_timeout_ticks;
-            ca.hdr.algo_id         = q4k_tp_algo_fast_1k;
-            ca.hdr.non_atomic_2pc  = impl_->use_non_atomic_2pc ? 1u : 0u;
-            ca.hdr.my_rank         = r;
-            ca.hdr.n_ranks         = n;
-#if defined(Q4_GPU_EMU)
-            ca.hdr.emu_pre_decide_hook = impl_->test_2pc_pre_decide;
-            ca.hdr.emu_post_vote_hook  = impl_->test_2pc_post_vote;
-            ca.hdr.emu_pre_copy_hook   = impl_->test_2pc_pre_copy;
-            ca.hdr.emu_hook_ud         = impl_->test_2pc_hook_ud;
-#endif
-            for (int p = 0; p < n; ++p) {
-                ca.hdr.peer_decisions[p] = impl_->d_fast_commit_decisions[bank][(size_t) p];
-            }
-            ca.dst       = rank_out[r];
-            ca.stage_src = impl_->d_fast_stage[bank][(size_t) r];
-            ca.n         = (uint32_t) n_floats;
-            launch_commit_stage_f32(cs, ca);
-        }
-        ev_set = impl_->record_fast_bank_done(bank, rank_streams);
-    } catch (...) {
-        peer_lease.release();
-        (void) impl_->abort_group_locked(true);
-        throw;
-    }
-
-    const uint64_t bf16_bytes = (uint64_t) n_floats * sizeof(uint16_t);
-    const uint64_t wb         = (uint64_t) n * (uint64_t) (n - 1) * bf16_bytes;
-    Impl::PendingFastOp pf{};
-    pf.n_floats     = n_floats;
-    pf.wb           = wb;
-    pf.generation   = impl_->alloc_gen.load(std::memory_order_acquire);
-    pf.has_residual = (rank_residual != nullptr);
-    pf.bank         = bank;
-    pf.ev_set       = ev_set;
-    size_t tail_after = 0u;
-    {
-        std::lock_guard<std::mutex> alk(impl_->rank_agree_mu);
-        impl_->pending_fast_ops[impl_->pending_fast_tail % Impl::kMaxPendingRankOps] = pf;
-        ++impl_->pending_fast_tail;
-        tail_after = impl_->pending_fast_tail;
-    }
-    // R34: Record immutable fast-1k checkpoint event every 16 calls so >4-call bursts never stall on bank reuse!
-    try {
-        impl_->maybe_record_fast_retire_checkpoint(tail_after, rank_streams);
-    } catch (...) {
-        peer_lease.release();
-        (void) impl_->abort_group_locked(true);
-        throw;
-    }
-    return true;
+bool TpA2aCommunicator::try_all_reduce_fast_1k_fp32(void *const *rank_streams,
+                                                    const float *const *rank_in,
+                                                    float *const *rank_out,
+                                                    size_t n_floats,
+                                                    const float *const *rank_residual) {
+    if (!impl_) return false;
+    return try_all_reduce_fast_1k_impl(*impl_, rank_streams, rank_in, rank_out, n_floats, rank_residual,
+                                       /*fp32_wire=*/true, "try_all_reduce_fast_1k_fp32");
 }
 
 bool TpA2aCommunicator::prefers_comm_streams(size_t n_floats, bool has_residual) const {
@@ -10844,6 +11907,7 @@ void TpA2aCommunicator::clear_fault_and_reset() {
         throw;
     }
 
+    impl_->reset_fast_host_ctrl_on_host();
     impl_->fast_seq                     = 0u;
     impl_->bar_host_seq                 = 1u;
     impl_->bar_step_stride              = 0u;
@@ -10859,6 +11923,7 @@ void TpA2aCommunicator::clear_fault_and_reset() {
     impl_->send_bank_pending[1]         = false;
     impl_->fast_bank_pending[0]         = false;
     impl_->fast_bank_pending[1]         = false;
+    impl_->clear_fast_bank_stream_tracking();
     for (int r = 0; r < q4k_tp_max_ranks; ++r) {
         impl_->bar_rank_last_seq_off[r].store(-1, std::memory_order_release);
         impl_->sync_host_logical_seq[r] = 0u;
@@ -11330,6 +12395,7 @@ bool TpA2aCommunicator::full_p2p_mesh() const { return impl_->full_p2p; }
 bool TpA2aCommunicator::full_p2p_copy_mesh() const { return impl_->full_p2p_copy; }
 bool TpA2aCommunicator::uses_non_atomic_2pc() const { return impl_->use_non_atomic_2pc; }
 bool TpA2aCommunicator::full_p2p_d2d_pull_mesh() const { return impl_->full_p2p_d2d_pull; }
+bool TpA2aCommunicator::fast_1k_host_mapped() const { return impl_ && impl_->fast_1k_host_mapped; }
 
 bool TpA2aCommunicator::p2p_pair(int dst_rank, int src_rank) const {
     const int n = (int) impl_->devices.size();
@@ -11931,24 +12997,52 @@ void TpA2aCommunicator::test_enable_fast_1k_emu() {
     const size_t stage_b     = kFast1kMaxFloats * sizeof(float);
     const size_t votes_b     = (size_t) q4k_tp_2pc_slots * (size_t) q4k_tp_max_ranks * sizeof(uint64_t);
     const size_t decs_b      = (size_t) q4k_tp_2pc_slots * sizeof(uint64_t);
-    for (int sl = 0; sl < 2; ++sl) {
-        for (int r = 0; r < n; ++r) {
-            Q4G_CHECK(Q4G(SetDevice)(impl_->devices[(size_t) r]));
-            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_buf[sl][(size_t) r]), fast_slot_b));
-            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_flag[sl][(size_t) r]), flag_b));
-            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_stage[sl][(size_t) r]), stage_b));
-            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_commit_decisions[sl][(size_t) r]), decs_b));
-            if (r == 0) {
-                Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_commit_votes[sl][0]), votes_b));
-                Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_coord_decisions[sl][0]), decs_b));
-                Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_commit_acks[sl][0]), votes_b));
-                Q4G_CHECK(Q4G(Memset)(impl_->d_fast_commit_votes[sl][0], 0, votes_b));
-                Q4G_CHECK(Q4G(Memset)(impl_->d_fast_coord_decisions[sl][0], 0, decs_b));
-                Q4G_CHECK(Q4G(Memset)(impl_->d_fast_commit_acks[sl][0], 0, votes_b));
+    const int    hm_mode     = q4g_tp_fast_hostmap_mode();
+    const bool   use_hm      = (hm_mode == 1) || (hm_mode == 2 && impl_->is_multi_numa && n >= 5);
+    if (use_hm) {
+        const Impl::FastHostLayout layout = Impl::compute_fast_host_layout(n, /*include_2pc=*/true);
+        for (int sl = 0; sl < 2; ++sl) {
+            void * hm_raw = nullptr;
+            Q4G_CHECK(q4g_malloc_host_mapped(&hm_raw, layout.total_bytes));
+            impl_->h_fast_host_mem[sl] = static_cast<uint8_t *>(hm_raw);
+            std::memset(impl_->h_fast_host_mem[sl], 0, layout.total_bytes);
+            for (int r = 0; r < n; ++r) {
+                Q4G_CHECK(Q4G(SetDevice)(impl_->devices[(size_t) r]));
+                void * dp_base = nullptr;
+                Q4G_CHECK(q4g_host_device_ptr(&dp_base, impl_->h_fast_host_mem[sl]));
+                uint8_t * base = static_cast<uint8_t *>(dp_base);
+                impl_->d_fast_host_buf[sl][(size_t) r]       = reinterpret_cast<uint16_t *>(base);
+                impl_->d_fast_host_flag[sl][(size_t) r]      = reinterpret_cast<uint64_t *>(base + layout.off_flag);
+                impl_->d_fast_host_votes[sl][(size_t) r]     = reinterpret_cast<uint64_t *>(base + layout.off_votes);
+                impl_->d_fast_host_coord_dec[sl][(size_t) r] = reinterpret_cast<uint64_t *>(base + layout.off_coord_dec);
+                impl_->d_fast_host_acks[sl][(size_t) r]      = reinterpret_cast<uint64_t *>(base + layout.off_acks);
+                impl_->d_fast_host_peer_dec[sl][(size_t) r]  = reinterpret_cast<uint64_t *>(base + layout.off_peer_dec);
+                Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_stage[sl][(size_t) r]), stage_b));
             }
-            Q4G_CHECK(Q4G(Memset)(impl_->d_fast_buf[sl][(size_t) r], 0, fast_slot_b));
-            Q4G_CHECK(Q4G(Memset)(impl_->d_fast_flag[sl][(size_t) r], 0, flag_b));
-            Q4G_CHECK(Q4G(Memset)(impl_->d_fast_commit_decisions[sl][(size_t) r], 0, decs_b));
+        }
+        impl_->fast_host_layout        = layout;
+        impl_->fast_1k_host_mapped     = true;
+        impl_->fast_1k_host_mapped_2pc = true;
+    } else {
+        for (int sl = 0; sl < 2; ++sl) {
+            for (int r = 0; r < n; ++r) {
+                Q4G_CHECK(Q4G(SetDevice)(impl_->devices[(size_t) r]));
+                Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_buf[sl][(size_t) r]), fast_slot_b));
+                Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_flag[sl][(size_t) r]), flag_b));
+                Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_stage[sl][(size_t) r]), stage_b));
+                Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_commit_decisions[sl][(size_t) r]), decs_b));
+                if (r == 0) {
+                    Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_commit_votes[sl][0]), votes_b));
+                    Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_coord_decisions[sl][0]), decs_b));
+                    Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&impl_->d_fast_commit_acks[sl][0]), votes_b));
+                    Q4G_CHECK(Q4G(Memset)(impl_->d_fast_commit_votes[sl][0], 0, votes_b));
+                    Q4G_CHECK(Q4G(Memset)(impl_->d_fast_coord_decisions[sl][0], 0, decs_b));
+                    Q4G_CHECK(Q4G(Memset)(impl_->d_fast_commit_acks[sl][0], 0, votes_b));
+                }
+                Q4G_CHECK(Q4G(Memset)(impl_->d_fast_buf[sl][(size_t) r], 0, fast_slot_b));
+                Q4G_CHECK(Q4G(Memset)(impl_->d_fast_flag[sl][(size_t) r], 0, flag_b));
+                Q4G_CHECK(Q4G(Memset)(impl_->d_fast_commit_decisions[sl][(size_t) r], 0, decs_b));
+            }
         }
     }
     if (impl_->fast_1k_timeout_ticks == 0u) impl_->fast_1k_timeout_ticks = 64u;

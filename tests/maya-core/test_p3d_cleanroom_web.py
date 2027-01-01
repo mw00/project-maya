@@ -254,6 +254,53 @@ assert.ok(render("[test](https://example.org/?a=1&b=2)").includes("?a=1&amp;b=2"
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    @unittest.skipUnless(shutil.which("node"), "Node is needed to exercise the model controls")
+    def test_web_catalog_and_download_route_negotiation(self) -> None:
+        checks = r"""
+import assert from "node:assert/strict";
+import { requestDownload } from "./models.js";
+import { fmtContext } from "./lib.js";
+import { familyProfile, MODEL_IDS } from "./state.js";
+assert.equal(fmtContext(1048576), "1M");
+assert.equal(fmtContext(32768), "32K");
+const ids = ["qwen4moe", "ik2", "nemochonk", "glm53", "ds4", "hy4"];
+assert.deepEqual(MODEL_IDS, ids);
+assert.deepEqual(ids.map(id => familyProfile(id).id), ids);
+const sent = [];
+let status = 200;
+globalThis.fetch = async (url, opts) => {
+  assert.equal(opts.method, "POST");
+  assert.equal(opts.credentials, "same-origin");
+  sent.push([url, JSON.parse(opts.body)]);
+  const code = url === "api/pull" ? 200 : status;
+  return { ok: code === 200, status: code, text: async () => '{"active":true}' };
+};
+const payload = {model: "nemochonk", variant: "Maya-XS"};
+const start = () => requestDownload(payload.model, payload.variant);
+await assert.rejects(requestDownload("unknown", "Maya-XS"));
+assert.equal(sent.length, 0);
+assert.equal((await start()).active, true);
+assert.deepEqual(sent.splice(0), [["api/models/download", payload]]);
+for (status of [404, 405]) {
+  assert.equal((await start()).active, true);
+  assert.deepEqual(sent.splice(0), [["api/models/download", payload], ["api/pull", payload]]);
+}
+for (status of [400, 409, 500, 503]) {
+  await assert.rejects(start(), err => err.status === status);
+  assert.deepEqual(sent.splice(0), [["api/models/download", payload]]);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+            for src in WEB_DIR.glob("*.js"):
+                shutil.copyfile(src, root / src.name)
+            proc = subprocess.run(
+                ["node", "--input-type=module"], input=checks, cwd=root,
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_every_frontend_route_exists_in_http_server(self) -> None:
         srv_src = HTTP_SERVER_PY.read_text(encoding="utf-8")
         server_routes = set(re.findall(r'"(/[a-zA-Z0-9_./-]+)"', srv_src))
@@ -290,6 +337,7 @@ assert.ok(render("[test](https://example.org/?a=1&b=2)").includes("?a=1&amp;b=2"
             "/api/models/delete",
             "/api/models/leftovers",
             "/api/catalog",
+            "/api/models/download",
             "/api/pull",
             "/api/pull/status",
             "/api/pull/cancel",

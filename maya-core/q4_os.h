@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // The engine's operating-system layer (plan 2.5). Everything the engine asks of the operating system goes through
@@ -179,7 +181,31 @@ struct host_alloc_options {
                                 // is always resident)
     bool check_commit = true;   // from 64 MiB on: refuse with check_commit()'s message when the commit limit
                                 // (Windows; Linux with vm.overcommit_memory=2) would not hold the buffer
+    bool numa_bind_strict = false;  // Linux: try mbind(MPOL_BIND) first with safe fallback to MPOL_PREFERRED
 };
+
+struct numa_node_mem {
+    uint64_t free_bytes = 0;  // Node MemFree
+    uint64_t file_bytes = 0;  // Reclaimable clean file cache: max(0, Active(file) + Inactive(file) - Mapped)
+};
+
+// Linux: reads /sys/devices/system/node/node<N>/meminfo; returns false elsewhere or if unavailable.
+bool query_numa_node_mem(int node, numa_node_mem & out);
+
+// Linux: proactively releases clean file cache on `node` in bounded safe MPOL_BIND steps so
+// upcoming NUMA-local anonymous allocations land strictly on `node` on 2 MB THP without spilling
+// across sockets or fragmenting. Returns file-cache bytes released (0 elsewhere or if not needed).
+uint64_t make_numa_room(int node, uint64_t need_bytes, int threads = 0);
+
+// Linux: first-touches a fresh anonymous mapping now (MADV_POPULATE_WRITE if supported, else
+// page-stride zero write) while per-node free room is clean. No-op elsewhere.
+void populate_fresh_pages(void * p, size_t bytes);
+
+// Linux: drops process page-table mappings (madvise MADV_DONTNEED) on the page-aligned interior
+// of [p, p + bytes) without evicting clean file pages from the OS page cache (no posix_fadvise).
+// Reduces RssFile / Mapped so make_numa_room can reclaim clean cache when needed while leaving
+// uncopied file ranges warm in OS page cache. No-op on other OSes.
+void advise_dontneed_mapping(const void * p, size_t bytes) noexcept;
 
 // Page-aligned anonymous memory (mmap / VirtualAlloc), zero-filled. Movable, not copyable.
 class host_buffer {

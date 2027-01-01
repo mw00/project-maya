@@ -2,9 +2,9 @@
 // Spec: docs/maya-core/spec/web-ui.md
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from "./preact.js";
-import { copyText, debounce, fmtTokens } from "./lib.js";
+import { copyText, debounce, fmtContext, fmtRate, fmtTokens } from "./lib.js";
 import { t } from "./i18n.js";
-import { familyProfile, pushToast, setActiveView, useStore } from "./state.js";
+import { familyProfile, pushToast, setActiveView, setMcpEnabled, useStore } from "./state.js";
 import {
   cancelStream,
   createChat,
@@ -17,7 +17,7 @@ import {
   setChatLevel,
 } from "./chats.js";
 import { MarkdownView } from "./md.js";
-import { Badge, Button, EmptyState } from "./ui.js";
+import { Badge, Button, FamilyLogo, Icon, ModelStatus } from "./ui.js";
 
 function formatToolPhase(phase) {
   if (phase === "call" || phase === "tool_call") return t("mcp.call");
@@ -28,53 +28,35 @@ function formatToolPhase(phase) {
 
 function MessageCard({ msg, onRegenerate, isLast }) {
   const isUser = msg.role === "user";
-  const showRate = Number.isFinite(msg.decodeTokS) && msg.decodeTokS > 0;
+  const showRate = msg.streamState !== "cancelled" && Number.isFinite(msg.decodeTokS) && msg.decodeTokS > 0;
+
+  const thinking = msg.streaming && !msg.content;
+  const copy = msg.content && html`
+    <${Button} variant="ghost" size="icon" icon="copy" title=${t("chat.copy")}
+      onClick=${() => copyText(msg.content).then(() => pushToast("info", t("copy.done")))
+        .catch(() => pushToast("error", t("copy.failed")))} />
+  `;
+  const content = msg.content && html`<${MarkdownView} text=${msg.content} />`;
+
+  if (isUser) return html`
+    <article class="you" aria-label=${t("chat.you")}>
+      ${msg.images?.length > 0 && html`<div class="you__files">
+        ${msg.images.map((img, idx) => html`<img key=${idx} src=${img.url} alt=${img.name || t("chat.image")} />`)}
+      </div>`}
+      ${content && html`<div class="you__bubble">${content}</div>`}
+      <div class="you__actions">${copy}</div>
+    </article>
+  `;
 
   return html`
-    <article class=${"me-msg" + (isUser ? " me-msg-user" : "")}>
-      <div class="me-msg-head">
-        <strong>${!isUser && html`<img src="web/icon-32.png" alt="" />`}${isUser ? t("chat.you") : "MayaEngine"}</strong>
-        <div class="me-row">
-          ${msg.usage ? html`
-            <span>${t("monitor.io", { input: fmtTokens(msg.usage.prompt_tokens), output: fmtTokens(msg.usage.completion_tokens) })}</span>
-          ` : null}
-          ${msg.content ? html`
-            <${Button}
-              variant="ghost"
-              size="sm"
-              icon="copy"
-              title=${t("chat.copy")}
-              onClick=${() => copyText(msg.content).then(() => pushToast("info", t("copy.done"), "")).catch(() => pushToast("error", t("copy.failed")))}
-            />
-          ` : null}
-          ${(!isUser && isLast && !msg.streaming) ? html`
-            <${Button}
-              variant="ghost"
-              size="sm"
-              icon="refresh"
-              title=${t("chat.again")}
-              onClick=${onRegenerate}
-            />
-          ` : null}
-        </div>
-      </div>
-
-      ${(msg.images && msg.images.length) ? html`
-        <div class="me-thumbs">
-          ${msg.images.map((img, idx) => html`
-            <div key=${idx} class="me-thumb">
-              <img src=${img.url} alt=${img.name || t("chat.image")} />
-            </div>
-          `)}
-        </div>
-      ` : null}
-
-      ${msg.reasoning ? html`
-        <details class="me-reason" open=${Boolean(msg.streaming && !msg.content)}>
-          <summary>${msg.streaming && !msg.content ? t("chat.thinking") : t("chat.reasoning")}</summary>
-          <div class="me-reason-body">${msg.reasoning}</div>
+    <article class="answer" aria-label="MayaEngine">
+      ${msg.reasoning && html`
+        <details class=${thinking ? "think is-live" : "think"} open=${thinking}>
+          <summary><span class="think__title">${t(thinking ? "chat.thinking" : "chat.reasoning")}</span>
+            <${Icon} name="chevron" className="chev" /></summary>
+          <div class="think__body">${msg.reasoning}</div>
         </details>
-      ` : null}
+      `}
 
       ${(msg.tools && msg.tools.length) ? msg.tools.map((tool, idx) => html`
         <div key=${idx} class="me-tool-card">
@@ -94,21 +76,54 @@ function MessageCard({ msg, onRegenerate, isLast }) {
         <${Badge} tone="danger" dot="danger">${msg.error}</${Badge}>
       ` : null}
 
-      ${msg.content ? html`<${MarkdownView} text=${msg.content} />` : (
-        msg.streaming ? html`<span class="me-muted">${t("chat.generating")}</span>` : null
-      )}
-      ${!isUser && (msg.streaming || (msg.streamState === "completed" && msg.decodeTokS !== undefined)) ? html`
-        <div class="me-row me-token-count" style=${{ visibility: showRate ? "visible" : "hidden", whiteSpace: "nowrap" }}>
-          <${Badge} tone=${msg.streaming ? "accent" : "default"}>
-            ${showRate ? (msg.decodeEstimated ? "≈" : "") + msg.decodeTokS.toFixed(1) + " tok/s" : "\u00a0"}
-          </${Badge}>
-        </div>
-      ` : null}
+      ${content || (thinking && !msg.reasoning && html`<span class="me-muted">${t("chat.generating")}</span>`)}
+      <div class=${msg.streaming ? "answer__live" : "answer__actions"}>
+        ${msg.streaming ? html`<span class="answer__live-dot"></span>` : copy}
+        ${isLast && !msg.streaming && html`
+          <${Button} variant="ghost" size="icon" icon="refresh" title=${t("chat.again")} onClick=${onRegenerate} />
+        `}
+        ${showRate && html`<strong class="answer__rate">${msg.decodeEstimated ? "≈" : ""}${fmtRate(msg.decodeTokS)}</strong>`}
+        ${msg.usage && html`<span class="answer__meta">${t("monitor.io", {
+          input: fmtTokens(msg.usage.prompt_tokens), output: fmtTokens(msg.usage.completion_tokens)
+        })}</span>`}
+      </div>
     </article>
   `;
 }
 
-export function ChatView() {
+const IDEAS = [
+  ["box", "chat.ideaScene"],
+  ["code", "chat.ideaCode"],
+  ["tool", "chat.ideaTool"],
+];
+
+function ActiveModel({ s, offline }) {
+  const model = s.health?.model;
+  const context = s.metrics?.max_context || s.contextInfo?.context || s.contextInfo?.max_context;
+  const lastRate = s.metrics?.requests?.[0]?.decode_tok_s;
+  return html`
+    <section class="model-card" aria-label=${t("common.model")}>
+      <${FamilyLogo} model=${model} />
+      <div class="model-card__text">
+        <div class="model-card__name">
+          <b>${model ? familyProfile(model).label : "MayaEngine"}</b>
+          <${ModelStatus} health=${s.health} />
+        </div>
+        <div class="model-card__facts">
+          ${offline ? t("chat.offlineHint") : html`
+            ${context > 0 && html`<span>${t("monitor.context", { context: fmtContext(context) })}</span>`}
+            ${lastRate > 0 && html`<span>${t("chat.latest")}<b>${fmtRate(lastRate)}</b></span>`}
+            ${s.health?.quant && html`<span class="model-quant">${s.health.quant}</span>`}
+          `}
+        </div>
+      </div>
+      <${Button} size="sm" icon="swap" title=${t("chat.switchModel")} aria-label=${t("chat.switchModel")}
+        onClick=${() => setActiveView("models")}><span>${t("chat.switchModel")}</span></${Button}>
+    </section>
+  `;
+}
+
+export function ChatView({ mobile }) {
   const s = useStore();
   const chat = getActiveChat();
   const [draft, setDraft] = useState("");
@@ -116,6 +131,20 @@ export function ChatView() {
   const [texts, setTexts] = useState([]);
   const scrollRef = useRef(null);
   const fileRef = useRef(null);
+  const inputRef = useRef(null);
+  const [jump, setJump] = useState(false);
+  const [tall, setTall] = useState(false);
+  const empty = !chat?.messages.length;
+  const hasFiles = images.length + texts.length > 0;
+  const center = empty && !mobile;
+
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    input.style.height = "auto";
+    input.style.height = input.scrollHeight + "px";
+    setTall(input.scrollHeight > 48);
+  }, [draft, center, hasFiles]);
 
   const modelName = (s.health && s.health.model) || "qwen4moe";
   const prof = familyProfile(modelName);
@@ -135,11 +164,12 @@ export function ChatView() {
 
   useLayoutEffect(() => {
     follow.current = true;
+    setJump(false);
   }, [chat?.id, chat?.messages.length]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (el && follow.current) el.scrollTop = el.scrollHeight;
+    if (el && !empty && follow.current) el.scrollTop = el.scrollHeight;
   }, [chat?.id, chat?.messages.length, chat?.messages.at(-1)?.content, chat?.messages.at(-1)?.reasoning, streaming]);
 
   const handleSend = async () => {
@@ -156,6 +186,7 @@ export function ChatView() {
   };
 
   const handleKeyDown = (ev) => {
+    if (ev.key === "Escape" && streaming) cancelStream(chat.id);
     if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
       ev.preventDefault();
       handleSend();
@@ -172,132 +203,104 @@ export function ChatView() {
     ev.target.value = "";
   };
 
-  const maxCtx = (s.health && s.health.max_context) || (s.contextInfo && s.contextInfo.max_context) || 0;
-  const tokUsed = streaming ? null : s.tokenPreview?.tokens;
+  const composer = html`
+    <div class="composer-wrap">
+      <div class=${"composer" + (hasFiles || tall ? " is-tall" : "")}>
+        ${hasFiles && html`
+          <div class="composer__files">
+            ${[...images, ...texts].map((file, idx) => html`
+              <span key=${idx} class="chip--file" title=${file.name}>
+                ${file.url ? html`<img src=${file.url} alt="" />` : html`<${Icon} name="attach" />`}
+                <span class="chip__name">${file.name}</span>
+                <button type="button" class="chip__x" aria-label=${t("common.delete") + " " + file.name}
+                  onClick=${() => file.url ? setImages(images.filter((f) => f !== file)) : setTexts(texts.filter((f) => f !== file))}>
+                  <${Icon} name="close" />
+                </button>
+              </span>
+            `)}
+            <${Button} variant="ghost" size="sm" onClick=${() => { setImages([]); setTexts([]); }}>
+              ${t("chat.clear")}
+            </${Button}>
+          </div>
+        `}
+        <input ref=${fileRef} type="file" multiple class="me-file-input-hidden" onChange=${handleFiles}
+          accept="image/*,.txt,.md,.json,.py,.js,.ts,.c,.cpp,.h,.css,.html" />
+        <button type="button" class="composer__plus icon-btn icon-btn--round"
+          title=${t("chat.attach")} aria-label=${t("chat.attach")} disabled=${streaming}
+          onClick=${() => fileRef.current?.click()}><${Icon} name="plus" large /></button>
+        <textarea ref=${inputRef} class="composer__input" rows="1"
+          aria-label=${t("chat.label")} placeholder=${t(offline ? "chat.offline" : "chat.placeholder")}
+          value=${draft} onInput=${(ev) => setDraft(ev.target.value)} onKeyDown=${handleKeyDown}></textarea>
+        <div class="composer__tools">
+          ${s.health?.mcp_tools && html`
+            <button type="button" class="think-chip mcp-chip" role="switch" aria-checked=${String(s.mcpEnabled)}
+              aria-label=${t("mcp.label")} title=${t("mcp.label")} onClick=${() => setMcpEnabled(!s.mcpEnabled)}>
+              <${Icon} name="tool" /><span>MCP</span>
+            </button>
+          `}
+          <label class="think-chip" title=${t("chat.mode")}>
+            <${Icon} name="gauge" />
+            <select aria-label=${t("chat.mode")} value=${activeLevel}
+              onChange=${(ev) => setChatLevel((chat || createChat()).id, ev.target.value)}>
+              ${prof.levels.map((lvl) => html`<option key=${lvl.id} value=${lvl.id}>${t(lvl.labelKey)}</option>`)}
+            </select>
+          </label>
+          ${streaming ? html`
+            <button type="button" class="send" aria-label=${t("chat.stopLabel")} title=${t("chat.stopLabel")}
+              onClick=${() => cancelStream(chat.id)}><${Icon} name="stop" /></button>
+          ` : html`
+            <button type="button" class="send" aria-label=${t("chat.sendLabel")} title=${t("chat.sendLabel")}
+              disabled=${offline || (!draft.trim() && !hasFiles)} onClick=${handleSend}><${Icon} name="arrow-up" /></button>
+          `}
+        </div>
+      </div>
+    </div>
+  `;
 
   return html`
-    <div class="me-chat-pane">
-      <div class="me-chat-scroll" ref=${scrollRef} role="region" aria-label=${t("chat.region")} tabindex="0"
-        onScroll=${({ currentTarget: el }) => { follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 48; }}>
-        <div class="me-chat-thread">
-          ${(!chat || !chat.messages.length) ? html`
-            <${EmptyState}
-              icon="chat"
-              title=${offline ? t("chat.noConnection") : t("chat.welcome")}
-              detail=${offline ? t("chat.offlineHint") : t("chat.hint")}
-              action=${offline && html`<${Button} onClick=${() => setActiveView("models")}>${t("chat.models")}</${Button}>`}
-            />
-          ` : chat.messages.map((m, idx) => html`
-            <${MessageCard}
-              key=${m.id}
-              msg=${m}
-              isLast=${idx === chat.messages.length - 1}
-              onRegenerate=${() => regenerateLast(chat)}
-            />
-          `)}
-        </div>
-      </div>
-
-      <div class="me-composer-wrap">
-        <div class="me-composer">
-          <div class="me-composer-bar">
-            <select
-              class="me-select"
-              aria-label=${t("chat.mode")}
-              value=${activeLevel}
-              onChange=${(ev) => {
-                const target = chat || createChat();
-                setChatLevel(target.id, ev.target.value);
-              }}
-            >
-              ${prof.levels.map((lvl) => html`
-                <option key=${lvl.id} value=${lvl.id}>${t(lvl.labelKey)}</option>
+    <div class="chat">
+      <div class="chat__scroll" ref=${scrollRef} role="region" aria-label=${t("chat.region")} tabindex="0"
+        onScroll=${({ currentTarget: el }) => {
+          follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 48;
+          setJump(!follow.current);
+        }}>
+        ${empty ? html`
+          <div class="greeting">
+            <h1>${t(offline ? "chat.noConnection" : "chat.welcome")}</h1>
+            <${ActiveModel} s=${s} offline=${offline} />
+            ${center && composer}
+            <div class="ideas">
+              ${IDEAS.map(([icon, key]) => html`
+                <button key=${key} type="button" class="idea" onClick=${() => {
+                  setDraft(t(key) + " ");
+                  inputRef.current?.focus();
+                }}>
+                  <${Icon} name=${icon} /><span>${t(key)}</span>
+                </button>
               `)}
-            </select>
-
-            ${(s.mcpEnabled && s.health && s.health.mcp_tools) ? html`
-              <${Badge} tone="sky" dot="sky">MCP</${Badge}>
-            ` : null}
-
-            <div class="me-spacer"></div>
-
-            ${tokUsed != null ? html`
-              <span class="me-muted me-token-count">
-                ${t("format.tokens", { count: fmtTokens(tokUsed) + (maxCtx ? " / " + fmtTokens(maxCtx) : "") })}
-              </span>
-            ` : null}
-          </div>
-
-          ${(images.length > 0 || texts.length > 0) ? html`
-            <div class="me-thumbs">
-              ${images.map((img, idx) => html`
-                <div key=${"i-" + idx} class="me-thumb" title=${img.name}>
-                  <img src=${img.url} alt=${img.name} />
-                </div>
-              `)}
-              ${texts.map((tf, idx) => html`
-                <${Badge} key=${"t-" + idx} tone="accent">${tf.name}</${Badge}>
-              `)}
-              <${Button}
-                variant="ghost"
-                size="sm"
-                icon="close"
-                onClick=${() => { setImages([]); setTexts([]); }}
-              >
-                ${t("chat.clear")}
-              </${Button}>
             </div>
-          ` : null}
-
-          <div class="me-composer-input-row">
-            <input
-              ref=${fileRef}
-              type="file"
-              multiple
-              accept="image/*,.txt,.md,.json,.py,.js,.ts,.c,.cpp,.h,.css,.html"
-              class="me-file-input-hidden"
-              onChange=${handleFiles}
-            />
-            <${Button}
-              variant="default"
-              size="icon"
-              icon="paperclip"
-              title=${t("chat.attach")}
-              disabled=${streaming}
-              onClick=${() => fileRef.current && fileRef.current.click()}
-            />
-            <textarea
-              class="me-textarea me-composer-box"
-              rows="1"
-              aria-label=${t("chat.label")}
-              placeholder=${offline ? t("chat.offline") : t("chat.placeholder")}
-              value=${draft}
-              onInput=${(ev) => setDraft(ev.target.value)}
-              onKeyDown=${handleKeyDown}
-            ></textarea>
-            ${streaming ? html`
-              <${Button}
-                variant="danger"
-                icon="stop"
-                aria-label=${t("chat.stopLabel")} title=${t("chat.stopLabel")}
-                onClick=${() => chat && cancelStream(chat.id)}
-              >
-                <span>${t("chat.stop")}</span>
-              </${Button}>
-            ` : html`
-              <${Button}
-                variant="primary"
-                icon="send"
-                aria-label=${t("chat.sendLabel")} title=${t("chat.sendLabel")}
-                disabled=${offline || (!draft.trim() && !images.length && !texts.length)}
-                onClick=${handleSend}
-              >
-                <span>${t("chat.send")}</span>
-              </${Button}>
-            `}
           </div>
-        </div>
+        ` : html`
+          <div class="thread">
+            ${chat.messages.map((m, idx) => html`
+              <${MessageCard} key=${m.id} msg=${m} isLast=${idx === chat.messages.length - 1}
+                onRegenerate=${() => regenerateLast(chat)} />
+            `)}
+          </div>
+        `}
       </div>
+      ${!center && html`
+        <div class="chat__dock">
+          ${jump && !empty && html`
+            <button type="button" class="jump icon-btn" aria-label=${t("chat.jump")}
+              onClick=${() => { scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }}>
+              <${Icon} name="arrow-down" />
+            </button>
+          `}
+          ${composer}
+        </div>
+      `}
+      <p class="composer-note">${t("chat.hint")}</p>
     </div>
   `;
 }

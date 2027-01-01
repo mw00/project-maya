@@ -2,6 +2,8 @@
 // Spec: docs/maya-core/spec/backend-table.md
 #include "cpu_model.h"
 
+#include "cpu/q4_cpu.h"
+#include "cpu/q4_cpu_hybrid_sprint.h"
 #include "include/maya/blocks.h"
 #include "include/maya/core_blocks.h"
 #include "include/maya/kv_cache.h"
@@ -10,6 +12,7 @@
 #include "q4_ablate_capture.h"
 #include "q4_quant.h"
 #include "q4_steer.h"
+#include "q4_threads.h"
 #include "parallel_batch.h"
 #include "state_codec.h"
 #include "state_tx_guards.h"
@@ -1225,11 +1228,83 @@ struct cpu_model::impl {
             throw std::runtime_error("CPU reference: unsupported row type " + std::string(q4::type_name(t->type)));
         }
     }
+    mutable std::once_flag                    cpu_fast_once_;
+    mutable const q4::cpu::lane              *cpu_lane_ = nullptr;
+    mutable std::unique_ptr<q4::thread_pool>  cpu_pool_;
+
+    void ensure_cpu_fast() const {
+        std::call_once(cpu_fast_once_, [&]() {
+            cpu_lane_ = &q4::cpu::default_lane();
+            int n_thr = 0;
+            if (const char * env = std::getenv("MAYA_CPU_THREADS")) {
+                const int parsed = std::atoi(env);
+                if (parsed > 0) n_thr = parsed;
+            }
+            cpu_pool_ = std::make_unique<q4::thread_pool>(n_thr);
+        });
+    }
+
+    static bool is_hybrid_sprint_type(uint32_t type, int64_t in) noexcept {
+        switch (type) {
+            case q4::T_Q4_0:
+            case q4::T_Q8_0:
+            case q4::T_MXFP4:
+                return (in % 32) == 0;
+            case q4::T_Q4_K:
+            case q4::T_Q6_K:
+            case q4::T_IQ3_XXS:
+            case q4::T_IQ3_S:
+            case q4::T_IQ2_XXS:
+            case q4::T_IQ2_XS:
+            case q4::T_IQ2_S:
+            case q4::T_IQ1_S:
+            case q4::T_IQ1_M:
+                return (in % 256) == 0;
+            default:
+                return false;
+        }
+    }
+
+    bool try_fast_mat_proj(const gguf_tensor * t, uint64_t row_base, int64_t out_rows, const float * x,
+                           uint32_t rows, float * y) const {
+        if (!t || !t->data || rows == 0u) return false;
+        const int64_t in = t->ne[0];
+        if (in < 256 || out_rows < 32) return false;
+        const size_t rb = static_cast<size_t>(q4::row_bytes(t->type, in));
+        if (rb == 0u) return false;
+        const uint8_t * base = static_cast<const uint8_t *>(t->data) + row_base * static_cast<uint64_t>(rb);
+        q4::cpu::wmat_view w{};
+        w.data  = base;
+        w.type  = t->type;
+        w.n_in  = in;
+        w.n_out = out_rows;
+        w.rb    = rb;
+        if (is_hybrid_sprint_type(t->type, in)) {
+            ensure_cpu_fast();
+            q4::cpu::hybrid_gemm(w, x, in, static_cast<int64_t>(rows), y, out_rows, cpu_pool_.get());
+            return true;
+        }
+        if (q4::cpu::has_kernels(t->type)) {
+            const int64_t ablk = q4::cpu::act_block(q4::cpu::act_format_of(t->type));
+            if (ablk > 0 && (in % ablk) == 0) {
+                ensure_cpu_fast();
+                if (rows == 1u) {
+                    q4::cpu::matvec(*cpu_lane_, cpu_pool_.get(), w, x, y);
+                } else {
+                    q4::cpu::matmul(*cpu_lane_, cpu_pool_.get(), w, x, in, static_cast<int64_t>(rows), y, out_rows);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
     void mvec_slice_otf(const gguf_tensor * t, uint64_t slice_idx, const float * x, float * y) const {
         const int64_t in = t->ne[0];
         const int64_t out_rows = t->ne[1];
-        std::vector<float> row_buf(static_cast<size_t>(in));
         const uint64_t row_base = slice_idx * static_cast<uint64_t>(out_rows);
+        if (try_fast_mat_proj(t, row_base, out_rows, x, 1u, y)) return;
+        std::vector<float> row_buf(static_cast<size_t>(in));
         for (int64_t o = 0; o < out_rows; ++o) {
             decode_row_f32(t, row_base + static_cast<uint64_t>(o), row_buf.data());
             y[o] = static_cast<float>(dot_d(row_buf.data(), x, in));
@@ -1239,6 +1314,7 @@ struct cpu_model::impl {
         const int64_t in = t->ne[0];
         const int64_t out_rows = t->ne[1];
         std::vector<float> y(static_cast<size_t>(rows) * static_cast<size_t>(out_rows));
+        if (try_fast_mat_proj(t, 0u, out_rows, x, rows, y.data())) return y;
         std::vector<float> row_buf(static_cast<size_t>(in));
         for (int64_t o = 0; o < out_rows; ++o) {
             decode_row_f32(t, static_cast<uint64_t>(o), row_buf.data());
@@ -7724,9 +7800,8 @@ std::vector<float> cpu_model::impl::forward_nc_real(const uint32_t * tokens, uin
             const auto & a_log = dec(need(role(il, nc_gdp_decay_a_log), "nc A_log"));
             const auto & dt_b = dec(need(role(il, nc_gdp_decay_dt_bias), "nc dt_bias"));
             std::vector<float> y(static_cast<size_t>(T) * V_DIM, 0.0f);
-            std::vector<double> sk(VD);
-
-            for (uint32_t h = 0; h < NH; ++h) {
+            auto run_gdp_head = [&](uint32_t h) {
+                std::vector<double> sk(VD);
                 const double a_exp = std::exp(static_cast<double>(a_log[h]));
                 float * Sh = st.nc_gdp_state.data() + static_cast<size_t>(h) * VD * QKD;
                 for (uint32_t t = 0; t < T; ++t) {
@@ -7754,6 +7829,14 @@ std::vector<float> cpu_model::impl::forward_nc_real(const uint32_t * tokens, uin
                     for (uint32_t r = 0; r < VD; ++r)
                         yh[r] = static_cast<float>(dot_d(Sh + static_cast<size_t>(r) * QKD, qh, QKD));
                 }
+            };
+            if (NH >= 8u && QKD >= 64u) {
+                ensure_cpu_fast();
+                cpu_pool_->parallel_for(static_cast<int64_t>(NH), [&](int64_t h0, int64_t h1) {
+                    for (int64_t h = h0; h < h1; ++h) run_gdp_head(static_cast<uint32_t>(h));
+                }, 1);
+            } else {
+                for (uint32_t h = 0; h < NH; ++h) run_gdp_head(h);
             }
             // Per-head (group_size = VD) RMSNorm AFTER multiplying y * silu(ogate) (norm_before_gate = false).
             const auto & onorm_w = dec(need(role(il, nc_gdp_o_norm), "nc o_norm"));

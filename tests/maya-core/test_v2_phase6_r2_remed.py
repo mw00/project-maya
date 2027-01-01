@@ -1109,6 +1109,7 @@ class TestP03R21P112RealProducerFormatsGpuMtpPle(unittest.TestCase):
 class TestP13R23P22NoticesWebUiAndLocales(unittest.TestCase):
     """P1-3 + R2-3 + P2-2: Evidence gating, separate retry state, version propagation, JS sequencing, and locales."""
 
+    @mock.patch.object(maya_app, "__version__", "2.0.0")
     def test_failure_without_legacy_evidence_never_invents_upgrade_notice_and_dismissed_notice_does_not_hide_retry(self) -> None:
         with tempfile.TemporaryDirectory(prefix="maya-r2-p13-") as td:
             root = Path(td)
