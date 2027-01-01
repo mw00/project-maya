@@ -6160,21 +6160,26 @@ class InstallManager:
         if packs is not None:
             if vendor != "auto" and not packs:
                 raise InstallIndexError(f"empty pack selection conflicts with backend {target!r}")
-            seen = set()
+            seen_ids = set()
+            seen_families = set()
             for pid in packs:
                 if pid not in candidates or not _ri._default_pack_ids([pid], platform_id, ()):
                     raise InstallIndexError(f"pack {pid!r} is unavailable or conflicts with backend {target!r}")
+                if pid in seen_ids:
+                    raise InstallIndexError(f"duplicate pack {pid!r} in pack selection")
                 family = _ri.backend_vendor_for(pid)
-                if family in seen:
+                if family in seen_families:
                     raise InstallIndexError(f"conflicting backend packs for vendor {family!r}")
-                seen.add(family)
+                seen_ids.add(pid)
+                seen_families.add(family)
             candidates = set(packs)
 
         auto = packs is None and vendor == "auto"
         if auto and installed is not None:
             # A verified update keeps its vendors, including an existing CPU-only inventory.
             retain = {_ri.backend_vendor_for(p) for p in installed}
-            if select_for_host and sys.platform.startswith("linux") and "hip" in retain and not self._linux_rocm_available():
+            if (select_for_host and sys.platform.startswith("linux") and "hip" in retain and len(retain) > 1
+                    and not self._linux_rocm_available()):
                 # Never restage a stale HIP library solely because it was installed
                 # before runtime filtering. Sibling requirements are checked under lock.
                 retain.remove("hip")
@@ -6294,11 +6299,13 @@ class InstallManager:
             # R3-05 / A08: Merge verified active sibling modules & packs when updating a subset of modules.
             eff_modules: Optional[List[str]] = list(modules) if modules is not None else None
             installed = None
+            active_packs: List[str] = []
             if merge_active_modules and pre_active_snapshot[0] and (eff_modules is not None or auto_packs):
                 active_info = self.verify_active_release(probe_binary=False)
                 pre_active_snapshot = (
                     active_info["release_key"], active_info["meta_sha256"], active_info["inventory_sha256"],
                 )
+                active_packs = [str(p) for p in (active_info.get("packs") or ()) if isinstance(p, str)]
                 if auto_packs:
                     installed = tuple(active_info.get("packs") or ())
                 if eff_modules is not None:
@@ -6325,6 +6332,25 @@ class InstallManager:
                     rel_meta.get("packs", index_obj.get("packs", ())), index_obj.get("platform") or _ri.current_platform_id(),
                     packs=packs, preferred=preferred_pack, installed=installed, select_for_host=True,
                 )
+                # R3-05: a subset-module update with no explicit pack restriction retains the
+                # verified active backend packs (authorised by the target signed release).
+                if (
+                    eff_modules is not None
+                    and eff_modules
+                    and not eff_packs
+                    and active_packs
+                    and str(preferred_pack or "").strip().lower() in ("", "auto")
+                ):
+                    rel_auth_packs = rel_meta.get("packs") if isinstance(rel_meta.get("packs"), list) else None
+                    idx_auth_packs = index_obj.get("packs") if isinstance(index_obj.get("packs"), list) else None
+                    auth_packs = rel_auth_packs if rel_auth_packs is not None else idx_auth_packs
+                    for sp in active_packs:
+                        if auth_packs is not None and sp not in auth_packs:
+                            raise InstallIndexError(
+                                f"cannot retain active backend pack {sp!r} under signed release {target_ver!r}: "
+                                "pack is not authorised by the signed compatibility policy"
+                            )
+                    eff_packs = list(active_packs)
                 resolved = _ri.resolve_release_set(
                     index_obj,
                     version=target_ver,
@@ -9018,9 +9044,13 @@ class InstallManager:
             if active is not None:
                 installed = tuple(active["packs"])
         try:
+            bundle_packs = packs
+            if bundle_packs is None and str(preferred_pack or "").strip().lower() in ("", "auto") and len(archived_packs) == 1:
+                # A bundle shipping exactly one GPU pack is unambiguous even on a GPU-less host.
+                bundle_packs = list(archived_packs)
             eff_packs = self._select_target_packs(
                 archived_packs, verified_index.get("platform") or _ri.current_platform_id(),
-                packs=packs, preferred=preferred_pack, installed=installed, select_for_host=select_for_host,
+                packs=bundle_packs, preferred=preferred_pack, installed=installed, select_for_host=select_for_host,
             )
         except (_ri.ReleaseIndexError, InstallIndexError) as exc:
             raise BundleError(str(exc)) from exc

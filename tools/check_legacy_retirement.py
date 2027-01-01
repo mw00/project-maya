@@ -3864,7 +3864,7 @@ def _is_compatibility_reference(rel: str, line: str, match: re.Match[str]) -> bo
         return line[match.end():].startswith(": ") and match.group() == "maya-qwen4moe"
     if rel in {"maya-core/q4_modes.h", "maya-core/metal/q4m_backend.cpp"}:
         return line.lstrip().startswith("//")
-    if rel.startswith(("tests/maya-core/test_", "tools/test_")):
+    if rel.startswith(("tests/maya-core/test_", "tests/test_", "tools/test_")):
         # Migration and rejection tests construct v1 configs and fake binaries.
         return rel.endswith(".py")
     if rel == "tools/maya_core_ab_cutover.py":
