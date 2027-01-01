@@ -70,7 +70,7 @@ struct q4a_topp;
 
 typedef struct maya_dispatch_v1 {
     uint32_t fast_cls;
-    uint8_t fast, any_fast, prompt_fast, verify_window, kernels2, head_argmax, head_hi4;
+    uint8_t fast, any_fast, prompt_fast, verify_window, kernels2, head_argmax, head_hi4, ablate;
 } maya_dispatch_v1;
 
 typedef struct maya_device_info_v1 {

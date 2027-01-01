@@ -4275,6 +4275,7 @@ class q4g_ops final : public q4g_ops_base {
     }
     void steer(const q4_launch & l, const q4a_steer & a) override {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        flush_deferred_moe_comb(l);
         if (a.scale != 0.0f) {
             const size_t y_b = mat_span_bytes(a.rows, a.n, a.ldy);
             const size_t d_b = (a.dir != nullptr && a.n > 0) ? (size_t) a.n * sizeof(float) : 0u;
@@ -4954,7 +4955,7 @@ class q4g_ops final : public q4g_ops_base {
         auto       fq_pin    = pin_fitq_buf(l.dev, min_f);
         pf_span    pf(*this, l, PF_GEMM, true);
         q4a_mm     ab        = a;
-        const bool want_bf16 = hcfast_ && l.mode.kernels2 && res16_mode_ > 0 && a.epi == q4_epi_none &&
+        const bool want_bf16 = hcfast_ && l.mode.kernels2 && !l.mode.ablate && res16_mode_ > 0 && a.epi == q4_epi_none &&
                                gc.cc >= 80 && (gc.i8g128_imma_state == 2 || gc.i8g128_imma_state == 4) &&
                                has_hc_q8 &&
                                a.w.n_out <= 2048 && (a.w.n_out & 127) == 0 && a.y != nullptr &&
@@ -5083,7 +5084,7 @@ class q4g_ops final : public q4g_ops_base {
         c.idx    = contig_down ? e.inv_bucket : nullptr;
 #    if defined(Q4_GPU_CUDA)
         flush_deferred_moe_comb(l);
-        if (down_bf16 && l.mode.kernels2 && e.T > 8 && (c.n & 3) == 0 && c.n <= 2048 && c.k_il > 0 &&
+        if (down_bf16 && l.mode.kernels2 && !l.mode.ablate && e.T > 8 && (c.n & 3) == 0 && c.n <= 2048 && c.k_il > 0 &&
             c.wts != nullptr && (((uintptr_t) c.a & 7u) == 0u) && (((uintptr_t) c.b & 15u) == 0u)) {
             tls().moe_comb = {true, l.dev, l, c};
             return true;

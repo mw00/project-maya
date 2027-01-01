@@ -1293,6 +1293,7 @@ struct runner {
         f.L.mode.prompt_fast = prefill_on(f) && f.fast != 0;
         f.L.mode.verify_window = (st.flags & q4_step_window) != 0 && f.fast != 0;
         f.L.mode.kernels2 = f.kernels2 && f.fast != 0;
+        f.L.mode.ablate = f.ablate ? 1u : 0u;
         capturing         = f.ablate && q4::ablate_capture_on();
         cap_res           = capturing && q4::ablate_capture_res();
         const uint32_t l0 = (uint32_t) std::max<int32_t>(0, f.il0);
@@ -2064,6 +2065,7 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
     f.ops->begin_step(f.L);
     f.L.mode.verify_window = false;
     f.L.mode.kernels2 = f.kernels2 && f.fast != 0;
+    f.L.mode.ablate = 0;
     runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T, false, false, {}};
     r.cell_pos();
     r.mtp_block(h_in, h_out);
