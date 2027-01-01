@@ -1,4 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
 // Project Maya - Maya-Core
+// Spec: docs/maya-core/spec/backend-table.md
 //
 // q4g_gdn.cu - the CUDA / HIP / emulation entry points and launchers of the gated DeltaNet kernels (gpu/q4k_gdn.h,
 // docs/maya-core/GPU_DESIGN.md 4.9). The SYCL twin is sycl/q4s_gdn.cpp. Each launcher is one q4_dev_ops method of
@@ -419,7 +421,9 @@ void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t w
     (void) rt_dev;
     const bool   use_s64 = false;
     const bool   use_s16 = scale_n_cu > 0 && ((int) sgx32 * a.Hv < scale_n_cu);
-    const size_t lds_mat = q4k_gdn_wy_mat_tc_lds();
+    const size_t lds_mat =
+        use_pair2 ? (q4k_gdn_wy_mat_tc_persist_off + (2u * (size_t) q4g_gdn_c + (size_t) q4g_gdn_c * (q4g_gdn_c + 1u)) * sizeof(float) + 256u)
+                  : q4k_gdn_wy_mat_tc_lds();
     const size_t lds_s16 = q4k_gdn_wy_state_tc_lds<16>();
     const size_t lds_s32 = q4k_gdn_wy_state_tc_lds<32>();
     const size_t lds_s64 = 0u;
