@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Builds a single-file per-user Linux installer for MayaEngine v2.0.0 (P0-D2 / P1-S4 / R3-03).
+# Builds a single-file per-user Linux installer for MayaEngine (P0-D2 / P1-S4 / R3-03).
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -14,7 +14,7 @@ RUNTIME_DIR=""
 ALLOW_DEV_UNSIGNED=0
 REQUIRE_RUNTIME=0
 TEST_PUBKEY_HEX=""
-VERSION="2.0.1"
+VERSION="2.0.2"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -29,7 +29,7 @@ while [ $# -gt 0 ]; do
     --test-pubkey-hex) TEST_PUBKEY_HEX="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     -h|--help)
-      echo "usage: $0 --out <installer.sh> --signed-bundle <bundle.zip> --signing-key-file <seed> [--runtime-dir <dir>] [--require-runtime] [--version 2.0.1]"
+      echo "usage: $0 --out <installer.sh> --signed-bundle <bundle.zip> --signing-key-file <seed> [--runtime-dir <dir>] [--require-runtime] [--version 2.0.2]"
       exit 0
       ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -162,7 +162,13 @@ fi
 
 if [ -n "$RUNTIME_DIR" ] && [ -d "$RUNTIME_DIR" ]; then
   cp -R "$RUNTIME_DIR" "$PAYLOAD/runtime"
+  # The signed runtime inventory covers these dependencies separately from the app wheel.
+  TUI_LIB="$PAYLOAD/runtime/python/site-packages"
+  mkdir -p "$TUI_LIB"
+else
+  TUI_LIB="$PAYLOAD"
 fi
+python3 -B -I -X utf8 "$REPO_ROOT/maya_app/tui/__init__.py" --vendor "$TUI_LIB/_tui_deps"
 
 if [ -n "$SIGNED_BUNDLE" ] && [ -f "$SIGNED_BUNDLE" ]; then
   # Run the full production signed bundle verifier targeting this Linux platform BEFORE packaging (P0-D2 / P0-05)
@@ -230,6 +236,7 @@ BUILD_ALLOW_DEV="${ALLOW_DEV_UNSIGNED}"
 HEADER_EOF
 
 cat >> "$OUT_FILE" <<'HEADER_BODY_EOF'
+export MAYA_INSTALLER_VERSION="$INSTALLER_VERSION"
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/maya-install.XXXXXX")"
 chmod 700 "$WORK_TMP"
 cleanup() { rm -rf "$WORK_TMP"; }

@@ -586,6 +586,7 @@ class SlotHandle:
         self.error: str | None = None
         self.crash: EngineCrashReport | None = None
         self.generated_tokens: int = 0
+        self.first_progress_timeout: float | None = None
 
     def stop(self) -> bool:
         """Cancel only this slot without disturbing sibling slots."""
@@ -610,8 +611,10 @@ class SlotHandle:
             return self._engine.pause(rid=self.rid, keep=keep)
 
     def iter_events(self, *, timeout: float | None = None) -> Iterator[EngineEvent]:
-        """Yield protocol events for this slot until DONE, ERR, or crash."""
-        deadline = None if timeout is None else (time.monotonic() + timeout)
+        """Limit inactivity between progress events, allowing a longer silent prefill."""
+        initial = self.first_progress_timeout if self.first_progress_timeout is not None else timeout
+        deadline = None if initial is None else time.monotonic() + initial
+        prompt_read = 0
         while True:
             wait = None
             if deadline is not None:
@@ -627,6 +630,14 @@ class SlotHandle:
                 if self.finished.is_set() and self.events.empty():
                     break
                 continue
+            advanced = ev.kind == "tok" and ev.token_id is not None
+            if ev.kind == "pp":
+                read = (ev.data or {}).get("read", 0)
+                if read > prompt_read:
+                    prompt_read = read
+                    advanced = True
+            if advanced and timeout is not None:
+                deadline = time.monotonic() + timeout
             yield ev
             if ev.kind in ("done", "crash"):
                 break

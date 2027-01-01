@@ -3,10 +3,10 @@
 ; Unified unique private staging, activation, ledger, checked uninstall, rollback, and 6-language UI (P0-D1 / R3-02 / 3A).
 
 #define MyAppName "MayaEngine"
-#define MyAppVersion "2.0.1"
+#define MyAppVersion "2.0.2"
 #define MyAppPublisher "MayaEngine Contributors"
 #define MyAppURL "https://github.com/mw00/MayaEngine"
-#define MyAppLauncher "launcher.pyw"
+#define MyAppLauncher "bin\maya.cmd"
 
 [Setup]
 AppId={{8D6B4F9E-4C2B-4A1E-9F02-2000MAYAENG01}
@@ -32,7 +32,7 @@ SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=yes
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
-VersionInfoVersion=2.0.1.0
+VersionInfoVersion=2.0.2.0
 VersionInfoProductName={#MyAppName}
 VersionInfoDescription=MayaEngine Zero-Terminal Installer
 
@@ -115,7 +115,7 @@ Source: "stage\LICENSE.maya-core"; DestDir: "{tmp}\maya-stage"; Flags: ignorever
 Name: "{autoprograms}\{cm:MayaRemove}"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{app}\runtime\python\pythonw.exe"; Parameters: "-I -X utf8 ""{app}\launcher.pyw"" --data-dir ""{app}""{code:MayaPostInstallLangArg}"; Description: "{cm:MayaLaunch}"; Flags: nowait postinstall skipifsilent runhidden; Check: FileExists(ExpandConstant('{app}\install_manifest.json')) and FileExists(ExpandConstant('{app}\runtime\python\pythonw.exe'))
+Filename: "{app}\bin\maya.cmd"; Parameters: "--data-dir ""{app}""{code:MayaPostInstallLangArg}"; Description: "{cm:MayaLaunch}"; Flags: shellexec nowait postinstall skipifsilent; Check: FileExists(ExpandConstant('{app}\install_manifest.json')) and FileExists(ExpandConstant('{app}\bin\maya.cmd'))
 
 [Code]
 function QuotePS(const S: string): string;

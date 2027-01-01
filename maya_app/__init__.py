@@ -87,7 +87,7 @@ from .registry import (
     validate_config_value,
 )
 
-__version__ = "2.0.1"
+__version__ = "2.0.2"
 
 __all__ = [
     "__version__",

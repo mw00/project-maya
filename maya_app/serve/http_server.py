@@ -41,7 +41,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 def _supports_dir_fd_quarantine() -> bool:
     """Return True when the host supports dir_fd + O_DIRECTORY + O_NOFOLLOW quarantine operations."""
@@ -60,6 +60,7 @@ from ..chat.dialects import (
 from ..chat.renderer import TemplateRenderError
 from .engine_process import (
     DoneStats,
+    EngineBusyError,
     EngineCrashError,
     EngineError,
     EngineProcess,
@@ -82,7 +83,9 @@ from .web_api import (
     VisionTokenCounter,
     _is_reparse_or_symlink,
     _open_verified_parent_dir_fd,
+    ablation_status,
     build_in_scope_catalog,
+    format_report,
     build_sanitized_report,
     delete_leftover_file,
     extract_image_bytes,
@@ -1348,6 +1351,12 @@ def _parse_reasoning_effort_field(
         raise BadRequestError(
             f"invalid 'reasoning_effort': {raw!r} (unsupported reasoning_effort value)"
         )
+    # Legacy clients pair a binary switch with a nominal high/medium.
+    # That combination historically selected the model's native default.
+    if body.get("enable_thinking") is False and val in ("none", "no_think", "off", "disabled", "false"):
+        return None
+    if body.get("enable_thinking") is True and dialect_name in ("glm53", "qwen4moe") and val in ("medium", "high"):
+        return None
     return val
 
 
@@ -1365,7 +1374,7 @@ class ServeConfig:
     model_id: str = "maya-core"
     default_max_tokens: int = 256
     enable_loop_guard: bool = True
-    request_timeout: float = 120.0
+    request_timeout: float = 120.0  # Idle time between generation progress events.
     created_ts: int = 1700000000
     web_dir: str | Path | None = None
     enable_web_ui: bool = True
@@ -1388,15 +1397,17 @@ class ServeConfig:
     instance_token: str | None = None
     release_key: str | None = None
     active_config_file: str | None = None
-    maya_version: str = "2.0.1"
+    maya_version: str = "2.0.2"
     require_control_session: bool = True
     session_ttl_s: float = 3600.0
+    slot_timeout: float = 120.0
+    first_progress_timeout: float = 600.0
 
     def __post_init__(self) -> None:
         if not str(self.maya_version or "").strip():
             from .. import __version__ as _app_ver
 
-            self.maya_version = str(_app_ver or "2.0.1").strip() or "2.0.1"
+            self.maya_version = str(_app_ver or "2.0.2").strip() or "2.0.2"
 
 
 @dataclass
@@ -1680,8 +1691,10 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             max_body_bytes=self.server.config.max_body_bytes,
         )
 
-    def _read_request_body(self) -> bytes:
+    def _read_request_body(self, *, cap: int | None = None) -> bytes:
         limit = self._max_body_bytes()
+        if cap is not None:
+            limit = min(limit, cap)
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
             buf = bytearray()
@@ -2131,6 +2144,10 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
     def _safe_engine_error_message(self, exc: BaseException) -> str:
         """Map engine errors to fixed allowlisted capacity/availability messages (ZERO raw exception/path/secret leaks, P1-06)."""
         raw = str(exc).lower()
+        if isinstance(exc, EngineBusyError):
+            return "engine is busy; retry shortly"
+        if isinstance(exc.__cause__, TimeoutError):
+            return "engine timed out waiting for generation progress"
         if "vram headroom" in raw:
             return "out of VRAM headroom during KV cache growth; reduce --max-context or --parallel"
         if "vram" in raw or "out of memory" in raw or "oom" in raw:
@@ -2342,6 +2359,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
         control_paths = {
+            "/attach",
             "/settings",
             "/api/models/settings",
             "/api/models/switch",
@@ -2417,7 +2435,10 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     ok_auth = self._is_authorized() or (self._request_session_owner() is not None)
             if not ok_auth:
                 try:
-                    self._read_request_body()
+                    if path == "/attach":
+                        self.close_connection = True
+                    else:
+                        self._read_request_body()
                 except RequestBodyTooLargeError:
                     self.close_connection = True
                 except ValueError:
@@ -2441,6 +2462,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             "/v1/maya/cancel": self._handle_maya_cancel_post,
             "/v1/messages": self._handle_anthropic_messages,
             "/v1/responses": self._handle_v1_responses,
+            "/attach": self._handle_attach_post,
             "/settings": self._handle_settings_post,
             "/api/models/settings": self._handle_api_models_settings_post,
             "/api/models/switch": self._handle_api_models_switch_post,
@@ -2884,6 +2906,42 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_bytes(200, data, "font/woff2", cache_control="max-age=86400")
 
+    def _handle_attach_post(self) -> None:
+        from . import attach
+
+        if self.headers.get_content_type() != "application/octet-stream":
+            self.close_connection = True
+            self._send_openai_error(415, "attachments require application/octet-stream")
+            return
+        try:
+            data = self._read_request_body(cap=attach.MAX_BYTES)
+        except RequestBodyTooLargeError as exc:
+            self._send_openai_error(413, str(exc), "request_too_large")
+            return
+        except BadRequestError:
+            self.close_connection = True
+            self._send_openai_error(400, "invalid attachment body")
+            return
+        if not data:
+            self._send_openai_error(400, "empty attachment")
+            return
+        name = unquote(self.headers.get("X-File-Name") or "file").replace("\\", "/").split("/")[-1][:255]
+        try:
+            result = attach.extract(name, data, **self._attachment_options())
+        except Exception:
+            self._send_openai_error(400, "the attachment could not be read")
+            return
+        self._send_json(400 if "error" in result else 200, result)
+
+    def _attachment_options(self) -> dict[str, Any]:
+        info = getattr(self.server.engine, "info", {}) or {}
+        cfg = self.server.supervisor.active_spec.config or {}
+        images = info.get("vision", info.get("images", (cfg.get("settings") or {}).get("vision")))
+        return {
+            "want_images": str(images).lower() not in ("none", "false", "0", "off", ""),
+            "text_limit": min(4 << 20, 3 * int(self.server.engine.max_context or 32768)),
+        }
+
     def _handle_settings_get(self) -> None:
         cfg = self.server.config
         payload = self.server.models_controller.get_shared_settings(
@@ -2947,6 +3005,21 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         payload["load_s"] = sup["load_s"]
         payload["lazy_load"] = sup["lazy_load"]
         payload["active_model"] = sup["model_id"]
+        payload["can_unload"] = True
+        payload["port"] = self.server.bound_port
+        payload["defaults"] = self.server.models_controller.get_shared_settings()["defaults"]
+        payload["pull"] = self.server.pull_manager.status()
+        opts = self._attachment_options()
+        payload["ablate"] = ablation_status(self.server.engine.health())
+        payload["images"] = opts["want_images"]
+        payload["max_text_file"] = opts["text_limit"]
+        payload["max_context"] = self.server.engine.max_context
+        for row in payload["models"]:
+            if row.get("ok"):
+                row["port"] = self.server.bound_port
+                if row["running"] and payload["ablate"]["available"] and not row["ablate"]["available"]:
+                    row["ablate"] = {**payload["ablate"], "default": row["settings"].get(
+                        "ablate_default", "on" if payload["ablate"]["default"] else "off") == "on"}
         self._send_json(200, payload)
 
     def _handle_api_models_settings_post(self) -> None:
@@ -3041,7 +3114,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, out)
 
     def _handle_api_catalog_get(self) -> None:
-        self._send_json(200, build_in_scope_catalog())
+        catalog = build_in_scope_catalog()
+        catalog["pull"] = self.server.pull_manager.status()
+        self._send_json(200, catalog)
 
     def _handle_api_context_get(self) -> None:
         sup = self.server.supervisor.status()
@@ -3078,6 +3153,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 "max_context": int(max_ctx),
                 "model_max_context": int(catalog_max_ctx or range_max),
                 "range": {"min": 4096, "max": int(range_max)},
+                "min": 4096, "max": min(1048576, int(range_max)),
+                "tested": int(catalog_max_ctx or range_max),
+                "saved_context": eff_ovr,
                 "load_s": sup.last_load_s,
                 "model": self.server.config.model_id,
             },
@@ -3247,6 +3325,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                         "weights_deleted": False,
                         "freed_bytes": planned_bytes,
                         "files": plan_names,
+                        "items": [{"path": path.name, "bytes": ident[2], "what": "gguf"}
+                                  for path, ident in weight_targets],
+                        "bytes": planned_bytes,
                     },
                 )
                 return
@@ -5205,7 +5286,15 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             decode_peak_tps=self.server.savings_tracker.decode_peak_tps,
             nvme_temps=probe_nvme_temps(),
         )
-        self._send_json(200, report)
+        fmt = parse_qs(urlsplit(self.path).query).get("format")
+        # Keep the original JSON contract for API clients without a format preference.
+        if fmt == ["json"] or (not fmt and not self.headers.get("X-Maya-Requested-With")
+                                and "text/plain" not in self.headers.get("Accept", "")):
+            self._send_json(200, report)
+            return
+        from .. import __version__
+        text = format_report(report, self.server.config.maya_version or __version__)
+        self._send_bytes(200, text.encode("utf-8"), "text/plain; charset=utf-8", cache_control="no-store")
 
     def _handle_api_savings_get(self) -> None:
         self._send_json(200, self.server.savings_tracker.savings_snapshot())
@@ -5219,7 +5308,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         except BadRequestError as exc:
             self._send_openai_error(400, str(exc))
             return
-        self._send_json(200, self.server.savings_tracker.reset())
+        self._send_json(200, self.server.savings_tracker.reset_savings())
 
     def _handle_api_savings_prices_post(self) -> None:
         try:
@@ -5256,7 +5345,15 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         except BadRequestError as exc:
             self._send_openai_error(400, str(exc))
             return
-        self._send_json(200, self.server.savings_tracker.reset())
+        periods = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("period", ["all"])
+        try:
+            if len(periods) != 1:
+                raise ValueError("expected one period")
+            result = self.server.savings_tracker.reset_usage(periods[0])
+        except ValueError as exc:
+            self._send_openai_error(400, str(exc))
+            return
+        self._send_json(200, result)
 
     def _handle_api_thinking_budget_get(self) -> None:
         self._send_json(
@@ -5765,9 +5862,13 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
 
     def _handle_metrics(self) -> None:
+        from .web_api import monitor_readings
+
         raw_snap = self.server.engine.health()
         monitor = self.server.live_tracker.snapshot()
+        savings = self.server.savings_tracker.savings_snapshot()
         snap = {
+            **monitor_readings(raw_snap, self.server.config.model_id),
             "status": str(raw_snap.get("status") or ("ok" if raw_snap.get("running") else "stopped")),
             "running": bool(raw_snap.get("running")),
             "max_context": raw_snap.get("max_context"),
@@ -5781,7 +5882,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             "prefill_peak": self.server.savings_tracker.prefill_peak_tps,
             "decode_peak": self.server.savings_tracker.decode_peak_tps,
             "nvme_temps": probe_nvme_temps(),
-            "savings": {"total_usd": self.server.savings_tracker.savings_snapshot()["total_usd"]},
+            "savings": {"total_usd": savings["total_usd"], "usd": savings["total_usd"], "priced": True},
             "load": self._safe_supervisor_public_status(),
         }
         self._send_json(200, snap)
@@ -5799,7 +5900,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
 
         snap: dict[str, Any] = {
             "service": "maya",
-            "version": str(self.server.config.maya_version or _app_ver or "2.0.1"),
+            "version": str(self.server.config.maya_version or _app_ver or "2.0.2"),
             "status": "ok" if is_ok else str(raw_snap.get("status") or "stopped"),
             "running": running,
             "ui_ready": bool(self.server.ui_ready),
@@ -5807,6 +5908,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             "model_loaded": model_loaded,
             "mcp_tools": bool(self.server.mcp_manager.has_tools()),
         }
+        if self._request_session_owner() is not None or (self.server.config.api_key and self._is_authorized()):
+            snap["ablate"] = ablation_status(raw_snap)
         expected_inst_tok = self.server.config.instance_token
         extra_rel: str | None = None
         if expected_inst_tok and self._is_loopback_client() and self._is_valid_host_header():
@@ -5942,6 +6045,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         use_loop_guard: bool,
         in_thinking: bool,
         think_budget: int | None,
+        ablate: bool | None = None,
         tools: Sequence[Mapping[str, Any]] | None = None,
         id_slot: int | None = None,
         logprobs: int | None = None,
@@ -6133,6 +6237,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
 
                 req = GenerationRequest(
                     prompt_ids=current_prompt,
+                    extra_params={"ablate": int(ablate)} if ablate is not None else {},
                     max_new=remaining_new,
                     temperature=temperature,
                     top_p=top_p,
@@ -6150,7 +6255,13 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     id_slot=id_slot,
                     keep=keep,
                 )
-                handle: SlotHandle = engine.generate(req, slot_timeout=self.server.config.request_timeout)
+                try:
+                    handle: SlotHandle = engine.generate(req, slot_timeout=self.server.config.slot_timeout)
+                except TimeoutError as exc:
+                    finish_reason = "error"
+                    raise EngineBusyError("timed out waiting for a free slot") from exc
+                if isinstance(handle, SlotHandle):
+                    handle.first_progress_timeout = self.server.config.first_progress_timeout
                 if on_handle is not None:
                     on_handle(handle)
                 if cancel_event is not None and cancel_event.is_set():
@@ -6304,6 +6415,14 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                                 finish_reason = "stop"
                                 stop_requested = True
                                 handle.stop()
+                except TimeoutError as exc:
+                    # A socket or callback may also time out inside the loop.
+                    if not isinstance(handle, SlotHandle) or not handle.cancelled.is_set():
+                        handle.stop()
+                    stop_requested = True
+                    finish_reason = "error"
+                    total_completion_tokens += seg_tok_events
+                    raise EngineError("generation timed out") from exc
                 except (BrokenPipeError, ConnectionResetError):
                     handle.stop()
                     raise
@@ -6385,6 +6504,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 prompt_tokens=len(prompt_ids),
                 completion_tokens=total_completion_tokens,
                 cached_tokens=cached_tok,
+                source="web" if self.headers.get("X-Maya-Requested-With") == "MayaUI" else "api",
                 reasoning_tokens=reasoning_tokens,
                 prompt_ms=sum_done_prompt_ms,
                 decode_ms=sum_done_decode_ms,
@@ -6471,6 +6591,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             enable_thinking = body.get("enable_thinking")
             if enable_thinking is not None and not isinstance(enable_thinking, bool):
                 raise BadRequestError("'enable_thinking' must be a boolean")
+            ablate = body.get("ablate")
+            if ablate is not None and not isinstance(ablate, bool):
+                raise BadRequestError("'ablate' must be a boolean")
             reasoning_effort_val = _parse_reasoning_effort_field(body, dialect=snapshot[2])
             in_thinking = bool(enable_thinking) if enable_thinking is not None else False
             if enable_thinking is None and reasoning_effort_val is not None:
@@ -6684,6 +6807,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             **kwargs: Any,
         ) -> GenerationOutcome:
             nonlocal monitor_id
+            kwargs["ablate"] = ablate
             if stream and maya_resume:
                 # Each generation (including a tool follow-up) has its own
                 # monitor row. Keep the same ID in live and replayed chunks.
@@ -8172,7 +8296,9 @@ class MayaHTTPServer(ThreadingHTTPServer):
         *,
         custom_renderer: Callable[..., str] | None = None,
     ) -> Callable[..., str]:
-        if custom_renderer is not None:
+        # The launcher's built-in wrapper only forwards effort for NemoChonk.
+        # Bind the server's dialect renderer on initial load just as on a switch.
+        if custom_renderer is not None and (dialect is None or getattr(custom_renderer, "__module__", "") != "maya_app.cli"):
             return custom_renderer
         if dialect is not None:
             def _dialect_render(
@@ -8187,9 +8313,20 @@ class MayaHTTPServer(ThreadingHTTPServer):
                 kw: dict[str, Any] = {}
                 if enable_thinking is not None:
                     kw["enable_thinking"] = enable_thinking
-                # R5-5: Restrict reasoning_effort template forwarding strictly to NemoChonk so all other 5 families preserve established prompt behaviour.
-                if reasoning_effort is not None and getattr(dialect, "name", "") == "nemochonk":
-                    kw["reasoning_effort"] = reasoning_effort
+                if reasoning_effort is not None:
+                    level = reasoning_effort
+                    if level in ("off", "disabled", "no_think", "false", "minimal"):
+                        level = "none"
+                    elif level in ("xhigh", "maximum"):
+                        level = "max"
+                    elif level in ("auto", "default"):
+                        level = None
+                    # Qwen's neutral thinking prompt is called medium in the v2
+                    # dialect. Its high alias would select the xhigh instruction.
+                    if dialect.name == "qwen4moe" and level == "high":
+                        level = "medium"
+                    if level is not None:
+                        kw["reasoning_effort"] = level
                 return dialect.render(
                     list(messages),
                     tools=list(tools) if tools is not None else None,
@@ -8551,7 +8688,7 @@ def create_server(
     if maya_version is None or not str(maya_version).strip():
         from .. import __version__ as _app_ver
 
-        eff_maya_version = str(_app_ver or "2.0.1").strip() or "2.0.1"
+        eff_maya_version = str(_app_ver or "2.0.2").strip() or "2.0.2"
     else:
         eff_maya_version = str(maya_version).strip()
     cfg = ServeConfig(

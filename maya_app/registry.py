@@ -152,6 +152,17 @@ class RegistryError(Exception):
     """Base error raised by the ``maya_app`` manifest registry."""
 
 
+class DeepSeekEXL3Error(RegistryError):
+    """The checkpoint is identifiable, but this core cannot bind its companions."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "DeepSeek EXL3 cannot be activated safely. This core cannot bind the required "
+            "Engram tables or the bundled drafter and vision tensors. Use a supported "
+            "DeepSeek GGUF or keep using the complete EXL3 model with v1.2.48."
+        )
+
+
 class ManifestError(RegistryError):
     """Raised when a manifest or catalog file fails schema-1 validation."""
 
@@ -755,6 +766,8 @@ _ARCH_TO_CANONICAL: Dict[str, str] = {
     "glm_moe_dsa": "glm53",
     "deepseek4": "ds4",
     "deepseek41": "ds4",
+    "deepseek_v41": "ds4",
+    "deepseek_v41_text": "ds4",
     "deepseek2": "ds4",
     "ds4": "ds4",
     "hy4": "hy4",
@@ -2211,6 +2224,12 @@ def inspect_safetensors_files_identity(files: Sequence[str | Path]) -> Optional[
     return merge_compatible_identities(resolved_ids, strict_all=True)
 
 
+def declares_deepseek_exl3(directory: Path) -> bool:
+    """For refusal diagnostics only. A config cannot authenticate missing or unindexed shards."""
+    config = _read_bounded_json_file(directory / "config.json") or {}
+    return str(config.get("model_type") or "").lower() in ("deepseek_v41", "deepseek_v41_text")
+
+
 def inspect_safetensors_identity(path: str | Path) -> Optional[Dict[str, Any]]:
     """Inspect a safetensors/EXL3 file or directory using real tensor headers & O(N) bidirectional shard manifests (A13 / N12)."""
     p = Path(path)
@@ -2306,6 +2325,10 @@ def validate_model_variant(
             if fmt_kind == "gguf":
                 if inspected is None:
                     raise RegistryError(f"unreadable or invalid GGUF header metadata for {fp}")
+                # A caller cannot supply missing NextN geometry for a concrete GGUF.
+                for key in tuple(meta):
+                    if key.endswith(".nextn_predict_layers") or key in ("nextn_predict_layers", "has_blk45_nextn"):
+                        del meta[key]
                 meta.update(inspected)
                 file_arch = _meta_str(inspected, "general.architecture", "architecture").strip().lower()
                 name_low = _meta_str(meta, "general.name", "name", "variant", "model_name").lower()
@@ -2317,6 +2340,8 @@ def validate_model_variant(
                 file_arch = str(inspected.get("architecture") or "").strip().lower()
             elif fmt_kind == "safetensors":
                 if inspected is None:
+                    if declares_deepseek_exl3(fp.parent):
+                        raise DeepSeekEXL3Error()
                     raise RegistryError(f"unreadable or unsupported safetensors/EXL3 model identity for {fp}")
                 meta.update(inspected)
                 declared_fmt = "exl3"
@@ -2324,6 +2349,8 @@ def validate_model_variant(
             elif fmt_kind == "metadata":
                 raise RegistryError(f"metadata descriptor is not a runnable model weight file: {fp.name!r}")
             elif fmt_kind == "unsupported" and require_positive_evidence:
+                if fp.is_dir() and declares_deepseek_exl3(fp):
+                    raise DeepSeekEXL3Error()
                 raise RegistryError(f"unsupported or unrecognised model file format: {fp.name!r}")
 
     # File-derived architecture ALWAYS takes precedence over caller-supplied architecture; reject contradictions!
@@ -2358,6 +2385,10 @@ def validate_model_variant(
         )
 
     canonical_family = mid_norm or arch_family
+    if canonical_family == "ds4" and declared_fmt in ("exl3", "safetensors"):
+        # The native EXL3 view omits the lookup rows even if sidecars exist.
+        # An indexed trunk or a legacy --engram-table path cannot prove readiness.
+        raise DeepSeekEXL3Error()
     if require_positive_evidence and not canonical_family:
         raise RegistryError(
             f"unable to positively identify one of the 6 approved v2.0.0 model families ({', '.join(IN_SCOPE_MODEL_IDS)})"
@@ -2451,17 +2482,25 @@ def validate_model_variant(
                     f"Use v1.2.48 ({V1248_RELEASE_URL}). Your files remain intact."
                 ),
             )
-        if n_layers is not None and n_layers != 45:
+        nextn = [value for key, value in meta.items()
+                 if key == "nextn_predict_layers" or key.endswith(".nextn_predict_layers")]
+        flash_geometry = (
+            (n_layers == 45 and all(v == 0 for v in nextn) and not meta.get("has_blk44_nextn"))
+            or (n_layers == 46 and bool(nextn) and all(type(v) is int and v == 1 for v in nextn)
+                and meta.get("has_blk45_nextn") is True and n_exp == 288)
+        )
+        if n_layers is not None and not flash_geometry:
             raise OutOfScopeModelError(
                 "glm53-744b",
-                reason=f"GLM-5.3 variant has {n_layers} layers; v2.0.0 requires GLM-5.3-Flash (45 layers, 288 experts).",
+                reason=f"GLM-5.3 variant has {n_layers} layers; Flash requires 45 trunk layers, "
+                       "288 experts and optionally one verified NextN block.",
             )
         if n_exp is not None and n_exp != 288:
             raise OutOfScopeModelError(
                 "glm53-744b",
                 reason=f"GLM-5.3 variant has {n_exp} experts; v2.0.0 requires GLM-5.3-Flash (45 layers, 288 experts).",
             )
-        if require_positive_evidence and (n_layers != 45 or n_exp != 288):
+        if require_positive_evidence and (not flash_geometry or n_exp != 288):
             raise RegistryError(
                 "GLM-5.3-Flash requires positive geometry evidence (45 layers, 288 experts); "
                 f"got layers={n_layers!r}, experts={n_exp!r}"
@@ -2486,7 +2525,7 @@ def inspect_gguf_files_identity(files: Sequence[str | Path]) -> Optional[Dict[st
     for cand in paths:
         if not cand.is_file():
             return None
-        cm = inspect_gguf_header_metadata(cand)
+        cm = _read_gguf_header(cand)
         if cm is None:
             return None
         # GGUF split.no is zero-based. A renamed single part is not a complete model.
@@ -2527,13 +2566,30 @@ def inspect_gguf_files_identity(files: Sequence[str | Path]) -> Optional[Dict[st
         else:
             if csig != primary_sig:
                 return None
+    if primary_sig[0] == "glm53" and primary_sig[1] in (45, 46):
+        # Each independent set must supply its own evidence, even in a mixed directory.
+        groups: Dict[Tuple[Path, str, int, str], bool] = {}
+        marker = f"has_blk{primary_sig[1] - 1}_nextn"
+        for cand, cm in metas:
+            match = shard_re.match(cand.name)
+            key = (cand.parent, match["prefix"] if match else cand.name,
+                   int(match["tot"]) if match else 0, cand.suffix)
+            if marker not in cm:  # Higher shards can omit architecture and geometry.
+                cm = _read_gguf_header(cand, glm_layers=primary_sig[1])
+                if cm is None:
+                    return None
+            groups[key] = groups.get(key, False) or cm[marker]
+            for k, v in cm.items():
+                if k.endswith(".nextn_predict_layers") and v != primary_meta.get(k):
+                    return None
+        if any(found != (primary_sig[1] == 46) for found in groups.values()):
+            return None
+        primary_meta[marker] = primary_sig[1] == 46
     return primary_meta
 
 
 def inspect_gguf_header_metadata(path: str | Path) -> Optional[Dict[str, Any]]:
     """Lightweight stdlib GGUF header metadata reader for variant allowlist enforcement (A13 / N11)."""
-    import struct
-
     p = Path(path)
     if not p.exists():
         return None
@@ -2557,6 +2613,25 @@ def inspect_gguf_header_metadata(path: str | Path) -> Optional[Dict[str, Any]]:
                 and "drafter" not in c.name.lower()
             )
             return inspect_gguf_files_identity(cands)
+    meta = _read_gguf_header(p)
+    if meta is None:
+        return None
+    family, layers, *_ = _variant_agreement_signature(meta)
+    if family == "glm53" and layers in (45, 46):
+        match = re.fullmatch(r"(.+)-00001-of-(\d{5})(\.gguf(?:_file)?)", p.name, re.I)
+        if match:
+            prefix, total, suffix = match.groups()
+            if not 1 <= int(total) <= 1024:
+                return None
+            return inspect_gguf_files_identity([
+                p.with_name(f"{prefix}-{idx:05d}-of-{total}{suffix}") for idx in range(1, int(total) + 1)
+            ])
+    return meta
+
+
+def _read_gguf_header(p: Path, *, glm_layers: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    import struct
+
     if not p.is_file():
         return None
     try:
@@ -2619,6 +2694,28 @@ def inspect_gguf_header_metadata(path: str | Path) -> Optional[Dict[str, Any]]:
                 val = _read_val(vtype, keep)
                 if keep and val is not None:
                     meta[k] = val
+            if glm_layers is None:
+                family, layers, *_ = _variant_agreement_signature(meta)
+                if family == "glm53":
+                    glm_layers = layers
+            if glm_layers in (45, 46):
+                # Only parse tensor descriptors, never seek into the weight data.
+                if _n_tensors > 100000:
+                    return None
+                marker = f"has_blk{glm_layers - 1}_nextn"
+                tensor = f"blk.{glm_layers - 1}.nextn.eh_proj.weight"
+                meta[marker] = False
+                for _ in range(_n_tensors):
+                    name = _read_str()
+                    dims, = struct.unpack("<I", fh.read(4))
+                    if not 1 <= dims <= 4:
+                        return None
+                    size = 8 * dims + 12
+                    if len(fh.read(size)) != size:
+                        return None
+                    if name == tensor:
+                        meta[marker] = True
+                        break
             return meta
     except Exception:
         return None

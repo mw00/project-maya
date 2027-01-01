@@ -90,6 +90,10 @@ struct gpu_model_stats {
     uint64_t dspark_weight_bytes_gpu = 0;
     uint64_t dspark_graph_captures = 0;
     uint64_t dspark_graph_replays = 0;
+    uint64_t dspark_verify_graph_captures = 0;
+    uint64_t dspark_verify_graph_replays = 0;
+    uint32_t dspark_xs2_gpu_layers = 0;
+    uint64_t dspark_xs2_gpu_rounds = 0;
     uint64_t dspark_chain_blocks2 = 0;
     uint64_t tied_embed_bytes_saved = 0;
     uint64_t chunk_embed_dedup_saved = 0;
@@ -291,7 +295,8 @@ public:
     bool graph_capture_enabled() const;
 
     // Configure KV cache storage format (MAYA_KV_F16 default on non-repeatable path, MAYA_KV_F32 on repeatable).
-    void set_kv_format(maya_kv_format fmt);
+    // When explicit_choice is false, ds4 preserves its automatic small-VRAM mla_fp4 promotion eligibility.
+    void set_kv_format(maya_kv_format fmt, bool explicit_choice = true);
     maya_kv_format kv_format() const;
 
     // Optional VRAM residency cap for GpuStore KV caches (0 = unlimited VRAM; >0 spills to host_mapped).

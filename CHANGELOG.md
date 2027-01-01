@@ -6,6 +6,38 @@ newer, update via the signed CLI updater (`./maya.sh update --index <signed-inde
 On legacy `v1.2.x` checkouts (`v1.2.48` and earlier), update via Settings › About and updates or `git pull` then
 `./setup.sh` (`START-MAYA.bat`).
 
+## [2.0.2] - 2027-01-01
+
+### Web UI, Interactive TUI, and Setup (`maya_app/`)
+- **Restores the exact `v1.2.48` Web UI, Textual TUI setup wizard, and live terminal dashboard onto `maya-core`.**
+  Brings back the full `v1.2.48` browser interface and option parity (per-family thinking levels, refusal ablation
+  controls, `dflash2`/`dspark`/`dfly2` drafter selection, multimodal `Images` toggle when a projector is present,
+  restored Engine settings, and live AMD, NVIDIA, and Intel GPU telemetry) across all six Tier-1 languages.
+- **Offline-ready Textual TUI and safer setup flows.** Bundles Textual dependencies offline for source `.venv`, Linux
+  `.sh`, and Windows `.exe` installs, keeps Tkinter opt-in via `--gui`, fixes legacy top-level `"ablate"` config
+  migration (`#2494`), restores zero-network TUI reuse (`#2492`), keeps split-GGUF import file-scoped (`#2493`),
+  repairs broken `.venv` installs offline, and closes Windows setup logs cleanly.
+
+### Linux and Windows Packaging and Reliability
+- **Broader Linux compatibility (`#2091`, `#2499`).** Adds a Linux x86_64 `GLIBC <= 2.38` compatibility shim so
+  released Linux binaries run on Ubuntu 24.04 and Debian 13 systems rather than requiring glibc 2.43.
+- **Hardware-matched Linux pack selection (`#2499`).** Selects target GPU packs before staging so CPU-only and NVIDIA
+  systems (including hosts with integrated AMD Ryzen GPUs and Proxmox containers) do not pull `hip-rocm7`, while
+  preserving strict archive, signature, and native probe checks.
+- **Setup defaults, architecture checks, and streaming reliability.** Defaults fresh multi-GPU setup to all eligible
+  cards (`#2498`), recognizes both `deepseek_v41` aliases and blocks unsafe unbound DeepSeek EXL3 activation before
+  switching (`#2497`), supports 46-layer GLM-5.3-Flash Maya-S24 checkpoints (`#2473`), refreshes SSE streaming timeouts
+  on progress (`#2486`), and displays the packaged version across all six localized Linux installer help screens.
+- **Windows Intel Arc SYCL startup and probe fixes.** Fixes DLL search-path loading with `AddDllDirectory` and retry
+  backoff, speeds up cold Arc probes, and fixes Level Zero environment handling during app-launched serving.
+
+### Engine Performance and Drafting (`maya-core`)
+- **DeepSeek drafting and starter profile updates (`#2465`, `#2466`, `#2498`).** Adds DeepSeek `DSpark-XS2` GPU
+  execution and KV planning, plus raw starter expert profile loading for GGUF checkpoints.
+- **Inkling 2 Mini offload guard.** Guards verify-graph capture on 16 GB VRAM-offloaded `dspark` runs.
+- **Hy4.1-Flash speedups (`#2469`, `#2487`).** Improves DFly2 drafting, `IQ2_S`, and `IQ4_XS` GPU and CPU AVX-512
+  performance on AMD ROCm/HIP and CPU paths.
+
 ## [2.0.1] - 2027-01-01
 
 ### Engine Performance and Context (`maya-core`)

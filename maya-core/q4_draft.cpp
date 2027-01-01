@@ -446,6 +446,9 @@ std::string draft_stats::dp_line(const std::string & tag) const {
                   (unsigned long long) pos_offered[i]);
         first = false;
     }
+    if (zero_offers > 0) {
+        s += strf(" zero_offers=%llu/%llu", (unsigned long long) zero_offers, (unsigned long long) mtp_passes);
+    }
     return s;
 }
 
@@ -466,6 +469,8 @@ void draft_stats::add(const draft_stats & o) {
     lockout_probes += o.lockout_probes;
     lockout_recoveries += o.lockout_recoveries;
     cooldown_tokens += o.cooldown_tokens;
+    mtp_passes += o.mtp_passes;
+    zero_offers += o.zero_offers;
     draft_ms += o.draft_ms;
     verify_ms += o.verify_ms;
 }
@@ -653,7 +658,11 @@ bool spec_decoder::write_token(const float * row, int64_t at, int32_t tok, bool 
                          (unsigned long long) (r - stat_rounds0_), (unsigned long long) st_.kept_all(),
                          (unsigned long long) st_.offered_all(),
                          num(st_.draft_ms - stat_draft0_, 3).c_str(), num(st_.verify_ms - stat_verify0_, 3).c_str());
+            if (st_.zero_offers > 0) {
+                buf_ += strf(" draft_zero=%llu", (unsigned long long) (st_.zero_offers - stat_zero0_));
+            }
             stat_rounds0_ = r;
+            stat_zero0_   = st_.zero_offers;
             stat_draft0_  = st_.draft_ms;
             stat_verify0_ = st_.verify_ms;
         }
@@ -764,7 +773,10 @@ const spec_decoder::plan & spec_decoder::prepare() {
         // #1935 bounded lockout probe cooldown: when acceptance drops below draft_floor,
         // pause MTP/trained drafting for at most kMtpLockoutProbe (16) target tokens,
         // then issue a recovery probe instead of locking out permanently.
-        mtp_in_probe_ = false;
+        mtp_in_probe_       = false;
+        pdb_in_probe_       = false;
+        pdb_ran_this_round_ = false;
+        pdb_last_pass_ms_   = 0.0;
         bool allow_model_draft = true;
         if (dp_.draft_floor > 0.0f && mtp_locked_out_) {
             if (mtp_cooldown_tokens_ > 0) {
@@ -773,6 +785,13 @@ const spec_decoder::plan & spec_decoder::prepare() {
                 mtp_in_probe_ = true;
                 ++st_.lockout_probes;
             }
+        }
+        const int32_t pdb_gate = s_.be->info().parallel_draft_block;
+        if (allow_model_draft && pdb_gate > 0 && dp_.n_min == 0 && dp_.draft_floor <= 0.0f && pdb_cooldown_ > 0) {
+            allow_model_draft = false;
+        } else if (allow_model_draft && pdb_gate > 0 && dp_.n_min == 0 && dp_.draft_floor <= 0.0f &&
+                   pdb_zero_streak_ >= 3u) {
+            pdb_in_probe_ = true;
         }
         // H29a: Run zero-cost context suffix-copy (lookup_drafter) ahead of external neural drafters;
         // let suffix-copy use the full verify window (lk_cap) instead of truncating to n_cur_!
@@ -824,12 +843,30 @@ const spec_decoder::plan & spec_decoder::prepare() {
             q.n_hist     = hist_.size();
             const bool lk_first = have_lk && (dp_.lookup_trust || !dp_.mtp || !allow_model_draft ||
                                               rate(draft_source::lookup) >= rate(draft_source::mtp));
-            // (spec_n_min drafts whatever their worth; parallel 1-shot drafters like DFly2.1 run all pdb slots in one pass)
+            // (spec_n_min drafts whatever their worth; parallel 1-shot drafters like DFly2.1 adapt across discrete
+            // block depths {2, 4, pdb} so low-yield stretches avoid projecting unused slots while preserving cached graphs)
             const int32_t pdb   = s_.be->info().parallel_draft_block;
-            const int32_t n_mtp = (allow_model_draft && !lk_first && dp_.mtp)
-                                      ? ((pdb > 0) ? std::min<int32_t>(pdb, lk_cap)
-                                                   : (dp_.adapt ? std::max(std::min(n, dp_.n_min), mtp_len(n)) : n))
-                                      : 0;
+            int32_t       n_mtp = 0;
+            if (allow_model_draft && !lk_first && dp_.mtp) {
+                if (pdb > 0) {
+                    const int32_t full_pdb = std::min<int32_t>(pdb, lk_cap);
+                    int32_t       want_pdb = full_pdb;
+                    if (dp_.n_min == 0 && full_pdb >= 4 && pdb_obs_passes_ >= 4u) {
+                        const bool probe_full = (mtp_rounds_ % static_cast<uint64_t>(kMtpLockoutProbe)) ==
+                                                static_cast<uint64_t>(kMtpLockoutProbe - 1);
+                        if (!probe_full) {
+                            if (pdb_offer_ema_ < 1.25) {
+                                want_pdb = std::min<int32_t>(2, full_pdb);
+                            } else if (pdb_offer_ema_ < 3.25) {
+                                want_pdb = std::min<int32_t>(4, full_pdb);
+                            }
+                        }
+                    }
+                    n_mtp = std::max<int32_t>(std::min<int32_t>(dp_.n_min, full_pdb), want_pdb);
+                } else {
+                    n_mtp = dp_.adapt ? std::max(std::min(n, dp_.n_min), mtp_len(n)) : n;
+                }
+            }
             mtp_rounds_ += (allow_model_draft && !lk_first && dp_.mtp) ? 1u : 0u;  // (mtp_len's probes count these)
             if (n_mtp > 0) {
                 flush_carry();  // the head reads the sequence's last hidden state
@@ -838,13 +875,39 @@ const spec_decoder::plan & spec_decoder::prepare() {
                 qm.n_free      = std::min(dp_.n_min, n_mtp);
                 const clk::time_point tm = clk::now();
                 mtp_.propose(qm, prop_);
+                const double pass_ms = ms_since(tm);
+                ++st_.mtp_passes;
                 // the head's steps: one a draft, and the one whose confidence ended the run short of n_mtp
-                const size_t steps = std::min<size_t>((size_t) n_mtp, prop_.tokens.size() + 1);
-                const double per   = ms_since(tm) / (double) steps;
+                const size_t steps = (pdb > 0) ? 1u : std::min<size_t>((size_t) n_mtp, prop_.tokens.size() + 1);
+                const double per   = pass_ms / (double) steps;
                 draft_step_ms_     = draft_step_ms_ > 0.0 ? 0.8 * draft_step_ms_ + 0.2 * per : per;
                 cut(prop_, false);
+                if (pdb > 0) {
+                    pdb_ran_this_round_ = true;
+                    pdb_last_pass_ms_   = pass_ms;
+                    pdb_pass_ms_ema_    = pdb_pass_ms_ema_ > 0.0 ? 0.8 * pdb_pass_ms_ema_ + 0.2 * pass_ms : pass_ms;
+                    const double off_d  = static_cast<double>(prop_.tokens.size());
+                    pdb_offer_ema_      = pdb_obs_passes_ > 0u ? (0.75 * pdb_offer_ema_ + 0.25 * off_d) : off_d;
+                    ++pdb_obs_passes_;
+                }
                 if (!prop_.tokens.empty()) {
                     src_ = draft_source::mtp;
+                    if (pdb > 0) {
+                        pdb_zero_streak_ = 0u;
+                        pdb_in_probe_    = false;
+                    }
+                } else {
+                    ++st_.zero_offers;
+                    if (pdb > 0 && dp_.n_min == 0 && dp_.draft_floor <= 0.0f) {
+                        ++pdb_zero_streak_;
+                        if (pdb_in_probe_ || pdb_zero_streak_ >= 3u) {
+                            pdb_cooldown_    = std::min<int32_t>(kMtpLockoutProbe, pdb_backoff_len_);
+                            pdb_backoff_len_ = std::min<int32_t>(kMtpLockoutProbe, pdb_backoff_len_ * 2);
+                            pdb_in_probe_    = false;
+                        }
+                    } else if (dp_.draft_floor > 0.0f) {
+                        observe_floor_outcome(draft_source::mtp, 1u, 0u);
+                    }
                 }
             }
             if (src_ == draft_source::none && have_lk) {
@@ -919,6 +982,10 @@ void spec_decoder::finish(const std::vector<float> & rows) {
             --mtp_cooldown_tokens_;
             ++st_.cooldown_tokens;
         }
+        if (pdb_cooldown_ > 0 && !pdb_ran_this_round_) {
+            --pdb_cooldown_;
+            ++st_.cooldown_tokens;
+        }
         return;
     }
     const int si = (int) src_;
@@ -987,6 +1054,25 @@ void spec_decoder::finish(const std::vector<float> & rows) {
             ++mtp_seen_[i];
             mtp_kept_[i] += i < kept ? 1u : 0u;
         }
+        if (s_.be->info().parallel_draft_block > 0) {
+            const double kd = static_cast<double>(kept);
+            pdb_kept_ema_   = pdb_obs_passes_ > 1u ? (0.75 * pdb_kept_ema_ + 0.25 * kd) : kd;
+            if (kept > 0u) {
+                pdb_backoff_len_ = 2;
+                pdb_zero_streak_ = 0u;
+            }
+            const double v_ms = append_ms_[std::min<size_t>(n_in, (size_t) SPEC_MAX)];
+            if (v_ms > 0.0 && pdb_last_pass_ms_ > 0.0) {
+                const double ms_per_tok = (pdb_last_pass_ms_ + v_ms) / static_cast<double>(1u + kept);
+                pdb_eff_ms_tok_ema_ =
+                    pdb_eff_ms_tok_ema_ > 0.0 ? (0.8 * pdb_eff_ms_tok_ema_ + 0.2 * ms_per_tok) : ms_per_tok;
+                if (dp_.n_min == 0 && dp_.draft_floor <= 0.0f && pdb_obs_passes_ >= 8u && append_ms_[1] > 0.0 &&
+                    kept == 0u && pdb_eff_ms_tok_ema_ > append_ms_[1] * 1.08) {
+                    pdb_cooldown_    = std::min<int32_t>(kMtpLockoutProbe, pdb_backoff_len_);
+                    pdb_backoff_len_ = std::min<int32_t>(kMtpLockoutProbe, pdb_backoff_len_ * 2);
+                }
+            }
+        }
     }
     observe_floor_outcome(src_, k, kept);
     // the sequence keeps the inputs before the last written token: the carry, the pending token and j drafts
@@ -1035,6 +1121,10 @@ void spec_decoder::finish_known(size_t got, const char * what, F && step) {
             --mtp_cooldown_tokens_;
             ++st_.cooldown_tokens;
         }
+        if (pdb_cooldown_ > 0 && !pdb_ran_this_round_) {
+            --pdb_cooldown_;
+            ++st_.cooldown_tokens;
+        }
         return;
     }
     const int si = (int) src_;
@@ -1064,6 +1154,25 @@ void spec_decoder::finish_known(size_t got, const char * what, F && step) {
         for (size_t i = 0; i < k && i <= kept && i < (size_t) SPEC_MAX; ++i) {
             ++mtp_seen_[i];
             mtp_kept_[i] += i < kept ? 1u : 0u;
+        }
+        if (s_.be->info().parallel_draft_block > 0) {
+            const double kd = static_cast<double>(kept);
+            pdb_kept_ema_   = pdb_obs_passes_ > 1u ? (0.75 * pdb_kept_ema_ + 0.25 * kd) : kd;
+            if (kept > 0u) {
+                pdb_backoff_len_ = 2;
+                pdb_zero_streak_ = 0u;
+            }
+            const double v_ms = append_ms_[std::min<size_t>(n_in, (size_t) SPEC_MAX)];
+            if (v_ms > 0.0 && pdb_last_pass_ms_ > 0.0) {
+                const double ms_per_tok = (pdb_last_pass_ms_ + v_ms) / static_cast<double>(1u + kept);
+                pdb_eff_ms_tok_ema_ =
+                    pdb_eff_ms_tok_ema_ > 0.0 ? (0.8 * pdb_eff_ms_tok_ema_ + 0.2 * ms_per_tok) : ms_per_tok;
+                if (dp_.n_min == 0 && dp_.draft_floor <= 0.0f && pdb_obs_passes_ >= 8u && append_ms_[1] > 0.0 &&
+                    kept == 0u && pdb_eff_ms_tok_ema_ > append_ms_[1] * 1.08) {
+                    pdb_cooldown_    = std::min<int32_t>(kMtpLockoutProbe, pdb_backoff_len_);
+                    pdb_backoff_len_ = std::min<int32_t>(kMtpLockoutProbe, pdb_backoff_len_ * 2);
+                }
+            }
         }
     }
     observe_floor_outcome(src_, k, kept);

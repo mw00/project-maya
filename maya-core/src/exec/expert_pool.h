@@ -317,12 +317,17 @@ public:
         uint64_t expert_bytes = 0;  // aligned bytes per expert across coupled tensors
     };
 
-    // Full-model logical-to-physical mapping for NCEPROF1 profiles (built before stage splits).
+    // Full-model logical-to-physical mapping for NCEPROF1 profiles (built before stage splits)
+    // and optional exact dimension bounds for DS4 GGUF raw packed uint32 profiles.
     struct ProfileLayerMap {
-        uint32_t                               logical_layers  = 0;
-        uint32_t                               physical_layers = 0;
-        uint32_t                               mtp_phys_layer  = UINT32_MAX;
+        uint32_t                               logical_layers       = 0;
+        uint32_t                               physical_layers      = 0;
+        uint32_t                               mtp_phys_layer       = UINT32_MAX;
         std::unordered_map<uint32_t, uint32_t> phys_to_logical;
+        bool                                   allow_raw_u32        = false;
+        uint32_t                               raw_u32_layers       = 0;
+        uint32_t                               raw_u32_extra_layers = 0;
+        uint32_t                               raw_u32_n_expert     = 0;
     };
 
     uint32_t add_group(const GroupSpec &spec);

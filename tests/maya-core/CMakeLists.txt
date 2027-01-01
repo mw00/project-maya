@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Spec: docs/maya-core/SPEC.md
+# Spec: docs/maya-core/spec/test-runner.md
 # Project Maya - qwen4moe
 #
 # Standalone build of the qwen4moe engine and its tests, without the rest of Maya:
@@ -455,6 +455,19 @@ if(TARGET q4_core)
   endif()
   add_test(NAME q4_h23_drafters_live COMMAND q4_h23_drafters_live_test)
   set_tests_properties(q4_h23_drafters_live PROPERTIES TIMEOUT 180)
+
+  # v2.0.2 DSpark-XS2 full-layer manifest/CPU reference & KV plan alignment unit test.
+  add_executable(q4_v202_dspark_xs2_kv_plan_test "${CMAKE_CURRENT_LIST_DIR}/test_v202_dspark_xs2_kv_plan.cpp")
+  target_link_libraries(q4_v202_dspark_xs2_kv_plan_test PRIVATE q4_core)
+  target_include_directories(q4_v202_dspark_xs2_kv_plan_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(NOT MSVC)
+    target_compile_options(q4_v202_dspark_xs2_kv_plan_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v202_dspark_xs2_kv_plan COMMAND q4_v202_dspark_xs2_kv_plan_test)
+  set_tests_properties(q4_v202_dspark_xs2_kv_plan PROPERTIES TIMEOUT 180)
 
   # Task H21: Live Multi-GPU TP=2/3/4/8 wiring into gpu_model + module_backend + multi_gpu_tp.
   add_executable(q4_h21_tp_live_wiring_test "${CMAKE_CURRENT_LIST_DIR}/test_h21_tp_live_wiring.cpp")
@@ -1036,6 +1049,23 @@ if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu AND TARGET q4_core)
   endif()
   add_test(NAME q4_test_draft_ik2 COMMAND q4_test_draft_ik2)
   set_tests_properties(q4_test_draft_ik2 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+  add_executable(q4_test_v202_dspark_fixes
+    "${CMAKE_CURRENT_LIST_DIR}/cuda_v202_dspark_fixes_test.cpp"
+    $<TARGET_OBJECTS:q4_test_fixture_ik2>)
+  target_link_libraries(q4_test_v202_dspark_fixes PRIVATE q4_gpu q4_core)
+  target_include_directories(q4_test_v202_dspark_fixes PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  target_compile_definitions(q4_test_v202_dspark_fixes PRIVATE Q4_UNIT_TEST_FIXTURE_MODULE=1)
+  if(NOT MSVC)
+    target_compile_options(q4_test_v202_dspark_fixes PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_test_v202_dspark_fixes COMMAND q4_test_v202_dspark_fixes)
+  set_tests_properties(q4_test_v202_dspark_fixes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
+    ENVIRONMENT "Q4_SERVE_ALLOW_LEGACY_CUSTOM_BUF=1")
 endif()
 
 if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu AND TARGET q4_core)
@@ -1976,4 +2006,37 @@ if(TARGET q4_core)
   endif()
   add_test(NAME q4_p6_hotfix3_cpp COMMAND q4_p6_hotfix3_cpp_test)
   set_tests_properties(q4_p6_hotfix3_cpp PROPERTIES TIMEOUT 240)
+
+  # v2.0.2 P0 regression: DS4 GGUF raw starter expert profile loader (data/expert-profile-ds4.bin, #2465/#2498)
+  # and Linux ELF GLIBC <= 2.38 / GLIBCXX <= 3.4.32 / CXXABI <= 1.3.14 ABI floor gate.
+  add_executable(q4_ds4_raw_profile_test "${CMAKE_CURRENT_LIST_DIR}/ds4_raw_profile_test.cpp")
+  target_link_libraries(q4_ds4_raw_profile_test PRIVATE q4_core)
+  target_include_directories(q4_ds4_raw_profile_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  target_compile_definitions(q4_ds4_raw_profile_test PRIVATE
+    Q4_REPO_ROOT_DIR="${CMAKE_CURRENT_LIST_DIR}/../..")
+  if(WIN32)
+    target_compile_definitions(q4_ds4_raw_profile_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(NOT MSVC)
+    target_compile_options(q4_ds4_raw_profile_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_ds4_raw_profile COMMAND q4_ds4_raw_profile_test)
+  set_tests_properties(q4_ds4_raw_profile PROPERTIES TIMEOUT 120)
+
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME q4_linux_elf_abi_floor_unit
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_linux_elf_abi_floor.py")
+    set_tests_properties(q4_linux_elf_abi_floor_unit PROPERTIES TIMEOUT 60)
+    if(TARGET maya-core)
+      add_test(NAME q4_linux_elf_abi_floor
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_linux_elf_abi_floor.py"
+          --ctest-skip --check-dir "$<TARGET_FILE_DIR:maya-core>")
+      set_tests_properties(q4_linux_elf_abi_floor PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    endif()
+  endif()
 endif()

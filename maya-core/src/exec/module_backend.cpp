@@ -301,10 +301,12 @@ public:
                 return;
             }
             if (bundle_.info.module_id == "ds4") {
+                const char *ds4_env = std::getenv("MAYA_DS4_EXPERT_PROFILE");
+                const bool explicit_ds4_env = (ds4_env != nullptr && ds4_env[0] != '\0');
                 const std::string ds4_prof =
                     maya::policy::find_ds4_expert_profile(opt.model_path, opt.profile_path);
                 if (!ds4_prof.empty()) {
-                    m.set_expert_profile(ds4_prof, /*is_auto=*/true);
+                    m.set_expert_profile(ds4_prof, /*is_auto=*/!explicit_ds4_env);
                 }
                 return;
             }
@@ -776,7 +778,8 @@ public:
                         if (opt.has_ram_cap) st.set_ram_budget_cap(opt.ram_cap_bytes);
                         const std::string &eff_kv = !nc_resolved_kv_fmt.empty() ? nc_resolved_kv_fmt : opt.kv_type;
                         if (!eff_kv.empty()) {
-                            st.set_kv_format(maya::kv::GpuStore::parse_format(eff_kv, opt.repeatable));
+                            st.set_kv_format(maya::kv::GpuStore::parse_format(eff_kv, opt.repeatable),
+                                             !opt.kv_is_default);
                         }
                         if (opt.kv_resident > 0u) st.set_kv_resident(opt.kv_resident);
                         if (!opt.kv_cold_dir.empty()) {
@@ -1336,7 +1339,8 @@ public:
                     if (opt.has_ram_cap) gpu_->set_ram_budget_cap(opt.ram_cap_bytes);
                     const std::string &eff_kv = !nc_resolved_kv_fmt.empty() ? nc_resolved_kv_fmt : opt.kv_type;
                     if (!eff_kv.empty()) {
-                        gpu_->set_kv_format(maya::kv::GpuStore::parse_format(eff_kv, opt.repeatable));
+                        gpu_->set_kv_format(maya::kv::GpuStore::parse_format(eff_kv, opt.repeatable),
+                                            !opt.kv_is_default);
                     }
                     if (opt.kv_resident > 0u) gpu_->set_kv_resident(opt.kv_resident);
                     if (!opt.kv_cold_dir.empty()) {

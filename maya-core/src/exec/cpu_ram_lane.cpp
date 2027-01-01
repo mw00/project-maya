@@ -509,6 +509,7 @@ static bool use_hybrid_sprint_matvec(const q4::cpu::wmat_view &w) noexcept {
         case q4::T_MXFP4:
         case q4::T_Q4_K:
         case q4::T_Q6_K:
+        case q4::T_IQ4_XS:
         case q4::T_IQ2_XXS:
         case q4::T_IQ2_XS:
         case q4::T_IQ2_S:

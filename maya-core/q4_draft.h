@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/modules.md
 // Project Maya - Maya-Core
 //
 // Drafting: the decode loop of a request, with and without speculative drafts (docs/maya-core/PROTOCOL.md section 8).
@@ -304,6 +306,8 @@ struct draft_stats {
     uint64_t lockout_probes     = 0;       // #1935: recovery probes issued after <= kMtpLockoutProbe target tokens
     uint64_t lockout_recoveries = 0;       // #1935: probes that recovered above draft_floor
     uint64_t cooldown_tokens    = 0;       // #1935: plain target tokens decoded during bounded cooldown
+    uint64_t mtp_passes         = 0;       // #2469: total MTP/parallel proposer passes (including zero-offer passes)
+    uint64_t zero_offers        = 0;       // #2469: proposer passes that returned 0 candidates after confidence cut
     double   draft_ms  = 0.0;              // time in the draft sources
     double   verify_ms = 0.0;              // time in the appends
 
@@ -461,6 +465,18 @@ class spec_decoder {
     int32_t  mtp_cooldown_tokens_ = 0;
     uint64_t floor_offered_       = 0;
     uint64_t floor_kept_          = 0;
+    // #2469 adaptive depth and zero-offer backoff state for parallel block drafters (DFly2.1).
+    double   pdb_offer_ema_       = 0.0;
+    double   pdb_kept_ema_        = 0.0;
+    double   pdb_pass_ms_ema_     = 0.0;
+    double   pdb_last_pass_ms_    = 0.0;
+    double   pdb_eff_ms_tok_ema_  = 0.0;
+    uint64_t pdb_obs_passes_      = 0;
+    uint32_t pdb_zero_streak_     = 0;
+    int32_t  pdb_backoff_len_     = 2;
+    int32_t  pdb_cooldown_        = 0;
+    bool     pdb_in_probe_        = false;
+    bool     pdb_ran_this_round_  = false;
 
     mtp_drafter                     mtp_;
     std::unique_ptr<lookup_drafter> lookup_;
@@ -471,6 +487,7 @@ class spec_decoder {
     std::string                     buf_;
     draft_stats                     st_;
     uint64_t                        stat_rounds0_ = 0;
+    uint64_t                        stat_zero0_   = 0;
     double                          stat_draft0_ = 0.0, stat_verify0_ = 0.0;
     std::vector<float>              rows_;
     std::vector<int32_t>            argmax_rows_;

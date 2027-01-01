@@ -16,13 +16,17 @@ Standard-library only (optional PIL when installed), Python 3.10+.
 from __future__ import annotations
 
 import base64
+import csv
+from datetime import date, timedelta
 import hashlib
 import io
 import json
 import math
 import os
 import platform
+import shutil
 import struct
+import subprocess
 import threading
 import time
 import zlib
@@ -420,6 +424,7 @@ class SavingsTracker:
         self._overrides: dict[str, dict[str, Any]] = {}
         self._model_overrides: dict[str, dict[str, Any]] = {}
         self._prices: dict[str, dict[str, Any]] = self._compute_effective_prices_locked()
+        self._since = time.time()
         self._events: list[dict[str, Any]] = []
         self._by_model: dict[str, dict[str, Any]] = {}
         self._prefill_peak_tps: float = 0.0
@@ -663,6 +668,7 @@ class SavingsTracker:
         prompt_ms: float = 0.0,
         decode_ms: float = 0.0,
         now_ts: float | None = None,
+        source: str = "api",
     ) -> None:
         pt = max(0, int(prompt_tokens))
         ct = max(0, int(completion_tokens))
@@ -716,6 +722,7 @@ class SavingsTracker:
             self._events.append(
                 {
                     "ts": ts,
+                    "source": source,
                     "model": model,
                     "prompt_tokens": pt,
                     "cached_tokens": cached,
@@ -745,6 +752,7 @@ class SavingsTracker:
             total_comp = sum(v["completion_tokens"] for v in self._by_model.values())
             return {
                 "total_usd": total_usd,
+                "since": self._since,
                 "prompt_tokens": total_prompt,
                 "completion_tokens": total_comp,
                 "models": [dict(v) for v in self._by_model.values()],
@@ -754,12 +762,49 @@ class SavingsTracker:
                 "prices_as_of": PRICES_AS_OF,
             }
 
+    @staticmethod
+    def _usage_start(period: str, now: float) -> float:
+        if period == "all":
+            return 0.0
+        days = {"today": 1, "7": 7, "30": 30}.get(period)
+        if days:
+            start = date.fromtimestamp(now) - timedelta(days=days - 1)
+            return time.mktime(start.timetuple())
+        window = {"day": 1, "24h": 1, "week": 7, "7d": 7, "month": 30, "30d": 30}.get(period)
+        if window:
+            return now - window * 86400
+        raise ValueError("unsupported usage period")
+
     def usage_snapshot(self, period: str = "all") -> dict[str, Any]:
         now = time.time()
-        cutoffs = {"day": 86400.0, "24h": 86400.0, "week": 7 * 86400.0, "7d": 7 * 86400.0, "month": 30 * 86400.0, "30d": 30 * 86400.0}
-        win = cutoffs.get(str(period or "all").lower())
+        try:
+            start = self._usage_start(period, now)
+        except ValueError:
+            start = 0.0
+        today = date.fromtimestamp(now)
         with self._lock:
-            rows = [e for e in self._events if win is None or (now - e["ts"]) <= win]
+            first = date.fromtimestamp(min(e["ts"] for e in self._events)) if self._events else None
+            begin = date.fromtimestamp(start) if start else first or today
+            rows = [e for e in self._events if e["ts"] >= start]
+            monthly = (today - begin).days > 30
+            grouped: dict[tuple[str, str], dict[str, Any]] = {}
+            bars: dict[str, dict[str, Any]] = {}
+            if not monthly:
+                for offset in range((today - begin).days + 1):
+                    key = (begin + timedelta(days=offset)).isoformat()
+                    bars[key] = {"key": key, "web": 0, "api": 0}
+            for event in rows:
+                source = "web" if event.get("source") == "web" else "api"
+                name = event["model"]
+                row = grouped.setdefault((source, name), {
+                    "source": source, "name": name, "read": 0, "written": 0, "requests": 0,
+                })
+                row["read"] += event["prompt_tokens"]
+                row["written"] += event["completion_tokens"]
+                row["requests"] += 1
+                key = date.fromtimestamp(event["ts"]).isoformat()[:7 if monthly else 10]
+                bar = bars.setdefault(key, {"key": key, "web": 0, "api": 0})
+                bar[source] += event["prompt_tokens"] + event["completion_tokens"]
             by_model: dict[str, dict[str, Any]] = {}
             for r in rows:
                 m = by_model.setdefault(
@@ -784,6 +829,14 @@ class SavingsTracker:
                 m["saved_usd"] = round(m["saved_usd"] + r["saved_usd"], 6)
             return {
                 "period": period or "all",
+                "today": today.isoformat(),
+                "first_day": first.isoformat() if first else None,
+                "since": self._events[0]["ts"] if self._events else now,
+                "totals": {"read": sum(r["prompt_tokens"] for r in rows),
+                           "written": sum(r["completion_tokens"] for r in rows),
+                           "cached": sum(r["cached_tokens"] for r in rows)},
+                "chart": {"unit": "month" if monthly else "day", "bars": [bars[key] for key in sorted(bars)]},
+                "rows": list(grouped.values()),
                 "requests": len(rows),
                 "prompt_tokens": sum(r["prompt_tokens"] for r in rows),
                 "cached_tokens": sum(r["cached_tokens"] for r in rows),
@@ -835,6 +888,18 @@ class SavingsTracker:
                 "prices_as_of": PRICES_AS_OF,
             }
 
+    def reset_usage(self, period: str = "all") -> dict[str, Any]:
+        with self._lock:
+            start = self._usage_start(period, time.time())
+            self._events = [e for e in self._events if e["ts"] < start]
+            return {"ok": True, "reset": True}
+
+    def reset_savings(self) -> dict[str, Any]:
+        with self._lock:
+            self._by_model.clear()
+            self._since = time.time()
+            return {"ok": True, "reset": True}
+
     def reset(self) -> dict[str, Any]:
         with self._lock:
             self._events.clear()
@@ -858,6 +923,8 @@ def build_in_scope_catalog() -> dict[str, Any]:
                 "name": str(spec["display_name"]),
                 "family": str(spec["family"]),
                 "variants": [str(q["quant_id"]) for q in spec["quants"]],
+                "quants": [{"id": q["quant_id"], "recommended": q["recommended"],
+                            "size_gb": q["weights_gb"]} for q in spec["quants"]],
                 "default_context": int(spec["default_context"]),
                 "max_context": int(spec["max_context"]),
                 "images": bool(spec["supports_vision"]),
@@ -1167,6 +1234,32 @@ def delete_leftover_file(
     return {"ok": True, "deleted": leaf_name, "freed_bytes": size}
 
 
+def ablation_status(snapshot: Mapping[str, Any]) -> dict[str, bool]:
+    """Only expose INFO capability bits, never the direction file or other INFO fields."""
+    info = snapshot.get("info") or {}
+    available = bool(snapshot.get("running")) and info.get("ablate") in (True, "1", "on")
+    return {"available": available, "default": available and info.get("ablate_default", 1) in (True, "1", "on")}
+
+
+def format_report(report: Mapping[str, Any], version: str) -> str:
+    """Use the same allowlisted data as the JSON report. Never include raw logs or arguments."""
+    hw = monitor_readings({}, str(report["model_id"]))
+    static, readings = hw["hardware_static"], hw["hardware"]
+    def gb(key: str) -> str:
+        value = readings.get(key)
+        return f"{value / 2**30:.1f} GB" if value else "?"
+    return "\n".join((
+        f"MayaEngine {version} - report of {time.strftime('%Y-%m-%d %H:%M')}",
+        f"System: {report['platform']} {report['machine']}, Python {report['python']}",
+        f"GPU: {static.get('gpu_name') or '?'} ({gb('gpu_mem_total')} VRAM)",
+        f"CPU: {static.get('cpu_name') or '?'}, {static.get('threads') or '?'} threads, RAM {gb('ram_total')}",
+        f"Model: {report['model_id']}, context {report['max_context']}",
+        f"Engine: {report['engine']} parallel={report['parallel']} phase={report['load_phase']}",
+        f"Peak: prefill {report['prefill_peak_tps']:.2f} tok/s, decode {report['decode_peak_tps']:.2f} tok/s",
+        "",
+    ))
+
+
 def build_sanitized_report(
     *,
     model_id: str,
@@ -1211,3 +1304,213 @@ __all__ = [
     "probe_nvme_temps",
     "scan_leftover_files",
 ]
+
+
+_hardware_lock = threading.Lock()
+_last_cards: tuple[float, list[dict[str, Any]]] = (0, [])
+_last_host: tuple[float, int, int, int] | None = None
+
+
+def _rocm_cards() -> dict[str, dict[str, Any]]:
+    smi = shutil.which("rocm-smi")
+    if not smi:
+        return {}
+    try:
+        result = subprocess.run([smi, "--showbus", "--showproductname", "--showmeminfo", "vram", "--showuse",
+                                 "--showtemp", "--showpower", "--json"], timeout=0.8, check=True,
+                                capture_output=True, text=True, errors="replace")
+        rows = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    cards = {}
+    for dev, row in rows.items() if isinstance(rows, dict) else ():
+        if not dev.startswith("card") or not dev[4:].isdigit() or not isinstance(row, dict):
+            continue
+        card = {"name": str(row.get("Card Series") or "AMD Radeon")[:100]}
+        for field, key in (("VRAM Total Memory (B)", "mem_total"), ("VRAM Total Used Memory (B)", "mem_used"),
+                           ("GPU use (%)", "util"), ("Temperature (Sensor edge) (C)", "temp"),
+                           ("Average Graphics Package Power (W)", "power"),
+                           ("Current Socket Graphics Package Power (W)", "power")):
+            try:
+                number = float(row.get(field))
+                if math.isfinite(number):
+                    card[key] = number
+            except (ValueError, TypeError, OverflowError):
+                pass
+        # ROCm ordinal and DRM card number can be reversed on hosts with an APU.
+        pci = str(row.get("PCI Bus") or "").lower()
+        cards[pci or dev] = card
+    return cards
+
+
+def _drm_cards(root: Path) -> list[dict[str, Any]]:
+    """Merge ROCm device names and counters with amdgpu, i915 and xe sysfs."""
+    amd = _rocm_cards()
+    # Keep ROCm's order for the GPU picker. Add other devices after those.
+    cards = list(amd.values())
+    for dev in sorted(root.glob("card[0-9]*/device")):
+        if not dev.parent.name[4:].isdigit():
+            continue
+        try:
+            vendor = (dev / "vendor").read_text().strip().lower()
+        except OSError:
+            continue
+        if vendor not in ("0x1002", "0x8086"):
+            continue
+        intel = vendor == "0x8086"
+        card = None if intel else amd.get(dev.resolve().name.lower(), amd.get(dev.parent.name))
+        if card is None:
+            card = {}
+            cards.append(card)
+        if not card.get("name"):
+            try:
+                name = (dev / "product_name").read_text().strip()
+            except OSError:
+                name = ""
+            card["name"] = name or ("Intel Graphics" if intel else "AMD Radeon")
+        sensor = next((dev / "hwmon").glob("hwmon*"), dev)
+        for key, filename, scale in (
+            ("mem_total", dev / "mem_info_vram_total", 1), ("mem_used", dev / "mem_info_vram_used", 1),
+            ("mem_total", dev / "lmem_total_bytes", 1), ("mem_used", dev / "lmem_used_bytes", 1),
+            ("util", dev / "gpu_busy_percent", 1), ("pcie_width", dev / "current_link_width", 1),
+            ("power", sensor / "power1_input", 1e6), ("power", sensor / "power1_average", 1e6),
+            ("power_limit", sensor / "power1_cap", 1e6), ("temp", sensor / "temp1_input", 1000),
+            ("clock_mhz", dev.parent / "gt_cur_freq_mhz", 1),
+            ("clock_mhz", dev.parent / "gt/gt0/rps_cur_freq_mhz", 1),
+            ("clock_mhz", dev / "tile0/gt0/freq0/cur_freq", 1),
+        ):
+            try:
+                card[key] = int(filename.read_text()) / scale
+            except (OSError, ValueError, OverflowError):
+                pass
+        try:
+            speed = float((dev / "current_link_speed").read_text().split()[0])
+            card["pcie_gen"] = (2.5, 5, 8, 16, 32, 64).index(speed) + 1
+        except (OSError, IndexError, ValueError):
+            pass
+        if intel and card.get("mem_total") and card["name"] == "Intel Graphics":
+            card["name"] = "Intel Arc"
+    return cards
+
+
+def _gpu_readings() -> list[dict[str, Any]]:
+    """Optional host counters, sampled at most once a second across all viewers."""
+    global _last_cards
+    with _hardware_lock:
+        now = time.monotonic()
+        if now - _last_cards[0] < 1:
+            return _last_cards[1]
+        cards = []
+        smi = shutil.which("nvidia-smi")
+        if smi:
+            fields = "index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit,pcie.link.gen.current,pcie.link.width.current"
+            try:
+                result = subprocess.run([smi, "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
+                                        capture_output=True, timeout=0.8, check=True, text=True, errors="replace")
+                for row in csv.reader(result.stdout.splitlines(), skipinitialspace=True):
+                    if len(row) != 10 or not row[0].isdigit():
+                        continue
+                    card = {"index": int(row[0]), "name": row[1]}
+                    for key, val in zip(("mem_used", "mem_total", "util", "temp", "power", "power_limit",
+                                         "pcie_gen", "pcie_width"), row[2:]):
+                        try:
+                            card[key] = float(val) * (1048576 if key.startswith("mem_") else 1)
+                        except ValueError:
+                            pass
+                    cards.append(card)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        for card in _drm_cards(Path("/sys/class/drm")):
+            cards.append({**card, "index": len(cards)})
+        _last_cards = (time.monotonic(), cards)
+        return cards
+
+
+def _host_readings(hw: dict[str, Any]) -> None:
+    """Compute host CPU load and physical disk read rates between Linux samples."""
+    global _last_host
+    try:
+        with Path("/proc/stat").open() as source:
+            ticks = [int(n) for n in source.readline().split()[1:9]]
+        sectors = sum(int(row[5]) for line in Path("/proc/diskstats").read_text().splitlines()
+                      if len(row := line.split()) > 5 and (Path("/sys/block") / row[2] / "device").exists())
+        now, total, idle = time.monotonic(), sum(ticks), sum(ticks[3:5])
+    except (OSError, ValueError):
+        return
+    with _hardware_lock:
+        if _last_host is not None:
+            when, prior, rest, reads = _last_host
+            if total > prior:
+                hw.setdefault("cpu", max(0, min(100, 100 * (1 - (idle - rest) / (total - prior)))))
+            if now > when and sectors >= reads:
+                hw.setdefault("disk_read_mb", (sectors - reads) / 2048 / (now - when))
+            if now - when < 0.5:
+                return
+        _last_host = (now, total, idle, sectors)
+
+
+def monitor_readings(snapshot: Mapping[str, Any], model: str) -> dict[str, Any]:
+    """Expose only dashboard measurements. Never forward arbitrary INFO or STAT fields."""
+    info = snapshot.get("info") or {}
+    stats = snapshot.get("stats") or {}
+
+    def numbers(src: Mapping[str, Any], keys: str) -> dict[str, float]:
+        return {k: src[k] for k in keys.split()
+                if isinstance(src.get(k), (int, float)) and math.isfinite(src[k])}
+
+    eng = numbers(info, "experts expert_slots vram_slots cpu_experts ram_slots vram_gb ram_gb disk_gb "
+                        "kv_resident kv_gb kv_ctx kv_ram_gb trained_context dspark mtp layers gpus lookup")
+    eng.update(numbers(snapshot, "parallel max_context"))
+    eng.update(model=model, engine_kind="glm-fast" if model == "glm53" else model)
+    for key in ("kv", "kv_type", "backend", "spec"):
+        val = str(info.get(key) or "").lower()
+        if val in ("cpu", "cuda", "hip", "rocm", "metal", "sycl", "vulkan", "auto", "f16", "fp16",
+                   "f32", "q8", "q4", "int8", "fp4", "nvfp4", "off", "none", "mtp", "lookup",
+                   "mtp+lookup", "dflash2", "dspark", "dfly2"):
+            eng[key] = val
+    mode = eng.get("spec")
+    if mode:
+        eng["speculation"] = [] if mode in ("none", "off", "cpu") else mode.split("+")
+    now = numbers(stats, "vram_used ram_used vram_gb ram_gb disk_gb vram_hit ram_fetch cpu cpu_n "
+                         "promo disk disk_mb engram_ms draft_acc draft_off drafts ms_tok")
+    if now:
+        now["time"] = time.time()
+    hw = numbers(stats, "gpu_util gpu_temp gpu_power gpu_power_limit gpu_mem_used gpu_mem_total "
+                        "gpu_pcie_gen gpu_pcie_width gpu_pcie_rx_mb cpu_temp ram_used_bytes ram_total disk_read_mb")
+    _host_readings(hw)
+    if "ram_used_bytes" in hw:
+        hw["ram_used"] = hw.pop("ram_used_bytes")
+    static = {"threads": os.cpu_count(), "os": platform.system(), "cpu_name": platform.processor()}
+    if Path("/proc/meminfo").is_file():
+        try:
+            mem = {line.split(":")[0]: int(line.split()[1]) * 1024
+                   for line in Path("/proc/meminfo").read_text().splitlines()}
+            hw.setdefault("ram_total", mem["MemTotal"])
+            hw.setdefault("ram_used", mem["MemTotal"] - mem["MemAvailable"])
+        except (OSError, KeyError, ValueError):
+            pass
+    gpus = []
+    cards = snapshot.get("gpus") or ()
+    if not cards:
+        cards = _gpu_readings()
+    for i, card in enumerate(cards):
+        if not isinstance(card, Mapping):
+            continue
+        gpu = numbers(card, "index util mem_used mem_total power power_limit temp pcie_gen pcie_width integrated clock_mhz")
+        gpu.setdefault("index", i)
+        gpu["name"] = str(card.get("name") or f"GPU {i}")[:100]
+        gpus.append(gpu)
+    if not gpus and hw.get("gpu_mem_total"):
+        gpus.append({"index": 0, "name": "GPU 0", **{k[4:]: v for k, v in hw.items() if k.startswith("gpu_")}})
+    if gpus:
+        static["gpu_name"] = " + ".join(g["name"] for g in gpus)
+        hw["gpus"] = gpus
+        for key in ("pcie_gen", "pcie_width"):
+            if key in gpus[0]:
+                hw["gpu_" + key] = gpus[0][key]
+        for key in ("mem_used", "mem_total", "power", "power_limit", "temp", "util"):
+            values = [card[key] for card in gpus if key in card]
+            if values:
+                hw["gpu_" + key] = (max(values) if key == "temp" else
+                                    sum(values) / len(values) if key == "util" else sum(values))
+    return {"engine_info": eng, "hardware": hw, "hardware_static": static, "tiers": {"now": now or None}}

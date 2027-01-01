@@ -2948,6 +2948,9 @@ struct gpu_model::impl {
         uint64_t snap_captures = 0;
         uint64_t snap_invalidations = 0;
         uint64_t gpu_proposals = 0;
+        uint64_t zero_offer_proposals = 0;
+        uint64_t graph_captures = 0;
+        uint64_t graph_replays = 0;
         std::vector<dfly2_layer_gpu_weights> layer_w;
         std::vector<maya::kv::GpuStore> d_kv_stores;
         std::vector<uint32_t> d_kv_synced;
@@ -2984,6 +2987,9 @@ struct gpu_model::impl {
         dev_buf d_lc_delta;
         dev_buf d_arg_scr;
         dev_buf d_arg_out;
+        dev_buf d_cand_toks;
+        dev_buf d_cand_confs;
+        dev_buf d_cand_max;
         dev_buf d_pos;
         dev_buf h_pos;
         uint32_t pos_ring = 0;
@@ -2996,18 +3002,97 @@ struct gpu_model::impl {
         dev_buf h_row_h;
         dev_buf h_row_lc;
         dev_buf h_best;
+        dev_buf h_cand_toks;
+        dev_buf h_cand_confs;
     } dfly2_;
     int rdna_iq1_pf_mode_ = 0;
     int32_t topk_merge_lds_cap_ = 4096;
     bool iq1m_gradual_underflow_ok_ = true;
 
     // ik2 / ds4 DSpark XS2 external drafter + DS4_DSPARK_VRAM auto-yield state (Task H23).
+    struct dspark_xs2_layer_gpu {
+        dev_mat hc_attn_fn_m;
+        dev_buf d_hc_attn_fn_f32, d_hc_attn_scale, d_hc_attn_base;
+        dev_buf d_attn_norm;
+        dev_mat wq_a;
+        dev_buf d_q_norm;
+        dev_mat wq_b;
+        dev_mat wkv;
+        dev_buf d_kv_norm, d_attn_sink;
+        dev_mat wo_a, wo_b, wo;
+        bool has_factored_out = false;
+        dev_mat hc_ffn_fn_m;
+        dev_buf d_hc_ffn_fn_f32, d_hc_ffn_scale, d_hc_ffn_base;
+        dev_buf d_ffn_norm;
+        dev_mat ffn_gate;
+        dev_buf d_ffn_gate_bias;
+        dev_mat sh_w1, sh_w3, sh_w2;
+        bool has_shared = false;
+        dev_mat exps_w1, exps_w3, exps_w2;
+        bool has_routed = false;
+        dev_buf d_win_ring;
+    };
     struct dspark_xs2_gpu_state {
         bool active = false;
+        bool has_full_layers = false;
         std::unique_ptr<maya::draft::DSparkXs2Loader> loader;
         maya::draft::DSparkChainConfig chain_cfg;
         maya::draft::DraftPolicy policy{maya::draft::parse_ds4_draft_max(8)};
         uint32_t block_size = 6;
+        uint32_t n_layers = 0;
+        uint32_t HC = 4;
+        uint32_t H = 0;
+        uint32_t HD = 0;
+        uint32_t QR = 0;
+        uint32_t OG = 0;
+        uint32_t OL = 0;
+        uint32_t NE = 0;
+        uint32_t KE = 0;
+        uint32_t FF = 0;
+        uint32_t SFF = 0;
+        uint32_t R = 0;
+        uint32_t WIN = 128;
+        uint32_t ROT = 64;
+        uint32_t noise_token_id = 0;
+        uint32_t hc_sinkhorn_iters = 20;
+        float rms_eps = 1e-6f;
+        float hc_eps = 1e-6f;
+        float routed_scale = 1.5f;
+        float swiglu_lim = 7.0f;
+        std::vector<uint32_t> tap_layers;
+        std::vector<dspark_xs2_layer_gpu> layers;
+        dev_mat m_main_proj;
+        dev_buf d_main_norm;
+        dev_buf d_final_norm;
+        dev_mat m_mk_embed;
+        dev_mat m_mk_head;
+        bool has_markov = false;
+        dev_mat m_conf_h_w;
+        std::vector<float> h_conf_mk_w;
+        float conf_bias = 0.0f;
+        bool has_conf_head = false;
+        // Compact XS2 GPU fallback weights (dspark.fc.weight + confidence_head.weight)
+        dev_mat m_fc_mat;
+        dev_buf d_fc_vec;
+        uint32_t fc_mode = 0;  // 0=avg, 1=vec, 2=mat
+        dev_mat m_compact_conf;
+        bool has_compact_conf = false;
+        // Tap + ring seeding state
+        dev_buf d_taps, d_main_x, d_seed_kv, d_freqs_win;
+        uint32_t taps_cap = 0;
+        uint32_t ring_seeded_pos = 0;
+        uint32_t win_taps_pos0 = 0;
+        uint32_t win_taps_T = 0;
+        bool win_taps_valid = false;
+        // Block-forward + Markov work buffers
+        dev_buf d_block_toks, d_emb, d_h, d_h2, d_pre, d_hc_dots;
+        dev_buf d_a_pre, d_a_post, d_a_comb, d_f_pre, d_f_post, d_f_comb;
+        dev_buf d_x, d_qr, d_q, d_kvr, d_win_ext_pad, d_o, d_oa, d_ao;
+        dev_buf d_rlog, d_sel, d_wts, d_sg, d_su, d_sh, d_sout;
+        dev_buf d_he, d_eg, d_eu, d_moe, d_xn, d_base_logits;
+        dev_buf d_mk_tok, d_mk_vec, d_mk_bias, d_row_logits, d_pick_tok, d_argmax_scr, d_conf_h_dots;
+        // Compact-mode scratch buffers
+        dev_buf d_c_state, d_c_emb, d_c_next, d_c_logits, d_c_conf_out;
         uint64_t sample_step_counter = 0;
         dev_buf d_last_h;
         bool has_h = false;
@@ -4115,6 +4200,10 @@ struct gpu_model::impl {
         uint64_t graph_propose_scratch_gen[33];
         uint64_t graph_verify_fitq_gen[33];
         uint64_t graph_verify_scratch_gen[33];
+        uint32_t graph_verify_kv_cap[33];
+        uint64_t graph_verify_residency_gen[33];
+        uint64_t graph_verify_arena_gen[33];
+        uint64_t graph_verify_storage_gen[33];
         dspark_state() {
             for (int i = 0; i < 33; ++i) {
                 graph_propose[i] = -1;
@@ -4123,6 +4212,10 @@ struct gpu_model::impl {
                 graph_propose_scratch_gen[i] = 0u;
                 graph_verify_fitq_gen[i] = 0u;
                 graph_verify_scratch_gen[i] = 0u;
+                graph_verify_kv_cap[i] = 0u;
+                graph_verify_residency_gen[i] = 0u;
+                graph_verify_arena_gen[i] = 0u;
+                graph_verify_storage_gen[i] = 0u;
             }
         }
     } dspark_;
@@ -8601,6 +8694,10 @@ struct gpu_model::impl {
                 }
                 dspark_.graph_verify_fitq_gen[i] = 0u;
                 dspark_.graph_verify_scratch_gen[i] = 0u;
+                dspark_.graph_verify_kv_cap[i] = 0u;
+                dspark_.graph_verify_residency_gen[i] = 0u;
+                dspark_.graph_verify_arena_gen[i] = 0u;
+                dspark_.graph_verify_storage_gen[i] = 0u;
             }
         }
         ik2_graph_kv_cap_ = 0;
@@ -8753,6 +8850,7 @@ struct gpu_model::impl {
         free_buf(dspark_.h_verify_argmax, q4_mem::host_pinned);
         dspark_.conv_rec_count = 0;
         dspark_.active = false;
+        free_dspark_xs2_gpu_state();
         free_buf(dspark_xs2_.d_last_h);
         dspark_xs2_.loader.reset();
         dspark_xs2_.has_h = false;
@@ -8765,6 +8863,128 @@ struct gpu_model::impl {
         dfly2_.snap_T = 0;
         dfly2_.snap_cap = 0;
         dfly2_.graph_captured = false;
+    }
+
+    void free_dspark_xs2_gpu_state() noexcept {
+        for (auto &bl : dspark_xs2_.layers) {
+            free_buf(bl.hc_attn_fn_m.buf);
+            free_buf(bl.d_hc_attn_fn_f32);
+            free_buf(bl.d_hc_attn_scale);
+            free_buf(bl.d_hc_attn_base);
+            free_buf(bl.d_attn_norm);
+            free_buf(bl.wq_a.buf);
+            free_buf(bl.d_q_norm);
+            free_buf(bl.wq_b.buf);
+            free_buf(bl.wkv.buf);
+            free_buf(bl.d_kv_norm);
+            free_buf(bl.d_attn_sink);
+            free_buf(bl.wo_a.buf);
+            free_buf(bl.wo_b.buf);
+            free_buf(bl.wo.buf);
+            free_buf(bl.hc_ffn_fn_m.buf);
+            free_buf(bl.d_hc_ffn_fn_f32);
+            free_buf(bl.d_hc_ffn_scale);
+            free_buf(bl.d_hc_ffn_base);
+            free_buf(bl.d_ffn_norm);
+            free_buf(bl.ffn_gate.buf);
+            free_buf(bl.d_ffn_gate_bias);
+            free_buf(bl.sh_w1.buf);
+            free_buf(bl.sh_w3.buf);
+            free_buf(bl.sh_w2.buf);
+            free_buf(bl.exps_w1.buf);
+            free_buf(bl.exps_w3.buf);
+            free_buf(bl.exps_w2.buf);
+            free_buf(bl.d_win_ring);
+        }
+        dspark_xs2_.layers.clear();
+        dspark_xs2_.tap_layers.clear();
+        free_buf(dspark_xs2_.m_main_proj.buf);
+        free_buf(dspark_xs2_.d_main_norm);
+        free_buf(dspark_xs2_.d_final_norm);
+        free_buf(dspark_xs2_.m_mk_embed.buf);
+        free_buf(dspark_xs2_.m_mk_head.buf);
+        free_buf(dspark_xs2_.m_conf_h_w.buf);
+        dspark_xs2_.h_conf_mk_w.clear();
+        free_buf(dspark_xs2_.m_fc_mat.buf);
+        free_buf(dspark_xs2_.d_fc_vec);
+        free_buf(dspark_xs2_.m_compact_conf.buf);
+        free_buf(dspark_xs2_.d_taps);
+        free_buf(dspark_xs2_.d_main_x);
+        free_buf(dspark_xs2_.d_seed_kv);
+        free_buf(dspark_xs2_.d_freqs_win);
+        free_buf(dspark_xs2_.d_block_toks);
+        free_buf(dspark_xs2_.d_emb);
+        free_buf(dspark_xs2_.d_h);
+        free_buf(dspark_xs2_.d_h2);
+        free_buf(dspark_xs2_.d_pre);
+        free_buf(dspark_xs2_.d_hc_dots);
+        free_buf(dspark_xs2_.d_a_pre);
+        free_buf(dspark_xs2_.d_a_post);
+        free_buf(dspark_xs2_.d_a_comb);
+        free_buf(dspark_xs2_.d_f_pre);
+        free_buf(dspark_xs2_.d_f_post);
+        free_buf(dspark_xs2_.d_f_comb);
+        free_buf(dspark_xs2_.d_x);
+        free_buf(dspark_xs2_.d_qr);
+        free_buf(dspark_xs2_.d_q);
+        free_buf(dspark_xs2_.d_kvr);
+        free_buf(dspark_xs2_.d_win_ext_pad);
+        free_buf(dspark_xs2_.d_o);
+        free_buf(dspark_xs2_.d_oa);
+        free_buf(dspark_xs2_.d_ao);
+        free_buf(dspark_xs2_.d_rlog);
+        free_buf(dspark_xs2_.d_sel);
+        free_buf(dspark_xs2_.d_wts);
+        free_buf(dspark_xs2_.d_sg);
+        free_buf(dspark_xs2_.d_su);
+        free_buf(dspark_xs2_.d_sh);
+        free_buf(dspark_xs2_.d_sout);
+        free_buf(dspark_xs2_.d_he);
+        free_buf(dspark_xs2_.d_eg);
+        free_buf(dspark_xs2_.d_eu);
+        free_buf(dspark_xs2_.d_moe);
+        free_buf(dspark_xs2_.d_xn);
+        free_buf(dspark_xs2_.d_base_logits);
+        free_buf(dspark_xs2_.d_mk_tok);
+        free_buf(dspark_xs2_.d_mk_vec);
+        free_buf(dspark_xs2_.d_mk_bias);
+        free_buf(dspark_xs2_.d_row_logits);
+        free_buf(dspark_xs2_.d_pick_tok);
+        free_buf(dspark_xs2_.d_argmax_scr);
+        free_buf(dspark_xs2_.d_conf_h_dots);
+        free_buf(dspark_xs2_.d_c_state);
+        free_buf(dspark_xs2_.d_c_emb);
+        free_buf(dspark_xs2_.d_c_next);
+        free_buf(dspark_xs2_.d_c_logits);
+        free_buf(dspark_xs2_.d_c_conf_out);
+        dspark_xs2_.has_full_layers = false;
+        dspark_xs2_.has_markov = false;
+        dspark_xs2_.has_conf_head = false;
+        dspark_xs2_.has_compact_conf = false;
+        dspark_xs2_.fc_mode = 0u;
+        dspark_xs2_.n_layers = 0u;
+        dspark_xs2_.taps_cap = 0u;
+        dspark_xs2_.ring_seeded_pos = 0u;
+        dspark_xs2_.win_taps_pos0 = 0u;
+        dspark_xs2_.win_taps_T = 0u;
+        dspark_xs2_.win_taps_valid = false;
+        stats_.dspark_xs2_gpu_layers = 0u;
+    }
+
+    void reset_dspark_xs2_rings() noexcept {
+        dspark_xs2_.ring_seeded_pos = 0u;
+        dspark_xs2_.win_taps_pos0 = 0u;
+        dspark_xs2_.win_taps_T = 0u;
+        dspark_xs2_.win_taps_valid = false;
+        if (dev_ops_ == nullptr) return;
+        for (auto &bl : dspark_xs2_.layers) {
+            if (bl.d_win_ring.ptr != nullptr && bl.d_win_ring.bytes > 0u) {
+                try {
+                    dev_ops_->fill(launch_, bl.d_win_ring.ptr, 0, bl.d_win_ring.bytes);
+                } catch (...) {
+                }
+            }
+        }
     }
 
     void drain_dfly2_for_reattach() {
@@ -8840,6 +9060,9 @@ struct gpu_model::impl {
         free_buf(dfly2_.d_lc_delta);
         free_buf(dfly2_.d_arg_scr);
         free_buf(dfly2_.d_arg_out);
+        free_buf(dfly2_.d_cand_toks);
+        free_buf(dfly2_.d_cand_confs);
+        free_buf(dfly2_.d_cand_max);
         free_buf(dfly2_.h_emb, q4_mem::host_pinned);
         free_buf(dfly2_.h_sel_idx, q4_mem::host_pinned);
         free_buf(dfly2_.h_sel_nk, q4_mem::host_pinned);
@@ -8847,6 +9070,8 @@ struct gpu_model::impl {
         free_buf(dfly2_.h_row_h, q4_mem::host_pinned);
         free_buf(dfly2_.h_row_lc, q4_mem::host_pinned);
         free_buf(dfly2_.h_best, q4_mem::host_pinned);
+        free_buf(dfly2_.h_cand_toks, q4_mem::host_pinned);
+        free_buf(dfly2_.h_cand_confs, q4_mem::host_pinned);
     }
 
     float *ensure_f32(dev_buf &b, size_t n_floats) {
@@ -18422,6 +18647,7 @@ struct gpu_model::impl {
             auto xs = maya::draft::DSparkXs2Loader::load(dspark_path);
             // Finding 20: Retire active & parked captures and invalidate parked XS2 tap destinations on reattachment.
             retire_graphs_for_scratch_realloc();
+            free_dspark_xs2_gpu_state();
             free_buf(dspark_xs2_.d_last_h);
             for (auto &sc : slots_) {
                 free_buf(sc.dspark_last_h);
@@ -18437,7 +18663,17 @@ struct gpu_model::impl {
             clear_dspark_xs2_tap();
             dspark_xs2_.active = true;
             mtp_enabled_ = true;
-            ensure_f32(dspark_xs2_.d_last_h, E);
+            try {
+                ensure_f32(dspark_xs2_.d_last_h, E);
+                dspark_xs2_upload_gpu_weights();
+            } catch (...) {
+                free_dspark_xs2_gpu_state();
+                free_buf(dspark_xs2_.d_last_h);
+                dspark_xs2_.loader.reset();
+                clear_dspark_xs2_tap();
+                dspark_xs2_.active = false;
+                throw;
+            }
             ++slot_storage_gen_;
             return;
         }
@@ -19387,16 +19623,31 @@ struct gpu_model::impl {
         // writes [anchor, drafts...] in the order the target embedding gather needs.
         const auto *d_pos_ptr = static_cast<const int32_t *>(dspark_.d_par.ptr);
         const auto *d_tok_ptr = static_cast<const int32_t *>(dspark_.d_toks.ptr);
-        if (graph_enabled_ && dev_info_.graphs && !ablate_active_ && !q4::ablate_capture_on()) {
-            const uint64_t cur_fg = dev_ops_->fitq_scratch_generation(dev_);
-            const uint64_t cur_sg = dev_ops_->graph_scratch_generation(dev_);
+        const bool ik2_verify_can_cap =
+            graph_enabled_ && dev_info_.graphs && can_capture_step_graph() &&
+            !box_index_enabled_ && !ik2_exl3_loader_.has_any_exl3();
+        if (ik2_verify_can_cap) {
+            const uint64_t cur_fg      = dev_ops_->fitq_scratch_generation(dev_);
+            const uint64_t cur_sg      = dev_ops_->graph_scratch_generation(dev_);
+            const uint32_t cur_kv_cap  = layers.empty() ? 0u : layers[0].cache_cap;
+            const uint64_t cur_res_gen = expert_pool_.residency_generation();
+            const uint64_t cur_ar_gen  = ik2_arena_gen_;
+            const uint64_t cur_sto_gen = stage_generation_hash();
             if (dspark_.graph_verify[K] >= 0 &&
                 (dspark_.graph_verify_fitq_gen[K] != cur_fg ||
-                 dspark_.graph_verify_scratch_gen[K] != cur_sg)) {
+                 dspark_.graph_verify_scratch_gen[K] != cur_sg ||
+                 dspark_.graph_verify_kv_cap[K] != cur_kv_cap ||
+                 dspark_.graph_verify_residency_gen[K] != cur_res_gen ||
+                 dspark_.graph_verify_arena_gen[K] != cur_ar_gen ||
+                 dspark_.graph_verify_storage_gen[K] != cur_sto_gen)) {
                 try { dev_ops_->graph_free(dspark_.graph_verify[K]); } catch (...) {}
                 dspark_.graph_verify[K] = -1;
                 dspark_.graph_verify_fitq_gen[K] = 0u;
                 dspark_.graph_verify_scratch_gen[K] = 0u;
+                dspark_.graph_verify_kv_cap[K] = 0u;
+                dspark_.graph_verify_residency_gen[K] = 0u;
+                dspark_.graph_verify_arena_gen[K] = 0u;
+                dspark_.graph_verify_storage_gen[K] = 0u;
             }
             bool ready = (dspark_.graph_verify[K] >= 0);
             if (!ready) {
@@ -19408,7 +19659,12 @@ struct gpu_model::impl {
                 if (ready) {
                     dspark_.graph_verify_fitq_gen[K] = dev_ops_->fitq_scratch_generation(dev_);
                     dspark_.graph_verify_scratch_gen[K] = dev_ops_->graph_scratch_generation(dev_);
+                    dspark_.graph_verify_kv_cap[K] = cur_kv_cap;
+                    dspark_.graph_verify_residency_gen[K] = cur_res_gen;
+                    dspark_.graph_verify_arena_gen[K] = cur_ar_gen;
+                    dspark_.graph_verify_storage_gen[K] = cur_sto_gen;
                     ++stats_.dspark_graph_captures;
+                    ++stats_.dspark_verify_graph_captures;
                 }
             }
             if (ready) {
@@ -19416,6 +19672,7 @@ struct gpu_model::impl {
                 try {
                     dev_ops_->graph_launch(launch_, dspark_.graph_verify[K]);
                     ++stats_.dspark_graph_replays;
+                    ++stats_.dspark_verify_graph_replays;
                     ++dspark_.verify_graph_replays;
                 } catch (const std::exception &ex) {
                     if (!first_graph_failure_.has_failure) {
@@ -19429,10 +19686,10 @@ struct gpu_model::impl {
                     throw;
                 }
             } else {
-                emit_ik2_verify_tk(K, d_tok_ptr, d_pos_ptr);
+                emit_ik2_verify_tk(K, d_tok_ptr, box_index_enabled_ ? nullptr : d_pos_ptr);
             }
         } else {
-            emit_ik2_verify_tk(K, d_tok_ptr, d_pos_ptr);
+            emit_ik2_verify_tk(K, d_tok_ptr, box_index_enabled_ ? nullptr : d_pos_ptr);
         }
 
         int32_t *h_arg = static_cast<int32_t *>(dspark_.h_verify_argmax.ptr);
@@ -19631,16 +19888,31 @@ struct gpu_model::impl {
             }
         });
         device_mutated = true;
-        if (graph_enabled_ && dev_info_.graphs && !ablate_active_ && !q4::ablate_capture_on()) {
-            const uint64_t cur_fg = dev_ops_->fitq_scratch_generation(dev_);
-            const uint64_t cur_sg = dev_ops_->graph_scratch_generation(dev_);
+        const bool ik2_verify_can_cap =
+            graph_enabled_ && dev_info_.graphs && can_capture_step_graph() &&
+            !box_index_enabled_ && !ik2_exl3_loader_.has_any_exl3();
+        if (ik2_verify_can_cap) {
+            const uint64_t cur_fg      = dev_ops_->fitq_scratch_generation(dev_);
+            const uint64_t cur_sg      = dev_ops_->graph_scratch_generation(dev_);
+            const uint32_t cur_kv_cap  = layers.empty() ? 0u : layers[0].cache_cap;
+            const uint64_t cur_res_gen = expert_pool_.residency_generation();
+            const uint64_t cur_ar_gen  = ik2_arena_gen_;
+            const uint64_t cur_sto_gen = stage_generation_hash();
             if (dspark_.graph_verify[K] >= 0 &&
                 (dspark_.graph_verify_fitq_gen[K] != cur_fg ||
-                 dspark_.graph_verify_scratch_gen[K] != cur_sg)) {
+                 dspark_.graph_verify_scratch_gen[K] != cur_sg ||
+                 dspark_.graph_verify_kv_cap[K] != cur_kv_cap ||
+                 dspark_.graph_verify_residency_gen[K] != cur_res_gen ||
+                 dspark_.graph_verify_arena_gen[K] != cur_ar_gen ||
+                 dspark_.graph_verify_storage_gen[K] != cur_sto_gen)) {
                 try { dev_ops_->graph_free(dspark_.graph_verify[K]); } catch (...) {}
                 dspark_.graph_verify[K] = -1;
                 dspark_.graph_verify_fitq_gen[K] = 0u;
                 dspark_.graph_verify_scratch_gen[K] = 0u;
+                dspark_.graph_verify_kv_cap[K] = 0u;
+                dspark_.graph_verify_residency_gen[K] = 0u;
+                dspark_.graph_verify_arena_gen[K] = 0u;
+                dspark_.graph_verify_storage_gen[K] = 0u;
             }
             bool ready = (dspark_.graph_verify[K] >= 0);
             if (!ready) {
@@ -19652,7 +19924,12 @@ struct gpu_model::impl {
                 if (ready) {
                     dspark_.graph_verify_fitq_gen[K] = dev_ops_->fitq_scratch_generation(dev_);
                     dspark_.graph_verify_scratch_gen[K] = dev_ops_->graph_scratch_generation(dev_);
+                    dspark_.graph_verify_kv_cap[K] = cur_kv_cap;
+                    dspark_.graph_verify_residency_gen[K] = cur_res_gen;
+                    dspark_.graph_verify_arena_gen[K] = cur_ar_gen;
+                    dspark_.graph_verify_storage_gen[K] = cur_sto_gen;
                     ++stats_.dspark_graph_captures;
+                    ++stats_.dspark_verify_graph_captures;
                 }
             }
             if (ready) {
@@ -19660,6 +19937,7 @@ struct gpu_model::impl {
                 try {
                     dev_ops_->graph_launch(launch_, dspark_.graph_verify[K]);
                     ++stats_.dspark_graph_replays;
+                    ++stats_.dspark_verify_graph_replays;
                     ++dspark_.verify_graph_replays;
                 } catch (const std::exception &ex) {
                     if (!first_graph_failure_.has_failure) {
@@ -19673,10 +19951,10 @@ struct gpu_model::impl {
                     throw;
                 }
             } else {
-                emit_ik2_verify_tk(K, d_tok_ptr, d_pos_ptr);
+                emit_ik2_verify_tk(K, d_tok_ptr, box_index_enabled_ ? nullptr : d_pos_ptr);
             }
         } else {
-            emit_ik2_verify_tk(K, d_tok_ptr, d_pos_ptr);
+            emit_ik2_verify_tk(K, d_tok_ptr, box_index_enabled_ ? nullptr : d_pos_ptr);
         }
 
         int32_t *h_arg = static_cast<int32_t *>(dspark_.h_verify_argmax.ptr);
@@ -29245,6 +29523,17 @@ struct gpu_model::impl {
                         if (ds4_rt_headroom > max_cap) ds4_rt_headroom = max_cap;
                     }
                 }
+                {
+                    // Enable exact-dimension raw uint32 starter profile loading (e.g. 40 x 384
+                    // data/expert-profile-ds4.bin) for DS4 GGUF while mapping each stage's global
+                    // layer IDs and preserving NCEPROF1 / text profile support (#2465/#2498).
+                    maya::exec::ExpertPoolPolicy::ProfileLayerMap ds4_pmap{};
+                    ds4_pmap.physical_layers  = n_layer;
+                    ds4_pmap.allow_raw_u32    = true;
+                    ds4_pmap.raw_u32_layers   = n_layer;
+                    ds4_pmap.raw_u32_n_expert = NE_c;
+                    expert_pool_.set_profile_layer_map(std::move(ds4_pmap));
+                }
                 ExpertPoolFinalizeOpts ds4_fopts{};
                 ds4_fopts.runtime_headroom_bytes = ds4_rt_headroom;
                 finalize_expert_pool(ds4_fopts);
@@ -29301,6 +29590,7 @@ struct gpu_model::impl {
         ensure_f32(d_normed_, static_cast<size_t>(max_t) * E);
         ensure_buf(d_ds4_topk_, static_cast<size_t>(max_t) * std::max<uint32_t>(1u, TOPK) * sizeof(int32_t));
         ensure_buf(d_ds4_cand_, static_cast<size_t>(max_t) * cand_stride * sizeof(int32_t));
+        dspark_xs2_ensure_tap_bufs(max_t);
 
         if (!ds4_cfg_.engram_layers.empty() && ds4_eg_max_in_ > 0) {
             const size_t n_eg        = ds4_cfg_.engram_layers.size();
@@ -31388,7 +31678,7 @@ struct gpu_model::impl {
                        const int32_t *d_pos_ptr, uint32_t pos0_val, bool with_argmax,
                        bool all_logits = false, uint32_t eg_row_offset = 0u,
                        uint32_t eg_total_rows = 0u, uint32_t xfer_slot = 0u,
-                       const float *embd_override = nullptr) {
+                       const float *embd_override = nullptr, bool defer_xs2_ring_seed = false) {
         T = count;
         if (count == 1u) {
             ds4_recent_step_promos_ = 0u;
@@ -31583,6 +31873,30 @@ struct gpu_model::impl {
             float *d_moe   = static_cast<float *>(d_ffn_out_.ptr);
 
             auto emit_layer_pre_moe = [&](float *seg_h_in, float *seg_h_out) {
+
+            // (a0) Capture DSpark-XS2 target layer stream-mean tap entering tapped layers.
+            if (dspark_xs2_.active && dspark_xs2_.has_full_layers && dspark_xs2_.d_taps.ptr != nullptr &&
+                !dspark_xs2_.tap_layers.empty()) {
+                for (size_t slot = 0; slot < dspark_xs2_.tap_layers.size(); ++slot) {
+                    if (dspark_xs2_.tap_layers[slot] != il) continue;
+                    const int32_t n_taps = static_cast<int32_t>(dspark_xs2_.tap_layers.size());
+                    const int32_t tap_ld = n_taps * static_cast<int32_t>(E);
+                    const int32_t h_ld   = static_cast<int32_t>(HC_c * E);
+                    float *tap_dst = static_cast<float *>(dspark_xs2_.d_taps.ptr) + slot * static_cast<size_t>(E);
+                    gpu_elem(q4_elem_copy, seg_h_in, h_ld, nullptr, 0, tap_dst, tap_ld, static_cast<int32_t>(T),
+                             static_cast<int32_t>(E));
+                    for (uint32_t s = 1u; s < HC_c; ++s) {
+                        gpu_elem(q4_elem_add, tap_dst, tap_ld, seg_h_in + static_cast<size_t>(s) * E, h_ld, tap_dst,
+                                 tap_ld, static_cast<int32_t>(T), static_cast<int32_t>(E));
+                    }
+                    if (HC_c > 1u) {
+                        gpu_elem(q4_elem_scale, tap_dst, tap_ld, nullptr, 0, tap_dst, tap_ld,
+                                 static_cast<int32_t>(T), static_cast<int32_t>(E),
+                                 1.0f / static_cast<float>(HC_c));
+                    }
+                    break;
+                }
+            }
 
             // (a) Engram injection (raw rows pre-staged via O_DIRECT maya::side::Reader + q4g_ple_stager,
             //     decoded on GPU inside StepGraph, side_ram == 0).
@@ -32363,6 +32677,16 @@ struct gpu_model::impl {
                          static_cast<float *>(dspark_xs2_.d_last_h.ptr), static_cast<int32_t>(E), 1,
                          static_cast<int32_t>(E));
             }
+            if (dspark_xs2_.active && dspark_xs2_.has_full_layers) {
+                if (defer_xs2_ring_seed) {
+                    dspark_xs2_.win_taps_pos0  = pos0_val;
+                    dspark_xs2_.win_taps_T     = T;
+                    dspark_xs2_.win_taps_valid = true;
+                } else {
+                    dspark_xs2_seed_rings(pos0_val, d_pos_ptr, T);
+                    dspark_xs2_.win_taps_valid = false;
+                }
+            }
             float *d_log = all_logits ? ensure_f32(d_logits_, static_cast<size_t>(T) * V)
                                       : static_cast<float *>(d_logits_.ptr);
             if (all_logits) {
@@ -32662,7 +32986,8 @@ struct gpu_model::impl {
         const bool wrote_xs2_h =
             (stage_last_ && stage_holds_head_ && dspark_xs2_.active && dspark_xs2_.d_last_h.ptr != nullptr && count > 0u);
         device_mutated = true;
-        emit_ds4_step(count, tokens, nullptr, nullptr, position, want_argmax, /*all_logits=*/true);
+        emit_ds4_step(count, tokens, nullptr, nullptr, position, want_argmax, /*all_logits=*/true,
+                      0u, 0u, 0u, nullptr, /*defer_xs2_ring_seed=*/record_window);
 
         if (stage_last_) {
             if (want_argmax) {
@@ -34729,6 +35054,1210 @@ struct gpu_model::impl {
         }
     }
 
+    void dspark_xs2_ensure_tap_bufs(uint32_t max_t) {
+        if (!dspark_xs2_.active || !dspark_xs2_.has_full_layers) return;
+        const uint32_t n_taps = static_cast<uint32_t>(dspark_xs2_.tap_layers.size());
+        if (n_taps == 0u || max_t == 0u) return;
+        if (max_t <= dspark_xs2_.taps_cap && dspark_xs2_.d_taps.ptr != nullptr &&
+            dspark_xs2_.d_main_x.ptr != nullptr && dspark_xs2_.d_seed_kv.ptr != nullptr) {
+            return;
+        }
+        const void *old_taps = dspark_xs2_.d_taps.ptr;
+        const void *old_mx   = dspark_xs2_.d_main_x.ptr;
+        const void *old_skv  = dspark_xs2_.d_seed_kv.ptr;
+        const uint32_t cap = std::max<uint32_t>(max_t, std::max<uint32_t>(dspark_xs2_.taps_cap, 16u));
+        ensure_f32(dspark_xs2_.d_taps, static_cast<size_t>(cap) * n_taps * E);
+        ensure_f32(dspark_xs2_.d_main_x, static_cast<size_t>(cap) * E);
+        ensure_f32(dspark_xs2_.d_seed_kv, static_cast<size_t>(dspark_xs2_.WIN + cap) * dspark_xs2_.HD);
+        dspark_xs2_.taps_cap = cap;
+        if (dspark_xs2_.d_taps.ptr != old_taps || dspark_xs2_.d_main_x.ptr != old_mx ||
+            dspark_xs2_.d_seed_kv.ptr != old_skv) {
+            step_graph_.invalidate();
+            free_ds4_tp_graphs();
+            ++ds4_store_gen_;
+        }
+    }
+
+    void dspark_xs2_upload_gpu_weights() {
+        if (!dspark_xs2_.active || !dspark_xs2_.loader || dev_ops_ == nullptr) return;
+        const auto &xs  = *dspark_xs2_.loader;
+        const auto &cfg = xs.config();
+
+        auto upload_xs2_f32 = [&](const maya::draft::DSparkTensorEntry &e, dev_buf &dst) {
+            std::vector<float> vals;
+            xs.read_f32(e, vals);
+            if (vals.empty()) return;
+            float *dp = ensure_f32(dst, vals.size());
+            dev_ops_->copy(launch_, dp, vals.data(), vals.size() * sizeof(float));
+            stats_.dspark_weight_bytes_gpu += vals.size() * sizeof(float);
+        };
+
+        auto upload_xs2_mat = [&](const maya::draft::DSparkTensorEntry &e, dev_mat &dst,
+                                  int64_t override_rows = 0, int64_t override_cols = 0,
+                                  q4_mem mem_kind = q4_mem::device) {
+            int64_t n_in = override_cols;
+            int64_t n_out = override_rows;
+            if (n_in <= 0 || n_out <= 0) {
+                if (e.shape.empty()) throw std::runtime_error("gpu_model(dspark-xs2): empty matrix shape " + e.name);
+                n_in = e.shape.back();
+                int64_t tot = 1;
+                for (int64_t d : e.shape) tot *= d;
+                if (n_in <= 0 || (tot % n_in) != 0) {
+                    throw std::runtime_error("gpu_model(dspark-xs2): invalid matrix shape " + e.name);
+                }
+                n_out = tot / n_in;
+            }
+            const uint32_t qtype = maya::draft::DSparkXs2Loader::dtype_to_gguf_type(e.dtype);
+            const size_t expected_rb = (qtype != UINT32_MAX) ? q4::row_bytes(qtype, n_in) : 0u;
+            const bool can_raw = (qtype != UINT32_MAX && expected_rb > 0u &&
+                                  e.bytes == static_cast<uint64_t>(n_out) * static_cast<uint64_t>(expected_rb));
+            if (can_raw) {
+                std::vector<uint8_t> raw;
+                xs.read_raw(e, raw);
+                void *dp = ensure_buf(dst.buf, raw.size(), mem_kind);
+                dev_ops_->copy(launch_, dp, raw.data(), raw.size());
+                dst.w = q4_wdesc{};
+                dst.w.data = static_cast<const uint8_t *>(dp);
+                dst.w.type = qtype;
+                dst.w.n_in = static_cast<int32_t>(n_in);
+                dst.w.n_out = static_cast<int32_t>(n_out);
+                dst.w.row_bytes = expected_rb;
+                dst.w.scale = 1.0f;
+                if (mem_kind == q4_mem::device) stats_.dspark_weight_bytes_gpu += raw.size();
+            } else {
+                std::vector<float> vals;
+                xs.read_f32(e, vals);
+                const size_t rb = static_cast<size_t>(n_in) * sizeof(float);
+                const size_t nb = static_cast<size_t>(n_out) * rb;
+                if (vals.size() * sizeof(float) != nb) {
+                    throw std::runtime_error("gpu_model(dspark-xs2): decoded matrix size mismatch " + e.name);
+                }
+                void *dp = ensure_buf(dst.buf, nb, mem_kind);
+                dev_ops_->copy(launch_, dp, vals.data(), nb);
+                dst.w = q4_wdesc{};
+                dst.w.data = static_cast<const uint8_t *>(dp);
+                dst.w.type = q4::T_F32;
+                dst.w.n_in = static_cast<int32_t>(n_in);
+                dst.w.n_out = static_cast<int32_t>(n_out);
+                dst.w.row_bytes = rb;
+                dst.w.scale = 1.0f;
+                if (mem_kind == q4_mem::device) stats_.dspark_weight_bytes_gpu += nb;
+            }
+        };
+
+        auto upload_xs2_experts_3d = [&](uint32_t b, const char *suffix, uint32_t ne,
+                                         dev_mat &dst, q4_mem mem_kind) -> bool {
+            if (ne == 0u) return false;
+            const std::string p0 = "mtp." + std::to_string(b) + ".ffn.experts.0." + suffix + ".weight";
+            const auto *e0 = xs.find(p0);
+            if (!e0 || e0->shape.size() != 2) return false;
+            const int64_t n_out = e0->shape[0];
+            const int64_t n_in  = e0->shape[1];
+            const uint32_t q0   = maya::draft::DSparkXs2Loader::dtype_to_gguf_type(e0->dtype);
+            const size_t rb0    = (q0 != UINT32_MAX) ? q4::row_bytes(q0, n_in) : 0u;
+            bool all_same_raw = (q0 != UINT32_MAX && rb0 > 0u &&
+                                 e0->bytes == static_cast<uint64_t>(n_out) * static_cast<uint64_t>(rb0));
+            for (uint32_t ei = 0; ei < ne; ++ei) {
+                const std::string pn = "mtp." + std::to_string(b) + ".ffn.experts." + std::to_string(ei) + "." +
+                                       suffix + ".weight";
+                const auto *ee = xs.find(pn);
+                if (!ee || ee->shape.size() != 2 || ee->shape[0] != n_out || ee->shape[1] != n_in) {
+                    return false;
+                }
+                if (ee->dtype != e0->dtype || ee->bytes != e0->bytes) all_same_raw = false;
+            }
+            const uint32_t use_type = all_same_raw ? q0 : q4::T_F32;
+            const size_t rb = all_same_raw ? rb0 : (static_cast<size_t>(n_in) * sizeof(float));
+            const size_t exp_bytes = static_cast<size_t>(n_out) * rb;
+            const size_t total_bytes = static_cast<size_t>(ne) * exp_bytes;
+            void *dp = ensure_buf(dst.buf, total_bytes, mem_kind);
+            uint8_t *dst_u8 = static_cast<uint8_t *>(dp);
+            std::vector<uint8_t> raw;
+            std::vector<float> vals;
+            for (uint32_t ei = 0; ei < ne; ++ei) {
+                const std::string pn = "mtp." + std::to_string(b) + ".ffn.experts." + std::to_string(ei) + "." +
+                                       suffix + ".weight";
+                const auto *ee = xs.find(pn);
+                if (all_same_raw) {
+                    xs.read_raw(*ee, raw);
+                    dev_ops_->copy(launch_, dst_u8 + static_cast<size_t>(ei) * exp_bytes, raw.data(), exp_bytes);
+                } else {
+                    xs.read_f32(*ee, vals);
+                    dev_ops_->copy(launch_, dst_u8 + static_cast<size_t>(ei) * exp_bytes, vals.data(), exp_bytes);
+                }
+            }
+            dst.w = q4_wdesc{};
+            dst.w.data = dst_u8;
+            dst.w.type = use_type;
+            dst.w.n_in = static_cast<int32_t>(n_in);
+            dst.w.n_out = static_cast<int32_t>(n_out);
+            dst.w.row_bytes = rb;
+            dst.w.expert_stride = exp_bytes;
+            dst.w.scale = 1.0f;
+            if (mem_kind == q4_mem::device) stats_.dspark_weight_bytes_gpu += total_bytes;
+            return true;
+        };
+
+        if (cfg.has_full_layers && ds4_real_) {
+            if (cfg.n_embd != E) {
+                throw std::runtime_error("gpu_model(dspark-xs2): n_embd mismatch (" + std::to_string(cfg.n_embd) +
+                                         " vs target " + std::to_string(E) + ")");
+            }
+            dspark_xs2_.has_full_layers   = true;
+            dspark_xs2_.n_layers          = cfg.num_layers;
+            dspark_xs2_.HC                = cfg.hc_mult ? cfg.hc_mult : ds4_cfg_.hc_mult;
+            dspark_xs2_.H                 = cfg.n_heads ? cfg.n_heads : H;
+            dspark_xs2_.HD                = cfg.head_dim ? cfg.head_dim : HD;
+            dspark_xs2_.QR                = cfg.q_lora_rank ? cfg.q_lora_rank : ds4_cfg_.q_lora_rank;
+            dspark_xs2_.OG                = cfg.out_group_count ? cfg.out_group_count : ds4_cfg_.out_group_count;
+            dspark_xs2_.OL                = cfg.out_lora_rank ? cfg.out_lora_rank : ds4_cfg_.out_lora_rank;
+            dspark_xs2_.NE                = cfg.num_experts;
+            dspark_xs2_.KE                = std::min(cfg.num_experts_per_tok ? cfg.num_experts_per_tok : 3u, cfg.num_experts);
+            dspark_xs2_.FF                = cfg.n_ff;
+            dspark_xs2_.R                 = cfg.markov_rank;
+            dspark_xs2_.WIN               = ds4_cfg_.sliding_window ? ds4_cfg_.sliding_window : cfg.sliding_window;
+            dspark_xs2_.ROT               = ds4_cfg_.n_rot ? ds4_cfg_.n_rot : cfg.rope_dim;
+            dspark_xs2_.rms_eps           = ds4_cfg_.rms_eps > 0.0f ? ds4_cfg_.rms_eps : cfg.rms_eps;
+            dspark_xs2_.hc_eps            = ds4_cfg_.hc_eps > 0.0f ? ds4_cfg_.hc_eps : cfg.hc_eps;
+            dspark_xs2_.hc_sinkhorn_iters = ds4_cfg_.hc_sinkhorn_iters ? ds4_cfg_.hc_sinkhorn_iters : cfg.hc_sinkhorn_iters;
+            dspark_xs2_.routed_scale      = ds4_cfg_.expert_weights_scale > 0.0f ? ds4_cfg_.expert_weights_scale : cfg.routed_scaling_factor;
+            dspark_xs2_.swiglu_lim        = ds4_cfg_.swiglu_limit >= 0.0f ? ds4_cfg_.swiglu_limit : cfg.swiglu_limit;
+            dspark_xs2_.noise_token_id    = (cfg.noise_token_id >= 0 && static_cast<uint32_t>(cfg.noise_token_id) < V)
+                                                ? static_cast<uint32_t>(cfg.noise_token_id)
+                                                : 0u;
+
+            if (const auto *mp = xs.find("mtp.0.main_proj.weight")) {
+                upload_xs2_mat(*mp, dspark_xs2_.m_main_proj);
+                if (const auto *mn = xs.find("mtp.0.main_norm.weight")) {
+                    upload_xs2_f32(*mn, dspark_xs2_.d_main_norm);
+                }
+                const uint32_t n_taps = (mp->shape.size() == 2 && E > 0 && (mp->shape[1] % static_cast<int64_t>(E)) == 0)
+                                            ? static_cast<uint32_t>(mp->shape[1] / static_cast<int64_t>(E))
+                                            : 0u;
+                dspark_xs2_.tap_layers.clear();
+                if (!cfg.target_layer_ids.empty() && cfg.target_layer_ids.size() == n_taps) {
+                    for (int32_t lid : cfg.target_layer_ids) {
+                        if (lid >= 0 && static_cast<uint32_t>(lid) < n_layer) {
+                            dspark_xs2_.tap_layers.push_back(static_cast<uint32_t>(lid));
+                        }
+                    }
+                }
+                if (dspark_xs2_.tap_layers.size() != n_taps && n_taps > 0u && n_taps <= n_layer) {
+                    dspark_xs2_.tap_layers.clear();
+                    for (uint32_t i = 0; i < n_taps; ++i) {
+                        dspark_xs2_.tap_layers.push_back(n_layer - n_taps + i);
+                    }
+                }
+            }
+
+            // Decide whether routed DSpark experts fit in GPU VRAM or should use zero-copy host_mapped RAM.
+            uint64_t routed_bytes = 0u;
+            for (const auto &te : xs.tensors()) {
+                if (te.name.find(".ffn.experts.") != std::string::npos) routed_bytes += te.bytes;
+            }
+            q4_mem exp_mem = q4_mem::device;
+            if (routed_bytes > 0u) {
+                const q4_dev_info live_di = dev_ops_->info(dev_);
+                const uint64_t free_v = live_di.mem_free;
+                const uint64_t keep_v = vram_reserve_ + (512ull << 20);
+                if (free_v <= keep_v || routed_bytes > (free_v - keep_v)) {
+                    exp_mem = q4_mem::host_mapped;
+                }
+            }
+
+            dspark_xs2_.layers.resize(dspark_xs2_.n_layers);
+            for (uint32_t b = 0; b < dspark_xs2_.n_layers; ++b) {
+                auto &bl = dspark_xs2_.layers[b];
+                const std::string bp = "mtp." + std::to_string(b) + ".";
+                const std::string ap = bp + "attn.";
+                const std::string mp = bp + "ffn.";
+
+                if (const auto *e = xs.find(bp + "hc_attn_fn")) {
+                    upload_xs2_mat(*e, bl.hc_attn_fn_m);
+                    upload_xs2_f32(*e, bl.d_hc_attn_fn_f32);
+                }
+                if (const auto *e = xs.find(bp + "hc_attn_scale")) upload_xs2_f32(*e, bl.d_hc_attn_scale);
+                if (const auto *e = xs.find(bp + "hc_attn_base")) upload_xs2_f32(*e, bl.d_hc_attn_base);
+                if (const auto *e = xs.find(bp + "attn_norm.weight")) upload_xs2_f32(*e, bl.d_attn_norm);
+
+                if (const auto *e = xs.find(ap + "wq_a.weight")) upload_xs2_mat(*e, bl.wq_a);
+                if (const auto *e = xs.find(ap + "q_norm.weight")) upload_xs2_f32(*e, bl.d_q_norm);
+                if (const auto *e = xs.find(ap + "wq_b.weight")) upload_xs2_mat(*e, bl.wq_b);
+                if (const auto *e = xs.find(ap + "wkv.weight")) upload_xs2_mat(*e, bl.wkv);
+                if (const auto *e = xs.find(ap + "kv_norm.weight")) upload_xs2_f32(*e, bl.d_kv_norm);
+                if (const auto *e = xs.find(ap + "attn_sink")) upload_xs2_f32(*e, bl.d_attn_sink);
+                if (const auto *ea = xs.find(ap + "wo_a.weight")) {
+                    const auto *eb = xs.find(ap + "wo_b.weight");
+                    if (!eb) throw std::runtime_error("gpu_model(dspark-xs2): missing " + ap + "wo_b.weight");
+                    upload_xs2_mat(*ea, bl.wo_a);
+                    upload_xs2_mat(*eb, bl.wo_b);
+                    bl.has_factored_out = true;
+                } else if (const auto *eo = xs.find(ap + "wo.weight")) {
+                    upload_xs2_mat(*eo, bl.wo);
+                    bl.has_factored_out = false;
+                } else {
+                    throw std::runtime_error("gpu_model(dspark-xs2): missing output projection in " + ap);
+                }
+
+                if (const auto *e = xs.find(bp + "hc_ffn_fn")) {
+                    upload_xs2_mat(*e, bl.hc_ffn_fn_m);
+                    upload_xs2_f32(*e, bl.d_hc_ffn_fn_f32);
+                }
+                if (const auto *e = xs.find(bp + "hc_ffn_scale")) upload_xs2_f32(*e, bl.d_hc_ffn_scale);
+                if (const auto *e = xs.find(bp + "hc_ffn_base")) upload_xs2_f32(*e, bl.d_hc_ffn_base);
+                if (const auto *e = xs.find(bp + "ffn_norm.weight")) upload_xs2_f32(*e, bl.d_ffn_norm);
+                if (const auto *e = xs.find(mp + "gate.weight")) upload_xs2_mat(*e, bl.ffn_gate);
+                if (const auto *e = xs.find(mp + "gate.bias")) upload_xs2_f32(*e, bl.d_ffn_gate_bias);
+                if (const auto *e1 = xs.find(mp + "shared_experts.w1.weight")) {
+                    const auto *e3 = xs.find(mp + "shared_experts.w3.weight");
+                    const auto *e2 = xs.find(mp + "shared_experts.w2.weight");
+                    if (e3 && e2) {
+                        upload_xs2_mat(*e1, bl.sh_w1);
+                        upload_xs2_mat(*e3, bl.sh_w3);
+                        upload_xs2_mat(*e2, bl.sh_w2);
+                        bl.has_shared = true;
+                        if (dspark_xs2_.SFF == 0u && !e1->shape.empty()) {
+                            dspark_xs2_.SFF = static_cast<uint32_t>(e1->shape[0]);
+                        }
+                    }
+                }
+                if (dspark_xs2_.NE > 0u && dspark_xs2_.KE > 0u) {
+                    const bool ok1 = upload_xs2_experts_3d(b, "w1", dspark_xs2_.NE, bl.exps_w1, exp_mem);
+                    const bool ok3 = ok1 && upload_xs2_experts_3d(b, "w3", dspark_xs2_.NE, bl.exps_w3, exp_mem);
+                    const bool ok2 = ok3 && upload_xs2_experts_3d(b, "w2", dspark_xs2_.NE, bl.exps_w2, exp_mem);
+                    bl.has_routed = ok2;
+                    if (ok2 && dspark_xs2_.FF == 0u) {
+                        dspark_xs2_.FF = static_cast<uint32_t>(bl.exps_w1.w.n_out);
+                    }
+                }
+
+                float *ring_p = ensure_f32(bl.d_win_ring, static_cast<size_t>(dspark_xs2_.WIN) * dspark_xs2_.HD);
+                dev_ops_->fill(launch_, ring_p, 0, bl.d_win_ring.bytes);
+            }
+
+            const std::string zp = "mtp." + std::to_string(dspark_xs2_.n_layers - 1u) + ".";
+            if (const auto *fn = xs.find(zp + "norm.weight")) upload_xs2_f32(*fn, dspark_xs2_.d_final_norm);
+            const auto *me = xs.find(zp + "markov_head.embed.weight");
+            const auto *mh = xs.find(zp + "markov_head.head.weight");
+            if (me && mh && me->shape.size() == 2 && mh->shape.size() == 2 &&
+                me->shape[0] == static_cast<int64_t>(V) && mh->shape[0] == static_cast<int64_t>(V) &&
+                me->shape[1] == mh->shape[1] && me->shape[1] > 0) {
+                dspark_xs2_.R = static_cast<uint32_t>(me->shape[1]);
+                upload_xs2_mat(*me, dspark_xs2_.m_mk_embed);
+                upload_xs2_mat(*mh, dspark_xs2_.m_mk_head);
+                dspark_xs2_.has_markov = true;
+            }
+            if (const auto *cw = xs.find(zp + "confidence_head.proj.weight")) {
+                std::vector<float> cw_all;
+                xs.read_f32(*cw, cw_all);
+                if (cw_all.size() >= E) {
+                    float *dp = ensure_f32(dspark_xs2_.m_conf_h_w.buf, E);
+                    dev_ops_->copy(launch_, dp, cw_all.data(), static_cast<size_t>(E) * sizeof(float));
+                    dspark_xs2_.m_conf_h_w.w = q4_wdesc{};
+                    dspark_xs2_.m_conf_h_w.w.data = reinterpret_cast<const uint8_t *>(dp);
+                    dspark_xs2_.m_conf_h_w.w.type = q4::T_F32;
+                    dspark_xs2_.m_conf_h_w.w.n_in = static_cast<int32_t>(E);
+                    dspark_xs2_.m_conf_h_w.w.n_out = 1;
+                    dspark_xs2_.m_conf_h_w.w.row_bytes = static_cast<size_t>(E) * sizeof(float);
+                    dspark_xs2_.m_conf_h_w.w.scale = 1.0f;
+                    dspark_xs2_.h_conf_mk_w.clear();
+                    if (dspark_xs2_.has_markov && cw_all.size() == static_cast<size_t>(E + dspark_xs2_.R)) {
+                        dspark_xs2_.h_conf_mk_w.assign(cw_all.begin() + static_cast<ptrdiff_t>(E), cw_all.end());
+                    }
+                    dspark_xs2_.conf_bias = 0.0f;
+                    if (const auto *cb = xs.find(zp + "confidence_head.proj.bias")) {
+                        std::vector<float> cb_v;
+                        xs.read_f32(*cb, cb_v);
+                        if (!cb_v.empty()) dspark_xs2_.conf_bias = cb_v[0];
+                    }
+                    dspark_xs2_.has_conf_head = true;
+                }
+            }
+
+            // Prepare RoPE frequencies and block work buffers.
+            if (!ds4_cfg_.freqs_win.empty()) {
+                float *fp = ensure_f32(dspark_xs2_.d_freqs_win, ds4_cfg_.freqs_win.size());
+                dev_ops_->copy(launch_, fp, ds4_cfg_.freqs_win.data(), ds4_cfg_.freqs_win.size() * sizeof(float));
+            } else if (dspark_xs2_.ROT >= 2u) {
+                std::vector<float> fw(dspark_xs2_.ROT >> 1, 0.0f);
+                for (uint32_t i = 0; i < fw.size(); ++i) {
+                    fw[i] = 1.0f / std::pow(cfg.rope_theta, static_cast<float>(2u * i) / static_cast<float>(dspark_xs2_.ROT));
+                }
+                float *fp = ensure_f32(dspark_xs2_.d_freqs_win, fw.size());
+                dev_ops_->copy(launch_, fp, fw.data(), fw.size() * sizeof(float));
+            }
+
+            const uint32_t B = std::max<uint32_t>(1u, dspark_xs2_.block_size);
+            const uint32_t HC_d = dspark_xs2_.HC;
+            const uint32_t H_d  = dspark_xs2_.H;
+            const uint32_t HD_d = dspark_xs2_.HD;
+            const uint32_t QR_d = std::max<uint32_t>(1u, dspark_xs2_.QR);
+            const uint32_t OG_d = std::max<uint32_t>(1u, dspark_xs2_.OG);
+            const uint32_t OL_d = std::max<uint32_t>(1u, dspark_xs2_.OL);
+            const uint32_t NE_d = std::max<uint32_t>(1u, dspark_xs2_.NE);
+            const uint32_t KE_d = std::max<uint32_t>(1u, dspark_xs2_.KE);
+            const uint32_t FF_d = std::max<uint32_t>(1u, dspark_xs2_.FF);
+            const uint32_t SFF_d = std::max<uint32_t>(1u, dspark_xs2_.SFF);
+            const uint32_t R_d  = std::max<uint32_t>(1u, dspark_xs2_.R);
+
+            ensure_buf(dspark_xs2_.d_block_toks, static_cast<size_t>(B) * sizeof(int32_t));
+            ensure_f32(dspark_xs2_.d_emb, static_cast<size_t>(B) * E);
+            ensure_f32(dspark_xs2_.d_h, static_cast<size_t>(B) * HC_d * E);
+            ensure_f32(dspark_xs2_.d_h2, static_cast<size_t>(B) * HC_d * E);
+            ensure_f32(dspark_xs2_.d_pre, static_cast<size_t>(B) * HC_d);
+            ensure_f32(dspark_xs2_.d_hc_dots, static_cast<size_t>(B) * (HC_d * HC_d + 2u * HC_d));
+            ensure_f32(dspark_xs2_.d_a_pre, static_cast<size_t>(B) * HC_d);
+            ensure_f32(dspark_xs2_.d_a_post, static_cast<size_t>(B) * HC_d);
+            ensure_f32(dspark_xs2_.d_a_comb, static_cast<size_t>(B) * HC_d * HC_d);
+            ensure_f32(dspark_xs2_.d_f_pre, static_cast<size_t>(B) * HC_d);
+            ensure_f32(dspark_xs2_.d_f_post, static_cast<size_t>(B) * HC_d);
+            ensure_f32(dspark_xs2_.d_f_comb, static_cast<size_t>(B) * HC_d * HC_d);
+            ensure_f32(dspark_xs2_.d_x, static_cast<size_t>(B) * E);
+            ensure_f32(dspark_xs2_.d_qr, static_cast<size_t>(B) * QR_d);
+            ensure_f32(dspark_xs2_.d_q, static_cast<size_t>(B) * H_d * HD_d);
+            ensure_f32(dspark_xs2_.d_kvr, static_cast<size_t>(B) * HD_d);
+            ensure_f32(dspark_xs2_.d_win_ext_pad, static_cast<size_t>(1u + dspark_xs2_.WIN + B) * HD_d);
+            ensure_f32(dspark_xs2_.d_o, static_cast<size_t>(B) * H_d * HD_d);
+            ensure_f32(dspark_xs2_.d_oa, static_cast<size_t>(B) * OG_d * OL_d);
+            ensure_f32(dspark_xs2_.d_ao, static_cast<size_t>(B) * E);
+            ensure_f32(dspark_xs2_.d_rlog, static_cast<size_t>(B) * NE_d);
+            ensure_buf(dspark_xs2_.d_sel, static_cast<size_t>(B) * KE_d * sizeof(int32_t));
+            ensure_f32(dspark_xs2_.d_wts, static_cast<size_t>(B) * KE_d);
+            ensure_f32(dspark_xs2_.d_sg, static_cast<size_t>(B) * SFF_d);
+            ensure_f32(dspark_xs2_.d_su, static_cast<size_t>(B) * SFF_d);
+            ensure_f32(dspark_xs2_.d_sh, static_cast<size_t>(B) * SFF_d);
+            ensure_f32(dspark_xs2_.d_sout, static_cast<size_t>(B) * E);
+            ensure_f32(dspark_xs2_.d_he, static_cast<size_t>(B) * KE_d * FF_d);
+            ensure_f32(dspark_xs2_.d_eg, static_cast<size_t>(B) * KE_d * FF_d);
+            ensure_f32(dspark_xs2_.d_eu, static_cast<size_t>(B) * KE_d * FF_d);
+            ensure_f32(dspark_xs2_.d_moe, static_cast<size_t>(B) * E);
+            ensure_f32(dspark_xs2_.d_xn, static_cast<size_t>(B) * E);
+            ensure_f32(dspark_xs2_.d_base_logits, static_cast<size_t>(B) * V);
+            ensure_buf(dspark_xs2_.d_mk_tok, sizeof(int32_t));
+            ensure_f32(dspark_xs2_.d_mk_vec, R_d);
+            ensure_f32(dspark_xs2_.d_mk_bias, V);
+            ensure_f32(dspark_xs2_.d_row_logits, V);
+            ensure_buf(dspark_xs2_.d_pick_tok, sizeof(int32_t));
+            ensure_buf(dspark_xs2_.d_argmax_scr, 65536u);
+            ensure_f32(dspark_xs2_.d_conf_h_dots, static_cast<size_t>(B) * HC_d);
+            dspark_xs2_ensure_tap_bufs(std::max<uint32_t>(B, 16u));
+            stats_.dspark_xs2_gpu_layers = dspark_xs2_.n_layers;
+            dev_ops_->sync(launch_);
+            return;
+        }
+
+        // Compact DSpark-XS2 GPU mode (dspark.fc.weight + optional confidence_head.weight).
+        dspark_xs2_.has_full_layers = false;
+        dspark_xs2_.fc_mode = 0u;
+        dspark_xs2_.has_compact_conf = false;
+        if (const auto *e_fc = xs.find("dspark.fc.weight")) {
+            std::vector<float> fc_w;
+            xs.read_f32(*e_fc, fc_w);
+            if (fc_w.size() == static_cast<size_t>(E) * E) {
+                upload_xs2_mat(*e_fc, dspark_xs2_.m_fc_mat, static_cast<int64_t>(E), static_cast<int64_t>(E));
+                dspark_xs2_.fc_mode = 2u;
+            } else if (fc_w.size() == static_cast<size_t>(E)) {
+                upload_xs2_f32(*e_fc, dspark_xs2_.d_fc_vec);
+                dspark_xs2_.fc_mode = 1u;
+            }
+        }
+        const auto *e_cw = xs.find("confidence_head.weight");
+        if (!e_cw) e_cw = xs.find("dspark.confidence_head.weight");
+        if (e_cw) {
+            std::vector<float> cw;
+            xs.read_f32(*e_cw, cw);
+            if (cw.size() == static_cast<size_t>(E)) {
+                float *dp = ensure_f32(dspark_xs2_.m_compact_conf.buf, E);
+                dev_ops_->copy(launch_, dp, cw.data(), static_cast<size_t>(E) * sizeof(float));
+                dspark_xs2_.m_compact_conf.w = q4_wdesc{};
+                dspark_xs2_.m_compact_conf.w.data = reinterpret_cast<const uint8_t *>(dp);
+                dspark_xs2_.m_compact_conf.w.type = q4::T_F32;
+                dspark_xs2_.m_compact_conf.w.n_in = static_cast<int32_t>(E);
+                dspark_xs2_.m_compact_conf.w.n_out = 1;
+                dspark_xs2_.m_compact_conf.w.row_bytes = static_cast<size_t>(E) * sizeof(float);
+                dspark_xs2_.m_compact_conf.w.scale = 1.0f;
+                dspark_xs2_.has_compact_conf = true;
+            }
+        }
+        ensure_buf(dspark_xs2_.d_mk_tok, sizeof(int32_t));
+        ensure_buf(dspark_xs2_.d_pick_tok, sizeof(int32_t));
+        ensure_buf(dspark_xs2_.d_argmax_scr, 65536u);
+        ensure_f32(dspark_xs2_.d_c_state, E);
+        ensure_f32(dspark_xs2_.d_c_emb, E);
+        ensure_f32(dspark_xs2_.d_c_next, E);
+        ensure_f32(dspark_xs2_.d_c_logits, V);
+        ensure_f32(dspark_xs2_.d_c_conf_out, 1u);
+        stats_.dspark_xs2_gpu_layers = 0u;
+        dev_ops_->sync(launch_);
+    }
+
+    void dspark_xs2_seed_rings(uint32_t pos0_val, const int32_t *d_pos_ptr, uint32_t n_rows) {
+        if (!dspark_xs2_.active || !dspark_xs2_.has_full_layers || n_rows == 0u) return;
+        if (dspark_xs2_.m_main_proj.buf.ptr == nullptr || dspark_xs2_.d_taps.ptr == nullptr) return;
+        if (n_rows > dspark_xs2_.taps_cap) {
+            if (d_pos_ptr != nullptr) return;
+            dspark_xs2_ensure_tap_bufs(n_rows);
+        }
+        float *d_main_x  = static_cast<float *>(dspark_xs2_.d_main_x.ptr);
+        float *d_seed_kv = static_cast<float *>(dspark_xs2_.d_seed_kv.ptr);
+        const float *d_fw = static_cast<const float *>(dspark_xs2_.d_freqs_win.ptr);
+        gpu_mm(dspark_xs2_.m_main_proj.w, static_cast<const float *>(dspark_xs2_.d_taps.ptr),
+               dspark_xs2_.m_main_proj.w.n_in, d_main_x, static_cast<int32_t>(E), static_cast<int32_t>(n_rows));
+        gpu_norm(d_main_x, static_cast<int32_t>(E), d_main_x, static_cast<int32_t>(E),
+                 static_cast<int32_t>(n_rows), static_cast<int32_t>(E), dspark_xs2_.rms_eps,
+                 static_cast<const float *>(dspark_xs2_.d_main_norm.ptr));
+
+        const uint32_t WIN_d = dspark_xs2_.WIN;
+        const uint32_t HD_d  = dspark_xs2_.HD;
+        float *d_kv_tail = d_seed_kv + static_cast<size_t>(WIN_d) * HD_d;
+        for (uint32_t b = 0; b < dspark_xs2_.n_layers; ++b) {
+            auto &bl = dspark_xs2_.layers[b];
+            if (bl.wkv.buf.ptr == nullptr || bl.d_win_ring.ptr == nullptr) continue;
+            gpu_mm(bl.wkv.w, d_main_x, static_cast<int32_t>(E), d_kv_tail, static_cast<int32_t>(HD_d),
+                   static_cast<int32_t>(n_rows));
+            {
+                q4a_ds4 fk{};
+                fk.op       = q4_ds4_finish_vec;
+                fk.n_vec    = static_cast<int32_t>(n_rows);
+                fk.D        = static_cast<int32_t>(HD_d);
+                fk.rd       = static_cast<int32_t>(dspark_xs2_.ROT);
+                fk.vpp      = 1;
+                fk.pos0     = static_cast<int32_t>(pos0_val);
+                fk.pos_step = 1;
+                fk.d_pos    = d_pos_ptr;
+                fk.mode     = 1;
+                fk.to_bf16  = 1;
+                fk.eps      = dspark_xs2_.rms_eps;
+                fk.x        = d_kv_tail;
+                fk.w        = static_cast<const float *>(bl.d_kv_norm.ptr);
+                fk.w2       = d_fw;
+                fk.out      = d_kv_tail;
+                gpu_ds4(fk);
+            }
+            {
+                q4a_ds4 ws{};
+                ws.op    = q4_ds4_win_ring_sync;
+                ws.mode  = 1;
+                ws.T     = static_cast<int32_t>(n_rows);
+                ws.win   = static_cast<int32_t>(WIN_d);
+                ws.D     = static_cast<int32_t>(HD_d);
+                ws.pos0  = static_cast<int32_t>(pos0_val);
+                ws.d_pos = d_pos_ptr;
+                ws.x     = d_seed_kv;
+                ws.state = static_cast<float *>(bl.d_win_ring.ptr);
+                gpu_ds4(ws);
+            }
+        }
+        if (d_pos_ptr == nullptr) {
+            dspark_xs2_.ring_seeded_pos = std::max(dspark_xs2_.ring_seeded_pos, pos0_val + n_rows);
+        }
+    }
+
+    uint32_t run_dspark_xs2_full_gpu_block(uint32_t pos0_val, uint32_t anchor_token, uint32_t n_want,
+                                           float p_min, float cum_min, bool sample_drafts,
+                                           float q_temp_scale, uint64_t rng_seed,
+                                           std::vector<int32_t> &tokens_out, std::vector<float> &conf_out) {
+        tokens_out.clear();
+        conf_out.clear();
+        if (n_want == 0u || !dspark_xs2_.has_full_layers || dspark_xs2_.n_layers == 0u) return 0u;
+        const uint32_t B = std::min<uint32_t>(n_want, std::max<uint32_t>(1u, dspark_xs2_.block_size));
+        const uint32_t HC_d  = dspark_xs2_.HC;
+        const uint32_t H_d   = dspark_xs2_.H;
+        const uint32_t HD_d  = dspark_xs2_.HD;
+        const uint32_t QR_d  = dspark_xs2_.QR;
+        const uint32_t WIN_d = dspark_xs2_.WIN;
+        const uint32_t ROT_d = dspark_xs2_.ROT;
+        const uint32_t NE_d  = dspark_xs2_.NE;
+        const uint32_t KE_d  = dspark_xs2_.KE;
+        const uint32_t FF_d  = dspark_xs2_.FF;
+        const uint32_t SFF_d = dspark_xs2_.SFF;
+        const uint32_t R_d   = dspark_xs2_.R;
+        const float *d_fw    = static_cast<const float *>(dspark_xs2_.d_freqs_win.ptr);
+
+        // 1. Gather [anchor_token, noise, ..., noise] embeddings via shared target tok_embd on GPU.
+        std::vector<int32_t> h_toks(B, static_cast<int32_t>(dspark_xs2_.noise_token_id));
+        h_toks[0] = static_cast<int32_t>(anchor_token);
+        int32_t *d_btoks = static_cast<int32_t *>(dspark_xs2_.d_block_toks.ptr);
+        dev_ops_->copy(launch_, d_btoks, h_toks.data(), static_cast<size_t>(B) * sizeof(int32_t));
+        float *d_emb = static_cast<float *>(dspark_xs2_.d_emb.ptr);
+        {
+            q4a_ik2 em{};
+            em.op    = q4_ik2_embed_norm;
+            em.T     = static_cast<int32_t>(B);
+            em.E     = static_cast<int32_t>(E);
+            em.eps   = dspark_xs2_.rms_eps;
+            em.d_tok = d_btoks;
+            em.w_d   = upload_mat(tok_embd);
+            em.w     = nullptr;
+            em.out   = d_emb;
+            gpu_ik2(em);
+        }
+
+        float *d_h      = static_cast<float *>(dspark_xs2_.d_h.ptr);
+        float *d_h2     = static_cast<float *>(dspark_xs2_.d_h2.ptr);
+        float *d_pre    = static_cast<float *>(dspark_xs2_.d_pre.ptr);
+        float *d_a_pre  = static_cast<float *>(dspark_xs2_.d_a_pre.ptr);
+        float *d_a_post = static_cast<float *>(dspark_xs2_.d_a_post.ptr);
+        float *d_a_comb = static_cast<float *>(dspark_xs2_.d_a_comb.ptr);
+        float *d_f_pre  = static_cast<float *>(dspark_xs2_.d_f_pre.ptr);
+        float *d_f_post = static_cast<float *>(dspark_xs2_.d_f_post.ptr);
+        float *d_f_comb = static_cast<float *>(dspark_xs2_.d_f_comb.ptr);
+        float *d_x      = static_cast<float *>(dspark_xs2_.d_x.ptr);
+        {
+            q4a_ds4 a{};
+            a.op   = q4_ds4_hc_init;
+            a.T    = static_cast<int32_t>(B);
+            a.HC   = static_cast<int32_t>(HC_d);
+            a.E    = static_cast<int32_t>(E);
+            a.x    = d_emb;
+            a.out  = d_h;
+            a.out2 = d_pre;
+            gpu_ds4(a);
+        }
+
+        auto run_xs2_hc_mix = [&](const float *in_h, const dev_mat &fn_m, const dev_buf &fn_f32,
+                                  const dev_buf &sc_b, const dev_buf &bs_b,
+                                  float *out_pre, float *out_post, float *out_comb) {
+            if (fn_f32.ptr == nullptr || sc_b.ptr == nullptr || bs_b.ptr == nullptr || HC_d <= 1u) {
+                std::vector<float> pr_h(static_cast<size_t>(B) * HC_d, 0.0f);
+                std::vector<float> po_h(static_cast<size_t>(B) * HC_d, 1.0f);
+                std::vector<float> cb_h(static_cast<size_t>(B) * HC_d * HC_d, 0.0f);
+                for (uint32_t t = 0; t < B; ++t) {
+                    pr_h[static_cast<size_t>(t) * HC_d] = 1.0f;
+                    for (uint32_t j = 0; j < HC_d; ++j) cb_h[(static_cast<size_t>(t) * HC_d + j) * HC_d + j] = 1.0f;
+                }
+                dev_ops_->copy(launch_, out_pre, pr_h.data(), pr_h.size() * sizeof(float));
+                dev_ops_->copy(launch_, out_post, po_h.data(), po_h.size() * sizeof(float));
+                dev_ops_->copy(launch_, out_comb, cb_h.data(), cb_h.size() * sizeof(float));
+                dev_ops_->sync(launch_);
+                return;
+            }
+            const uint32_t nmix = HC_d * HC_d + 2u * HC_d;
+            const bool fast_hc  = (!repeatable_ && fn_m.buf.ptr != nullptr &&
+                                   fn_m.w.n_in == static_cast<int32_t>(HC_d * E) &&
+                                   fn_m.w.n_out == static_cast<int32_t>(nmix));
+            float *d_dots = static_cast<float *>(dspark_xs2_.d_hc_dots.ptr);
+            if (fast_hc) {
+                gpu_mm(fn_m.w, in_h, fn_m.w.n_in, d_dots, fn_m.w.n_out, static_cast<int32_t>(B));
+            }
+            q4a_ds4 a{};
+            a.op     = q4_ds4_hc_mix_split;
+            a.T      = static_cast<int32_t>(B);
+            a.HC     = static_cast<int32_t>(HC_d);
+            a.E      = static_cast<int32_t>(E);
+            a.mode   = fast_hc ? 1 : 0;
+            a.iters  = static_cast<int32_t>(dspark_xs2_.hc_sinkhorn_iters);
+            a.eps    = dspark_xs2_.rms_eps;
+            a.hc_eps = dspark_xs2_.hc_eps;
+            a.x      = in_h;
+            a.w      = fast_hc ? d_dots : static_cast<const float *>(fn_f32.ptr);
+            a.w2     = static_cast<const float *>(sc_b.ptr);
+            a.w3     = static_cast<const float *>(bs_b.ptr);
+            a.out    = out_pre;
+            a.out2   = out_post;
+            a.out3   = out_comb;
+            gpu_ds4(a);
+        };
+
+        const uint32_t ring_avail =
+            (dspark_xs2_.m_main_proj.buf.ptr != nullptr) ? std::min<uint32_t>(pos0_val, WIN_d) : 0u;
+
+        // 2. Run all nb DSpark-XS2 blocks on GPU.
+        for (uint32_t b = 0; b < dspark_xs2_.n_layers; ++b) {
+            const auto &bl = dspark_xs2_.layers[b];
+
+            run_xs2_hc_mix(d_h, bl.hc_attn_fn_m, bl.d_hc_attn_fn_f32, bl.d_hc_attn_scale, bl.d_hc_attn_base,
+                           d_a_pre, d_a_post, d_a_comb);
+            {
+                q4a_ds4 pn{};
+                pn.op  = q4_ds4_hc_pre_norm;
+                pn.T   = static_cast<int32_t>(B);
+                pn.HC  = static_cast<int32_t>(HC_d);
+                pn.E   = static_cast<int32_t>(E);
+                pn.eps = dspark_xs2_.rms_eps;
+                pn.x   = d_h;
+                pn.x2  = d_pre;
+                pn.w   = static_cast<const float *>(bl.d_attn_norm.ptr);
+                pn.out = d_x;
+                gpu_ds4(pn);
+            }
+
+            float *d_qr  = static_cast<float *>(dspark_xs2_.d_qr.ptr);
+            float *d_q   = static_cast<float *>(dspark_xs2_.d_q.ptr);
+            float *d_kvr = static_cast<float *>(dspark_xs2_.d_kvr.ptr);
+            gpu_mm(bl.wq_a.w, d_x, bl.wq_a.w.n_in, d_qr, bl.wq_a.w.n_out, static_cast<int32_t>(B));
+            {
+                q4a_ds4 fq{};
+                fq.op    = q4_ds4_finish_vec;
+                fq.n_vec = static_cast<int32_t>(B);
+                fq.D     = static_cast<int32_t>(QR_d);
+                fq.eps   = dspark_xs2_.rms_eps;
+                fq.x     = d_qr;
+                fq.w     = static_cast<const float *>(bl.d_q_norm.ptr);
+                fq.out   = d_qr;
+                gpu_ds4(fq);
+            }
+            gpu_mm(bl.wq_b.w, d_qr, bl.wq_b.w.n_in, d_q, bl.wq_b.w.n_out, static_cast<int32_t>(B));
+            {
+                q4a_ds4 fr{};
+                fr.op       = q4_ds4_finish_vec;
+                fr.n_vec    = static_cast<int32_t>(B * H_d);
+                fr.D        = static_cast<int32_t>(HD_d);
+                fr.rd       = static_cast<int32_t>(ROT_d);
+                fr.vpp      = static_cast<int32_t>(H_d);
+                fr.pos0     = static_cast<int32_t>(pos0_val);
+                fr.pos_step = 1;
+                fr.x        = d_q;
+                fr.w2       = d_fw;
+                fr.out      = d_q;
+                gpu_ds4(fr);
+            }
+
+            // Build 1-row-padded [pad | ring(WIN) | block(B)] so every block token attends
+            // bidirectionally to [ring(ring_avail) | block(B)] via q4_ds4_sparse_attn.
+            float *d_pad = static_cast<float *>(dspark_xs2_.d_win_ext_pad.ptr);
+            float *d_ext = d_pad + HD_d;
+            if (ring_avail > 0u) {
+                q4a_ds4 ws{};
+                ws.op    = q4_ds4_win_ring_sync;
+                ws.mode  = 0;
+                ws.win   = static_cast<int32_t>(WIN_d);
+                ws.D     = static_cast<int32_t>(HD_d);
+                ws.pos0  = static_cast<int32_t>(pos0_val);
+                ws.state = static_cast<float *>(bl.d_win_ring.ptr);
+                ws.out   = d_ext;
+                gpu_ds4(ws);
+            }
+            gpu_mm(bl.wkv.w, d_x, bl.wkv.w.n_in, d_kvr, bl.wkv.w.n_out, static_cast<int32_t>(B));
+            {
+                q4a_ds4 fk{};
+                fk.op       = q4_ds4_finish_vec;
+                fk.n_vec    = static_cast<int32_t>(B);
+                fk.D        = static_cast<int32_t>(HD_d);
+                fk.rd       = static_cast<int32_t>(ROT_d);
+                fk.vpp      = 1;
+                fk.pos0     = static_cast<int32_t>(pos0_val);
+                fk.pos_step = 1;
+                fk.mode     = 1;
+                fk.to_bf16  = 1;
+                fk.eps      = dspark_xs2_.rms_eps;
+                fk.x        = d_kvr;
+                fk.w        = static_cast<const float *>(bl.d_kv_norm.ptr);
+                fk.w2       = d_fw;
+                fk.out      = d_ext + static_cast<size_t>(WIN_d) * HD_d;
+                gpu_ds4(fk);
+            }
+
+            float *d_o = static_cast<float *>(dspark_xs2_.d_o.ptr);
+            for (uint32_t t = 0; t < B; ++t) {
+                q4a_ds4 sa{};
+                sa.op         = q4_ds4_sparse_attn;
+                sa.mode       = (!repeatable_ && H_d >= 16u) ? 1 : 0;
+                sa.T          = 1;
+                sa.H          = static_cast<int32_t>(H_d);
+                sa.D          = static_cast<int32_t>(HD_d);
+                sa.rd         = static_cast<int32_t>(ROT_d);
+                sa.win        = static_cast<int32_t>(WIN_d + B);
+                sa.pos0       = static_cast<int32_t>(ring_avail + B - 1u);
+                sa.ratio      = 0;
+                sa.attn_scale = 1.0f / std::sqrt(static_cast<float>(HD_d));
+                sa.x          = d_q + static_cast<size_t>(t) * H_d * HD_d;
+                sa.x2         = d_pad;
+                sa.w          = static_cast<const float *>(bl.d_attn_sink.ptr);
+                sa.out        = d_o + static_cast<size_t>(t) * H_d * HD_d;
+                gpu_ds4(sa);
+            }
+            {
+                q4a_ds4 fo{};
+                fo.op       = q4_ds4_finish_vec;
+                fo.n_vec    = static_cast<int32_t>(B * H_d);
+                fo.D        = static_cast<int32_t>(HD_d);
+                fo.rd       = static_cast<int32_t>(ROT_d);
+                fo.vpp      = static_cast<int32_t>(H_d);
+                fo.pos0     = static_cast<int32_t>(pos0_val);
+                fo.pos_step = 1;
+                fo.inverse  = 1;
+                fo.mode     = 1;
+                fo.x        = d_o;
+                fo.w2       = d_fw;
+                fo.out      = d_o;
+                gpu_ds4(fo);
+            }
+
+            float *d_ao = static_cast<float *>(dspark_xs2_.d_ao.ptr);
+            if (bl.has_factored_out) {
+                const uint32_t OG_d = dspark_xs2_.OG;
+                const uint32_t OL_d = dspark_xs2_.OL;
+                const uint32_t per  = (H_d / OG_d) * HD_d;
+                const uint32_t h_hd = H_d * HD_d;
+                const uint32_t tot_o = OG_d * OL_d;
+                float *d_oa = static_cast<float *>(dspark_xs2_.d_oa.ptr);
+                const uint64_t grp_stride = static_cast<uint64_t>(OL_d) * bl.wo_a.w.row_bytes;
+                for (uint32_t gi = 0; gi < OG_d; ++gi) {
+                    q4_wdesc wg = bl.wo_a.w;
+                    wg.data     = bl.wo_a.w.data + static_cast<uint64_t>(gi) * grp_stride;
+                    wg.n_out    = static_cast<int32_t>(OL_d);
+                    gpu_mm(wg, d_o + static_cast<size_t>(gi) * per, static_cast<int32_t>(h_hd),
+                           d_oa + static_cast<size_t>(gi) * OL_d, static_cast<int32_t>(tot_o),
+                           static_cast<int32_t>(B));
+                }
+                gpu_mm(bl.wo_b.w, d_oa, bl.wo_b.w.n_in, d_ao, bl.wo_b.w.n_out, static_cast<int32_t>(B));
+            } else {
+                gpu_mm(bl.wo.w, d_o, bl.wo.w.n_in, d_ao, bl.wo.w.n_out, static_cast<int32_t>(B));
+            }
+
+            {
+                q4a_ds4 po{};
+                po.op  = q4_ds4_hc_post;
+                po.T   = static_cast<int32_t>(B);
+                po.HC  = static_cast<int32_t>(HC_d);
+                po.E   = static_cast<int32_t>(E);
+                po.x   = d_ao;
+                po.x2  = d_h;
+                po.w   = d_a_post;
+                po.w2  = d_a_comb;
+                po.out = d_h2;
+                gpu_ds4(po);
+            }
+            std::swap(d_h, d_h2);
+
+            // FFN mHC + MoE + shared experts
+            run_xs2_hc_mix(d_h, bl.hc_ffn_fn_m, bl.d_hc_ffn_fn_f32, bl.d_hc_ffn_scale, bl.d_hc_ffn_base,
+                           d_f_pre, d_f_post, d_f_comb);
+            {
+                q4a_ds4 pn{};
+                pn.op  = q4_ds4_hc_pre_norm;
+                pn.T   = static_cast<int32_t>(B);
+                pn.HC  = static_cast<int32_t>(HC_d);
+                pn.E   = static_cast<int32_t>(E);
+                pn.eps = dspark_xs2_.rms_eps;
+                pn.x   = d_h;
+                pn.x2  = d_a_pre;
+                pn.w   = static_cast<const float *>(bl.d_ffn_norm.ptr);
+                pn.out = d_x;
+                gpu_ds4(pn);
+            }
+
+            float *d_sout = static_cast<float *>(dspark_xs2_.d_sout.ptr);
+            float *d_moe  = static_cast<float *>(dspark_xs2_.d_moe.ptr);
+            if (bl.has_shared) {
+                float *d_sg = static_cast<float *>(dspark_xs2_.d_sg.ptr);
+                float *d_su = static_cast<float *>(dspark_xs2_.d_su.ptr);
+                float *d_sh = static_cast<float *>(dspark_xs2_.d_sh.ptr);
+                gpu_mm(bl.sh_w1.w, d_x, bl.sh_w1.w.n_in, d_sg, bl.sh_w1.w.n_out, static_cast<int32_t>(B));
+                gpu_mm(bl.sh_w3.w, d_x, bl.sh_w3.w.n_in, d_su, bl.sh_w3.w.n_out, static_cast<int32_t>(B));
+                q4a_ds4 sw{};
+                sw.op         = q4_ds4_swiglu_clamp;
+                sw.T          = static_cast<int32_t>(B);
+                sw.E          = static_cast<int32_t>(SFF_d);
+                sw.swiglu_lim = dspark_xs2_.swiglu_lim;
+                sw.x          = d_sg;
+                sw.x2         = d_su;
+                sw.out        = d_sh;
+                gpu_ds4(sw);
+                gpu_mm(bl.sh_w2.w, d_sh, bl.sh_w2.w.n_in, d_sout, bl.sh_w2.w.n_out, static_cast<int32_t>(B));
+            } else {
+                dev_ops_->fill(launch_, d_sout, 0, static_cast<size_t>(B) * E * sizeof(float));
+            }
+
+            if (bl.has_routed && bl.ffn_gate.buf.ptr != nullptr && NE_d > 0u && KE_d > 0u) {
+                float *d_rlog  = static_cast<float *>(dspark_xs2_.d_rlog.ptr);
+                int32_t *d_sel = static_cast<int32_t *>(dspark_xs2_.d_sel.ptr);
+                float *d_wts   = static_cast<float *>(dspark_xs2_.d_wts.ptr);
+                float *d_he    = static_cast<float *>(dspark_xs2_.d_he.ptr);
+                gpu_mm(bl.ffn_gate.w, d_x, bl.ffn_gate.w.n_in, d_rlog, bl.ffn_gate.w.n_out, static_cast<int32_t>(B));
+                {
+                    q4a_ds4 rt{};
+                    rt.op          = q4_ds4_moe_route;
+                    rt.T           = static_cast<int32_t>(B);
+                    rt.n_expert    = static_cast<int32_t>(NE_d);
+                    rt.top_k       = static_cast<int32_t>(KE_d);
+                    rt.route_scale = dspark_xs2_.routed_scale;
+                    rt.x           = d_rlog;
+                    rt.x2          = static_cast<const float *>(bl.d_ffn_gate_bias.ptr);
+                    rt.sel_out     = d_sel;
+                    rt.scores      = d_wts;
+                    gpu_ds4(rt);
+                }
+                const int32_t fast_m = (!repeatable_ && launch_.mode.fast) ? 1 : 0;
+                if (bl.exps_w1.w.type == bl.exps_w3.w.type) {
+                    q4a_ds4 gu{};
+                    gu.op         = q4_ds4_moe_gu_clamp;
+                    gu.T          = static_cast<int32_t>(B);
+                    gu.n_expert   = static_cast<int32_t>(NE_d);
+                    gu.top_k      = static_cast<int32_t>(KE_d);
+                    gu.mode       = fast_m;
+                    gu.swiglu_lim = dspark_xs2_.swiglu_lim;
+                    gu.x          = d_x;
+                    gu.sel_in     = d_sel;
+                    gu.out        = d_he;
+                    gu.w_g        = bl.exps_w1.w;
+                    gu.w_u        = bl.exps_w3.w;
+                    gpu_ds4(gu);
+                } else {
+                    float *d_eg = static_cast<float *>(dspark_xs2_.d_eg.ptr);
+                    float *d_eu = static_cast<float *>(dspark_xs2_.d_eu.ptr);
+                    q4a_ds4 pg{};
+                    pg.op       = q4_ds4_moe_proj;
+                    pg.T        = static_cast<int32_t>(B);
+                    pg.n_expert = static_cast<int32_t>(NE_d);
+                    pg.top_k    = static_cast<int32_t>(KE_d);
+                    pg.mode     = fast_m;
+                    pg.x        = d_x;
+                    pg.sel_in   = d_sel;
+                    pg.out      = d_eg;
+                    pg.w_g      = bl.exps_w1.w;
+                    gpu_ds4(pg);
+                    pg.out = d_eu;
+                    pg.w_g = bl.exps_w3.w;
+                    gpu_ds4(pg);
+                    q4a_ds4 sw{};
+                    sw.op         = q4_ds4_swiglu_clamp;
+                    sw.T          = static_cast<int32_t>(B * KE_d);
+                    sw.E          = static_cast<int32_t>(FF_d);
+                    sw.swiglu_lim = dspark_xs2_.swiglu_lim;
+                    sw.x          = d_eg;
+                    sw.x2         = d_eu;
+                    sw.out        = d_he;
+                    gpu_ds4(sw);
+                }
+                {
+                    q4a_ds4 dn{};
+                    dn.op       = q4_ds4_moe_down;
+                    dn.T        = static_cast<int32_t>(B);
+                    dn.n_expert = static_cast<int32_t>(NE_d);
+                    dn.top_k    = static_cast<int32_t>(KE_d);
+                    dn.x        = d_he;
+                    dn.x2       = d_sout;
+                    dn.sel_in   = d_sel;
+                    dn.scores   = d_wts;
+                    dn.out      = d_moe;
+                    dn.w_g      = bl.exps_w2.w;
+                    gpu_ds4(dn);
+                }
+            } else {
+                dev_ops_->copy(launch_, d_moe, d_sout, static_cast<size_t>(B) * E * sizeof(float));
+            }
+
+            {
+                q4a_ds4 po{};
+                po.op  = q4_ds4_hc_post;
+                po.T   = static_cast<int32_t>(B);
+                po.HC  = static_cast<int32_t>(HC_d);
+                po.E   = static_cast<int32_t>(E);
+                po.x   = d_moe;
+                po.x2  = d_h;
+                po.w   = d_f_post;
+                po.w2  = d_f_comb;
+                po.out = d_h2;
+                gpu_ds4(po);
+            }
+            std::swap(d_h, d_h2);
+            std::swap(d_pre, d_f_pre);
+        }
+
+        // 3. Final collapse + norm -> shared target LM head base logits [B, V] on GPU.
+        float *d_xn   = static_cast<float *>(dspark_xs2_.d_xn.ptr);
+        float *d_base = static_cast<float *>(dspark_xs2_.d_base_logits.ptr);
+        {
+            q4a_ds4 pn{};
+            pn.op  = q4_ds4_hc_pre_norm;
+            pn.T   = static_cast<int32_t>(B);
+            pn.HC  = static_cast<int32_t>(HC_d);
+            pn.E   = static_cast<int32_t>(E);
+            pn.eps = dspark_xs2_.rms_eps;
+            pn.x   = d_h;
+            pn.x2  = d_pre;
+            pn.w   = static_cast<const float *>(dspark_xs2_.d_final_norm.ptr);
+            pn.out = d_xn;
+            gpu_ds4(pn);
+        }
+        gpu_mm_tensor(out_w, d_xn, d_base, B);
+
+        // Precompute dot(xh[i], conf_w[0..E-1]) = sum_s pre[i,s] * dot(h[i,s,:], conf_w_h) on GPU.
+        std::vector<float> h_conf_xh(B, 0.0f);
+        if (dspark_xs2_.has_conf_head) {
+            float *d_dots = static_cast<float *>(dspark_xs2_.d_conf_h_dots.ptr);
+            gpu_mm(dspark_xs2_.m_conf_h_w.w, d_h, static_cast<int32_t>(E), d_dots, 1,
+                   static_cast<int32_t>(B * HC_d));
+            std::vector<float> h_dots(static_cast<size_t>(B) * HC_d, 0.0f);
+            std::vector<float> h_pre(static_cast<size_t>(B) * HC_d, 0.0f);
+            dev_ops_->copy(launch_, h_dots.data(), d_dots, h_dots.size() * sizeof(float));
+            dev_ops_->copy(launch_, h_pre.data(), d_pre, h_pre.size() * sizeof(float));
+            dev_ops_->sync(launch_);
+            for (uint32_t t = 0; t < B; ++t) {
+                double acc = 0.0;
+                for (uint32_t s = 0; s < HC_d; ++s) {
+                    acc += static_cast<double>(h_pre[static_cast<size_t>(t) * HC_d + s]) *
+                           static_cast<double>(h_dots[static_cast<size_t>(t) * HC_d + s]);
+                }
+                h_conf_xh[t] = static_cast<float>(acc);
+            }
+        }
+
+        // 4. Sequential Markov head + argmax/sampling + confidence cutoff on GPU.
+        const double inv_temp = (sample_drafts && std::isfinite(q_temp_scale) && q_temp_scale > 1e-6f)
+                                    ? (1.0 / static_cast<double>(q_temp_scale))
+                                    : 1.0;
+        uint64_t rng = rng_seed ? rng_seed : 0x243f6a8885a308d3ull;
+        auto next_u01 = [&]() -> double {
+            uint64_t z = (rng += 0x9e3779b97f4a7c15ull);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+            return static_cast<double>((z ^ (z >> 31)) >> 11) * (1.0 / 9007199254740992.0);
+        };
+
+        int32_t *d_mk_tok   = static_cast<int32_t *>(dspark_xs2_.d_mk_tok.ptr);
+        float *d_mk_vec     = static_cast<float *>(dspark_xs2_.d_mk_vec.ptr);
+        float *d_mk_bias    = static_cast<float *>(dspark_xs2_.d_mk_bias.ptr);
+        float *d_row_logits = static_cast<float *>(dspark_xs2_.d_row_logits.ptr);
+        int32_t *d_pick     = static_cast<int32_t *>(dspark_xs2_.d_pick_tok.ptr);
+        std::vector<float> h_mk_vec(dspark_xs2_.has_markov ? R_d : 0u, 0.0f);
+        std::vector<float> h_logits;
+        if (sample_drafts || !dspark_xs2_.has_conf_head) h_logits.resize(V);
+
+        uint32_t prev_tok = anchor_token;
+        double cum_p = 1.0;
+        for (uint32_t t = 0; t < B; ++t) {
+            const float *d_cur_logits = d_base + static_cast<size_t>(t) * V;
+            if (dspark_xs2_.has_markov) {
+                const int32_t pt = static_cast<int32_t>(prev_tok);
+                dev_ops_->copy(launch_, d_mk_tok, &pt, sizeof(int32_t));
+                q4a_ik2 em{};
+                em.op    = q4_ik2_embed_norm;
+                em.T     = 1;
+                em.E     = static_cast<int32_t>(R_d);
+                em.eps   = dspark_xs2_.rms_eps;
+                em.d_tok = d_mk_tok;
+                em.w_d   = dspark_xs2_.m_mk_embed.w;
+                em.w     = nullptr;
+                em.out   = d_mk_vec;
+                gpu_ik2(em);
+                gpu_mm(dspark_xs2_.m_mk_head.w, d_mk_vec, static_cast<int32_t>(R_d), d_mk_bias,
+                       static_cast<int32_t>(V), 1);
+                gpu_elem(q4_elem_add, d_cur_logits, static_cast<int32_t>(V), d_mk_bias,
+                         static_cast<int32_t>(V), d_row_logits, static_cast<int32_t>(V), 1,
+                         static_cast<int32_t>(V));
+                d_cur_logits = d_row_logits;
+            }
+
+            int32_t picked = -1;
+            float conf = 1.0f;
+            if (!sample_drafts && dspark_xs2_.has_conf_head) {
+                const bool used = dev_ops_->argmax_rows(launch_, d_cur_logits, 1, static_cast<int32_t>(V),
+                                                        dspark_xs2_.d_argmax_scr.ptr, d_pick);
+                if (!used) throw std::runtime_error("gpu_model(dspark-xs2): argmax_rows unavailable");
+                ++stats_.gpu_launches;
+                dev_ops_->copy(launch_, &picked, d_pick, sizeof(int32_t));
+                if (dspark_xs2_.has_markov && !dspark_xs2_.h_conf_mk_w.empty()) {
+                    dev_ops_->copy(launch_, h_mk_vec.data(), d_mk_vec, static_cast<size_t>(R_d) * sizeof(float));
+                }
+                dev_ops_->sync(launch_);
+                if (picked < 0 || static_cast<uint32_t>(picked) >= V) break;
+                double acc = static_cast<double>(dspark_xs2_.conf_bias) + static_cast<double>(h_conf_xh[t]);
+                if (dspark_xs2_.has_markov && dspark_xs2_.h_conf_mk_w.size() == R_d) {
+                    for (uint32_t r = 0; r < R_d; ++r) {
+                        acc += static_cast<double>(dspark_xs2_.h_conf_mk_w[r]) * static_cast<double>(h_mk_vec[r]);
+                    }
+                }
+                conf = static_cast<float>(1.0 / (1.0 + std::exp(-acc)));
+            } else {
+                dev_ops_->copy(launch_, h_logits.data(), d_cur_logits, static_cast<size_t>(V) * sizeof(float));
+                if (dspark_xs2_.has_markov && !dspark_xs2_.h_conf_mk_w.empty()) {
+                    dev_ops_->copy(launch_, h_mk_vec.data(), d_mk_vec, static_cast<size_t>(R_d) * sizeof(float));
+                }
+                dev_ops_->sync(launch_);
+                int32_t best = 0;
+                float mx = h_logits[0];
+                for (uint32_t v = 1; v < V; ++v) {
+                    if (h_logits[v] > mx) { mx = h_logits[v]; best = static_cast<int32_t>(v); }
+                }
+                if (!std::isfinite(mx)) break;
+                picked = best;
+                double denom = 0.0;
+                for (uint32_t v = 0; v < V; ++v) {
+                    const double d = static_cast<double>(h_logits[v] - mx) * inv_temp;
+                    if (d > -60.0) denom += std::exp(d);
+                }
+                if (sample_drafts && denom > 0.0) {
+                    const double target_u = next_u01() * denom;
+                    double acc = 0.0;
+                    picked = static_cast<int32_t>(V - 1u);
+                    for (uint32_t v = 0; v < V; ++v) {
+                        const double d = static_cast<double>(h_logits[v] - mx) * inv_temp;
+                        if (d > -60.0) acc += std::exp(d);
+                        if (acc >= target_u) { picked = static_cast<int32_t>(v); break; }
+                    }
+                }
+                if (dspark_xs2_.has_conf_head) {
+                    double acc = static_cast<double>(dspark_xs2_.conf_bias) + static_cast<double>(h_conf_xh[t]);
+                    if (dspark_xs2_.has_markov && dspark_xs2_.h_conf_mk_w.size() == R_d) {
+                        for (uint32_t r = 0; r < R_d; ++r) {
+                            acc += static_cast<double>(dspark_xs2_.h_conf_mk_w[r]) * static_cast<double>(h_mk_vec[r]);
+                        }
+                    }
+                    conf = static_cast<float>(1.0 / (1.0 + std::exp(-acc)));
+                } else if (denom > 0.0) {
+                    const double dp = static_cast<double>(h_logits[static_cast<size_t>(picked)] - mx) * inv_temp;
+                    conf = (dp > -60.0) ? static_cast<float>(std::exp(dp) / denom) : 0.0f;
+                } else {
+                    conf = 0.0f;
+                }
+            }
+
+            if (!std::isfinite(conf) || conf < p_min) break;
+            cum_p *= static_cast<double>(std::max(0.0f, std::min(1.0f, conf)));
+            if (cum_min > 0.0f && cum_p < static_cast<double>(cum_min)) break;
+            tokens_out.push_back(picked);
+            conf_out.push_back(conf);
+            prev_tok = static_cast<uint32_t>(picked);
+        }
+        ++stats_.dspark_xs2_gpu_rounds;
+        return static_cast<uint32_t>(tokens_out.size());
+    }
+
+    uint32_t run_dspark_xs2_compact_gpu_block(const float *d_state_in, uint32_t anchor_token, uint32_t n_want,
+                                              float p_min, float cum_min, bool sample_drafts,
+                                              float q_temp_scale, uint64_t rng_seed,
+                                              std::vector<int32_t> &tokens_out, std::vector<float> &conf_out,
+                                              float *d_state_out_or_null) {
+        tokens_out.clear();
+        conf_out.clear();
+        if (n_want == 0u || !d_state_in || tok_embd == nullptr || out_w == nullptr) return 0u;
+        const uint32_t cap = std::min<uint32_t>(n_want, dspark_xs2_.block_size > 1u ? (dspark_xs2_.block_size - 1u) : 1u);
+        float *d_st     = static_cast<float *>(dspark_xs2_.d_c_state.ptr);
+        float *d_emb    = static_cast<float *>(dspark_xs2_.d_c_emb.ptr);
+        float *d_next   = static_cast<float *>(dspark_xs2_.d_c_next.ptr);
+        float *d_logits = static_cast<float *>(dspark_xs2_.d_c_logits.ptr);
+        int32_t *d_tok  = static_cast<int32_t *>(dspark_xs2_.d_mk_tok.ptr);
+        int32_t *d_pick = static_cast<int32_t *>(dspark_xs2_.d_pick_tok.ptr);
+        if (d_state_in != d_st) {
+            dev_ops_->copy(launch_, d_st, d_state_in, static_cast<size_t>(E) * sizeof(float));
+        }
+
+        const double inv_temp = (sample_drafts && std::isfinite(q_temp_scale) && q_temp_scale > 1e-6f)
+                                    ? (1.0 / static_cast<double>(q_temp_scale))
+                                    : 1.0;
+        uint64_t rng = rng_seed ? rng_seed : 0x243f6a8885a308d3ull;
+        auto next_u01 = [&]() -> double {
+            uint64_t z = (rng += 0x9e3779b97f4a7c15ull);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+            return static_cast<double>((z ^ (z >> 31)) >> 11) * (1.0 / 9007199254740992.0);
+        };
+
+        std::vector<float> h_logits;
+        if (sample_drafts || !dspark_xs2_.has_compact_conf) h_logits.resize(V);
+        const q4_wdesc &w_emb = upload_mat(tok_embd);
+
+        uint32_t tok = anchor_token;
+        double cum_p = 1.0;
+        for (uint32_t step = 0; step < cap; ++step) {
+            const int32_t ti = static_cast<int32_t>(tok);
+            dev_ops_->copy(launch_, d_tok, &ti, sizeof(int32_t));
+            {
+                q4a_ik2 em{};
+                em.op    = q4_ik2_embed_norm;
+                em.T     = 1;
+                em.E     = static_cast<int32_t>(E);
+                em.eps   = 1e-6f;
+                em.d_tok = d_tok;
+                em.w_d   = w_emb;
+                em.w     = nullptr;
+                em.out   = d_emb;
+                gpu_ik2(em);
+            }
+            if (dspark_xs2_.fc_mode == 2u) {
+                gpu_elem(q4_elem_add, d_st, static_cast<int32_t>(E), d_emb, static_cast<int32_t>(E),
+                         d_emb, static_cast<int32_t>(E), 1, static_cast<int32_t>(E));
+                gpu_mm(dspark_xs2_.m_fc_mat.w, d_emb, static_cast<int32_t>(E), d_next, static_cast<int32_t>(E), 1);
+            } else if (dspark_xs2_.fc_mode == 1u) {
+                gpu_elem(q4_elem_mul, d_emb, static_cast<int32_t>(E),
+                         static_cast<const float *>(dspark_xs2_.d_fc_vec.ptr), static_cast<int32_t>(E),
+                         d_next, static_cast<int32_t>(E), 1, static_cast<int32_t>(E));
+                gpu_elem(q4_elem_add, d_st, static_cast<int32_t>(E), d_next, static_cast<int32_t>(E),
+                         d_next, static_cast<int32_t>(E), 1, static_cast<int32_t>(E));
+            } else {
+                gpu_elem(q4_elem_add, d_st, static_cast<int32_t>(E), d_emb, static_cast<int32_t>(E),
+                         d_next, static_cast<int32_t>(E), 1, static_cast<int32_t>(E));
+                gpu_elem(q4_elem_scale, d_next, static_cast<int32_t>(E), nullptr, 0,
+                         d_next, static_cast<int32_t>(E), 1, static_cast<int32_t>(E), 0.5f);
+            }
+            gpu_norm(d_next, static_cast<int32_t>(E), d_next, static_cast<int32_t>(E), 1,
+                     static_cast<int32_t>(E), 1e-6f, nullptr);
+            gpu_mm_tensor(out_w, d_next, d_logits, 1);
+
+            int32_t picked = -1;
+            float conf = 1.0f;
+            if (!sample_drafts && dspark_xs2_.has_compact_conf) {
+                const bool used = dev_ops_->argmax_rows(launch_, d_logits, 1, static_cast<int32_t>(V),
+                                                        dspark_xs2_.d_argmax_scr.ptr, d_pick);
+                if (!used) throw std::runtime_error("gpu_model(dspark-xs2): argmax_rows unavailable");
+                ++stats_.gpu_launches;
+                float *d_co = static_cast<float *>(dspark_xs2_.d_c_conf_out.ptr);
+                gpu_mm(dspark_xs2_.m_compact_conf.w, d_next, static_cast<int32_t>(E), d_co, 1, 1);
+                float c_raw = 0.0f;
+                dev_ops_->copy(launch_, &picked, d_pick, sizeof(int32_t));
+                dev_ops_->copy(launch_, &c_raw, d_co, sizeof(float));
+                dev_ops_->sync(launch_);
+                if (picked < 0 || static_cast<uint32_t>(picked) >= V || !std::isfinite(c_raw)) break;
+                conf = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(c_raw))));
+            } else {
+                float c_raw = 0.0f;
+                if (dspark_xs2_.has_compact_conf) {
+                    float *d_co = static_cast<float *>(dspark_xs2_.d_c_conf_out.ptr);
+                    gpu_mm(dspark_xs2_.m_compact_conf.w, d_next, static_cast<int32_t>(E), d_co, 1, 1);
+                    dev_ops_->copy(launch_, &c_raw, d_co, sizeof(float));
+                }
+                dev_ops_->copy(launch_, h_logits.data(), d_logits, static_cast<size_t>(V) * sizeof(float));
+                dev_ops_->sync(launch_);
+                int32_t best = 0;
+                float mx = h_logits[0];
+                for (uint32_t v = 1; v < V; ++v) {
+                    if (h_logits[v] > mx) { mx = h_logits[v]; best = static_cast<int32_t>(v); }
+                }
+                if (!std::isfinite(mx)) break;
+                picked = best;
+                double denom = 0.0;
+                for (uint32_t v = 0; v < V; ++v) {
+                    const double d = static_cast<double>(h_logits[v] - mx) * inv_temp;
+                    if (d > -60.0) denom += std::exp(d);
+                }
+                if (sample_drafts && denom > 0.0) {
+                    const double target_u = next_u01() * denom;
+                    double acc = 0.0;
+                    picked = static_cast<int32_t>(V - 1u);
+                    for (uint32_t v = 0; v < V; ++v) {
+                        const double d = static_cast<double>(h_logits[v] - mx) * inv_temp;
+                        if (d > -60.0) acc += std::exp(d);
+                        if (acc >= target_u) { picked = static_cast<int32_t>(v); break; }
+                    }
+                }
+                if (dspark_xs2_.has_compact_conf) {
+                    conf = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(c_raw))));
+                } else if (denom > 0.0) {
+                    const double dp = static_cast<double>(h_logits[static_cast<size_t>(picked)] - mx) * inv_temp;
+                    conf = (dp > -60.0) ? static_cast<float>(std::exp(dp) / denom) : 0.0f;
+                } else {
+                    conf = 0.0f;
+                }
+            }
+
+            if (!std::isfinite(conf) || conf < p_min) break;
+            cum_p *= static_cast<double>(std::max(0.0f, std::min(1.0f, conf)));
+            if (cum_min > 0.0f && cum_p < static_cast<double>(cum_min)) break;
+            tokens_out.push_back(picked);
+            conf_out.push_back(conf);
+            dev_ops_->copy(launch_, d_st, d_next, static_cast<size_t>(E) * sizeof(float));
+            tok = static_cast<uint32_t>(picked);
+        }
+        if (d_state_out_or_null != nullptr && d_state_out_or_null != d_st) {
+            dev_ops_->copy(launch_, d_state_out_or_null, d_st, static_cast<size_t>(E) * sizeof(float));
+        }
+        ++stats_.dspark_xs2_gpu_rounds;
+        return static_cast<uint32_t>(tokens_out.size());
+    }
+
     int32_t draft_dspark_xs2(uint32_t last_token, int32_t n_max, float p_min,
                              std::vector<int32_t> &tokens_out, std::vector<float> &p_out) {
         tokens_out.clear();
@@ -34744,24 +36273,53 @@ struct gpu_model::impl {
         }
         if (policy_cap <= 0) return 0;
         const uint32_t eff_max = static_cast<uint32_t>(policy_cap);
-        const uint32_t block_drafts =
-            dspark_xs2_.block_size > 1u ? (dspark_xs2_.block_size - 1u) : 1u;
-
-        std::vector<float> h_last(E, 0.0f);
-        dev_ops_->copy(launch_, h_last.data(), dspark_xs2_.d_last_h.ptr, static_cast<size_t>(E) * sizeof(float));
-        dev_ops_->sync(launch_);
-
         const auto &cfg = dspark_xs2_.chain_cfg;
         const uint64_t seed = 0x517cc1b727220a95ull ^
                               (++dspark_xs2_.sample_step_counter * 0x9e3779b97f4a7c15ull) ^
                               static_cast<uint64_t>(last_token);
-        std::vector<float> h_after_b1;
-        const uint32_t n_b1 = dspark_xs2_.loader->propose_tokens_ext(
-            h_last.data(), E, last_token, std::min(eff_max, block_drafts), p_min, 0.0f, tok_embd, out_w,
-            cfg.sample_drafts, cfg.q_temp_scale, seed, tokens_out, p_out, &h_after_b1);
-        uint32_t total_got = n_b1;
 
-        if (n_b1 > 0u && !h_after_b1.empty() &&
+        if (dspark_xs2_.has_full_layers) {
+            const uint32_t block_drafts = std::max<uint32_t>(1u, dspark_xs2_.block_size);
+            const uint32_t n_b1 = run_dspark_xs2_full_gpu_block(
+                position, last_token, std::min(eff_max, block_drafts), p_min, 0.0f,
+                cfg.sample_drafts, cfg.q_temp_scale, seed, tokens_out, p_out);
+            uint32_t total_got = n_b1;
+            if (n_b1 > 0u &&
+                maya::draft::should_chain_dspark_block2(cfg, p_out.data(), n_b1, block_drafts, eff_max,
+                                                        static_cast<uint32_t>(n_max))) {
+                const uint32_t t2_rows = maya::draft::dspark_block2_trim_rows(
+                    block_drafts, eff_max, static_cast<uint32_t>(n_max));
+                if (t2_rows > 0u) {
+                    std::vector<int32_t> b2_toks;
+                    std::vector<float> b2_confs;
+                    const uint32_t b2_got = run_dspark_xs2_full_gpu_block(
+                        position + n_b1, static_cast<uint32_t>(tokens_out.back()), t2_rows, p_min, 0.0f,
+                        cfg.sample_drafts, cfg.q_temp_scale, seed ^ 0x9e3779b97f4a7c15ull, b2_toks, b2_confs);
+                    const uint32_t keep2 = std::min(b2_got, t2_rows);
+                    for (uint32_t i = 0; i < keep2; ++i) {
+                        tokens_out.push_back(b2_toks[i]);
+                        p_out.push_back(b2_confs[i] * cfg.chain_scale);
+                    }
+                    if (keep2 > 0u) {
+                        total_got += keep2;
+                        ++stats_.dspark_chain_blocks2;
+                    }
+                }
+            }
+            ++stats_.dspark_steps;
+            stats_.dspark_proposed += total_got;
+            return static_cast<int32_t>(total_got);
+        }
+
+        // Compact GPU path (no host vocab matvec; uses shared GPU tok_embd + out_w).
+        const uint32_t block_drafts =
+            dspark_xs2_.block_size > 1u ? (dspark_xs2_.block_size - 1u) : 1u;
+        const uint32_t n_b1 = run_dspark_xs2_compact_gpu_block(
+            static_cast<const float *>(dspark_xs2_.d_last_h.ptr), last_token,
+            std::min(eff_max, block_drafts), p_min, 0.0f, cfg.sample_drafts, cfg.q_temp_scale, seed,
+            tokens_out, p_out, static_cast<float *>(dspark_xs2_.d_c_state.ptr));
+        uint32_t total_got = n_b1;
+        if (n_b1 > 0u &&
             maya::draft::should_chain_dspark_block2(cfg, p_out.data(), n_b1, block_drafts, eff_max,
                                                     static_cast<uint32_t>(n_max))) {
             const uint32_t t2_rows = maya::draft::dspark_block2_trim_rows(
@@ -34769,9 +36327,10 @@ struct gpu_model::impl {
             if (t2_rows > 0u) {
                 std::vector<int32_t> b2_toks;
                 std::vector<float> b2_confs;
-                const uint32_t b2_got = dspark_xs2_.loader->propose_tokens_ext(
-                    h_after_b1.data(), E, static_cast<uint32_t>(tokens_out.back()), t2_rows, p_min, 0.0f,
-                    tok_embd, out_w, cfg.sample_drafts, cfg.q_temp_scale, seed ^ 0x9e3779b97f4a7c15ull,
+                const uint32_t b2_got = run_dspark_xs2_compact_gpu_block(
+                    static_cast<const float *>(dspark_xs2_.d_c_state.ptr),
+                    static_cast<uint32_t>(tokens_out.back()), t2_rows, p_min, 0.0f,
+                    cfg.sample_drafts, cfg.q_temp_scale, seed ^ 0x9e3779b97f4a7c15ull,
                     b2_toks, b2_confs, nullptr);
                 const uint32_t keep2 = std::min(b2_got, t2_rows);
                 for (uint32_t i = 0; i < keep2; ++i) {
@@ -35841,6 +37400,8 @@ struct gpu_model::impl {
             dfly2_.h_conf_w = decode_tensor_f32(ld.conf_weight());
             const auto cb   = decode_tensor_f32(ld.conf_bias());
             dfly2_.h_conf_b = cb.empty() ? 0.0f : cb[0];
+            upload_f32(ld.conf_weight());
+            upload_f32(ld.conf_bias());
         }
         dev_ops_->sync(launch_);
         dfly2_.weights_prepared = true;
@@ -36089,13 +37650,17 @@ struct gpu_model::impl {
             }
         }
 
-        static const bool dfly_prof = []() {
+        static const int dfly_prof_lvl = []() {
             const char *e = std::getenv("MAYA_HY4_PROFILE");
-            return e != nullptr && std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0;
+            if (e == nullptr || std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return 0;
+            return std::atoi(e) >= 2 ? 2 : 1;
         }();
+        const bool dfly_prof_any   = (dfly_prof_lvl > 0);
+        const bool dfly_prof_stage = (dfly_prof_lvl >= 2);
         using dclk = std::chrono::steady_clock;
-        const auto dt0 = dfly_prof ? dclk::now() : dclk::time_point{};
+        const auto dt0 = dfly_prof_any ? dclk::now() : dclk::time_point{};
         dclk::time_point dt1{};
+        dclk::time_point dt2{};
 
         // 5. Run all NL DFly2.1 layers (cross+self absorbed MLA over target KV + draft block KV, + SwiGLU MLP).
         //    Attention window: bidirectional block over committed context [ctx_lo..ctx_len) U draft [P..P+B).
@@ -36129,6 +37694,35 @@ struct gpu_model::impl {
             dev_ops_->copy(launch_, d_sel_nk, h_sel_nk, static_cast<size_t>(B) * sizeof(int32_t));
         }
 
+        // Pre-allocate LC, argmax, and compact candidate buffers BEFORE graph capture so every pointer is stable.
+        const bool use_lc   = spec.logit_correction && ld.lc_gate_proj() && ld.lc_up_proj() && ld.lc_down_proj();
+        const uint32_t LC_I = use_lc ? static_cast<uint32_t>(ld.lc_gate_proj()->ne[1]) : 0u;
+        const uint32_t LC_R = use_lc ? spec.logit_correction_rank : 0u;
+        float *d_lc_g       = use_lc ? ensure_f32(dfly2_.d_lc_g, LC_I) : nullptr;
+        float *d_lc_u       = use_lc ? ensure_f32(dfly2_.d_lc_u, LC_I) : nullptr;
+        float *d_lc_a       = use_lc ? ensure_f32(dfly2_.d_lc_a, LC_I) : nullptr;
+        float *d_lc_lat     = use_lc ? ensure_f32(dfly2_.d_lc_lat, LC_R) : nullptr;
+        float *d_lc_delta   = (use_lc && ld.lc_out_proj()) ? ensure_f32(dfly2_.d_lc_delta, V_c) : nullptr;
+
+        const bool dev_lc_ok =
+            (dev_info_.backend != "sycl") &&
+            (!use_lc || n_spec <= 1u || mat_cache_.count(tok_embd) > 0u || (stage_first_ && !hy4_tp_active()));
+        const q4_wdesc tok_embd_w = (dev_lc_ok && use_lc && n_spec > 1u) ? upload_mat(tok_embd) : q4_wdesc{};
+        const bool use_dev_conf_head =
+            dev_lc_ok && spec.confidence_head && ld.conf_weight() && ld.conf_bias() && !dfly2_.h_conf_w.empty();
+        const float *d_conf_w = use_dev_conf_head ? upload_f32(ld.conf_weight()) : nullptr;
+        const float *d_conf_b = use_dev_conf_head ? upload_f32(ld.conf_bias()) : nullptr;
+        const bool need_dev_softmax_conf = dev_lc_ok && !spec.confidence_head && (p_min > 0.0f);
+        const bool need_dev_conf         = use_dev_conf_head || need_dev_softmax_conf;
+
+        int32_t *d_cand_toks =
+            dev_lc_ok ? static_cast<int32_t *>(ensure_buf(dfly2_.d_cand_toks, static_cast<size_t>(n_spec) * sizeof(int32_t)))
+                      : nullptr;
+        float *d_cand_confs =
+            (dev_lc_ok && need_dev_conf) ? ensure_f32(dfly2_.d_cand_confs, n_spec) : nullptr;
+        float *d_cand_max =
+            dev_lc_ok ? ensure_f32(dfly2_.d_cand_max, n_spec) : nullptr;
+
         struct DflyQ4kFastGuard {
             q4_launch &l;
             uint32_t   saved;
@@ -36139,7 +37733,7 @@ struct gpu_model::impl {
         };
         DflyQ4kFastGuard q4k_fast_guard(launch_, !repeatable_ && launch_.mode.fast && B >= 1u && B <= 8u);
 
-        auto emit_dfly_trunk_and_head = [&](const int32_t *d_pos_ptr) {
+        auto emit_dfly_trunk = [&](const int32_t *d_pos_ptr) {
             for (uint32_t i = 0; i < NL; ++i) {
                 const auto &L  = dls[i];
                 const auto &lw = dfly2_.layer_w[i];
@@ -36206,13 +37800,13 @@ struct gpu_model::impl {
                     ma.KM         = static_cast<int32_t>(KM);
                     ma.KL         = static_cast<int32_t>(KL);
                     ma.ROT        = static_cast<int32_t>(ROT);
-                    ma.N_SWA      = 0;
+                    ma.N_SWA      = use_bidir_contig ? static_cast<int32_t>(kDflyMaxCtxAttend) : 0;
                     ma.pos0       = static_cast<int32_t>(P);
                     ma.d_pos      = d_pos_ptr;
                     ma.kv_fmt     = ks.kernel_fmt_code();
                     ma.kv_cap     = static_cast<int32_t>(ks.capacity());
                     ma.mode       = use_bidir_contig ? 2 : 1;
-                    ma.g0         = static_cast<int32_t>(ctx_lo);
+                    ma.g0         = use_bidir_contig ? 0 : static_cast<int32_t>(ctx_lo);
                     ma.ldk        = static_cast<int32_t>(ldk);
                     ma.attn_scale = 1.0f / std::sqrt(static_cast<float>(KM));
                     ma.x          = d_qcat;
@@ -36269,43 +37863,158 @@ struct gpu_model::impl {
                 df_add_inplace(d_y, d_h, B, E_c);
             }
             df_rms(d_h, d_h_final, B, E_c, ld.final_norm());
-            {
-                const uint32_t saved_cls = launch_.mode.fast_cls;
-                const uint8_t  saved_k2  = launch_.mode.kernels2;
-                if (!repeatable_ && launch_.mode.fast) {
-                    launch_.mode.fast_cls = q4fast_attn;
-                    launch_.mode.kernels2 = 1u;
+        };
+
+        auto emit_dfly_head = [&]() {
+            const uint32_t saved_cls = launch_.mode.fast_cls;
+            const uint8_t  saved_k2  = launch_.mode.kernels2;
+            if (!repeatable_ && launch_.mode.fast) {
+                launch_.mode.fast_cls = q4fast_attn;
+                launch_.mode.kernels2 = 1u;
+            }
+            if (!spec.sample_from_anchor && B > 1u) {
+                // Slot 0 is the anchor token and its logits are never read; project only slots 1..n_spec.
+                gpu_mm_tensor(hw, d_h_final + E_c, d_logits + V_c, B - 1u);
+            } else {
+                gpu_mm_tensor(hw, d_h_final, d_logits, B);
+            }
+            launch_.mode.fast_cls = saved_cls;
+            launch_.mode.kernels2 = saved_k2;
+        };
+
+        auto emit_dfly_lc_and_select_dev = [&]() {
+            for (uint32_t s = 0u; s < n_spec; ++s) {
+                const uint32_t slot_idx = spec.sample_from_anchor ? s : (s + 1u);
+                float *d_row_logits     = d_logits + static_cast<size_t>(slot_idx) * V_c;
+                const float *d_row_h    = d_h_final + static_cast<size_t>(slot_idx) * E_c;
+
+                if (use_lc) {
+                    if (s == 0u) {
+                        df_rms(d_emb, d_en, 1u, E_c, ld.lc_embed_norm());
+                    } else {
+                        q4a_ik2 em{};
+                        em.op    = q4_ik2_embed_norm;
+                        em.T     = 1;
+                        em.E     = static_cast<int32_t>(E_c);
+                        em.eps   = eps;
+                        em.d_tok = d_cand_toks + (s - 1u);
+                        em.w_d   = tok_embd_w;
+                        em.w     = ld.lc_embed_norm() ? upload_f32(ld.lc_embed_norm()) : nullptr;
+                        em.out   = d_en;
+                        gpu_ik2(em);
+                        if (!ld.lc_embed_norm()) {
+                            df_rms(d_en, d_en, 1u, E_c, nullptr);
+                        }
+                    }
+                    df_rms(d_row_h, d_hn, 1u, E_c, ld.lc_hidden_norm());
+                    gpu_elem(q4_elem_copy, d_hn, static_cast<int32_t>(E_c), nullptr, 0,
+                             d_cat, static_cast<int32_t>(E_c), 1, static_cast<int32_t>(E_c));
+                    gpu_elem(q4_elem_copy, d_en, static_cast<int32_t>(E_c), nullptr, 0,
+                             d_cat + E_c, static_cast<int32_t>(E_c), 1, static_cast<int32_t>(E_c));
+                    {
+                        const gguf_tensor *ts[2] = {ld.lc_gate_proj(), ld.lc_up_proj()};
+                        float *ys[2]             = {d_lc_g, d_lc_u};
+                        gpu_mm_multi_tensors(ts, ys, 2, d_cat, 1u);
+                    }
+                    {
+                        q4a_hy4 sw{};
+                        sw.op          = q4_hy4_swiglu_clamp;
+                        sw.T           = 1;
+                        sw.E           = static_cast<int32_t>(LC_I);
+                        sw.clamp_limit = 0.0f;
+                        sw.x           = d_lc_g;
+                        sw.x2          = d_lc_u;
+                        sw.out         = d_lc_a;
+                        gpu_hy4(sw);
+                    }
+                    gpu_mm_tensor(ld.lc_down_proj(), d_lc_a, d_lc_lat, 1u);
+                    const float sc = (s < dfly2_.h_lc_slot_scale.size()) ? dfly2_.h_lc_slot_scale[s] : 1.0f;
+                    if (sc != 1.0f) {
+                        gpu_elem(q4_elem_scale, d_lc_lat, static_cast<int32_t>(LC_R), nullptr, 0,
+                                 d_lc_lat, static_cast<int32_t>(LC_R), 1, static_cast<int32_t>(LC_R), sc);
+                    }
+                    if (d_lc_delta && ld.lc_out_proj()->ne[1] == static_cast<int64_t>(V_c)) {
+                        gpu_mm_tensor(ld.lc_out_proj(), d_lc_lat, d_lc_delta, 1u);
+                        df_add_inplace(d_lc_delta, d_row_logits, 1u, V_c);
+                    }
                 }
-                if (!spec.sample_from_anchor && B > 1u) {
-                    // Slot 0 is the anchor token and its logits are never read; project only slots 1..n_spec.
-                    gpu_mm_tensor(hw, d_h_final + E_c, d_logits + V_c, B - 1u);
-                } else {
-                    gpu_mm_tensor(hw, d_h_final, d_logits, B);
+
+                {
+                    q4a_hy4 am{};
+                    am.op      = q4_hy4_argmax_val;
+                    am.T       = 1;
+                    am.E       = static_cast<int32_t>(V_c);
+                    am.pos0    = 0;
+                    am.x       = d_row_logits;
+                    am.out     = d_cand_max + s;
+                    am.sel_idx = d_cand_toks + s;
+                    gpu_hy4(am);
                 }
-                launch_.mode.fast_cls = saved_cls;
-                launch_.mode.kernels2 = saved_k2;
+                if (need_dev_conf) {
+                    q4a_hy4 cf{};
+                    cf.op      = q4_hy4_dfly_conf;
+                    cf.T       = 1;
+                    cf.sel_idx = d_cand_toks + s;
+                    cf.out     = d_cand_confs + s;
+                    if (use_dev_conf_head) {
+                        cf.mode = 0;
+                        cf.x    = d_row_h;
+                        cf.E    = static_cast<int32_t>(E_c);
+                        cf.x2   = (spec.confidence_head_with_lc && use_lc) ? d_lc_lat : nullptr;
+                        cf.KL   = (spec.confidence_head_with_lc && use_lc) ? static_cast<int32_t>(LC_R) : 0;
+                        cf.w    = d_conf_w;
+                        cf.KM   = static_cast<int32_t>(dfly2_.h_conf_w.size());
+                        cf.w2   = d_conf_b;
+                    } else {
+                        cf.mode = 1;
+                        cf.x    = d_row_logits;
+                        cf.E    = static_cast<int32_t>(V_c);
+                        cf.x2   = d_cand_max + s;
+                    }
+                    gpu_hy4(cf);
+                }
+            }
+        };
+
+        auto emit_dfly_full = [&](const int32_t *d_pos_ptr) {
+            emit_dfly_trunk(d_pos_ptr);
+            emit_dfly_head();
+            if (dev_lc_ok) {
+                emit_dfly_lc_and_select_dev();
             }
         };
 
         const bool dfly_graph_ok =
-            graph_enabled_ && !repeatable_ && !dfly_prof && use_bidir_contig && ctx_lo == 0u && B >= 1u && B <= 8u;
+            graph_enabled_ && !repeatable_ && !dfly_prof_stage && use_bidir_contig && B >= 1u && B <= 8u;
         bool dfly_replayed = false;
+        bool dfly_used_graph = false;
         if (dfly_graph_ok) {
             const uint32_t bslot = B - 1u;
-            uint64_t gkey = (static_cast<uint64_t>(B) | (static_cast<uint64_t>(active_slot_) << 16)) ^
+            int32_t *d_dp = static_cast<int32_t *>(ensure_buf(dfly2_.d_pos, sizeof(int32_t)));
+            int32_t *h_dp = static_cast<int32_t *>(ensure_buf(dfly2_.h_pos, 4u * sizeof(int32_t), q4_mem::host_pinned));
+            const uint32_t ridx = (dfly2_.pos_ring++) & 3u;
+            h_dp[ridx]          = static_cast<int32_t>(P);
+            dev_ops_->copy(launch_, d_dp, h_dp + ridx, sizeof(int32_t));
+            uint64_t gkey = (static_cast<uint64_t>(B) | (static_cast<uint64_t>(n_spec) << 8) |
+                             (static_cast<uint64_t>(active_slot_) << 16) |
+                             (static_cast<uint64_t>(dev_lc_ok ? 1u : 0u) << 32) |
+                             (static_cast<uint64_t>(use_lc ? 1u : 0u) << 33) |
+                             (static_cast<uint64_t>(use_dev_conf_head ? 1u : 0u) << 34) |
+                             (static_cast<uint64_t>(need_dev_softmax_conf ? 1u : 0u) << 35)) ^
                             (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_h)) * 0x9e3779b97f4a7c15ull) ^
-                            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_logits)) * 0xbf58476d1ce4e5b9ull);
+                            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_logits)) * 0xbf58476d1ce4e5b9ull) ^
+                            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_emb)) * 0x94d049bb133111ebull) ^
+                            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_dp)) * 0x517cc1b727220a95ull) ^
+                            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_cand_toks)) * 0x2545f4914f6cdd1dull) ^
+                            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_cand_confs)) * 0x85ebca6b27d4eb2full) ^
+                            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_cand_max)) * 0xc2b2ae35165667b1ull) ^
+                            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_lc_delta)) * 0x27d4eb2f165667c5ull);
             for (uint32_t i = 0; i < NL; ++i) {
                 gkey ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dfly2_.d_kv_stores[i].raw_ptr())) +
                         (static_cast<uint64_t>(dfly2_.d_kv_stores[i].capacity()) << 32) +
                         static_cast<uint64_t>(i) * 0x94d049bb133111ebull;
                 gkey ^= (gkey >> 30);
             }
-            int32_t *d_dp = static_cast<int32_t *>(ensure_buf(dfly2_.d_pos, sizeof(int32_t)));
-            int32_t *h_dp = static_cast<int32_t *>(ensure_buf(dfly2_.h_pos, 4u * sizeof(int32_t), q4_mem::host_pinned));
-            const uint32_t ridx = (dfly2_.pos_ring++) & 3u;
-            h_dp[ridx]          = static_cast<int32_t>(P);
-            dev_ops_->copy(launch_, d_dp, h_dp + ridx, sizeof(int32_t));
             if (dfly2_.trunk_graph_id[bslot] < 0 || dfly2_.trunk_graph_key[bslot] != gkey) {
                 if (dfly2_.trunk_graph_id[bslot] >= 0) {
                     try {
@@ -36315,19 +38024,20 @@ struct gpu_model::impl {
                     dfly2_.trunk_graph_id[bslot] = -1;
                 }
                 if (dfly2_.gpu_proposals == 0u) {
-                    emit_dfly_trunk_and_head(nullptr);
+                    emit_dfly_full(nullptr);
                     dfly_replayed = true;
                 } else {
                     bool cap = false;
                     try {
                         dev_ops_->graph_begin(launch_);
                         cap = true;
-                        emit_dfly_trunk_and_head(d_dp);
+                        emit_dfly_full(d_dp);
                         const int gid = dev_ops_->graph_end(launch_);
                         cap = false;
                         if (gid >= 0) {
                             dfly2_.trunk_graph_id[bslot]  = gid;
                             dfly2_.trunk_graph_key[bslot] = gkey;
+                            ++dfly2_.graph_captures;
                         }
                     } catch (...) {
                         if (cap) {
@@ -36344,148 +38054,27 @@ struct gpu_model::impl {
             if (!dfly_replayed && dfly2_.trunk_graph_id[bslot] >= 0 && dfly2_.trunk_graph_key[bslot] == gkey) {
                 dev_ops_->graph_launch(launch_, dfly2_.trunk_graph_id[bslot]);
                 ++stats_.gpu_launches;
-                dfly_replayed = true;
+                ++dfly2_.graph_replays;
+                dfly_replayed   = true;
+                dfly_used_graph = true;
             }
         }
         if (!dfly_replayed) {
-            emit_dfly_trunk_and_head(nullptr);
-        }
-        dt1 = dfly_prof ? dclk::now() : dclk::time_point{};
-        if (dfly_prof) dev_ops_->sync(launch_);
-        const auto dt2 = dfly_prof ? dclk::now() : dclk::time_point{};
-
-        // 7. Per-slot autoregressive low-rank logit correction + GPU argmax + confidence head.
-        const bool use_lc   = spec.logit_correction && ld.lc_gate_proj() && ld.lc_up_proj() && ld.lc_down_proj();
-        const uint32_t LC_I = use_lc ? static_cast<uint32_t>(ld.lc_gate_proj()->ne[1]) : 0u;
-        const uint32_t LC_R = use_lc ? spec.logit_correction_rank : 0u;
-        float *d_lc_g       = use_lc ? ensure_f32(dfly2_.d_lc_g, LC_I) : nullptr;
-        float *d_lc_u       = use_lc ? ensure_f32(dfly2_.d_lc_u, LC_I) : nullptr;
-        float *d_lc_a       = use_lc ? ensure_f32(dfly2_.d_lc_a, LC_I) : nullptr;
-        float *d_lc_lat     = use_lc ? ensure_f32(dfly2_.d_lc_lat, LC_R) : nullptr;
-        float *d_lc_delta   = (use_lc && ld.lc_out_proj()) ? ensure_f32(dfly2_.d_lc_delta, V_c) : nullptr;
-        void *d_arg_scr     = ensure_buf(dfly2_.d_arg_scr, 65536u);
-        int32_t *d_arg_out  = static_cast<int32_t *>(ensure_buf(dfly2_.d_arg_out, sizeof(int32_t)));
-
-        float *h_row_emb = static_cast<float *>(
-            ensure_buf(dfly2_.h_row_emb, static_cast<size_t>(E_c) * sizeof(float), q4_mem::host_pinned));
-        float *h_row_h = static_cast<float *>(
-            ensure_buf(dfly2_.h_row_h, static_cast<size_t>(E_c) * sizeof(float), q4_mem::host_pinned));
-        float *h_row_lc = (LC_R > 0u)
-                              ? static_cast<float *>(
-                                    ensure_buf(dfly2_.h_row_lc, static_cast<size_t>(LC_R) * sizeof(float), q4_mem::host_pinned))
-                              : nullptr;
-        int32_t *h_best =
-            static_cast<int32_t *>(ensure_buf(dfly2_.h_best, sizeof(int32_t), q4_mem::host_pinned));
-        std::vector<float> h_logits_fallback;
-        std::vector<int32_t> cand_toks;
-        std::vector<float>   cand_confs;
-        cand_toks.reserve(n_spec);
-        cand_confs.reserve(n_spec);
-
-        uint32_t prev_tok = last_token;
-        for (uint32_t s = 0u; s < n_spec; ++s) {
-            const uint32_t slot_idx = spec.sample_from_anchor ? s : (s + 1u);
-            float *d_row_logits     = d_logits + static_cast<size_t>(slot_idx) * V_c;
-            const float *d_row_h    = d_h_final + static_cast<size_t>(slot_idx) * E_c;
-
-            if (use_lc && prev_tok < V_c) {
-                decode_single_row_f32(host_tok_embd(), prev_tok, h_row_emb);
-                dev_ops_->copy(launch_, d_en, h_row_emb, static_cast<size_t>(E_c) * sizeof(float));
-                df_rms(d_row_h, d_hn, 1u, E_c, ld.lc_hidden_norm());
-                df_rms(d_en, d_en, 1u, E_c, ld.lc_embed_norm());
-                gpu_elem(q4_elem_copy, d_hn, static_cast<int32_t>(E_c), nullptr, 0,
-                         d_cat, static_cast<int32_t>(E_c), 1, static_cast<int32_t>(E_c));
-                gpu_elem(q4_elem_copy, d_en, static_cast<int32_t>(E_c), nullptr, 0,
-                         d_cat + E_c, static_cast<int32_t>(E_c), 1, static_cast<int32_t>(E_c));
-                {
-                    const gguf_tensor *ts[2] = {ld.lc_gate_proj(), ld.lc_up_proj()};
-                    float *ys[2]             = {d_lc_g, d_lc_u};
-                    gpu_mm_multi_tensors(ts, ys, 2, d_cat, 1u);
-                }
-                {
-                    q4a_hy4 sw{};
-                    sw.op          = q4_hy4_swiglu_clamp;
-                    sw.T           = 1;
-                    sw.E           = static_cast<int32_t>(LC_I);
-                    sw.clamp_limit = 0.0f;
-                    sw.x           = d_lc_g;
-                    sw.x2          = d_lc_u;
-                    sw.out         = d_lc_a;
-                    gpu_hy4(sw);
-                }
-                gpu_mm_tensor(ld.lc_down_proj(), d_lc_a, d_lc_lat, 1u);
-                const float sc = (s < dfly2_.h_lc_slot_scale.size()) ? dfly2_.h_lc_slot_scale[s] : 1.0f;
-                if (sc != 1.0f) {
-                    gpu_elem(q4_elem_scale, d_lc_lat, static_cast<int32_t>(LC_R), nullptr, 0,
-                             d_lc_lat, static_cast<int32_t>(LC_R), 1, static_cast<int32_t>(LC_R), sc);
-                }
-                if (d_lc_delta && ld.lc_out_proj()->ne[1] == static_cast<int64_t>(V_c)) {
-                    gpu_mm_tensor(ld.lc_out_proj(), d_lc_lat, d_lc_delta, 1u);
-                    df_add_inplace(d_lc_delta, d_row_logits, 1u, V_c);
-                }
-            }
-
-            int32_t best = -1;
-            float conf   = 1.0f;
-            const bool need_host_logits = (!spec.confidence_head && p_min > 0.0f);
-            if (!need_host_logits &&
-                dev_ops_->argmax_rows(launch_, d_row_logits, 1, static_cast<int32_t>(V_c), d_arg_scr, d_arg_out)) {
-                ++stats_.gpu_launches;
-                dev_ops_->copy(launch_, h_best, d_arg_out, sizeof(int32_t));
-                if (spec.confidence_head && !dfly2_.h_conf_w.empty()) {
-                    dev_ops_->copy(launch_, h_row_h, d_row_h, static_cast<size_t>(E_c) * sizeof(float));
-                    if (spec.confidence_head_with_lc && use_lc && LC_R > 0u && h_row_lc) {
-                        dev_ops_->copy(launch_, h_row_lc, d_lc_lat, static_cast<size_t>(LC_R) * sizeof(float));
-                    }
-                }
+            if (dfly_prof_stage) {
+                emit_dfly_trunk(nullptr);
                 dev_ops_->sync(launch_);
-                best = *h_best;
-                if (best < 0 || static_cast<uint32_t>(best) >= V_c) break;
-                if (spec.confidence_head && !dfly2_.h_conf_w.empty()) {
-                    double acc = static_cast<double>(dfly2_.h_conf_b);
-                    for (uint32_t d = 0u; d < E_c && d < dfly2_.h_conf_w.size(); ++d) {
-                        acc += static_cast<double>(dfly2_.h_conf_w[d]) * static_cast<double>(h_row_h[d]);
-                    }
-                    if (spec.confidence_head_with_lc && use_lc && h_row_lc) {
-                        for (uint32_t r = 0u; r < LC_R && (E_c + r) < dfly2_.h_conf_w.size(); ++r) {
-                            acc += static_cast<double>(dfly2_.h_conf_w[E_c + r]) * static_cast<double>(h_row_lc[r]);
-                        }
-                    }
-                    conf = static_cast<float>(1.0 / (1.0 + std::exp(-acc)));
+                dt1 = dclk::now();
+                emit_dfly_head();
+                dev_ops_->sync(launch_);
+                dt2 = dclk::now();
+                if (dev_lc_ok) {
+                    emit_dfly_lc_and_select_dev();
                 }
             } else {
-                h_logits_fallback.resize(V_c);
-                dev_ops_->copy(launch_, h_logits_fallback.data(), d_row_logits,
-                               static_cast<size_t>(V_c) * sizeof(float));
-                dev_ops_->sync(launch_);
-                float mx = h_logits_fallback[0];
-                best     = 0;
-                for (uint32_t v = 1u; v < V_c; ++v) {
-                    if (h_logits_fallback[v] > mx) {
-                        mx   = h_logits_fallback[v];
-                        best = static_cast<int32_t>(v);
-                    }
-                }
-                if (!std::isfinite(mx)) break;
-                double denom = 0.0;
-                for (uint32_t v = 0u; v < V_c; ++v) {
-                    denom += std::exp(static_cast<double>(h_logits_fallback[v] - mx));
-                }
-                conf = denom > 0.0 ? static_cast<float>(1.0 / denom) : 0.0f;
+                emit_dfly_full(nullptr);
             }
-            if (!std::isfinite(conf)) break;
-            cand_toks.push_back(best);
-            cand_confs.push_back(conf);
-            float step_p_min = p_min;
-            if (!dev_info_.integrated && dev_info_.backend == "cuda" && expert_pool_.has_ram_experts_any() &&
-                spec.confidence_head && !dfly2_.h_conf_w.empty()) {
-                if (step_p_min < 0.85f) step_p_min = 0.85f;
-            }
-            if (step_p_min > 0.0f && conf < step_p_min) break;
-            prev_tok = static_cast<uint32_t>(best);
         }
 
-        ++dfly2_.gpu_proposals;
         float eff_p_min = p_min;
         if (!dev_info_.integrated && dev_info_.backend == "cuda" && expert_pool_.has_ram_experts_any() &&
             spec.confidence_head && !dfly2_.h_conf_w.empty()) {
@@ -36493,18 +38082,181 @@ struct gpu_model::impl {
             // trimming at 0.85 preserves 100% exact verification while avoiding wasted RAM expert transfers.
             if (eff_p_min < 0.85f) eff_p_min = 0.85f;
         }
+
+        std::vector<int32_t> cand_toks;
+        std::vector<float>   cand_confs;
+        cand_toks.reserve(n_spec);
+        cand_confs.reserve(n_spec);
+
+        if (dev_lc_ok) {
+            // Single compact D2H readback of all n_spec token IDs + confidences (zero per-token host syncs).
+            int32_t *h_cand_toks = static_cast<int32_t *>(
+                ensure_buf(dfly2_.h_cand_toks, static_cast<size_t>(n_spec) * sizeof(int32_t), q4_mem::host_pinned));
+            float *h_cand_confs =
+                need_dev_conf
+                    ? static_cast<float *>(ensure_buf(dfly2_.h_cand_confs, static_cast<size_t>(n_spec) * sizeof(float),
+                                                      q4_mem::host_pinned))
+                    : nullptr;
+            dev_ops_->copy(launch_, h_cand_toks, d_cand_toks, static_cast<size_t>(n_spec) * sizeof(int32_t));
+            if (need_dev_conf) {
+                dev_ops_->copy(launch_, h_cand_confs, d_cand_confs, static_cast<size_t>(n_spec) * sizeof(float));
+            }
+            dev_ops_->sync(launch_);
+            for (uint32_t s = 0u; s < n_spec; ++s) {
+                const int32_t best = h_cand_toks[s];
+                if (best < 0 || static_cast<uint32_t>(best) >= V_c) break;
+                const float conf = need_dev_conf ? h_cand_confs[s] : 1.0f;
+                if (!std::isfinite(conf)) break;
+                cand_toks.push_back(best);
+                cand_confs.push_back(conf);
+                if (eff_p_min > 0.0f && conf < eff_p_min) break;
+            }
+        } else {
+            // Fallback host-synced path (SYCL or non-resident tok_embd stage).
+            void *d_arg_scr    = ensure_buf(dfly2_.d_arg_scr, 65536u);
+            int32_t *d_arg_out = static_cast<int32_t *>(ensure_buf(dfly2_.d_arg_out, sizeof(int32_t)));
+            float *h_row_emb = static_cast<float *>(
+                ensure_buf(dfly2_.h_row_emb, static_cast<size_t>(E_c) * sizeof(float), q4_mem::host_pinned));
+            float *h_row_h = static_cast<float *>(
+                ensure_buf(dfly2_.h_row_h, static_cast<size_t>(E_c) * sizeof(float), q4_mem::host_pinned));
+            float *h_row_lc = (LC_R > 0u)
+                                  ? static_cast<float *>(ensure_buf(dfly2_.h_row_lc,
+                                                                    static_cast<size_t>(LC_R) * sizeof(float),
+                                                                    q4_mem::host_pinned))
+                                  : nullptr;
+            int32_t *h_best =
+                static_cast<int32_t *>(ensure_buf(dfly2_.h_best, sizeof(int32_t), q4_mem::host_pinned));
+            std::vector<float> h_logits_fallback;
+
+            uint32_t prev_tok = last_token;
+            for (uint32_t s = 0u; s < n_spec; ++s) {
+                const uint32_t slot_idx = spec.sample_from_anchor ? s : (s + 1u);
+                float *d_row_logits     = d_logits + static_cast<size_t>(slot_idx) * V_c;
+                const float *d_row_h    = d_h_final + static_cast<size_t>(slot_idx) * E_c;
+
+                if (use_lc && prev_tok < V_c) {
+                    decode_single_row_f32(host_tok_embd(), prev_tok, h_row_emb);
+                    dev_ops_->copy(launch_, d_en, h_row_emb, static_cast<size_t>(E_c) * sizeof(float));
+                    df_rms(d_row_h, d_hn, 1u, E_c, ld.lc_hidden_norm());
+                    df_rms(d_en, d_en, 1u, E_c, ld.lc_embed_norm());
+                    gpu_elem(q4_elem_copy, d_hn, static_cast<int32_t>(E_c), nullptr, 0,
+                             d_cat, static_cast<int32_t>(E_c), 1, static_cast<int32_t>(E_c));
+                    gpu_elem(q4_elem_copy, d_en, static_cast<int32_t>(E_c), nullptr, 0,
+                             d_cat + E_c, static_cast<int32_t>(E_c), 1, static_cast<int32_t>(E_c));
+                    {
+                        const gguf_tensor *ts[2] = {ld.lc_gate_proj(), ld.lc_up_proj()};
+                        float *ys[2]             = {d_lc_g, d_lc_u};
+                        gpu_mm_multi_tensors(ts, ys, 2, d_cat, 1u);
+                    }
+                    {
+                        q4a_hy4 sw{};
+                        sw.op          = q4_hy4_swiglu_clamp;
+                        sw.T           = 1;
+                        sw.E           = static_cast<int32_t>(LC_I);
+                        sw.clamp_limit = 0.0f;
+                        sw.x           = d_lc_g;
+                        sw.x2          = d_lc_u;
+                        sw.out         = d_lc_a;
+                        gpu_hy4(sw);
+                    }
+                    gpu_mm_tensor(ld.lc_down_proj(), d_lc_a, d_lc_lat, 1u);
+                    const float sc = (s < dfly2_.h_lc_slot_scale.size()) ? dfly2_.h_lc_slot_scale[s] : 1.0f;
+                    if (sc != 1.0f) {
+                        gpu_elem(q4_elem_scale, d_lc_lat, static_cast<int32_t>(LC_R), nullptr, 0,
+                                 d_lc_lat, static_cast<int32_t>(LC_R), 1, static_cast<int32_t>(LC_R), sc);
+                    }
+                    if (d_lc_delta && ld.lc_out_proj()->ne[1] == static_cast<int64_t>(V_c)) {
+                        gpu_mm_tensor(ld.lc_out_proj(), d_lc_lat, d_lc_delta, 1u);
+                        df_add_inplace(d_lc_delta, d_row_logits, 1u, V_c);
+                    }
+                }
+
+                int32_t best = -1;
+                float conf   = 1.0f;
+                const bool need_host_logits = (!spec.confidence_head && p_min > 0.0f);
+                if (!need_host_logits &&
+                    dev_ops_->argmax_rows(launch_, d_row_logits, 1, static_cast<int32_t>(V_c), d_arg_scr, d_arg_out)) {
+                    ++stats_.gpu_launches;
+                    dev_ops_->copy(launch_, h_best, d_arg_out, sizeof(int32_t));
+                    if (spec.confidence_head && !dfly2_.h_conf_w.empty()) {
+                        dev_ops_->copy(launch_, h_row_h, d_row_h, static_cast<size_t>(E_c) * sizeof(float));
+                        if (spec.confidence_head_with_lc && use_lc && LC_R > 0u && h_row_lc) {
+                            dev_ops_->copy(launch_, h_row_lc, d_lc_lat, static_cast<size_t>(LC_R) * sizeof(float));
+                        }
+                    }
+                    dev_ops_->sync(launch_);
+                    best = *h_best;
+                    if (best < 0 || static_cast<uint32_t>(best) >= V_c) break;
+                    if (spec.confidence_head && !dfly2_.h_conf_w.empty()) {
+                        double acc = static_cast<double>(dfly2_.h_conf_b);
+                        for (uint32_t d = 0u; d < E_c && d < dfly2_.h_conf_w.size(); ++d) {
+                            acc += static_cast<double>(dfly2_.h_conf_w[d]) * static_cast<double>(h_row_h[d]);
+                        }
+                        if (spec.confidence_head_with_lc && use_lc && h_row_lc) {
+                            for (uint32_t r = 0u; r < LC_R && (E_c + r) < dfly2_.h_conf_w.size(); ++r) {
+                                acc += static_cast<double>(dfly2_.h_conf_w[E_c + r]) * static_cast<double>(h_row_lc[r]);
+                            }
+                        }
+                        conf = static_cast<float>(1.0 / (1.0 + std::exp(-acc)));
+                    }
+                } else {
+                    h_logits_fallback.resize(V_c);
+                    dev_ops_->copy(launch_, h_logits_fallback.data(), d_row_logits,
+                                   static_cast<size_t>(V_c) * sizeof(float));
+                    dev_ops_->sync(launch_);
+                    float mx = h_logits_fallback[0];
+                    best     = 0;
+                    for (uint32_t v = 1u; v < V_c; ++v) {
+                        if (h_logits_fallback[v] > mx) {
+                            mx   = h_logits_fallback[v];
+                            best = static_cast<int32_t>(v);
+                        }
+                    }
+                    if (!std::isfinite(mx)) break;
+                    double denom = 0.0;
+                    for (uint32_t v = 0u; v < V_c; ++v) {
+                        denom += std::exp(static_cast<double>(h_logits_fallback[v] - mx));
+                    }
+                    conf = denom > 0.0 ? static_cast<float>(1.0 / denom) : 0.0f;
+                }
+                if (!std::isfinite(conf)) break;
+                cand_toks.push_back(best);
+                cand_confs.push_back(conf);
+                if (eff_p_min > 0.0f && conf < eff_p_min) break;
+                prev_tok = static_cast<uint32_t>(best);
+            }
+        }
+
+        ++dfly2_.gpu_proposals;
         const uint32_t keep = maya::draft::trim_drafts_by_confidence(
             cand_confs.data(), static_cast<uint32_t>(cand_confs.size()), eff_p_min, 0.0f);
+        if (keep == 0u) ++dfly2_.zero_offer_proposals;
         tokens_out.assign(cand_toks.begin(), cand_toks.begin() + keep);
         p_out.assign(cand_confs.begin(), cand_confs.begin() + keep);
-        if (dfly_prof) {
+        if (dfly_prof_any) {
             const auto dt3 = dclk::now();
             auto ms = [](dclk::time_point a, dclk::time_point b) {
                 return std::chrono::duration<double, std::milli>(b - a).count();
             };
-            std::fprintf(stderr,
-                         "[hy4_dfly_prof] P=%u B=%u keep=%u slots=%zu trunk=%.2fms head=%.2fms lc=%.2fms tot=%.2fms\n",
-                         P, B, keep, cand_toks.size(), ms(dt0, dt1), ms(dt1, dt2), ms(dt2, dt3), ms(dt0, dt3));
+            if (dfly_prof_stage) {
+                std::fprintf(stderr,
+                             "[hy4_dfly_prof] P=%u B=%u keep=%u slots=%zu graph=0 zero_offers=%llu/%llu "
+                             "trunk=%.2fms head=%.2fms lc=%.2fms tot=%.2fms\n",
+                             P, B, keep, cand_toks.size(),
+                             static_cast<unsigned long long>(dfly2_.zero_offer_proposals),
+                             static_cast<unsigned long long>(dfly2_.gpu_proposals),
+                             ms(dt0, dt1), ms(dt1, dt2), ms(dt2, dt3), ms(dt0, dt3));
+            } else {
+                std::fprintf(stderr,
+                             "[hy4_dfly_prof] P=%u B=%u keep=%u slots=%zu graph=%d caps=%llu reps=%llu "
+                             "zero_offers=%llu/%llu tot=%.2fms\n",
+                             P, B, keep, cand_toks.size(), dfly_used_graph ? 1 : 0,
+                             static_cast<unsigned long long>(dfly2_.graph_captures),
+                             static_cast<unsigned long long>(dfly2_.graph_replays),
+                             static_cast<unsigned long long>(dfly2_.zero_offer_proposals),
+                             static_cast<unsigned long long>(dfly2_.gpu_proposals),
+                             ms(dt0, dt3));
+            }
         }
         return static_cast<int32_t>(keep);
     }
@@ -39622,6 +41374,7 @@ struct gpu_model::impl {
         invalidate_ds4_tp_work_owner();
         clear_hy4_pending_step_state();
         clear_dspark_xs2_tap();
+        reset_dspark_xs2_rings();
         invalidate_dfly2_snap();
         clear_dfly2_tap_state();
         dfly2_.snap_owner_lifetime = 0u;
@@ -44675,6 +46428,10 @@ struct gpu_model::impl {
             } else {
                 const bool wrote_xs2 = ds4_tp_win_wrote_xs2_h_;
                 if (wrote_xs2 && dspark_xs2_.active && keep_pos > 0u) {
+                    if (dspark_xs2_.has_full_layers && dspark_xs2_.win_taps_valid) {
+                        dspark_xs2_seed_rings(dspark_xs2_.win_taps_pos0, nullptr, dspark_xs2_.win_taps_T);
+                        dspark_xs2_.win_taps_valid = false;
+                    }
                     mark_dspark_xs2_tap_valid(keep_pos - 1u);
                 }
                 trim_prefix_tracking_to(keep_pos);
@@ -51773,7 +53530,7 @@ void gpu_model::set_graph_capture(bool enable) {
     }
 }
 bool gpu_model::graph_capture_enabled() const { return impl_->graph_enabled_; }
-void gpu_model::set_kv_format(maya_kv_format fmt) {
+void gpu_model::set_kv_format(maya_kv_format fmt, bool explicit_choice) {
     impl_->require_model_usable("set_kv_format");
     if (impl_->ik2_weights_preloaded_ || impl_->nc_preloaded_ || impl_->hy4_preloaded_ || impl_->glm53_preloaded_ ||
         impl_->ds4_preloaded_) {
@@ -51788,8 +53545,10 @@ void gpu_model::set_kv_format(maya_kv_format fmt) {
             throw std::runtime_error("gpu_model(nc): " + res.error);
         }
     }
-    impl_->kv_fmt_              = fmt;
-    impl_->ds4_kv_fmt_explicit_ = true;
+    impl_->kv_fmt_ = fmt;
+    if (explicit_choice) {
+        impl_->ds4_kv_fmt_explicit_ = true;
+    }
     if (impl_->ds4_real_) {
         const auto [lo, hi] = impl_->stage_bounds(impl_->n_layer);
         const bool is_solo  = impl_->stage_first_ && impl_->stage_last_ && impl_->tp_cfg_.tp_degree <= 1u;

@@ -57,7 +57,7 @@ class LaunchCommit(AppCase):
         self.a, self.b = self.weight("A"), self.weight("B")
         result = bootstrap.BootstrapRunner(self.paths).run(bootstrap.BootstrapOptions(
             paths=self.paths, from_bundle=self.bundle, model_dir=self.a.parent, public_key=self.pub,
-            production=False, probe_binary=False,
+            production=False, probe_binary=False, packs=("cuda13",),
         ))
         self.assertTrue(result.ok, result.error)
         self.selection = self.paths.config_dir / "selected_model.json"
@@ -239,13 +239,29 @@ class DeviceAndPackSelection(AppCase):
         return downloader.DownloadResult(dest_path, entry["url"], entry["sha256"], entry["size"], 0, 1, (entry["url"],))
 
     @contextlib.contextmanager
-    def host(self, output, *, vendors=None, cuda=None):
+    def host(self, output, *, vendors=None, cuda=None, fail=None):
+        # Keep the manifest, module inventory and final pack checks real. Only
+        # emulate the executable at the subprocess boundary of this signed fixture.
+        self.probes = []
+
+        def run(binary, args, *, label, **kwargs):
+            staged = sorted(p.name for p in (binary.parent / "packs").glob("*") if p.is_dir())
+            self.probes.append((args[0], staged))
+            if fail == args[0] or fail == label:
+                return 1, "", "fixture loader failure"
+            if args[0] == "--packs":
+                return 0, output, ""
+            self.assertEqual(args, ["--module-check", "--json"])
+            return 0, json.dumps({
+                "mode": "builtin_inventory", "ok": True, "verified_dir": "builtin", "expected_dir": "builtin",
+                "modules": [{"id": mid, "ok": True} for mid in delivery.ri.IN_SCOPE_MODELS],
+            }), ""
+
         with (
             mock.patch.object(manager.InstallManager, "_detect_gpu_vendors", return_value=vendors),
             mock.patch.object(manager.InstallManager, "_detect_cuda_pack", return_value=cuda),
-            mock.patch.object(manager, "probe_native_binary", return_value=output) as probe,
-            mock.patch.object(manager, "_run_binary_probe", return_value=f"maya-core {delivery.VERSION}"),
-            mock.patch.object(manager, "run_native_builtin_inventory_check"),
+            mock.patch.object(manager, "probe_native_binary", wraps=manager.probe_native_binary) as probe,
+            mock.patch.object(manager, "_run_probe_process", side_effect=run),
             mock.patch.object(manager.InstallManager, "_download_signed_artifact", side_effect=self.download),
             mock.patch.object(manager.InstallManager, "fetch_and_verify_index", return_value=(self.stage.index, "fixture")),
             mock.patch.dict(delivery.repo_identity.PINNED_RELEASE_PUBLIC_KEYS, self.trust, clear=True),
@@ -279,7 +295,7 @@ class DeviceAndPackSelection(AppCase):
             for online in (True, False):
                 paths = resolve_paths(data_dir=self.root / f"{backend}-{online}")
                 with self.subTest(backend=backend, online=online), self.host(output) as probe:
-                    result = self.bootstrap(paths, online=online)
+                    result = self.bootstrap(paths, online=online, packs=("cuda13", self.hip_pack, "sycl"))
                     self.assertTrue(result.ok, result.error)
                     self.assertEqual(set(probe.call_args.kwargs["expected_packs"]), {"cuda13", self.hip_pack, "sycl"})
                     self.assert_launch_device(paths, backend, device)
@@ -301,7 +317,7 @@ class DeviceAndPackSelection(AppCase):
         for output in (f"cpu\ncuda13 (no devices)\n{self.hip_pack} (no devices)\nsycl (no devices)",
                        f"cpu\ncuda13\n  cuda:0 RTX\n{self.hip_pack}\n  hip:0 Radeon\nsycl (no devices)"):
             with self.subTest(output=output), self.host(output):
-                result = self.bootstrap(self.paths)
+                result = self.bootstrap(self.paths, packs=("cuda13", self.hip_pack, "sycl"))
                 self.assertFalse(result.ok)
                 self.assertIn("--backend", result.error)
                 self.assertFalse(self.mgr.active_release_path.exists())
@@ -310,6 +326,72 @@ class DeviceAndPackSelection(AppCase):
             result = self.bootstrap(self.paths, backend="hip")
             self.assertTrue(result.ok, result.error)
             self.assert_launch_device(self.paths, "hip", 0)
+
+    def test_2499_only_target_packs_reach_both_signed_install_paths(self):
+        for online in (True, False):
+            for label, opts, vendors, cuda, expected, rows in (
+                ("cpu", {"allow_cpu": True}, {"hip", "cuda"}, "cuda13", [], "cpu"),
+                ("cuda", {"backend": "cuda"}, {"hip", "cuda"}, "cuda12", ["cuda12"], "cpu\ncuda12\n  cuda:0 A"),
+                ("lxc", {}, None if sys.platform.startswith("linux") else {"cuda"}, "cuda13",
+                 ["cuda13"], "cpu\ncuda13\n  cuda:0 A\n  cuda:1 B\n  cuda:2 C\n  cuda:3 D"),
+                ("hip", {}, {"hip"}, None, [self.hip_pack], f"cpu\n{self.hip_pack}\n  hip:0 A"),
+            ):
+                paths = resolve_paths(data_dir=self.root / f"{label}-{online}")
+                with self.subTest(label=label, online=online), self.host(rows, vendors=vendors, cuda=cuda):
+                    result = self.bootstrap(paths, online=online, **opts)
+                    self.assertTrue(result.ok, result.error)
+                    self.assertEqual(list(result.packs), expected)
+                    self.assertEqual(self.probes[:3], [(flag, expected) for flag in ("--packs", "--module-check", "--packs")])
+                    active = self.make_manager(paths).verify_active_release(probe_binary=False)
+                    self.assertEqual(list(active["packs"]), expected)
+                    self.assertIn(self.hip_pack, active["meta"]["signed_index"]["packs"])
+                    if label == "lxc":
+                        self.assertEqual(json.loads(result.managed_config_path.read_bytes())["gpus"], [0, 1, 2, 3])
+
+    def test_2499_failed_probe_never_replaces_working_release(self):
+        with self.host("cpu\ncuda13\n  cuda:0 A", cuda="cuda13"):
+            first = self.bootstrap(self.paths, backend="cuda")
+            self.assertTrue(first.ok, first.error)
+        files = (self.mgr.active_release_path, first.managed_config_path, self.paths.config_dir / "selected_model.json")
+        before = [p.read_bytes() for p in files]
+        for flag in ("--packs", "--module-check", "native"):
+            with self.subTest(flag=flag), self.host("cpu", fail=flag):
+                failed = self.bootstrap(self.paths, backend="cpu", allow_cpu=True)
+                self.assertFalse(failed.ok)
+                self.assertIn("code 1", failed.error)
+                self.assertEqual([p.read_bytes() for p in files], before)
+        with self.host("cpu"):
+            changed = self.bootstrap(self.paths, online=True, allow_cpu=True, packs=())
+            self.assertTrue(changed.ok, changed.error)
+            self.assertEqual(changed.packs, ())
+
+    def test_2499_subset_cpu_does_not_inherit_packs_or_orphan_siblings(self):
+        with self.host("cpu"):
+            self.mgr.install_release_set(self.stage.index, packs=[self.hip_pack], probe_binary=False)
+            sibling = self.paths.managed_configs_dir / "ds4.json"
+            sibling.write_text(json.dumps({"model_id": "ds4", "backend": "hip"}))
+            before = self.mgr.active_release_path.read_bytes()
+            with self.assertRaisesRegex(manager.InstallError, "ds4.json"):
+                self.mgr.install_release_set(self.stage.index, packs=[], modules=[])
+            self.assertEqual(self.mgr.active_release_path.read_bytes(), before)
+            sibling.unlink()
+            result = self.mgr.install_release_set(self.stage.index, packs=[], modules=[])
+            self.assertEqual(result.packs, ())
+
+    def test_2499_cpu_still_rejects_extra_members_and_damaged_unselected_hip(self):
+        for extra, error in ((True, "extra member"), (False, "SHA-256 mismatch")):
+            altered = self.root / "bad.zip"
+            with zipfile.ZipFile(self.bundle) as source, zipfile.ZipFile(altered, "w") as dest:
+                for name in source.namelist():
+                    data = source.read(name)
+                    if not extra and self.hip_pack in name:
+                        data = bytes([data[0] ^ 1]) + data[1:]
+                    dest.writestr(name, data)
+                if extra:
+                    dest.writestr("packs/unlisted.so", b"extra")
+            with self.host("cpu"), self.assertRaisesRegex(manager.BundleError, error):
+                self.mgr.install_from_bundle(altered, preferred_pack="cpu")
+            self.assertFalse(self.mgr.active_release_path.exists())
 
     def test_offline_alternatives_and_vendor_filter_are_bound_to_recipient(self):
         with zipfile.ZipFile(self.bundle) as zf:
@@ -367,7 +449,9 @@ class DeviceAndPackSelection(AppCase):
             with self.subTest(installed=installed, detected=detected), self.host(
                 f"cpu\n{expected}\n  cuda:0 GPU", vendors={"cuda"} if detected else None, cuda=detected,
             ):
-                self.mgr.install_release_set(self.stage.index, packs=[installed], probe_binary=False)
+                # Seed the previous generation before simulating the changed driver.
+                with mock.patch.object(self.mgr, "_detect_cuda_pack", return_value="cuda13"):
+                    self.mgr.install_release_set(self.stage.index, packs=[installed], probe_binary=False)
                 stdout = io.StringIO()
                 with (
                     mock.patch.object(bootstrap.BootstrapRunner, "discover_official_index_url",

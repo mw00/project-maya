@@ -830,6 +830,12 @@ try {
     Get-ChildItem -LiteralPath $StageMayaApp -Recurse -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq "__pycache__" } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     Get-ChildItem -LiteralPath $StageMayaApp -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @(".pyc", ".pyo", ".spec") } | Remove-Item -Force -ErrorAction SilentlyContinue
 
+    $TuiDeps = Join-Path $PayloadDir "app\_tui_deps"
+    if (Test-Path -LiteralPath $TuiDeps) {
+        Assert-PathSafeNoReparse $TuiDeps
+        Copy-Item -Recurse -Force -LiteralPath $TuiDeps -Destination (Join-Path $TxnStage "app\_tui_deps")
+    }
+
     # A04: Snapshot intact rollback helper BEFORE bundle alignment or any live mutation!
     Copy-Item -Recurse -Force -LiteralPath $StageMayaApp -Destination (Join-Path $RollbackHelperApp "maya_app")
 
@@ -910,7 +916,7 @@ set "PYTHONIOENCODING=utf-8"
 set "PYTHONDONTWRITEBYTECODE=1"
 set "MAYA_DEFAULT_DATA_DIR=$NormDataDir"
 set "MAYA_APP_DIR=%~dp0..\app"
-"$ResolvedPy" -B -I -X utf8 -c "import os, sys; sys.dont_write_bytecode = True; os.environ['PYTHONDONTWRITEBYTECODE'] = '1'; from pathlib import Path; argv = list(sys.argv[1:]); sep = argv.index('--') if '--' in argv else len(argv); opt_argv, tail_argv = argv[:sep], argv[sep:]; cli_dd = None; clean_argv = []; i = 0; exec('''while i < len(opt_argv):\n a = opt_argv[i]\n if a == '--data-dir':\n  if i + 1 >= len(opt_argv) or not opt_argv[i + 1].strip() or opt_argv[i + 1].startswith('-'):\n   print('maya: error: --data-dir requires a non-empty path', file=sys.stderr)\n   sys.exit(2)\n  cli_dd = opt_argv[i + 1].strip()\n  i += 2\n  continue\n if a.startswith('--data-dir='):\n  val = a.split('=', 1)[1]\n  if not val.strip():\n   print('maya: error: --data-dir requires a non-empty path', file=sys.stderr)\n   sys.exit(2)\n  cli_dd = val.strip()\n  i += 1\n  continue\n head = a.split('=', 1)[0]\n if head.startswith('--data-') and '--data-dir'.startswith(head) and head != '--data-dir':\n  print(f'maya: error: abbreviated option {head!r} is not allowed; use exact --data-dir', file=sys.stderr)\n  sys.exit(2)\n if a in ('--core-bin', '--bench-export'):\n  if i + 1 >= len(opt_argv) or not opt_argv[i + 1].strip() or opt_argv[i + 1].startswith('-'):\n   print(f'maya: error: {a} requires a non-empty path', file=sys.stderr)\n   sys.exit(2)\n  clean_argv.append(a)\n  clean_argv.append(opt_argv[i + 1])\n  i += 2\n  continue\n if a.startswith('--core-bin=') or a.startswith('--bench-export='):\n  opt_n, val = a.split('=', 1)\n  if not val.strip():\n   print(f'maya: error: {opt_n} requires a non-empty path', file=sys.stderr)\n   sys.exit(2)\n  clean_argv.append(a)\n  i += 1\n  continue\n clean_argv.append(a)\n i += 1\nclean_argv.extend(tail_argv)'''); raw_dd = cli_dd if cli_dd is not None else (os.environ.get('MAYA_DATA_DIR') or os.environ.get('MAYA_DEFAULT_DATA_DIR') or ''); eff_dd = os.path.abspath(os.path.expanduser(raw_dd)); os.environ['MAYA_DATA_DIR'] = eff_dd; sys.path.insert(0, os.environ['MAYA_APP_DIR']); from maya_app.install.manager import resolve_active_release_app_state; st = resolve_active_release_app_state(Path(eff_dd)); (sys.exit('MayaEngine active release verification failed: ' + str(st.get('error') or 'invalid active release')) if st.get('status') == 'verification_failed' else None); info = st.get('info') if st.get('status') == 'verified_app' else None; ad = str(info['app_dir']) if info and info.get('app_dir') else ''; ([sys.path.insert(0, ad), [sys.modules.pop(k, None) for k in list(sys.modules) if k == 'maya_app' or k.startswith('maya_app.')]] if ad and ad != os.environ['MAYA_APP_DIR'] else None); dispatch_argv = (['--data-dir', eff_dd] + clean_argv) if cli_dd is not None else clean_argv; from maya_app.launch import main; sys.exit(main(dispatch_argv))" %*
+"$ResolvedPy" -B -I -X utf8 -c "import os, sys; sys.dont_write_bytecode = True; os.environ['PYTHONDONTWRITEBYTECODE'] = '1'; from pathlib import Path; argv = list(sys.argv[1:]); sep = argv.index('--') if '--' in argv else len(argv); opt_argv, tail_argv = argv[:sep], argv[sep:]; cli_dd = None; clean_argv = []; i = 0; exec('''while i < len(opt_argv):\n a = opt_argv[i]\n if a == '--data-dir':\n  if i + 1 >= len(opt_argv) or not opt_argv[i + 1].strip() or opt_argv[i + 1].startswith('-'):\n   print('maya: error: --data-dir requires a non-empty path', file=sys.stderr)\n   sys.exit(2)\n  cli_dd = opt_argv[i + 1].strip()\n  i += 2\n  continue\n if a.startswith('--data-dir='):\n  val = a.split('=', 1)[1]\n  if not val.strip():\n   print('maya: error: --data-dir requires a non-empty path', file=sys.stderr)\n   sys.exit(2)\n  cli_dd = val.strip()\n  i += 1\n  continue\n head = a.split('=', 1)[0]\n if head.startswith('--data-') and '--data-dir'.startswith(head) and head != '--data-dir':\n  print(f'maya: error: abbreviated option {head!r} is not allowed; use exact --data-dir', file=sys.stderr)\n  sys.exit(2)\n if a in ('--core-bin', '--bench-export'):\n  if i + 1 >= len(opt_argv) or not opt_argv[i + 1].strip() or opt_argv[i + 1].startswith('-'):\n   print(f'maya: error: {a} requires a non-empty path', file=sys.stderr)\n   sys.exit(2)\n  clean_argv.append(a)\n  clean_argv.append(opt_argv[i + 1])\n  i += 2\n  continue\n if a.startswith('--core-bin=') or a.startswith('--bench-export='):\n  opt_n, val = a.split('=', 1)\n  if not val.strip():\n   print(f'maya: error: {opt_n} requires a non-empty path', file=sys.stderr)\n   sys.exit(2)\n  clean_argv.append(a)\n  i += 1\n  continue\n clean_argv.append(a)\n i += 1\nclean_argv.extend(tail_argv)'''); raw_dd = cli_dd if cli_dd is not None else (os.environ.get('MAYA_DATA_DIR') or os.environ.get('MAYA_DEFAULT_DATA_DIR') or ''); eff_dd = os.path.abspath(os.path.expanduser(raw_dd)); os.environ['MAYA_DATA_DIR'] = eff_dd; sys.path.insert(0, os.environ['MAYA_APP_DIR']); from maya_app.install.manager import resolve_active_release_app_state; st = resolve_active_release_app_state(Path(eff_dd)); (sys.exit('MayaEngine active release verification failed: ' + str(st.get('error') or 'invalid active release')) if st.get('status') == 'verification_failed' else None); info = st.get('info') if st.get('status') == 'verified_app' else None; ad = str(info['app_dir']) if info and info.get('app_dir') else ''; ([sys.path.insert(0, ad), [sys.modules.pop(k, None) for k in list(sys.modules) if k == 'maya_app' or k.startswith('maya_app.')]] if ad and ad != os.environ['MAYA_APP_DIR'] else None); app = Path(os.environ['MAYA_APP_DIR']).resolve(); rt = app.parent / 'runtime' / 'python'; lib = rt / 'Lib' / 'site-packages' if Path(sys.executable).parent == rt else app; sys.path.insert(1, str(lib / '_tui_deps')); dispatch_argv = (['--data-dir', eff_dd] + clean_argv) if cli_dd is not None else clean_argv; from maya_app.launch import main; sys.exit(main(dispatch_argv))" %*
 set "RC=%errorlevel%"
 endlocal & exit /b %RC%
 "@ -replace "`r?`n", "`r`n") + "`r`n"
@@ -1248,7 +1254,6 @@ if info:
             $scSpecs += @{ Path = (Join-Path $DesktopDir "MayaEngine.lnk"); BakName = "desk_shortcut.lnk"; Dir = $DesktopDir }
         }
 
-        $NormLauncherArg = Normalize-ArgPath $LauncherDest
         $NormDataArg = Normalize-ArgPath $DataDir
         $NormInstArg = Normalize-ArgPath $InstallDir
 
@@ -1263,10 +1268,10 @@ if info:
             try {
                 # A03 Step 1: Save & hash temporary .lnk inside try/finally lifetime guard!
                 $scObj = $Wsh.CreateShortcut($tmpScPath)
-                $scObj.TargetPath = $ResolvedPyW
-                $scObj.Arguments = "-B -I -X utf8 `"$NormLauncherArg`" --data-dir `"$NormDataArg`""
+                $scObj.TargetPath = Join-Path $InstallDir "bin\maya.cmd"
+                $scObj.Arguments = "--data-dir `"$NormDataArg`""
                 $scObj.WorkingDirectory = $NormInstArg
-                $scObj.Description = "Launch MayaEngine v2.0.1"
+                $scObj.Description = "Launch MayaEngine v2.0.2"
                 $scObj.Save()
                 if (-not (Test-Path -LiteralPath $tmpScPath)) {
                     throw "Failed to save temporary shortcut '$tmpScPath'."
@@ -1430,7 +1435,7 @@ if info:
     }
     $ManifestObj = [ordered]@{
         schema = 4
-        version = "2.0.1"
+        version = "2.0.2"
         platform = "windows"
         install_dir = (Resolve-Path -LiteralPath $InstallDir).Path
         data_dir = $(if (Test-Path -LiteralPath $DataDir) { (Resolve-Path -LiteralPath $DataDir).Path } else { [System.IO.Path]::GetFullPath($DataDir) })
@@ -1874,7 +1879,7 @@ if info:
     }
 }
 
-Write-Output "MayaEngine 2.0.1 installed cleanly to $InstallDir (probes_executed=$ProbesExecuted; ed25519_backend=$InnerEd25519Backend)"
+Write-Output "MayaEngine 2.0.2 installed cleanly to $InstallDir (probes_executed=$ProbesExecuted; ed25519_backend=$InnerEd25519Backend)"
 exit 0
 
 } finally {

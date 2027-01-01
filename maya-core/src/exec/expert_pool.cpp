@@ -1034,15 +1034,18 @@ std::vector<uint64_t> ExpertPoolPolicy::load_profile(const std::string &path) co
     std::vector<uint64_t> scores(total, 0u);
     if (path.empty()) return scores;
 
-    // Support binary NCEPROF1 expert profiles (24-byte CRC32C and legacy 20-byte w/ optional MTP row)
-    // alongside text q4-expert-profile files.
+    // Support binary NCEPROF1 expert profiles (24-byte CRC32C and legacy 20-byte w/ optional MTP row),
+    // text q4-expert-profile files, and (for DS4 GGUF only) exact-dimension raw uint32 starter profiles.
+    bool looks_like_text_header = false;
     {
-        std::ifstream probe(path, std::ios::binary);
+        std::ifstream probe(maya::policy::utf8_path(path), std::ios::binary);
         if (!probe) {
             throw std::runtime_error("ExpertPool: failed to open profile " + path);
         }
-        char magic[8] = {};
-        if (probe.read(magic, 8) && std::memcmp(magic, "NCEPROF1", 8) == 0) {
+        char prefix[64] = {};
+        probe.read(prefix, sizeof(prefix));
+        const std::streamsize n_read = probe.gcount();
+        if (n_read >= 8 && std::memcmp(prefix, "NCEPROF1", 8) == 0) {
             NcExpertProfile prof{};
             if (!load_nceprof1_file(path, prof)) {
                 throw std::runtime_error("ExpertPool: invalid NCEPROF1 profile in " + path);
@@ -1130,9 +1133,79 @@ std::vector<uint64_t> ExpertPoolPolicy::load_profile(const std::string &path) co
             }
             return scores;
         }
+        std::streamsize p = 0;
+        while (p < n_read && (prefix[p] == ' ' || prefix[p] == '\t' || prefix[p] == '\r' || prefix[p] == '\n')) {
+            ++p;
+        }
+        constexpr const char kTextMagic[] = "q4-expert-profile";
+        constexpr std::streamsize kTextMagicLen = 17;
+        if (n_read - p >= kTextMagicLen && std::memcmp(prefix + p, kTextMagic, static_cast<size_t>(kTextMagicLen)) == 0) {
+            looks_like_text_header = true;
+        }
     }
 
-    std::ifstream in(path);
+    if (profile_map_.allow_raw_u32 && !looks_like_text_header) {
+        const uint32_t exp_layers = profile_map_.raw_u32_layers;
+        const uint32_t exp_extra  = profile_map_.raw_u32_extra_layers;
+        const uint32_t exp_nexp   = profile_map_.raw_u32_n_expert;
+        if (exp_layers == 0u || exp_nexp == 0u || exp_extra > (UINT32_MAX - exp_layers)) {
+            throw std::runtime_error("ExpertPool: invalid raw DS4 profile configuration for " + path);
+        }
+        for (const auto &gs : groups_) {
+            if (gs.spec.n_expert != exp_nexp) {
+                throw std::runtime_error(
+                    "ExpertPool: raw DS4 profile expert count mismatch in " + path +
+                    " (profile expects " + std::to_string(exp_nexp) +
+                    ", model group has " + std::to_string(gs.spec.n_expert) + ")");
+            }
+            if (gs.spec.layer_id >= exp_layers) {
+                throw std::runtime_error(
+                    "ExpertPool: raw DS4 profile layer out of range in " + path +
+                    " (profile has " + std::to_string(exp_layers) +
+                    " layers, model group requires layer_id " + std::to_string(gs.spec.layer_id) + ")");
+            }
+        }
+        const uint64_t row_bytes = static_cast<uint64_t>(exp_nexp) * sizeof(uint32_t);
+        if (row_bytes == 0ull || static_cast<uint64_t>(exp_layers + exp_extra) > (UINT64_MAX / row_bytes)) {
+            throw std::runtime_error("ExpertPool: raw DS4 profile byte size overflow for " + path);
+        }
+        const uint64_t trunk_bytes = static_cast<uint64_t>(exp_layers) * row_bytes;
+        const uint64_t mtp_bytes   = static_cast<uint64_t>(exp_layers + exp_extra) * row_bytes;
+
+        const std::filesystem::path fp = maya::policy::utf8_path(path);
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(fp, ec) || ec) {
+            throw std::runtime_error("ExpertPool: failed to stat raw DS4 profile " + path);
+        }
+        const uint64_t fsz = std::filesystem::file_size(fp, ec);
+        if (ec) {
+            throw std::runtime_error("ExpertPool: failed to read raw DS4 profile size " + path);
+        }
+        const bool size_ok = (fsz == trunk_bytes) || (exp_extra > 0u && fsz == mtp_bytes);
+        if (!size_ok) {
+            std::string msg = "ExpertPool: invalid raw DS4 profile size in " + path + " (got " +
+                              std::to_string(fsz) + " bytes, expected " + std::to_string(trunk_bytes);
+            if (exp_extra > 0u) {
+                msg += " or " + std::to_string(mtp_bytes);
+            }
+            msg += " bytes for " + std::to_string(exp_layers) + "x" + std::to_string(exp_nexp) + " uint32)";
+            throw std::runtime_error(msg);
+        }
+
+        maya::policy::Ds4ExpertProfile ds4_prof{};
+        if (!maya::policy::load_ds4_expert_profile_file(path, exp_layers, exp_nexp, ds4_prof) || !ds4_prof.valid()) {
+            throw std::runtime_error("ExpertPool: failed to decode raw DS4 profile " + path);
+        }
+        for (size_t g = 0; g < groups_.size(); ++g) {
+            const uint32_t layer = groups_[g].spec.layer_id;
+            for (uint32_t e = 0; e < groups_[g].spec.n_expert; ++e) {
+                scores[offsets[g] + e] = ds4_prof.count_at(layer, e);
+            }
+        }
+        return scores;
+    }
+
+    std::ifstream in(maya::policy::utf8_path(path));
     if (!in) {
         throw std::runtime_error("ExpertPool: failed to open profile " + path);
     }

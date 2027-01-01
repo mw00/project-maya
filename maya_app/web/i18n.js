@@ -275,6 +275,21 @@ export async function initLocale() {
   return _currentLocale;
 }
 
+// Resolve only labels selected by the view. Chat text, code, file names, server
+// messages and editable inputs never go through this lookup.
+let labelKeys;
+export function uiText(label) {
+  if (_currentLocale === "en" || typeof label !== "string") return label;
+  if (!labelKeys) {
+    labelKeys = new Map();
+    for (const [key, value] of Object.entries(_catalogs.get("en") || {})) {
+      if (!value.includes("{") && !labelKeys.has(value)) labelKeys.set(value, key);
+    }
+  }
+  const key = labelKeys.get(label);
+  return key ? t(key) : label;
+}
+
 export function t(key, vars = null) {
   const cur = _catalogs.get(_currentLocale);
   const en = _catalogs.get("en");

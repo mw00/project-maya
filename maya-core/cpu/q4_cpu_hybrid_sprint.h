@@ -140,10 +140,13 @@ void hybrid_gemm_iq1_s(const void * w, size_t rb, int64_t n_in, int64_t n_out, c
 void hybrid_gemm_iq1_m(const void * w, size_t rb, int64_t n_in, int64_t n_out, const float * x, int64_t xs, int64_t T,
                        float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
 
+void hybrid_gemm_iq4_xs(const void * w, size_t rb, int64_t n_in, int64_t n_out, const float * x, int64_t xs, int64_t T,
+                        float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
+
 void hybrid_gemm_fitq(const fitq_matrix_desc & m, const float * x, int64_t xs, int64_t T, float * y, int64_t ys,
                       thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
 
-// Unified dispatcher over wmat_view for Q4_0, Q8_0, MXFP4, Q4_K, Q6_K, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S,
+// Unified dispatcher over wmat_view for Q4_0, Q8_0, MXFP4, Q4_K, Q6_K, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S,
 // IQ1_S, IQ1_M, and FITQ (T_FITQ with w.fq != nullptr).
 void hybrid_gemm(const wmat_view & w, const float * x, int64_t xs, int64_t T, float * y, int64_t ys,
                  thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
