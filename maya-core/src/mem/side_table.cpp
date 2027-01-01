@@ -886,7 +886,9 @@ source_v1 sharded_file_source(const std::vector<std::string> & paths, table_desc
         if (error) *error = e.what();
         return {};
     }
-    auto ctx = std::make_unique<ShardedFileCtx>();
+    std::unique_ptr<ShardedFileCtx, decltype(&sharded_file_destroy)> ctx(
+        new ShardedFileCtx{}, sharded_file_destroy);
+    ctx->shards.reserve(paths.size());
     uint64_t cursor = 0;
     for (size_t i = 0; i < paths.size(); ++i) {
         const std::string & p = paths[i];
@@ -935,9 +937,6 @@ source_v1 sharded_file_source(const std::vector<std::string> & paths, table_desc
         std::string ferr;
         source_v1 sub_src = file_source(p.c_str(), sub, direct, &ferr);
         if (!sub_src.read) {
-            for (auto & sh : ctx->shards) {
-                if (sh.src.destroy && sh.src.context) sh.src.destroy(sh.src.context);
-            }
             if (error) *error = ferr;
             return {};
         }
@@ -950,9 +949,6 @@ source_v1 sharded_file_source(const std::vector<std::string> & paths, table_desc
         ctx->shards.push_back(sh);
     }
     if (cursor < table.rows) {
-        for (auto & sh : ctx->shards) {
-            if (sh.src.destroy && sh.src.context) sh.src.destroy(sh.src.context);
-        }
         if (error) *error = "sharded table shorter than expected rows";
         return {};
     }
