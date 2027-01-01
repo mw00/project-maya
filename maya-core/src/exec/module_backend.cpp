@@ -20,6 +20,7 @@
 #include "src/exec/expert_pool.h"
 #include "src/exec/gpu_kv_store.h"
 #include "src/exec/gpu_model.h"
+#include "src/exec/hy4_vision_cap.h"
 #include "src/exec/multi_gpu_plan.h"
 #include "src/exec/multi_gpu_tp.h"
 #include "src/exec/parallel_batch.h"
@@ -1442,11 +1443,12 @@ public:
         bundle_.info.n_vocab = nv;
 
         // Vision capability & --mmproj validation + VLEND / VRECLAIM runtime wiring.
-        if (!opt.mmproj_path.empty()) {
-            if (!bundle_.info.vision_supported) {
-                throw q4::error("module " + bundle_.info.module_id +
-                                " is text-only (vision=false): --mmproj is refused");
-            }
+        const bool mmproj_requested = !opt.mmproj_path.empty();
+        if (mmproj_requested && !bundle_.info.vision_supported) {
+            throw q4::error("module " + bundle_.info.module_id + " is text-only (vision=false): --mmproj is refused");
+        }
+        info_.embd_input = resolve_hy4_vision(bundle_.info, stages_.size(), mmproj_requested);
+        const auto load_mmproj = [&] {
             std::unique_ptr<q4::gguf_model_file> mf;
             try {
                 mf = q4::gguf_model_file::open(opt.mmproj_path);
@@ -1472,6 +1474,7 @@ public:
                 throw q4::error(strf("--mmproj: projection_dim %u does not match %s n_embd %u", proj_dim,
                                      bundle_.info.module_id.c_str(), bundle_.info.n_embd));
             }
+            if (!info_.embd_input) return;  // Validate the header, but skip the unusable tower.
             if (patch == 0) patch = 14;
             if (merge == 0) merge = 2;
             const int32_t factor = static_cast<int32_t>(patch * merge);
@@ -1494,12 +1497,11 @@ public:
                 bundle_.info.mmproj_error = e.what();
                 // Real multi-tensor projectors must surface load failures instead of silently passing.
                 // 1-tensor header fixtures (metadata-only tests) keep mmproj_loaded=true with mmproj_error set.
-                if (mf->tensors().size() > 1u) {
-                    bundle_.info.mmproj_loaded = false;
-                }
+                if (mf->tensors().size() > 1u) bundle_.info.mmproj_loaded = false;
             }
-        }
-        if (bundle_.info.vision_supported && bundle_.info.mmproj_loaded && opt.enable_vision_lend) {
+        };
+        if (mmproj_requested) load_mmproj();
+        if (info_.embd_input && bundle_.info.mmproj_loaded && opt.enable_vision_lend) {
             const uint32_t vp = bundle_.info.vision_patch > 0 ? static_cast<uint32_t>(bundle_.info.vision_patch) : 14u;
             const uint32_t vm = bundle_.info.vision_merge > 0 ? static_cast<uint32_t>(bundle_.info.vision_merge) : 2u;
             // Honor MAYA_VISION_GPU: "cpu"/"off"/"none"/"-1" disables GPU vision encoder;
@@ -1586,7 +1588,6 @@ public:
         info_.experts_tp_sharded = 0;
         info_.experts_tp_shard_bytes = 0;
         info_.experts_tp_replica_bytes = 0;
-        info_.embd_input = bundle_.info.vision_supported;
         auto *h_stage = head_stage();
         info_.mtp = gpu_ ? gpu_->has_mtp()
                          : (h_stage ? h_stage->has_mtp()
@@ -1981,6 +1982,7 @@ public:
 
     q4::append_result append(int32_t seq, const q4::seq_input &in, const q4::append_options &opt) override {
         require_models_usable("append");
+        if (in.embd && staged_hy4(bundle_.info.module_id, stages_.size())) throw q4::error(hy4_staged_vision_reason);
         require_seq(seq);
         if (in.n < 0) throw q4::error("append: negative input length");
         if (in.embd != nullptr) {
@@ -2806,12 +2808,10 @@ public:
         require_models_usable("append_batch");
         // P1-15: validate verify_window + output mode contract BEFORE dispatching any entry!
         for (const auto &e : entries) {
-            if (e.opt.verify_window) {
-                if (e.in.embd != nullptr) {
-                    throw q4::error("append_batch: verify_window is not supported with embedding inputs");
-                }
-                validate_verify_window_request(e.opt, e.in.n);
-            }
+            if (e.in.embd && staged_hy4(bundle_.info.module_id, stages_.size())) throw q4::error(hy4_staged_vision_reason);
+            if (!e.opt.verify_window) continue;
+            if (e.in.embd) throw q4::error("append_batch: verify_window is not supported with embedding inputs");
+            validate_verify_window_request(e.opt, e.in.n);
         }
         std::vector<int64_t> pre_lens;
         pre_lens.reserve(entries.size());
