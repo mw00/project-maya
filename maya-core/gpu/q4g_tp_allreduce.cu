@@ -4731,6 +4731,7 @@ struct TpA2aCommunicator::Impl {
     bool                          full_p2p           = false;
     bool                          full_p2p_copy      = false;
     bool                          full_p2p_d2d_pull  = false;
+    NvlinkGatewayTopology         nvgw_topo{};
     bool                          all_ordered_sig    = false;
     bool                          all_ordered_store  = false;
     bool                          use_non_atomic_2pc = false;
@@ -8646,6 +8647,13 @@ TpA2aCommunicator::TpA2aCommunicator(std::vector<int> device_ids,
             }
         }
 
+        // Detect asymmetric 4-GPU 0-PCIe NVLink Gateway topology when full_p2p is false.
+        if (n == 4 && !impl_->full_p2p && !impl_->peer_disabled && tp_nvgw_env_enabled()) {
+            impl_->nvgw_topo = tp_detect_nvgw_4gpu(n, impl_->p2p_matrix.data(), nullptr);
+        } else {
+            impl_->nvgw_topo = {};
+        }
+
         // 2. Choose active execution mode (B01 / N03).
         if (impl_->peer_disabled && n > 1) {
             impl_->active = AllReduceMode::HostSummerBf16;
@@ -12396,6 +12404,7 @@ bool TpA2aCommunicator::full_p2p_copy_mesh() const { return impl_->full_p2p_copy
 bool TpA2aCommunicator::uses_non_atomic_2pc() const { return impl_->use_non_atomic_2pc; }
 bool TpA2aCommunicator::full_p2p_d2d_pull_mesh() const { return impl_->full_p2p_d2d_pull; }
 bool TpA2aCommunicator::fast_1k_host_mapped() const { return impl_ && impl_->fast_1k_host_mapped; }
+bool TpA2aCommunicator::nvgw_4gpu_detected() const { return impl_ && impl_->nvgw_topo.valid; }
 
 bool TpA2aCommunicator::p2p_pair(int dst_rank, int src_rank) const {
     const int n = (int) impl_->devices.size();
@@ -13809,6 +13818,197 @@ void tp_copy_d2h(int device_id, void *dst, const void *src, size_t bytes) {
     if (bytes == 0u) return;
     Q4G_CHECK(Q4G(SetDevice)(device_id));
     Q4G_CHECK(Q4G(Memcpy)(dst, src, bytes, Q4G(MemcpyDeviceToHost)));
+}
+
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+namespace {
+
+__device__ __forceinline__ uint16_t nvgw_f32_to_bf16(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0x7fc0u;
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ float nvgw_bf16_to_f32(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+__device__ __forceinline__ uint32_t nvgw_pack2_bf16(float a, float b) {
+    return static_cast<uint32_t>(nvgw_f32_to_bf16(a)) |
+           (static_cast<uint32_t>(nvgw_f32_to_bf16(b)) << 16);
+}
+
+__device__ __forceinline__ uint4 nvgw_pack8_bf16(const float4 lo, const float4 hi) {
+    uint4 out;
+    out.x = nvgw_pack2_bf16(lo.x, lo.y);
+    out.y = nvgw_pack2_bf16(lo.z, lo.w);
+    out.z = nvgw_pack2_bf16(hi.x, hi.y);
+    out.w = nvgw_pack2_bf16(hi.z, hi.w);
+    return out;
+}
+
+__device__ __forceinline__ void nvgw_unpack8_bf16(uint4 v, float4 &lo, float4 &hi) {
+    lo.x = nvgw_bf16_to_f32(static_cast<uint16_t>(v.x & 0xffffu));
+    lo.y = nvgw_bf16_to_f32(static_cast<uint16_t>(v.x >> 16));
+    lo.z = nvgw_bf16_to_f32(static_cast<uint16_t>(v.y & 0xffffu));
+    lo.w = nvgw_bf16_to_f32(static_cast<uint16_t>(v.y >> 16));
+    hi.x = nvgw_bf16_to_f32(static_cast<uint16_t>(v.z & 0xffffu));
+    hi.y = nvgw_bf16_to_f32(static_cast<uint16_t>(v.z >> 16));
+    hi.z = nvgw_bf16_to_f32(static_cast<uint16_t>(v.w & 0xffffu));
+    hi.w = nvgw_bf16_to_f32(static_cast<uint16_t>(v.w >> 16));
+}
+
+__device__ __forceinline__ uint4 nvgw_ld_sys_u4(const uint4 *ptr) {
+    const volatile uint32_t *p = reinterpret_cast<const volatile uint32_t *>(ptr);
+    uint4 v;
+    v.x = p[0];
+    v.y = p[1];
+    v.z = p[2];
+    v.w = p[3];
+    return v;
+}
+
+__device__ __forceinline__ void nvgw_st_flag(uint32_t *ptr, uint32_t seq) {
+    __threadfence_system();
+    *reinterpret_cast<volatile uint32_t *>(ptr) = seq;
+}
+
+__device__ __forceinline__ void nvgw_wait_flag(const uint32_t *ptr, uint32_t seq) {
+    const volatile uint32_t *vp = reinterpret_cast<const volatile uint32_t *>(ptr);
+    while (*vp != seq) {}
+    __threadfence_system();
+}
+
+// 128-bit uint4 1-Barrier 0-PCIe NVLink Gateway 4-GPU BF16 AllReduce kernel.
+// - nv_cl writes its packed BF16 slice over NVLink P2P to nv_gw (0 bytes over PCIe),
+//   waits for nv_gw's NVLink P2P result, and unpacks locally.
+// - nv_gw folds nv_cl's slice over NVLink, then participates with nv_p0 and nv_p1 in a
+//   3-way 1-barrier host-mapped 128-bit uint4 AllReduce and pushes the final sum back to nv_cl.
+__global__ void __launch_bounds__(256)
+q4g_tp_nvgw_1bar_4gpu_bf16_kernel(Nvgw1Bar4GpuArgs a) {
+    const int n_u4    = static_cast<int>(a.n_floats >> 3);  // 8 floats (8 BF16) per uint4
+    const int per_u4  = (n_u4 + static_cast<int>(gridDim.x) - 1) / static_cast<int>(gridDim.x);
+    const int lo_u4   = min(n_u4, static_cast<int>(blockIdx.x) * per_u4);
+    const int hi_u4   = min(n_u4, lo_u4 + per_u4);
+    const int tid     = static_cast<int>(threadIdx.x);
+    float4 *x4        = reinterpret_cast<float4 *>(a.x);
+
+    if (a.rank == a.topo.nv_cl) {
+        uint4 *nv_in_u4  = reinterpret_cast<uint4 *>(a.nv_in);
+        uint4 *nv_out_u4 = reinterpret_cast<uint4 *>(a.nv_out);
+        for (int u = lo_u4 + tid; u < hi_u4; u += static_cast<int>(blockDim.x)) {
+            nv_in_u4[u] = nvgw_pack8_bf16(x4[u * 2], x4[u * 2 + 1]);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            nvgw_st_flag(a.nv_flag_in + blockIdx.x, a.seq);
+            nvgw_wait_flag(a.nv_flag_out + blockIdx.x, a.seq);
+        }
+        __syncthreads();
+        for (int u = lo_u4 + tid; u < hi_u4; u += static_cast<int>(blockDim.x)) {
+            float4 f0, f1;
+            nvgw_unpack8_bf16(nvgw_ld_sys_u4(nv_out_u4 + u), f0, f1);
+            x4[u * 2]     = f0;
+            x4[u * 2 + 1] = f1;
+        }
+        return;
+    }
+
+    const int role    = (a.rank == a.topo.nv_p0) ? 0 : ((a.rank == a.topo.nv_p1) ? 1 : 2);
+    const size_t hs_u4 = static_cast<size_t>(a.h_stride) >> 3;
+    auto hrow_u4 = [&](int r) -> uint4 * {
+        return reinterpret_cast<uint4 *>(a.h_rows) +
+               (static_cast<size_t>(r) * static_cast<size_t>(a.slots) + static_cast<size_t>(a.slot)) * hs_u4;
+    };
+    auto hflg = [&](int r) -> uint32_t * {
+        return a.h_flags +
+               (((static_cast<size_t>(r) * static_cast<size_t>(a.slots) + static_cast<size_t>(a.slot)) *
+                     static_cast<size_t>(a.blocks) +
+                 static_cast<size_t>(blockIdx.x)) *
+                8u);
+    };
+
+    if (role == 2) {
+        if (tid == 0) {
+            nvgw_wait_flag(a.nv_flag_in + blockIdx.x, a.seq);
+        }
+        __syncthreads();
+        const uint4 *nv_in_u4 = reinterpret_cast<const uint4 *>(a.nv_in);
+        uint4 *rm = hrow_u4(2);
+        for (int u = lo_u4 + tid; u < hi_u4; u += static_cast<int>(blockDim.x)) {
+            float4 c0, c1;
+            nvgw_unpack8_bf16(nvgw_ld_sys_u4(nv_in_u4 + u), c0, c1);
+            float4 g0 = x4[u * 2];
+            float4 g1 = x4[u * 2 + 1];
+            g0.x += c0.x; g0.y += c0.y; g0.z += c0.z; g0.w += c0.w;
+            g1.x += c1.x; g1.y += c1.y; g1.z += c1.z; g1.w += c1.w;
+            rm[u] = nvgw_pack8_bf16(g0, g1);
+        }
+    } else {
+        uint4 *rm = hrow_u4(role);
+        for (int u = lo_u4 + tid; u < hi_u4; u += static_cast<int>(blockDim.x)) {
+            rm[u] = nvgw_pack8_bf16(x4[u * 2], x4[u * 2 + 1]);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        nvgw_st_flag(hflg(role), a.seq);
+        for (int r = 0; r < 3; ++r) {
+            if (r != role) nvgw_wait_flag(hflg(r), a.seq);
+        }
+    }
+    __syncthreads();
+
+    const uint4 *r0 = hrow_u4(0);
+    const uint4 *r1 = hrow_u4(1);
+    const uint4 *r2 = hrow_u4(2);
+    uint4 *nv_out_u4 = (role == 2) ? reinterpret_cast<uint4 *>(a.nv_out) : nullptr;
+    for (int u = lo_u4 + tid; u < hi_u4; u += static_cast<int>(blockDim.x)) {
+        float4 a0, a1, b0, b1, c0, c1;
+        nvgw_unpack8_bf16(nvgw_ld_sys_u4(r0 + u), a0, a1);
+        nvgw_unpack8_bf16(nvgw_ld_sys_u4(r1 + u), b0, b1);
+        nvgw_unpack8_bf16(nvgw_ld_sys_u4(r2 + u), c0, c1);
+        float4 s0{a0.x + b0.x + c0.x, a0.y + b0.y + c0.y, a0.z + b0.z + c0.z, a0.w + b0.w + c0.w};
+        float4 s1{a1.x + b1.x + c1.x, a1.y + b1.y + c1.y, a1.z + b1.z + c1.z, a1.w + b1.w + c1.w};
+        x4[u * 2]     = s0;
+        x4[u * 2 + 1] = s1;
+        if (nv_out_u4 != nullptr) {
+            nv_out_u4[u] = nvgw_pack8_bf16(s0, s1);
+        }
+    }
+    if (role == 2) {
+        __syncthreads();
+        if (tid == 0) {
+            nvgw_st_flag(a.nv_flag_out + blockIdx.x, a.seq);
+        }
+    }
+}
+
+}  // namespace
+#endif
+
+bool tp_launch_nvgw_1bar_4gpu_bf16(const Nvgw1Bar4GpuArgs &args, void *stream) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (!args.topo.valid || args.x == nullptr || args.h_rows == nullptr || args.h_flags == nullptr ||
+        args.nv_in == nullptr || args.nv_out == nullptr || args.nv_flag_in == nullptr ||
+        args.nv_flag_out == nullptr || args.n_floats == 0 || (args.n_floats & 7u) != 0u ||
+        args.slots <= 0 || args.blocks <= 0) {
+        return false;
+    }
+    const int n_u4 = static_cast<int>(args.n_floats >> 3);
+    const int grid = std::max(1, std::min(args.blocks, (n_u4 + 255) / 256));
+    Nvgw1Bar4GpuArgs launch_args = args;
+    launch_args.blocks = grid;
+    q4g_tp_nvgw_1bar_4gpu_bf16_kernel<<<static_cast<unsigned>(grid), 256u, 0,
+                                        static_cast<cudaStream_t>(stream)>>>(launch_args);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    (void) args;
+    (void) stream;
+    return false;
+#endif
 }
 
 }  // namespace maya::tp

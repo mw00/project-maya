@@ -21598,7 +21598,7 @@ struct gpu_model::impl {
         gpu_norm(d_res, static_cast<int32_t>(E), d_final_h, static_cast<int32_t>(E), static_cast<int32_t>(count),
                  static_cast<int32_t>(E), nc_cfg_.rms_eps, upload_f32(need(binder.find(0, nc_mtp_norm), "mtp_norm")));
         if (d_logits_out != nullptr) {
-            if (mtp_vocab_remap_.active()) {
+            if (mtp_vocab_remap_.active() && !mtp_vocab_remap_.has_custom_remap()) {
                 gpu_mm_slice(out_w, 0, 0, static_cast<int32_t>(mtp_vocab_remap_.draft_vocab()), d_final_h,
                              d_logits_out, static_cast<int32_t>(count));
             } else {
@@ -21763,7 +21763,7 @@ struct gpu_model::impl {
         uint8_t *d_pick = static_cast<uint8_t *>(ensure_buf(d_draft_pick_buf_, pick_bytes));
         uint8_t *h_pick = static_cast<uint8_t *>(ensure_buf(h_draft_pick_buf_, 128u, q4_mem::host_pinned));
 
-        const uint32_t draft_V = mtp_vocab_remap_.active() ? mtp_vocab_remap_.draft_vocab() : V;
+        const uint32_t draft_V = (mtp_vocab_remap_.active() && !mtp_vocab_remap_.has_custom_remap()) ? mtp_vocab_remap_.draft_vocab() : V;
         const bool gpu_resident_loop =
             (tok_embd != nullptr && !mtp_vocab_remap_.active() && mat_cache_.find(tok_embd) != mat_cache_.end());
         if (gpu_resident_loop) {
@@ -21858,7 +21858,7 @@ struct gpu_model::impl {
                 std::memcpy(&p_top, h_pick + 48, sizeof(float));
                 if (stop_flag != 0 || p_top < p_min) break;
             }
-            if (mtp_vocab_remap_.active()) best = mtp_vocab_remap_.to_target_token(best);
+            if (mtp_vocab_remap_.active() && !mtp_vocab_remap_.has_custom_remap()) best = mtp_vocab_remap_.to_target_token(best);
             if (best < 0 || static_cast<uint32_t>(best) >= V) break;
             tokens_out.push_back(best);
             p_out.push_back(p_top);
@@ -25558,7 +25558,7 @@ struct gpu_model::impl {
         float *d_final_h = d_h_out ? d_h_out : static_cast<float *>(d_nc_mtp_h_out_.ptr);
         g_rms(d_res, d_final_h, E, need(role(mil, glm53_nextn_shared_head_norm), "glm53 mtp shared_head_norm"));
         if (d_logits_out != nullptr) {
-            if (mtp_vocab_remap_.active()) {
+            if (mtp_vocab_remap_.active() && !mtp_vocab_remap_.has_custom_remap()) {
                 gpu_mm_slice(out_w, 0, 0, static_cast<int32_t>(mtp_vocab_remap_.draft_vocab()), d_final_h,
                              d_logits_out, static_cast<int32_t>(count));
             } else {
@@ -25709,7 +25709,7 @@ struct gpu_model::impl {
         uint8_t *d_pick = static_cast<uint8_t *>(ensure_buf(d_draft_pick_buf_, pick_bytes));
         uint8_t *h_pick = static_cast<uint8_t *>(ensure_buf(h_draft_pick_buf_, 64u, q4_mem::host_pinned));
 
-        const uint32_t draft_V = mtp_vocab_remap_.active() ? mtp_vocab_remap_.draft_vocab() : V;
+        const uint32_t draft_V = (mtp_vocab_remap_.active() && !mtp_vocab_remap_.has_custom_remap()) ? mtp_vocab_remap_.draft_vocab() : V;
         for (uint32_t step = 0; step < depth_cap; ++step) {
             run_glm53_mtp_rows(&tok, d_h_cur, 1u, n_keep + step, /*kv_only=*/false, d_h_next, d_log);
             int32_t best = -1;
@@ -25745,7 +25745,7 @@ struct gpu_model::impl {
                 std::memcpy(&p_top, h_pick + 32, sizeof(float));
                 if (stop_flag != 0 || p_top < p_min) break;
             }
-            if (mtp_vocab_remap_.active()) best = mtp_vocab_remap_.to_target_token(best);
+            if (mtp_vocab_remap_.active() && !mtp_vocab_remap_.has_custom_remap()) best = mtp_vocab_remap_.to_target_token(best);
             if (best < 0 || static_cast<uint32_t>(best) >= V) break;
             tokens_out.push_back(best);
             p_out.push_back(p_top);
@@ -38933,7 +38933,7 @@ struct gpu_model::impl {
         float *d_final_h = d_h_out ? d_h_out : static_cast<float *>(d_nc_mtp_h_out_.ptr);
         hy4_rms(d_res, d_final_h, count, E_c, mt.shared_norm);
         if (d_logits_out != nullptr) {
-            if (mtp_vocab_remap_.active()) {
+            if (mtp_vocab_remap_.active() && !mtp_vocab_remap_.has_custom_remap()) {
                 gpu_mm_slice(out_w, 0, 0, static_cast<int32_t>(mtp_vocab_remap_.draft_vocab()), d_final_h,
                              d_logits_out, static_cast<int32_t>(count));
             } else {

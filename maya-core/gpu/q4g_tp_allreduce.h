@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -421,6 +422,7 @@ public:
     bool p2p_d2d_pull_pair(int exec_rank, int remote_rank) const;
     bool full_p2p_d2d_pull_mesh() const;
     bool fast_1k_host_mapped() const;
+    bool nvgw_4gpu_detected() const;
     AllReduceMode effective_mode() const;
     size_t max_floats() const;
     void *stream_handle(int rank) const;  // opaque native cudaStream_t / hipStream_t
@@ -541,5 +543,96 @@ void *tp_dev_alloc(int device_id, size_t bytes);
 void  tp_dev_free(int device_id, void *ptr);
 void  tp_copy_h2d(int device_id, void *dst, const void *src, size_t bytes);
 void  tp_copy_d2h(int device_id, void *dst, const void *src, size_t bytes);
+
+// Asymmetric 4-GPU 0-PCIe NVLink Gateway topology (e.g. 2x NVLink V100 + 2x PCIe TITAN RTX).
+// When full_p2p is false on a 4-GPU system that still has a bidirectional P2P/NVLink pair,
+// the wider-PCIe GPU in the pair acts as the Gateway (nv_gw) and its NVLink peer acts as a
+// zero-PCIe Client (nv_cl), reducing PCIe host-mapped AllReduce participants from 4 to 3.
+struct NvlinkGatewayTopology {
+    bool valid = false;
+    int  nv_gw = -1;  // NVLink Gateway rank (handles PCIe 3-way host-mapped 1-barrier sum)
+    int  nv_cl = -1;  // NVLink Client rank (0-PCIe traffic: exchanges only over NVLink P2P with nv_gw)
+    int  nv_p0 = -1;  // First PCIe-only rank
+    int  nv_p1 = -1;  // Second PCIe-only rank
+};
+
+// Detects an asymmetric 4-GPU NVLink Gateway topology from an n_ranks x n_ranks P2P adjacency
+// matrix (row-major, non-zero means bidirectional/directed peer access). Optional pcie_widths[4]
+// selects the wider PCIe link as nv_gw when both ranks have different link widths.
+inline NvlinkGatewayTopology tp_detect_nvgw_4gpu(int n_ranks, const uint8_t *p2p_matrix,
+                                                 const int *pcie_widths = nullptr) {
+    NvlinkGatewayTopology topo{};
+    if (n_ranks != 4 || p2p_matrix == nullptr) return topo;
+
+    int bi_pairs = 0;
+    int pair_a = -1, pair_b = -1;
+    for (int i = 0; i < 4; ++i) {
+        for (int j = i + 1; j < 4; ++j) {
+            const bool ij = p2p_matrix[static_cast<size_t>(i) * 4u + static_cast<size_t>(j)] != 0u;
+            const bool ji = p2p_matrix[static_cast<size_t>(j) * 4u + static_cast<size_t>(i)] != 0u;
+            if (ij && ji) {
+                ++bi_pairs;
+                if (pair_a < 0) {
+                    pair_a = i;
+                    pair_b = j;
+                }
+            }
+        }
+    }
+    if (bi_pairs == 0 || bi_pairs >= 6 || pair_a < 0 || pair_b < 0) return topo;
+
+    int gw = pair_a;
+    int cl = pair_b;
+    if (pcie_widths != nullptr && pcie_widths[pair_b] > pcie_widths[pair_a]) {
+        gw = pair_b;
+        cl = pair_a;
+    }
+
+    int p_idx = 0;
+    int p_ranks[2] = {-1, -1};
+    for (int r = 0; r < 4; ++r) {
+        if (r != gw && r != cl && p_idx < 2) {
+            p_ranks[p_idx++] = r;
+        }
+    }
+    if (p_idx != 2) return topo;
+
+    topo.valid = true;
+    topo.nv_gw = gw;
+    topo.nv_cl = cl;
+    topo.nv_p0 = p_ranks[0];
+    topo.nv_p1 = p_ranks[1];
+    return topo;
+}
+
+// Returns true when MAYA_TP_AR_NVGW is enabled (1 / true / on / auto).
+inline bool tp_nvgw_env_enabled() {
+    const char *e = std::getenv("MAYA_TP_AR_NVGW");
+    if (!e || !*e) return true;  // auto-detect asymmetric 4-GPU NVLink pairs by default
+    return (e[0] == '1' || e[0] == 't' || e[0] == 'T' || e[0] == 'a' || e[0] == 'A');
+}
+
+// Parameters for the 128-bit uint4 1-barrier 0-PCIe NVLink Gateway 4-GPU BF16 AllReduce kernel.
+struct Nvgw1Bar4GpuArgs {
+    float    *x          = nullptr;  // [n_floats] rank-local FP32 buffer (in-place)
+    uint32_t  n_floats   = 0;        // must be a multiple of 8 for 128-bit uint4 BF16 packing
+    uint16_t *h_rows     = nullptr;  // [3][slots][h_stride_bf16] host-mapped BF16 rows for {p0,p1,gw}
+    uint32_t *h_flags    = nullptr;  // [3][slots][blocks][8] 64B-strided host-mapped release flags
+    uint32_t  h_stride   = 0;        // stride in uint16_t (BF16) elements per row
+    uint16_t *nv_in      = nullptr;  // NVLink P2P BF16 staging buffer on nv_gw (written by nv_cl)
+    uint16_t *nv_out     = nullptr;  // NVLink P2P BF16 result buffer on nv_cl (written by nv_gw)
+    uint32_t *nv_flag_in = nullptr;  // [blocks] NVLink P2P flag on nv_gw (signaled by nv_cl)
+    uint32_t *nv_flag_out= nullptr;  // [blocks] NVLink P2P flag on nv_cl (signaled by nv_gw)
+    NvlinkGatewayTopology topo{};
+    int       rank       = 0;
+    int       slot       = 0;
+    int       slots      = 2;
+    uint32_t  seq        = 1;
+    int       blocks     = 16;
+};
+
+// Launches the 128-bit uint4 1-barrier 0-PCIe NVLink Gateway 4-GPU AllReduce kernel on `stream`
+// (CUDA builds only; returns false if unsupported or invalid arguments).
+bool tp_launch_nvgw_1bar_4gpu_bf16(const Nvgw1Bar4GpuArgs &args, void *stream);
 
 }  // namespace maya::tp

@@ -447,26 +447,51 @@ DSparkTrunkAutoYieldDecision evaluate_dspark_trunk_auto_yield(
     const char *explicit_draft_vram_env = nullptr);
 
 // -----------------------------------------------------------------------------
-// MAYA_NC_MTP_DRAFT_VOCAB Short Draft Vocab Cap & Remapping
+// MAYA_NC_MTP_DRAFT_VOCAB / MAYA_NC_MTP_DRAFT_VOCAB_FILE / MAYA_NC_MTP_DRAFT_VOCAB_DYN
+// Short Draft Vocab Cap, Custom Vocabulary File Loading, and Dynamic Ring Extension
 // -----------------------------------------------------------------------------
 
 class DraftVocabRemap {
 public:
     DraftVocabRemap() = default;
 
-    // Configures from MAYA_NC_MTP_DRAFT_VOCAB (or env_override if non-null).
-    // Values <= 0 or >= full_vocab keep the full vocabulary active.
-    void configure_from_env(uint32_t full_vocab, const char *env_override = nullptr);
+    // Loads an int32_t binary token-ID list (most likely first) from `path`, deduplicating
+    // and validating against [0, full_vocab). Stops once `max_entries` unique IDs are loaded
+    // (0 means load all valid unique entries in the file). Returns true if at least one valid
+    // entry was loaded.
+    static bool load_vocab_file(const char *path, uint32_t full_vocab,
+                                uint32_t max_entries, std::vector<int32_t> &out_ids);
 
-    // Configures an explicit short draft vocabulary cap (and optional short -> full remap table).
+    // Configures from MAYA_NC_MTP_DRAFT_VOCAB (or env_override if non-null), optional
+    // MAYA_NC_MTP_DRAFT_VOCAB_FILE (or file_override if non-null) for custom language/code
+    // dictionaries (e.g. Japanese + code 32k vocab), and optional MAYA_NC_MTP_DRAFT_VOCAB_DYN
+    // (or dyn_override if non-null) dynamic ring capacity.
+    // Values <= 0 or >= full_vocab keep the full vocabulary active.
+    void configure_from_env(uint32_t full_vocab,
+                            const char *env_override = nullptr,
+                            const char *file_override = nullptr,
+                            const char *dyn_override = nullptr);
+
+    // Configures an explicit short draft vocabulary cap (and optional short -> full remap table,
+    // plus optional dynamic ring slot capacity appended after the base short_vocab entries).
     void configure(uint32_t full_vocab, uint32_t short_vocab,
-                   const std::vector<int32_t> *remap = nullptr);
+                   const std::vector<int32_t> *remap = nullptr,
+                   uint32_t dynamic_slots = 0);
 
     void reset();
 
     bool active() const { return active_; }
+    bool has_custom_remap() const { return active_ && !remap_.empty(); }
     uint32_t full_vocab() const { return full_vocab_; }
+    uint32_t base_vocab() const { return active_ ? base_vocab_ : full_vocab_; }
+    uint32_t dynamic_slots() const { return active_ ? dyn_slots_ : 0u; }
     uint32_t draft_vocab() const { return active_ ? draft_vocab_ : full_vocab_; }
+    const std::vector<int32_t> &remap() const { return remap_; }
+
+    // Notes a live prompt/generated token into the dynamic ring slots when not already present
+    // in the draft vocabulary. Returns the assigned short slot index in [base_vocab_, draft_vocab_),
+    // or -1 if already present, out of range, or dynamic slots are disabled.
+    int32_t note_token(int32_t full_id);
 
     // Remaps a short-vocab token index [0, draft_vocab()) to its full target vocabulary ID.
     // Returns -1 if out of range.
@@ -475,8 +500,12 @@ public:
 private:
     bool active_ = false;
     uint32_t full_vocab_ = 0;
+    uint32_t base_vocab_ = 0;
+    uint32_t dyn_slots_ = 0;
+    uint32_t dyn_next_ = 0;
     uint32_t draft_vocab_ = 0;
     std::vector<int32_t> remap_;
+    std::vector<uint8_t> present_;
 };
 
 }  // namespace maya::draft
