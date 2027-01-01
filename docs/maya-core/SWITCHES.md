@@ -1,5 +1,7 @@
 <!-- Project Maya - qwen4moe -->
 
+<!-- Spec: docs/maya-core/spec/backend-table.md -->
+
 # qwen4moe: every switch and its default
 
 maya-core needs no switch to be set: every default below is chosen from what the PC reports (each GPU's memory,
@@ -101,6 +103,7 @@ are what the engine runs.
 | `MAYA_Q4_GPU_PEER` | Several GPUs (CUDA / HIP): `0` or `off` forces host-staged cross-GPU copies instead of peer-to-peer copies (default: probes each GPU pair with a 1 MiB round-trip copy after enabling peer access and falls back to host staging when the fabric reads zeros) |
 | `MAYA_Q4_GPU_GEMM` | `canon`, `f16`, `mma` or `gemv`: one prompt product body for every matrix |
 | `MAYA_Q4_GPU_GEMMTC` | `0`: no tensor-core prompt products |
+| `MAYA_NC_P4_Q8_PREFILL` | `1`: NemoChonk prompts on Pascal (sm_61) multiply Q8_0 dense matrices with int8 activations (default `0`: FP32 activations; the setting changes the last bits of the logits) |
 | `MAYA_Q4_GPU_TC_MIN_T`, `MAYA_Q4_GPU_PFTC_MIN_T`, `MAYA_Q4_FITQ_TC_MIN_T`, `MAYA_Q4_GPU_FITQ_MMA_MIN_T` | From how many tokens a prompt product takes the matrix units (default: from the GPU's capabilities) |
 | `MAYA_Q4_GPU_FASTPREC`, `MAYA_Q4_GPU_FASTP2` | The precision of the decode fast path's activations, overall or by class |
 | `MAYA_Q4_GPU_MULTI`, `MAYA_Q4_GPU_DECMM`, `MAYA_Q4_GPU_GDNX`, `MAYA_Q4_GPU_GDNFAST`, `MAYA_Q4_GPU_HCFAST`, `MAYA_Q4_GPU_ATTNFAST` | `0` turns off one fused or fast kernel family (default on) |

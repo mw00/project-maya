@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // gpu/q4g_p4.h - Host interface for Pascal (sm_61..69) dedicated CUDA kernel compilation unit (gpu/q4g_p4.cu).
@@ -37,6 +38,7 @@ inline bool q4g_p4_qsa_score(void *, const q4a_qsa_sel &, unsigned, unsigned) { 
 inline bool q4g_p4_qsa_score_dec(void *, const q4a_qsa_sel &, int32_t) { return false; }
 inline bool q4g_p4_argmax_rows(void *, const float *, int32_t, int32_t, void *, int32_t *) { return false; }
 inline bool q4g_p4_fitq_mm_bp4(void *, const q4a_mm &, float *, uint64_t, int32_t, float, void *, bool) { return false; }
+inline bool q4g_p4_nc_q8_gemm(void *, const q4a_mm &) { return false; }
 
 #else
 
@@ -59,5 +61,8 @@ bool q4g_p4_argmax_rows(void * s, const float * logits, int32_t n_rows, int32_t 
                         int32_t * out_dev);
 bool q4g_p4_fitq_mm_bp4(void * s, const q4a_mm & a, float * scratch, uint64_t scratch_floats, int32_t full_n_out,
                         float max_lo_n2, void * ctrl_dev, bool do_argmax);
+
+// Q8_0 dense prompt GEMM on int8 activations (gpu/q4k_nc_q8_p4.h): a.x holds rows of q4g_quant_fast's codes at prec 1.
+bool q4g_p4_nc_q8_gemm(void * s, const q4a_mm & a);
 
 #endif

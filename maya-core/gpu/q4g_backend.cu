@@ -5830,6 +5830,12 @@ class q4g_ops final : public q4g_ops_base {
                                           a.x, a.out, a.T, a.E, a.D);
             return;
         }
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (a.op == q4_nc_q8_p4_gemm) {
+            nc_q8_p4_gemm(l, a);
+            return;
+        }
+#endif
         if (a.op == q4_nc_dhead_put_q8) {
             maya::v1243::nc_dhead_put_q8(runtime_id(l.dev), stream(l), reinterpret_cast<const uint8_t *>(a.w),
                                          a.sel_idx, reinterpret_cast<uint16_t *>(a.out), a.E, a.D);
@@ -7806,6 +7812,45 @@ class q4g_ops final : public q4g_ops_base {
                               false, 0.0f, false, n_expert);
         }
     }
+
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    // MAYA_NC_P4_Q8_PREFILL: a Q8_0 dense prompt product on int8 activations; the canonical GEMM where it cannot run.
+    void nc_q8_p4_gemm(const q4_launch & l, const q4a_nc & a) {
+        flush_deferred_moe_comb(l);
+        const q4g_stream_t s = st(l);
+        q4a_mm             m{};
+        m.w   = a.w_d;
+        m.x   = a.x;
+        m.ldx = a.w_d.n_in;
+        m.y   = a.out;
+        m.ldy = a.w_d.n_out;
+        m.T   = a.T;
+        moe_x_before_mm(l, m);
+        pf_span        pf(*this, l, PF_GEMM, true);
+        const uint64_t rfl    = (uint64_t) q4_xq_row_floats(a.w_d.n_in, 1);
+        int32_t        max_t  = 0;
+        auto           q8_pin = pin_q8_buf_for_chunks(l.dev, rfl, a.T, max_t);
+        for (int32_t t0 = 0; max_t > 0 && t0 < a.T; t0 += max_t) {
+            q4a_mm q = m;  // the codes of this chunk's tokens
+            q.T      = std::min(a.T - t0, max_t);
+            q.x      = m.x + (int64_t) t0 * m.ldx;
+            q.y      = q8_pin.ptr;
+            q.ldy    = (int32_t) rfl;
+            q4g_quant_fast(s, q, 1);
+            q4a_mm k = q;
+            k.x      = q8_pin.ptr;
+            k.ldx    = (int32_t) rfl;
+            k.y      = m.y + (int64_t) t0 * m.ldy;
+            k.ldy    = m.ldy;
+            if (!q4g_p4_nc_q8_gemm(s, k)) {
+                max_t = 0;  // refused on shape or device, so on the first chunk
+            }
+        }
+        if (max_t <= 0) {
+            q4g_gemm(s, m);
+        }
+    }
+#endif
 
     void moe_pf_run_nc_w1(const q4_launch & l, const q4a_nc & a) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)

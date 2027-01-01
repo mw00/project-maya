@@ -14572,8 +14572,19 @@ struct gpu_model::impl {
         }
     }
 
+    // MAYA_NC_P4_Q8_PREFILL=1 (off by default: it changes the last bits of the logits): NemoChonk prompt steps on Pascal
+    // multiply Q8_0 dense matrices with int8 activations (q4_nc_q8_p4_gemm) instead of FP32 ones.
+    bool nc_p4_q8_prefill(uint32_t rows) const {
+        static const bool on = [] {
+            const char *e = std::getenv("MAYA_NC_P4_Q8_PREFILL");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        return on && nc_real_ && !repeatable_ && rows > 8u && !launch_.mode.verify_window &&
+               dev_info_.backend == "cuda" && dev_info_.cc >= 61 && dev_info_.cc < 70;
+    }
+
     void gpu_mm_tensor(const gguf_tensor *t, const float *x, float *y, uint32_t rows, int32_t epi = q4_epi_none,
-                       float alpha = 1.0f, const float *col_scale = nullptr) {
+                       float alpha = 1.0f, const float *col_scale = nullptr, bool fp32_prefill = false) {
         if (ds4_real_ && t && !ds4_exl3_weights_.empty()) {
             auto it = ds4_exl3_weights_.find(t->name);
             if (it != ds4_exl3_weights_.end()) {
@@ -14594,6 +14605,17 @@ struct gpu_model::impl {
             return;
         }
         const q4_wdesc &w = upload_mat(t);
+        if (!fp32_prefill && nc_p4_q8_prefill(rows) && w.type == q4::T_Q8_0 && w.data != nullptr &&
+            (w.n_in % 64) == 0 && epi == q4_epi_none && alpha == 1.0f && col_scale == nullptr) {
+            q4a_nc qa{};
+            qa.op  = q4_nc_q8_p4_gemm;
+            qa.T   = static_cast<int32_t>(rows);
+            qa.x   = x;
+            qa.w_d = w;
+            qa.out = y;
+            gpu_nc(qa);
+            return;
+        }
         static const bool nc_q8_float_explicit = (std::getenv("MAYA_NC_Q8_FLOAT_GEMV") != nullptr);
         const bool nc_q8_float_backend_ok = (dev_info_.backend != "cuda") || nc_q8_float_explicit;
         if (nc_real_ && nc_q8_float_backend_ok && epi == q4_epi_none && alpha == 1.0f && col_scale == nullptr &&
@@ -14737,7 +14759,7 @@ struct gpu_model::impl {
                 break;
             }
         }
-        if (repeatable_ || n == 1 || any_exl3) {
+        if (repeatable_ || n == 1 || any_exl3 || nc_p4_q8_prefill(rows)) {
             for (int i = 0; i < n; ++i) gpu_mm_tensor(ts[i], x, ys[i], rows);
             return;
         }
@@ -22371,7 +22393,8 @@ struct gpu_model::impl {
                 }
 
                 float *d_out = static_cast<float *>(d_ffn_out_.ptr);
-                gpu_mm_tensor(need(role(il, nc_gdp_wo), "nc gdp wo"), d_yn, d_out, T);
+                // FP32 activations always: with int8 ones this matrix alone fails the long-prompt KL limit
+                gpu_mm_tensor(need(role(il, nc_gdp_wo), "nc gdp wo"), d_yn, d_out, T, q4_epi_none, 1.0f, nullptr, true);
                 wide_write(role(il, nc_attn_conn_retain), role(il, nc_attn_conn_write), d_out);
                 if (run_paired_moe && nc_cfg_.has_paired_moe(il)) run_moe(il, d_sc_pre);
                 return d_sc_pre;
@@ -23012,7 +23035,7 @@ struct gpu_model::impl {
                 gpu_nc(a);
             }
             float *d_out = static_cast<float *>(d_ffn_out_.ptr);
-            gpu_mm_tensor(need(role(il, nc_gdp_wo), "nc gdp wo"), d_yn, d_out, count);
+            gpu_mm_tensor(need(role(il, nc_gdp_wo), "nc gdp wo"), d_yn, d_out, count, q4_epi_none, 1.0f, nullptr, true);
             return {d_out, static_cast<uint64_t>(count) * E};
         } else if (k == '*') {
             float *d_in = static_cast<float *>(d_mixer_in_.ptr);

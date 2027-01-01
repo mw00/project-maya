@@ -36,3 +36,6 @@ and [commands](FLAGS.md).
 For existing installs, see [migration and recovery](LEGACY_MODELS.md). The
 [v1.2.48 settings reference](https://github.com/mw00/MayaEngine/blob/v1.2.48/docs/SETTINGS.md)
 documents the old engine-specific variables.
+
+`MAYA_NC_P4_Q8_PREFILL=1` speeds up NemoChonk prompt reading on Pascal GPUs (sm_61) by using int8
+activations for the Q8_0 dense matrices. It is off by default because it changes the last bits of the logits.
