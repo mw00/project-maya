@@ -92,6 +92,7 @@ from .web_api import (
     probe_nvme_temps,
     scan_leftover_files,
 )
+from . import gpu_light
 from .loop_guard import (
     ACTION_CLOSE_THINKING,
     ACTION_PENALTY,
@@ -1394,6 +1395,7 @@ class ServeConfig:
     lazy_load: bool = False
     mcp_config_path: str | Path | None = None
     mcp_config: Any = None
+    gpu_light: Any = None          # explicit gpu_light settings (True / dict / JSON string); None: env / config env
     instance_token: str | None = None
     release_key: str | None = None
     active_config_file: str | None = None
@@ -8280,9 +8282,56 @@ class MayaHTTPServer(ThreadingHTTPServer):
                 finally:
                     super().server_close()
                 raise
+        self._gpu_light_indicator: Any = None
+        self._start_gpu_light(eff_initial_spec)
+
+    def _log_gpu_light(self, message: str) -> None:
+        cb = self.log_callback
+        if cb is not None:
+            try:
+                cb(message)
+                return
+            except Exception:  # noqa: BLE001 - a logging callback must not stop the light thread
+                pass
+        print(message, file=sys.stderr, flush=True)
+
+    def _start_gpu_light(self, initial_spec: ModelRuntimeSpec | None) -> None:
+        """Start the opt-in Founders Edition GPU light indicator (MAYA_GPU_LIGHT / config env / ServeConfig.gpu_light)."""
+        cfg_doc = initial_spec.config if initial_spec is not None else None
+        try:
+            settings = gpu_light.resolve_setting(self.config.gpu_light, cfg_doc, os.environ)
+        except ValueError as exc:
+            self._log_gpu_light(f"[maya] gpu light: off ({exc})")
+            return
+        if not settings:
+            return
+        try:
+            service = gpu_light.TrackerLightService(self.live_tracker)
+            indicator = gpu_light.Indicator(service, settings, out=self._log_gpu_light)
+            indicator.start()
+        except Exception as exc:  # noqa: BLE001 - hardware lighting must never keep the server from starting
+            self._log_gpu_light(f"[maya] gpu light: off ({exc})")
+            return
+        self._gpu_light_indicator = indicator
+        self._log_gpu_light(
+            f"[maya] gpu light: {indicator.describe()}; idle {gpu_light.hex_color(settings['idle_color'])} "
+            f"{settings['idle_brightness']}%, lettering off, pulse {settings['lettering_pulse_min']}-"
+            f"{settings['lettering_active']}% over {settings['lettering_pulse_s']} s"
+        )
+
+    def stop_gpu_light(self) -> None:
+        """Stop the GPU light indicator and restore the card's saved lighting (idempotent)."""
+        indicator = getattr(self, "_gpu_light_indicator", None)
+        if indicator is not None:
+            self._gpu_light_indicator = None
+            try:
+                indicator.stop()
+            except Exception as exc:  # noqa: BLE001 - shutdown must continue even if restore fails
+                self._log_gpu_light(f"[maya] gpu light: couldn't restore saved lighting ({exc})")
 
     def server_close(self) -> None:
         try:
+            self.stop_gpu_light()
             if hasattr(self, "pull_manager"):
                 self.pull_manager.cancel()
             if hasattr(self, "mcp_manager") and self.mcp_manager is not None:
@@ -8677,6 +8726,7 @@ def create_server(
     lazy_load: bool = False,
     mcp_config_path: str | Path | None = None,
     mcp_config: Any = None,
+    gpu_light: Any = None,
     instance_token: str | None = None,
     release_key: str | None = None,
     maya_version: str | None = None,
@@ -8714,6 +8764,7 @@ def create_server(
         lazy_load=lazy_load,
         mcp_config_path=mcp_config_path,
         mcp_config=mcp_config,
+        gpu_light=gpu_light,
         instance_token=instance_token,
         release_key=release_key,
         maya_version=eff_maya_version,

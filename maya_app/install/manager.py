@@ -4514,7 +4514,7 @@ class InstallManager:
         - Rejects non-canonical bare ``app/__init__.py`` or root ``__init__.py`` layouts.
         - Delegates wheel/tree validation to ``maya_app.resources.validate_app_directory`` checking
           distribution ``Name`` (``maya-engine``), ``Version``, ``WHEEL``, ``RECORD`` (with hashes),
-          ``entry_points.txt``, duplicate ZIP members, and all 35 ``REQUIRED_APP_PYTHON_MODULES``,
+          ``entry_points.txt``, duplicate ZIP members, and all 50 ``REQUIRED_APP_PYTHON_MODULES``,
           6 model manifests, and all web assets.
         - Normalizes the verified package into ``app_stage/maya_app/__init__.py`` so EVERY launcher,
           shim, ``launcher.pyw``, and ``http_server`` resolves the exact same path and inventory.
