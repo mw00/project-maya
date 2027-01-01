@@ -3613,8 +3613,8 @@ struct serve_session::impl {
         const append_result ar = be.append(s.cv->seq(), pin, ao);
         s.cv->read(s.r.ids, off, ar.n_done, ar.snaps);
         s.cv->set_image_spans(to_convo_spans(s.plan.spans));
-        if (ar.n_done != pin.n && halted_rid(s.rid) != halt::none) {
-            s.stopped_by = halted_rid(s.rid);
+        if (const halt reason = ar.n_done != pin.n ? halted_rid(s.rid) : halt::none; reason != halt::none) {
+            s.stopped_by = reason;
             s.finish     = "cancel";
             slot_end(s);
             return;
