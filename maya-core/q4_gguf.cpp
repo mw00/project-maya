@@ -835,21 +835,25 @@ parsed_file parse_mapped_file(std::unique_ptr<mapped_file> mf_in) {
         pf.tensors.push_back(std::move(ti));
     }
 
-    // the data section starts at the next multiple of the alignment
-    const uint64_t data_off = (c.pos() + alignment - 1) / alignment * alignment;
-    if (data_off > mf.size()) {
-        throw error(path + ": truncated before the tensor data");
-    }
-    const uint64_t data_size = mf.size() - data_off;
-    for (gguf_tensor & ti : pf.tensors) {
-        if (ti.offset % alignment != 0) {
-            throw error(path + ": tensor " + ti.name + " is not aligned");
+    // the data section starts at the next multiple of the alignment; metadata-only
+    // split shards (n_tensors == 0, e.g. Unsloth shard 1) have no tensor data section
+    // and may omit trailing alignment padding after the header/KV metadata.
+    if (!pf.tensors.empty()) {
+        const uint64_t data_off = (c.pos() + alignment - 1) / alignment * alignment;
+        if (data_off > mf.size()) {
+            throw error(path + ": truncated before the tensor data");
         }
-        if (ti.offset > data_size || ti.nbytes > data_size - ti.offset) {
-            throw error(path + ": tensor " + ti.name + " runs past the end of the file (truncated download?)");
+        const uint64_t data_size = mf.size() - data_off;
+        for (gguf_tensor & ti : pf.tensors) {
+            if (ti.offset % alignment != 0) {
+                throw error(path + ": tensor " + ti.name + " is not aligned");
+            }
+            if (ti.offset > data_size || ti.nbytes > data_size - ti.offset) {
+                throw error(path + ": tensor " + ti.name + " runs past the end of the file (truncated download?)");
+            }
+            ti.file_offset = data_off + ti.offset;
+            ti.data        = mf.data() + ti.file_offset;
         }
-        ti.file_offset = data_off + ti.offset;
-        ti.data        = mf.data() + ti.file_offset;
     }
     return pf;
 }
