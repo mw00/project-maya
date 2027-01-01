@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
+//
 // Project Maya - Maya-Core
 //
 // The AVX-512 kernels of the CPU lane (q4_cpu.h; the arithmetic and the rules of this file: q4_cpu_kernels.h; the
@@ -18,7 +21,7 @@
 // A gemm of one token (every matvec) takes the type's matvec kernel: the 512-bit dot for IQ4_NL and Q6_K, the shared
 // 256-bit dot of q4_cpu_x86_avx2.inc (compiled here) for the others, where it measured faster on Skylake-SP and Zen 5;
 // the 512-bit tiles serve two tokens and more (prefill). All are bit-identical, so the pairs stay consistent.
-// The other types (F32, F16, BF16, Q5_1, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ1_M) keep their AVX2 kernels: the F types
+// The other types (F32, F16, BF16, Q5_1, IQ4_XS, IQ2_S, IQ1_M) keep their AVX2 kernels: the F types
 // cannot use 16 lanes for one row without changing the reference's 8 partial sums, and the rest gained nothing
 // measurable over AVX2 (their time goes to the table lookups). AVX512-BF16 (vdpbf16ps) is not used: it rounds the
 // activations to BF16 and sums differently, which the bit-exact contract excludes.
@@ -440,6 +443,36 @@ struct z_iq3_s {
         const uint64_t s_lo = (uint64_t) k_le32(b + 74 + 8 * c);
         const uint64_t s_hi = (uint64_t) k_le32(b + 74 + 8 * c + 4);
         neg                 = (__mmask64) (s_lo | (s_hi << 32));
+    }
+};
+
+// The 16 grid words go through memory: on Zen 5 that beat vpgatherdd, and one token stays on the 256-bit kernel.
+struct z_iq3_xxs {
+    using ytype                    = y::t_iq3_xxs;
+    static constexpr bool    YMV   = true;
+    static constexpr int64_t bytes = 98;
+    static constexpr bool    SGN   = true, MINS = false;
+    using hdr                      = h_none;
+    static K_INL void head(const uint8_t * b, hdr &, float & fd, float & fm, __m256i & mn, int16_t * mul) {
+        fd = k_fp16_at(b) * 0.25f;
+        fm = 0.0f;
+        mn = _mm256_setzero_si256();
+        for (int j = 0; j < 8; ++j) {
+            mul[2 * j] = mul[2 * j + 1] = (int16_t) (2 * (int) (b[66 + 4 * j + 3] >> 4) + 1);
+        }
+    }
+    static K_INL void pair(const uint8_t * b, const hdr &, int c, __m512i & u, __mmask64 & neg) {
+        const uint8_t * q = b + 2 + 16 * c;
+        alignas(64) uint32_t g[16];
+        for (int i = 0; i < 16; ++i) {
+            g[i] = mq::grids.threeRows256[q[i]];
+        }
+        u = _mm512_load_si512(g);
+        const uint32_t a0 = k_le32(b + 66 + 8 * c), a1 = k_le32(b + 70 + 8 * c);
+        neg = _mm512_movepi8_mask(_mm512_set_epi64(
+            (long long) mq::signs.laneMask[(a1 >> 21) & 127], (long long) mq::signs.laneMask[(a1 >> 14) & 127],
+            (long long) mq::signs.laneMask[(a1 >> 7) & 127], (long long) mq::signs.laneMask[a1 & 127], (long long) mq::signs.laneMask[(a0 >> 21) & 127],
+            (long long) mq::signs.laneMask[(a0 >> 14) & 127], (long long) mq::signs.laneMask[(a0 >> 7) & 127], (long long) mq::signs.laneMask[a0 & 127]));
     }
 };
 
@@ -1074,6 +1107,7 @@ void register_avx512(kernel_table & t, const cpu_features & f, char * extras, si
     t.type[wt::Q5_K]    = {zmv256<z_q5_K>, zgemm256<z_q5_K>};
     t.type[wt::Q6_K]    = {zmv256<z_q6_K>, zgemm256<z_q6_K>};
     t.type[wt::IQ3_S]   = {zmv256<z_iq3_s>, zgemm256<z_iq3_s>};
+    t.type[wt::IQ3_XXS] = {zmv256<z_iq3_xxs>, zgemm256<z_iq3_xxs>};
     t.type[wt::IQ2_XXS] = {zmv256<z_iq2_xxs>, zgemm256<z_iq2_xxs>};
     t.type[wt::IQ2_XS]  = {zmv256<z_iq2_xs>, zgemm256<z_iq2_xs>};
     t.type[wt::IQ1_S]   = {zmv256<z_iq1_s>, zgemm256<z_iq1_s>};
