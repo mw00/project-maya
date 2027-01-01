@@ -89,7 +89,7 @@ def as_text(data: bytes) -> str | None:
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as e:
-        if e.start >= len(data) - 3:                     # a multi-byte character cut by a truncation
+        if e.reason == "unexpected end of data":         # a multi-byte character cut by a truncation
             return data[:e.start].decode("utf-8")
     bad = sum(1 for b in head if b < 32 and b not in (9, 10, 12, 13)) + head.count(0x7F)
     if bad > len(head) * 0.002:
