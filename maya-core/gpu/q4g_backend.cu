@@ -5949,12 +5949,14 @@ class q4g_ops final : public q4g_ops_base {
         }
 #endif
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-        if (an.op == q4_ds4_moe_down && an.mode == 1 && an.T >= 1 && an.T <= 8 && an.top_k >= 2 &&
+        if (an.op == q4_ds4_moe_down && an.mode == 1 && an.T >= 1 && an.T <= 16 && an.top_k >= 2 &&
             (an.w_g.n_in & 31) == 0 && an.w_g.n_in <= 8192 && an.w_g.n_out > 0) {
             const uint64_t per_tok =
                 (uint64_t) an.top_k * (q4k_ds4_down_par_qrow_floats(an.w_g.n_in) + (uint64_t) an.w_g.n_out);
-            if (per_tok > 0u && has_q8_scratch(l.dev, per_tok)) {
-                auto q8_pin = pin_q8_buf(l.dev, per_tok);
+            const uint64_t want_all = per_tok * (uint64_t) an.T;
+            const uint64_t req_f    = (want_all > 0u && has_q8_scratch(l.dev, want_all)) ? want_all : per_tok;
+            if (per_tok > 0u && has_q8_scratch(l.dev, req_f)) {
+                auto q8_pin = pin_q8_buf(l.dev, req_f);
                 q4g_ds4_ext(s, an, q8_pin.ptr, q8_pin.cap);
                 return;
             }

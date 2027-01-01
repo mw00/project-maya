@@ -2193,7 +2193,7 @@ void q4g_ds4_ext(q4g_stream_t s, const q4a_ds4 & a, float * scratch, uint64_t sc
                 throw q4::error("ds4_ext: moe_down invalid args");
             }
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-            if (scratch != nullptr && scratch_floats > 0u && a.mode == 1 && a.T >= 1 && a.T <= 8 && a.top_k >= 2 &&
+            if (scratch != nullptr && scratch_floats > 0u && a.mode == 1 && a.T >= 1 && a.T <= 16 && a.top_k >= 2 &&
                 (a.w_g.n_in & 31) == 0 && a.w_g.n_in <= 8192) {
                 void (*kp)(const q4a_ds4, int32_t, int32_t, const float *, uint64_t, float *) = nullptr;
                 const bool k256 = ((a.w_g.n_in & 255) == 0);

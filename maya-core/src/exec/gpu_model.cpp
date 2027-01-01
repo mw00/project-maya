@@ -51368,6 +51368,38 @@ void run_ds4_multigroup_tp_step(q4_dev_ops &ops,
         }
     } rollback_guard{all_models, record_window, {}, false, &group_rolled_back};
 
+    struct Ds4TpVerifyWindowModeGuard {
+        const std::vector<gpu_model *> &models;
+        std::vector<uint8_t>            saved;
+        bool                            active = false;
+        Ds4TpVerifyWindowModeGuard(const std::vector<gpu_model *> &ms, bool on)
+            : models(ms), active(on) {
+            if (!active) return;
+            saved.reserve(models.size());
+            for (gpu_model *m : models) {
+                if (m) m->require_usable("set_verify_window_mode");
+                saved.push_back((m && m->verify_window_mode()) ? 1u : 0u);
+            }
+            size_t mutated = 0u;
+            try {
+                for (; mutated < models.size(); ++mutated) {
+                    if (models[mutated]) models[mutated]->set_verify_window_mode(true);
+                }
+            } catch (...) {
+                for (size_t i = 0u; i < mutated; ++i) {
+                    if (models[i]) models[i]->restore_verify_window_mode_noexcept(saved[i] != 0u);
+                }
+                throw;
+            }
+        }
+        ~Ds4TpVerifyWindowModeGuard() noexcept {
+            if (!active) return;
+            for (size_t i = 0u; i < models.size() && i < saved.size(); ++i) {
+                if (models[i]) models[i]->restore_verify_window_mode_noexcept(saved[i] != 0u);
+            }
+        }
+    } vw_mode_guard(all_models, record_window);
+
     if (record_window) {
         auto win_ctx        = std::make_shared<ds4_coord_detail::Ds4TpVerifyWindowCtx>();
         win_ctx->ops        = &ops;
