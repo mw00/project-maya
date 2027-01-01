@@ -185,11 +185,14 @@ def band_of(x: float, bands) -> int | None:
 
 
 def pct(xs: list, q: float):
-    """The q-quantile (0..1) of xs by the nearest rank below; None for none."""
+    """The q-quantile (0..1), linearly interpolated between ranks; None for none."""
     if not xs:
         return None
     s = sorted(xs)
-    return s[min(len(s) - 1, max(0, int(q * (len(s) - 1))))]
+    position = min(len(s) - 1, max(0.0, q * (len(s) - 1)))
+    lo = int(position)
+    hi = min(lo + 1, len(s) - 1)
+    return s[lo] + (s[hi] - s[lo]) * (position - lo)
 
 
 def rnd_or_none(x, nd: int = 2):
