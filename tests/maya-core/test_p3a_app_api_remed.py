@@ -564,9 +564,22 @@ class TestPhase3AWebSupervisorAndAPIs(unittest.TestCase):
             EngineEvent(kind="done", done=DoneStats(generated=1, prompt_tokens=4, finish="stop")),
         ]
         eng = _ScriptedEngine(model_id="qwen4moe", running=True, responses=[evs, evs])
+        # Qwen4 advertises image_start, image_token, image_end, and projector geometry in INFO.
+        eng.info.update(
+            {
+                "image_start": 4240,
+                "image_token": 4242,
+                "image_end": 4241,
+                "vision_patch": 16,
+                "vision_merge": 2,
+                "vision_min_pixels": 8192,
+                "vision_max_pixels": 4194304,
+            }
+        )
         srv = create_server(eng, host="127.0.0.1", port=0, model_id="qwen4moe", tokenizer=tok)
         with srv:
-            png_b64 = base64.b64encode(png).decode("ascii")
+            png64 = _make_tiny_png(64, 64, (1, 2, 3))
+            png_b64 = base64.b64encode(png64).decode("ascii")
             st, out = _http_json(
                 srv.bound_port,
                 "POST",
@@ -579,6 +592,7 @@ class TestPhase3AWebSupervisorAndAPIs(unittest.TestCase):
                             "content": [
                                 {"type": "text", "text": "what is this?"},
                                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
+                                {"type": "text", "text": "tailnote"},
                             ],
                         }
                     ],
@@ -586,10 +600,45 @@ class TestPhase3AWebSupervisorAndAPIs(unittest.TestCase):
             )
             self.assertEqual(st, 200)
             self.assertIsNotNone(eng.requests[0].pictures_path)
+            pids = list(eng.requests[0].prompt_ids)
+            # 64x64 with patch=16, merge=2, min_pixels=8192 resizes to 96x96 -> 9 rows.
+            start_idx = pids.index(4242)
+            self.assertEqual(pids[start_idx - 1], 4240)
+            self.assertEqual(pids[start_idx : start_idx + 9], [4242] * 9)
+            self.assertEqual(pids[start_idx + 9], 4241)
+            self.assertEqual(pids.count(4242), 9)
+            trailing_ids = pids[start_idx + 10 :]
+            self.assertTrue(trailing_ids, f"trailing text tokens missing after image_end in {pids}")
+            self.assertIn("tailnote", tok.decode(trailing_ids))
             # Temp MMI1 file cleaned up after generation completes.
             self.assertFalse(Path(str(eng.requests[0].pictures_path)).exists())
 
-            # Anthropic image block works end-to-end too.
+            # /tokenize reports identical token ids and exact 9-row span.
+            st_tok, tok_out = _http_json(
+                srv.bound_port,
+                "POST",
+                "/tokenize",
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "what is this?"},
+                                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
+                                {"type": "text", "text": "tailnote"},
+                            ],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(st_tok, 200)
+            self.assertEqual(tok_out["tokens"], pids)
+            self.assertEqual(tok_out["vision_tokens"], 9)
+            self.assertTrue(tok_out["exact"])
+            self.assertEqual(tok_out["images"][0]["start_pos"], start_idx)
+            self.assertEqual(tok_out["images"][0]["span_tokens"], 9)
+
+            # Anthropic image block works end-to-end too with same exact span.
             st2, out2 = _http_json(
                 srv.bound_port,
                 "POST",
@@ -610,8 +659,205 @@ class TestPhase3AWebSupervisorAndAPIs(unittest.TestCase):
             )
             self.assertEqual(st2, 200)
             self.assertIsNotNone(eng.requests[1].pictures_path)
+            self.assertEqual(list(eng.requests[1].prompt_ids).count(4242), 9)
             self.assertIn("cache_read_input_tokens", out2["usage"])
             self.assertIn("cache_creation_input_tokens", out2["usage"])
+
+    def test_vision_protocol_families_multi_image_fallback_and_switch(self) -> None:
+        class _HighWordTok(_WordTok):
+            def __init__(self, mapping: dict[int, str]) -> None:
+                super().__init__(mapping)
+                self._next_id = 1000
+
+        tok = _HighWordTok({101: "ok", 248054: "<|vision_start|>", 248055: "<|vision_end|>"})
+        evs = [
+            EngineEvent(kind="tok", token_id=101),
+            EngineEvent(kind="done", done=DoneStats(generated=1, prompt_tokens=4, finish="stop")),
+        ]
+        # 1. Single-row and multi-row Pixtral/NemoChonk with image_break and image_end.
+        eng_px = _ScriptedEngine(model_id="nemochonk", running=True, responses=[evs, evs, evs])
+        eng_px.info.update(
+            {
+                "image_token": 10,
+                "image_break": 12,
+                "image_end": 13,
+                "vision_patch": 14,
+                "vision_merge": 2,
+                "vision_min_pixels": 784,
+                "vision_max_pixels": 4096 * 784,
+            }
+        )
+        png_1row = base64.b64encode(_make_tiny_png(84, 28, (9, 8, 7))).decode("ascii")
+        png_2row = base64.b64encode(_make_tiny_png(84, 56, (6, 5, 4))).decode("ascii")
+        with create_server(eng_px, host="127.0.0.1", port=0, model_id="nemochonk", tokenizer=tok) as srv:
+            # Single-row: 3x1 -> [10, 10, 10, 13] with no break token 12.
+            st1, _ = _http_json(
+                srv.bound_port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "nemochonk",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "one"},
+                                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_1row}"}},
+                                {"type": "text", "text": "after"},
+                            ],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(st1, 200)
+            p1 = list(eng_px.requests[0].prompt_ids)
+            i1 = p1.index(10)
+            self.assertEqual(p1[i1 : i1 + 4], [10, 10, 10, 13])
+            self.assertNotIn(12, p1)
+
+            # Multi-row + multi-image: 3x2 ([10,10,10,12,10,10,10,13]) then 3x1 ([10,10,10,13]).
+            multi_msgs = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "first"},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_2row}"}},
+                        {"type": "text", "text": "mid"},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_1row}"}},
+                        {"type": "text", "text": "end"},
+                    ],
+                }
+            ]
+            st_cnt, cnt_doc = _http_json(srv.bound_port, "POST", "/tokenize", {"messages": multi_msgs})
+            self.assertEqual(st_cnt, 200)
+            self.assertEqual(len(cnt_doc["images"]), 2)
+            self.assertEqual(cnt_doc["images"][0]["span_tokens"], 7)
+            self.assertEqual(cnt_doc["images"][1]["span_tokens"], 3)
+            self.assertEqual(cnt_doc["vision_tokens"], 10)
+            st2, _ = _http_json(
+                srv.bound_port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": "nemochonk", "messages": multi_msgs},
+            )
+            self.assertEqual(st2, 200)
+            p2 = list(eng_px.requests[1].prompt_ids)
+            self.assertEqual(p2, cnt_doc["tokens"])
+            pos_a = cnt_doc["images"][0]["start_pos"]
+            pos_b = cnt_doc["images"][1]["start_pos"]
+            self.assertEqual(p2[pos_a : pos_a + 8], [10, 10, 10, 12, 10, 10, 10, 13])
+            self.assertEqual(p2[pos_b : pos_b + 4], [10, 10, 10, 13])
+
+            # Text-only control sends zero image tokens and no pictures_path.
+            st3, _ = _http_json(
+                srv.bound_port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": "nemochonk", "messages": [{"role": "user", "content": "plain text only"}]},
+            )
+            self.assertEqual(st3, 200)
+            self.assertIsNone(eng_px.requests[2].pictures_path)
+            self.assertNotIn(10, eng_px.requests[2].prompt_ids)
+
+        # 2. Absent image_token falls back to 0 without emitting start/end markers.
+        eng_abs = _ScriptedEngine(model_id="generic", running=True, responses=[evs])
+        png_small = base64.b64encode(_make_tiny_png(64, 64, (2, 3, 4))).decode("ascii")
+        with create_server(eng_abs, host="127.0.0.1", port=0, model_id="generic", tokenizer=tok) as srv_abs:
+            st_a, _ = _http_json(
+                srv_abs.bound_port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "generic",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "check"},
+                                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_small}"}},
+                            ],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(st_a, 200)
+            self.assertIn(0, eng_abs.requests[0].prompt_ids)
+
+        # 3. Qwen4 template already carrying <|vision_start|> / <|vision_end|> does not duplicate delimiters.
+        eng_q4 = _ScriptedEngine(model_id="qwen4moe", running=True, responses=[evs])
+        eng_q4.info.update(
+            {
+                "image_start": 248054,
+                "image_token": 248056,
+                "image_end": 248055,
+                "vision_patch": 16,
+                "vision_merge": 2,
+                "vision_min_pixels": 8192,
+                "vision_max_pixels": 4194304,
+            }
+        )
+
+        class _DelimTok(_WordTok):
+            def encode(self, text: str) -> list[int]:
+                out: list[int] = []
+                for piece in text.split():
+                    if piece == "<|vision_start|>":
+                        out.append(248054)
+                    elif piece == "<|vision_end|>":
+                        out.append(248055)
+                    else:
+                        out.extend(super().encode(piece))
+                return out
+
+        def _q4_wrap_renderer(messages, **kwargs):
+            parts = []
+            for m in messages:
+                c = m.get("content")
+                if isinstance(c, list):
+                    for blk in c:
+                        t = blk.get("text", "")
+                        if "__MAYA_IMG_SLOT_" in t:
+                            parts.append(f"<|vision_start|> {t} <|vision_end|>")
+                        else:
+                            parts.append(t)
+                else:
+                    parts.append(str(c))
+            return " ".join(parts)
+
+        with create_server(
+            eng_q4,
+            host="127.0.0.1",
+            port=0,
+            model_id="qwen4moe",
+            tokenizer=_DelimTok({101: "ok"}),
+            template_renderer=_q4_wrap_renderer,
+        ) as srv_q4:
+            st_q, _ = _http_json(
+                srv_q4.bound_port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "qwen4moe",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "hello"},
+                                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_small}"}},
+                                {"type": "text", "text": "bye"},
+                            ],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(st_q, 200)
+            pq = list(eng_q4.requests[0].prompt_ids)
+            self.assertEqual(pq.count(248054), 1)
+            self.assertEqual(pq.count(248055), 1)
+            self.assertEqual(pq.count(248056), 9)
+            idx_pad = pq.index(248056)
+            self.assertEqual(pq[idx_pad - 1], 248054)
+            self.assertEqual(pq[idx_pad + 9], 248055)
 
 
 class TestPhase3AProtocolParityAndMCP(unittest.TestCase):

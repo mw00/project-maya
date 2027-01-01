@@ -1245,7 +1245,7 @@ def _current_app_version() -> str:
     """Return authoritative maya_app.__version__ dynamically."""
     from . import __version__ as _app_ver
 
-    return str(_app_ver or "2.0.2").strip() or "2.0.2"
+    return str(_app_ver or "2.0.3").strip() or "2.0.3"
 
 
 _DRAFTER_MODE_ONLY_TOKENS = frozenset({"on", "off", "none", "auto", "true", "false", "builtin"})
@@ -3676,7 +3676,7 @@ def main(
         if len(raw_argv) != 1:
             print("maya_app: error: --version takes no additional arguments", file=sys.stderr)
             return 2
-        print("MayaEngine 2.0.2")
+        print("MayaEngine 2.0.3")
         return 0
     if not raw_argv and bench_export_dest is None:
         # Unified empty-invocation behavior across maya.sh, START-MAYA.bat, __main__.py, cli.py, and launch.py (P0-01).

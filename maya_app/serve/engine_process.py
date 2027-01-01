@@ -32,6 +32,13 @@ from ..runtime_parity import classify_exit_code, sanitize_crash_text, utf8_subpr
 class EngineError(RuntimeError):
     """Base error raised by EngineProcess operations."""
 
+    reason_code: str | None = None
+
+    def __init__(self, message: str = "", *, reason_code: str | None = None) -> None:
+        super().__init__(message)
+        if reason_code is not None:
+            self.reason_code = reason_code
+
 
 class EngineStartupError(EngineError):
     """Raised when the engine process fails to start or complete READY."""
@@ -43,6 +50,26 @@ class EngineProtocolError(EngineError):
 
 class EngineBusyError(EngineError):
     """Raised when no parallel generation slot is available before timeout."""
+
+    reason_code = "slot_busy_timeout"
+
+
+class EngineRefusalError(EngineError):
+    """Raised when a live engine refuses a request via ERR."""
+
+    reason_code = "engine_refusal"
+
+
+class EngineInactivityTimeoutError(EngineError):
+    """Raised when an active generation stops making progress before timeout."""
+
+    reason_code = "generation_inactivity_timeout"
+
+
+class EngineModelTransitionError(EngineError):
+    """Raised when admission is rejected because a model switch/transition is active."""
+
+    reason_code = "model_transition"
 
 
 @dataclass
@@ -80,10 +107,13 @@ class EngineCrashReport:
 class EngineCrashError(EngineError):
     """Raised when the engine exits unexpectedly during an active request."""
 
+    reason_code = "engine_child_exit"
+
     def __init__(self, report: EngineCrashReport) -> None:
         self.report = report
         super().__init__(
-            f"engine crashed (exit_code={report.exit_code}): {report.reason}"
+            f"engine crashed (exit_code={report.exit_code}): {report.reason}",
+            reason_code="engine_child_exit",
         )
 
 
@@ -587,6 +617,8 @@ class SlotHandle:
         self.crash: EngineCrashReport | None = None
         self.generated_tokens: int = 0
         self.first_progress_timeout: float | None = None
+        self.terminal_kind: str | None = None
+        self.terminal_generation: int | None = None
 
     def stop(self) -> bool:
         """Cancel only this slot without disturbing sibling slots."""
@@ -1083,7 +1115,7 @@ class EngineProcess:
             elif self.last_crash is not None and self._crashed:
                 raise EngineCrashError(self.last_crash)
             else:
-                raise EngineError("engine is not running")
+                raise EngineError("engine is not running", reason_code="engine_child_exit")
 
         pinned_slot: int | None = None
         if req.id_slot is not None:
@@ -1107,7 +1139,7 @@ class EngineProcess:
             self._release_slot(rid, generation=handle.generation)
             if self.last_crash is not None:
                 raise EngineCrashError(self.last_crash) from exc
-            raise EngineError(f"failed writing GEN line: {exc}") from exc
+            raise EngineError(f"failed writing GEN line: {exc}", reason_code="engine_child_exit") from exc
         return handle
 
     def _format_request_line(
@@ -1138,17 +1170,13 @@ class EngineProcess:
                 return False
             if rid is not None:
                 target_handle = self._slots_by_rid.get(rid)
-                if target_handle is not None and generation is not None and target_handle.generation != generation:
-                    return False
             elif slot_id is not None:
                 target_handle = self._slots_by_id.get(slot_id)
-                if target_handle is not None and generation is not None and target_handle.generation != generation:
-                    return False
             elif self.parallel == 1 and self._single_active_rid is not None:
                 target_handle = self._slots_by_rid.get(self._single_active_rid)
 
             if rid is not None or slot_id is not None:
-                if target_handle is None:
+                if target_handle is None or (generation is not None and target_handle.generation != generation):
                     return False
                 target_handle.cancelled.set()
             else:
@@ -1166,10 +1194,9 @@ class EngineProcess:
         else:
             cmd = "STOP"
         try:
-            self._write_line(cmd)
+            return self._write_line(cmd, target=target_handle)
         except OSError:
             return False
-        return True
 
     def pause(
         self,
@@ -1186,14 +1213,13 @@ class EngineProcess:
                 return False
             if rid is not None:
                 target_handle = self._slots_by_rid.get(rid)
-                if target_handle is not None and generation is not None and target_handle.generation != generation:
-                    return False
             elif slot_id is not None:
                 target_handle = self._slots_by_id.get(slot_id)
-                if target_handle is not None and generation is not None and target_handle.generation != generation:
+            elif self.parallel == 1 and self._single_active_rid is not None:
+                target_handle = self._slots_by_rid.get(self._single_active_rid)
+            if rid is not None or slot_id is not None:
+                if target_handle is None or (generation is not None and target_handle.generation != generation):
                     return False
-            if (rid is not None or slot_id is not None) and target_handle is None:
-                return False
             if target_handle is not None:
                 target_handle.paused.set()
 
@@ -1209,10 +1235,9 @@ class EngineProcess:
         else:
             cmd = f"PAUSE{suffix}"
         try:
-            self._write_line(cmd)
+            return self._write_line(cmd, target=target_handle)
         except OSError:
             return False
-        return True
 
     def health(self) -> dict[str, Any]:
         """Return a sanitized structured health & telemetry snapshot (P1-06)."""
@@ -1267,7 +1292,7 @@ class EngineProcess:
                 if self._crashed or self._closing:
                     if self.last_crash is not None:
                         raise EngineCrashError(self.last_crash)
-                    raise EngineError("engine stopped while waiting for a slot")
+                    raise EngineError("engine stopped while waiting for a slot", reason_code="engine_child_exit")
                 if deadline is not None:
                     rem = deadline - time.monotonic()
                     if rem <= 0.0:
@@ -1318,13 +1343,21 @@ class EngineProcess:
                 handle.finished.set()
             self._slot_cond.notify_all()
 
-    def _write_line(self, line: str) -> None:
+    def _write_line(self, line: str, *, target: SlotHandle | None = None) -> bool:
         with self._write_lock:
             proc = self._proc
+            # Recheck slot ownership and generation under the write lock that orders
+            # GEN, STOP, and PAUSE. _resolve_handle releases _slot_lock before pipe I/O.
+            if target is not None and (
+                target.finished.is_set()
+                or self._resolve_handle(rid=target.rid, generation=target.generation) is not target
+            ):
+                return False
             if proc is None or proc.stdin is None or proc.stdin.closed:
                 raise OSError("engine stdin is closed")
             proc.stdin.write(line + "\n")
             proc.stdin.flush()
+            return True
 
     def _stderr_loop(self, stream: Any) -> None:
         if stream is None:
@@ -1594,7 +1627,11 @@ class EngineProcess:
             stats = parse_done_fields(rest)
             handle = self._resolve_handle(rid=rid, slot_id=effective_slot, generation=generation)
             if handle is not None:
+                if generation is not None and handle.generation != generation:
+                    return
                 handle.done_stats = stats
+                handle.terminal_kind = "done"
+                handle.terminal_generation = handle.generation
                 handle.events.put(
                     EngineEvent(
                         kind="done",
@@ -1605,7 +1642,7 @@ class EngineProcess:
                 )
                 if self._sticky_slot == handle.slot_id:
                     self._sticky_slot = None
-                self._release_slot(handle.rid, generation=generation)
+                self._release_slot(handle.rid, generation=handle.generation)
             return
 
     def _handle_unexpected_eof(
@@ -1622,7 +1659,15 @@ class EngineProcess:
             exit_code = proc.poll()
 
         with self._slot_cond:
-            active_handles = list(self._slots_by_rid.values())
+            if generation is not None and generation != self._process_generation:
+                return
+            if self._proc is not None and self._proc is not proc:
+                return
+            active_handles = [
+                h
+                for h in self._slots_by_rid.values()
+                if generation is None or h.generation == generation
+            ]
             active_rids = [h.rid for h in active_handles]
             tail = sanitize_crash_text(self._stderr_tail())
             diag = classify_exit_code(exit_code)
@@ -1650,6 +1695,8 @@ class EngineProcess:
             for handle in active_handles:
                 handle.crash = report
                 handle.error = report.reason
+                handle.terminal_kind = "eof"
+                handle.terminal_generation = handle.generation
                 handle.finished.set()
                 handle.events.put(
                     EngineEvent(

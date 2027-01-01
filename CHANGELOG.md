@@ -6,6 +6,41 @@ newer, update via the signed CLI updater (`./maya.sh update --index <signed-inde
 On legacy `v1.2.x` checkouts (`v1.2.48` and earlier), update via Settings › About and updates or `git pull` then
 `./setup.sh` (`START-MAYA.bat`).
 
+## [2.0.3] - 2027-01-01
+
+### Engine Multi-GPU Performance and Drafting (`maya-core`)
+- **DeepSeek-V4.1-Flash multi-GPU GGUF expert ownership and resident batching (`#2465`, `#2498`).** Each tensor-parallel
+  rank now owns and loads only its modulo expert partition (`expert_id % tp_degree == tp_rank`), eliminating cross-rank
+  hot-expert duplication while preserving global starter-profile IDs and accurate per-rank and overall residency
+  reporting. Adds batched resident GPU expert execution with chunk-wide local compaction and safe fallback.
+- **Non-contiguous GPU device-list reconciliation (`#2498`).** Reconciles logical device lists for lead-helper,
+  helper, and ordered split drafting plans when users pass non-contiguous `--gpus` selections.
+- **SYCL shared staging arena and pageable RAM accounting (`#2504`).** Allocates shared SYCL staging arenas per card
+  and tracks pageable RAM tier usage process-wide.
+
+### Multimodal Serving, Diagnostics, and Slot Safety (`maya_app/serve/`)
+- **Authoritative vision protocol tokens and sizing (`#2498`, `#2501`).** Binds `image_token`, `image_start`,
+  `image_break`, `image_end`, and float32 `vision_smart_resize` span geometry to each request's captured engine info
+  across prompt preparation and token-counting routes, including Pixtral `image_end` and row breaks and deduplicated
+  Qwen4 delimiters.
+- **Clearer 503 diagnostics and slot isolation (`#2498`).** Emits distinct sanitised 503 reason codes
+  (`engine_refusal`, `slot_busy_timeout`, `generation_inactivity_timeout`, `model_transition`, `engine_child_exit`)
+  with strict slot and process generation correlation so rejected pictures or cancellations leave subsequent text
+  requests healthy.
+- **Tool fallback and control-action guards (`#2485`, `#2479`).** Requires complete JSON arguments for direct
+  named-tool fallback and revalidates slot ownership and generation under the write lock before `STOP` or `PAUSE`.
+
+### Dual-AMD Telemetry and Fit Accuracy (`maya_app/serve/`, `maya_app/tui/`)
+- **KFD-ordered AMD GPU labels and Gorgon Halo unified memory.** Aligns Web UI and Textual TUI AMD GPU ordering with
+  ascending KFD topology node order (`hip:0`, `hip:1`, ...) and reports integrated Gorgon Halo APU unified memory
+  rather than the raw carve-out size, preventing inverted labels and false Fit warnings on dual-AMD systems.
+
+### Release Packaging and Verification (`tools/`)
+- **Streamlined release packaging and smoke gates.** Adds deterministic `Q4_PACK_BUILD_ID` native pack reuse
+  (`--reuse-native-from`), cross-OS Windows PE core version validation (`--expected-core-version`), automatic SYCL
+  `pack_manifest.json` generation, a unified Sun release gate pinning GCC 13 for host builds, a fast headless
+  Chromium Web UI parity smoke test, and cold Linux and Windows installer smoke scripts.
+
 ## [2.0.2] - 2027-01-01
 
 ### Web UI, Interactive TUI, and Setup (`maya_app/`)

@@ -4520,9 +4520,10 @@ struct gpu_model::impl {
     // R3 per-device memory ledger & small-VRAM accounting.
     uint64_t                                        mapped_embed_bytes_saved_ = 0;
     struct RegisteredGroupMeta {
-        uint32_t n_expert     = 0;
-        uint32_t n_tensors    = 0;
-        uint64_t expert_bytes = 0;
+        uint32_t n_expert      = 0;
+        uint32_t owned_experts = 0;
+        uint32_t n_tensors     = 0;
+        uint64_t expert_bytes  = 0;
     };
     std::vector<RegisteredGroupMeta>                expert_group_meta_;
 
@@ -4570,13 +4571,17 @@ struct gpu_model::impl {
     };
 
     uint32_t register_expert_group(uint32_t layer_id, uint32_t n_expert,
-                                   const std::vector<const q4::gguf_tensor *> &tensors) {
-        const uint32_t gid = expert_pool_.register_group(layer_id, n_expert, tensors);
+                                   const std::vector<const q4::gguf_tensor *> &tensors,
+                                   uint32_t owner_mod = 1u, uint32_t owner_rank = 0u) {
+        const uint32_t gid = expert_pool_.register_group(layer_id, n_expert, tensors, owner_mod, owner_rank);
         uint64_t eb = 0u;
+        uint32_t owned = n_expert;
         if (gid < expert_pool_.policy().group_count()) {
-            eb = expert_pool_.policy().group(gid).expert_bytes;
+            eb    = expert_pool_.policy().group(gid).expert_bytes;
+            owned = expert_pool_.policy().group_owned_count(gid);
         }
-        expert_group_meta_.push_back(RegisteredGroupMeta{n_expert, static_cast<uint32_t>(tensors.size()), eb});
+        expert_group_meta_.push_back(
+            RegisteredGroupMeta{n_expert, owned, static_cast<uint32_t>(tensors.size()), eb});
         return gid;
     }
 
@@ -7730,7 +7735,7 @@ struct gpu_model::impl {
                 ptr_tables_b = LedgerTracker::sat_add_u64(
                     ptr_tables_b, LedgerTracker::sat_mul_u64(2ull * gm.n_tensors, tbl_b));
                 total_exp_b = LedgerTracker::sat_add_u64(
-                    total_exp_b, LedgerTracker::sat_mul_u64(gm.n_expert, gm.expert_bytes));
+                    total_exp_b, LedgerTracker::sat_mul_u64(gm.owned_experts, gm.expert_bytes));
             }
             fixed_overhead = LedgerTracker::sat_add_u64(fixed_overhead, ptr_tables_b);
             // P0-2: Include host expert percentage (knobs.experts_ram_pct), disable_ram_tier,
@@ -7768,8 +7773,8 @@ struct gpu_model::impl {
                 uint64_t raw_ring_b = 0ull;
                 uint64_t min_ring_b = 0ull;
                 for (const auto &gm : expert_group_meta_) {
-                    if (gm.expert_bytes == 0ull || gm.n_expert == 0u) continue;
-                    const uint32_t rslots = std::min<uint32_t>(gm.n_expert, 32u);
+                    if (gm.expert_bytes == 0ull || gm.owned_experts == 0u) continue;
+                    const uint32_t rslots = std::min<uint32_t>(gm.owned_experts, 32u);
                     raw_ring_b = LedgerTracker::sat_add_u64(
                         raw_ring_b, LedgerTracker::align_up_u64(LedgerTracker::sat_mul_u64(rslots, gm.expert_bytes)));
                     min_ring_b = LedgerTracker::sat_add_u64(
@@ -11011,6 +11016,22 @@ struct gpu_model::impl {
                 out.local_sharded_experts += c.n_expert;
                 out.local_shard_bytes     += sb;
                 out.shard_ranges.push_back(gpu_model::tp_expert_layer_range{il, 0u, c.n_expert, sb});
+            }
+            return out;
+        }
+        if (ds4_tp_active() && ds4_preloaded_ && !ds4_exl3_active_) {
+            const auto [lo, hi] = stage_bounds(n_layer);
+            const uint32_t ne = ds4_cfg_.n_expert;
+            for (uint32_t il = lo; il < hi && il < ds4_tp_gguf_vram_exps_.size(); ++il) {
+                if (ds4_tp_gguf_vram_exps_[il] == 0u) continue;
+                const uint64_t sb = dev_mat_bytes(role(il, ds4_ffn_gate_exps)) +
+                                    dev_mat_bytes(role(il, ds4_ffn_up_exps)) +
+                                    dev_mat_bytes(role(il, ds4_ffn_down_exps));
+                if (sb == 0ull || ne == 0u) continue;
+                out.active = true;
+                out.local_sharded_experts += ne;
+                out.local_shard_bytes     += sb;
+                out.shard_ranges.push_back(gpu_model::tp_expert_layer_range{il, 0u, ne, sb});
             }
             return out;
         }
@@ -29459,16 +29480,18 @@ struct gpu_model::impl {
                         used_tp_vram_exps      = true;
                     }
                     if (!used_tp_vram_exps) {
+                        const uint32_t owner_mod  = tp_on ? tp_n : 1u;
+                        const uint32_t owner_rank = tp_on ? tp_r : 0u;
                         if (gu_t) {
                             ds4_pool_fused_gu_[il] = 1u;
-                            ds4_pool_group_[il] =
-                                static_cast<int32_t>(register_expert_group(il, NE_c, {gu_t, d_t}));
+                            ds4_pool_group_[il] = static_cast<int32_t>(
+                                register_expert_group(il, NE_c, {gu_t, d_t}, owner_mod, owner_rank));
                         } else {
                             const gguf_tensor *g_t = need(role(il, ds4_ffn_gate_exps), "ds4 gate_exps");
                             const gguf_tensor *u_t = need(role(il, ds4_ffn_up_exps), "ds4 up_exps");
                             ds4_pool_fused_gu_[il] = 0u;
-                            ds4_pool_group_[il] =
-                                static_cast<int32_t>(register_expert_group(il, NE_c, {g_t, u_t, d_t}));
+                            ds4_pool_group_[il] = static_cast<int32_t>(
+                                register_expert_group(il, NE_c, {g_t, u_t, d_t}, owner_mod, owner_rank));
                         }
                     }
                 }
@@ -32513,26 +32536,12 @@ struct gpu_model::impl {
             if (gid_i < 0) throw std::runtime_error("gpu_model(ds4): missing ExpertPool group");
             const uint32_t gid  = static_cast<uint32_t>(gid_i);
             const bool fused_gu = (il < ds4_pool_fused_gu_.size() && ds4_pool_fused_gu_[il] != 0u);
-            maya::exec::HybridMoEArgs ds4_ha{};
-            ds4_ha.merged_gu    = fused_gu;
-            ds4_ha.gate_idx     = 0;
-            ds4_ha.up_idx       = fused_gu ? 0u : 1u;
-            ds4_ha.down_idx     = fused_gu ? 1u : 2u;
-            ds4_ha.act          = maya::exec::MoEActKind::SwiGLU;
-            ds4_ha.swiglu_clamp = ds4_cfg_.swiglu_limit;
-            ds4_ha.T            = static_cast<int32_t>(T);
-            ds4_ha.E            = static_cast<int32_t>(E);
-            ds4_ha.NFF          = static_cast<int32_t>(FF_c);
-            ds4_ha.k_used       = static_cast<int32_t>(K_exp);
-            ds4_ha.d_x          = d_x;
-            ds4_ha.d_shared_add = d_sout;
-            ds4_ha.d_out        = d_moe;
-            if (!try_run_cpu_ram_lane_moe(gid, ds4_ha, d_sel, d_wts)) {
-                prepare_gpu_only_experts_checked(gid, d_sel, static_cast<size_t>(T) * K_exp);
-
+            auto emit_ds4_gpu_pooled = [&](const int32_t *d_sel_run, bool use_gpu_visible, bool allow_fast_moe_down) {
                 float *d_he          = static_cast<float *>(d_ds4_he_.ptr);
-                const q4_wdesc &w0   = expert_pool_.wdesc(gid, 0);
-                const q4_wdesc &ed_w = expert_pool_.wdesc(gid, fused_gu ? 1u : 2u);
+                const q4_wdesc &w0   = use_gpu_visible ? expert_pool_.wdesc_gpu_visible(gid, 0)
+                                                       : expert_pool_.wdesc(gid, 0);
+                const q4_wdesc &ed_w = use_gpu_visible ? expert_pool_.wdesc_gpu_visible(gid, fused_gu ? 1u : 2u)
+                                                       : expert_pool_.wdesc(gid, fused_gu ? 1u : 2u);
                 const int32_t fast_m = (!repeatable_ && launch_.mode.fast) ? 1 : 0;
 
                 if (fused_gu) {
@@ -32544,12 +32553,13 @@ struct gpu_model::impl {
                     a.mode       = fast_m;
                     a.swiglu_lim = ds4_cfg_.swiglu_limit;
                     a.x          = d_x;
-                    a.sel_in     = d_sel;
+                    a.sel_in     = d_sel_run;
                     a.out        = d_he;
                     a.w_g        = w0;
                     gpu_ds4(a);
                 } else {
-                    const q4_wdesc &w1 = expert_pool_.wdesc(gid, 1);
+                    const q4_wdesc &w1 = use_gpu_visible ? expert_pool_.wdesc_gpu_visible(gid, 1)
+                                                         : expert_pool_.wdesc(gid, 1);
                     if (w0.type == w1.type) {
                         q4a_ds4 a{};
                         a.op         = q4_ds4_moe_gu_clamp;
@@ -32559,7 +32569,7 @@ struct gpu_model::impl {
                         a.mode       = fast_m;
                         a.swiglu_lim = ds4_cfg_.swiglu_limit;
                         a.x          = d_x;
-                        a.sel_in     = d_sel;
+                        a.sel_in     = d_sel_run;
                         a.out        = d_he;
                         a.w_g        = w0;
                         a.w_u        = w1;
@@ -32574,7 +32584,7 @@ struct gpu_model::impl {
                         pg.top_k    = static_cast<int32_t>(K_exp);
                         pg.mode     = fast_m;
                         pg.x        = d_x;
-                        pg.sel_in   = d_sel;
+                        pg.sel_in   = d_sel_run;
                         pg.out      = d_eg;
                         pg.w_g      = w0;
                         gpu_ds4(pg);
@@ -32593,19 +32603,20 @@ struct gpu_model::impl {
                     }
                 }
 
-                if (!repeatable_ && launch_.mode.fast) {
+                if (allow_fast_moe_down && !repeatable_ && launch_.mode.fast) {
                     q4a_moe ma{};
                     if (fused_gu) {
                         ma.gate_up = w0;
                     } else {
                         ma.gate = w0;
-                        ma.up   = expert_pool_.wdesc(gid, 1);
+                        ma.up   = use_gpu_visible ? expert_pool_.wdesc_gpu_visible(gid, 1)
+                                                  : expert_pool_.wdesc(gid, 1);
                     }
                     ma.down     = ed_w;
                     ma.cur      = d_x;
                     ma.ldx      = static_cast<int32_t>(E);
                     ma.T        = static_cast<int32_t>(T);
-                    ma.sel      = d_sel;
+                    ma.sel      = d_sel_run;
                     ma.lsel     = static_cast<int32_t>(K_exp);
                     ma.k0       = static_cast<int32_t>(K_exp);
                     ma.k_il     = static_cast<int32_t>(K_exp);
@@ -32633,14 +32644,63 @@ struct gpu_model::impl {
                     dn.T        = static_cast<int32_t>(T);
                     dn.n_expert = static_cast<int32_t>(NE_c);
                     dn.top_k    = static_cast<int32_t>(K_exp);
+                    dn.mode     = fast_m;
                     dn.x        = d_he;
                     dn.x2       = d_sout;
-                    dn.sel_in   = d_sel;
+                    dn.sel_in   = d_sel_run;
                     dn.scores   = d_wts;
                     dn.out      = d_moe;
                     dn.w_g      = ed_w;
                     gpu_ds4(dn);
                 }
+            };
+            maya::exec::HybridMoEArgs ds4_ha{};
+            ds4_ha.merged_gu    = fused_gu;
+            ds4_ha.gate_idx     = 0;
+            ds4_ha.up_idx       = fused_gu ? 0u : 1u;
+            ds4_ha.down_idx     = fused_gu ? 1u : 2u;
+            ds4_ha.act          = maya::exec::MoEActKind::SwiGLU;
+            ds4_ha.swiglu_clamp = ds4_cfg_.swiglu_limit;
+            ds4_ha.T            = static_cast<int32_t>(T);
+            ds4_ha.E            = static_cast<int32_t>(E);
+            ds4_ha.NFF          = static_cast<int32_t>(FF_c);
+            ds4_ha.k_used       = static_cast<int32_t>(K_exp);
+            ds4_ha.d_x          = d_x;
+            ds4_ha.d_shared_add = d_sout;
+            ds4_ha.d_out        = d_moe;
+            {
+                const size_t need_he_b = static_cast<size_t>(T) * static_cast<size_t>(K_exp) *
+                                         static_cast<size_t>(FF_c) * sizeof(float);
+                const q4_wdesc &w0_chk = expert_pool_.wdesc_gpu_visible(gid, 0);
+                const q4_wdesc &ed_chk = expert_pool_.wdesc_gpu_visible(gid, fused_gu ? 1u : 2u);
+                bool proj_ok = true;
+                if (fused_gu) {
+                    proj_ok = ((w0_chk.n_out & 1) == 0);
+                } else {
+                    const q4_wdesc &w1_chk = expert_pool_.wdesc_gpu_visible(gid, 1);
+                    if (w0_chk.type != w1_chk.type) {
+                        proj_ok = (d_ds4_eg_.ptr != nullptr && d_ds4_eg_.bytes >= need_he_b &&
+                                   d_ds4_eu_.ptr != nullptr && d_ds4_eu_.bytes >= need_he_b);
+                    }
+                }
+                const bool can_batch_gpu =
+                    (d_ds4_he_.ptr != nullptr && d_ds4_he_.bytes >= need_he_b && proj_ok &&
+                     d_sel != nullptr && d_wts != nullptr &&
+                     (w0_chk.data != nullptr || w0_chk.experts != nullptr) &&
+                     (ed_chk.data != nullptr || ed_chk.experts != nullptr));
+                if (can_batch_gpu) {
+                    ds4_ha.gpu_vram_inits_out           = true;
+                    ds4_ha.gpu_needs_masked_sel_prefill =
+                        (!repeatable_ && launch_.mode.prompt_fast && launch_.mode.fast && !launch_.mode.verify_window);
+                    ds4_ha.gpu_vram_batch_fn = [&](int32_t *d_sel_vram) {
+                        emit_ds4_gpu_pooled((d_sel_vram != nullptr) ? d_sel_vram : d_sel,
+                                            /*use_gpu_visible=*/true, /*allow_fast_moe_down=*/false);
+                    };
+                }
+            }
+            if (!try_run_cpu_ram_lane_moe(gid, ds4_ha, d_sel, d_wts)) {
+                prepare_gpu_only_experts_checked(gid, d_sel, static_cast<size_t>(T) * K_exp);
+                emit_ds4_gpu_pooled(d_sel, /*use_gpu_visible=*/false, /*allow_fast_moe_down=*/true);
             }
             }
 
@@ -34151,8 +34211,11 @@ struct gpu_model::impl {
         std::vector<float>   wts_h(n_sel);
         std::vector<int32_t> sel_valid;
         std::vector<float>   wts_valid;
+        int32_t             *h_sel_compact = nullptr;
+        float               *h_wts_compact = nullptr;
         std::vector<uint32_t> tok_off(count, 0u);
         std::vector<uint32_t> tok_k(count, 0u);
+        uint32_t max_tok_k = 0u;
         if (tp_on) {
             dev_ops_->copy(launch_, sel_h.data(), d_sel, n_sel * sizeof(int32_t));
             dev_ops_->copy(launch_, wts_h.data(), d_wts, n_sel * sizeof(float));
@@ -34171,19 +34234,120 @@ struct gpu_model::impl {
                         wts_valid.push_back(wts_h[i]);
                         ++kt;
                     } else {
-                        sel_h[i]   = -1;
-                        wts_h[i]   = 0.0f;
-                        has_masked = true;
+                        sel_h[i] = -1;
+                        wts_h[i] = 0.0f;
                     }
                 }
                 tok_k[t] = kt;
+                if (kt > max_tok_k) max_tok_k = kt;
             }
             if (sel_valid.empty()) {
                 gpu_elem(q4_elem_copy, d_sout, static_cast<int32_t>(E), nullptr, 0, d_moe,
                          static_cast<int32_t>(E), static_cast<int32_t>(count), static_cast<int32_t>(E));
                 return;
             }
+            // Compact per-token local selections once per chunk to k_eff = max_tok_k (<= K_exp),
+            // padding shorter token rows with (-1, 0.0f). Uses persistent pinned host staging
+            // (safe after the sync above) so async H2D copies never reference stack storage.
+            k_eff = max_tok_k;
+            const size_t compact_n = static_cast<size_t>(count) * k_eff;
+            h_sel_compact = static_cast<int32_t *>(
+                ensure_buf(h_ram_lane_sel_, compact_n * sizeof(int32_t), q4_mem::host_pinned));
+            h_wts_compact = static_cast<float *>(
+                ensure_buf(h_ram_lane_wts_, compact_n * sizeof(float), q4_mem::host_pinned));
+            std::fill(h_sel_compact, h_sel_compact + compact_n, -1);
+            std::fill(h_wts_compact, h_wts_compact + compact_n, 0.0f);
+            for (uint32_t t = 0u; t < count; ++t) {
+                const uint32_t kt = tok_k[t];
+                if (kt < k_eff) has_masked = true;
+                for (uint32_t j = 0u; j < kt; ++j) {
+                    const size_t dst   = static_cast<size_t>(t) * k_eff + j;
+                    h_sel_compact[dst] = sel_valid[tok_off[t] + j];
+                    h_wts_compact[dst] = wts_valid[tok_off[t] + j];
+                }
+            }
+            int32_t *d_sel_m = static_cast<int32_t *>(ensure_buf(d_ds4_sel_remap_, compact_n * sizeof(int32_t)));
+            float   *d_wts_m = static_cast<float *>(ensure_buf(d_exl3_tok_wt_, compact_n * sizeof(float)));
+            dev_ops_->copy(launch_, d_sel_m, h_sel_compact, compact_n * sizeof(int32_t));
+            dev_ops_->copy(launch_, d_wts_m, h_wts_compact, compact_n * sizeof(float));
+            d_sel_use = d_sel_m;
+            d_wts_use = d_wts_m;
         }
+
+        auto emit_ds4_tp_gpu_pooled = [&](const int32_t *d_sel_run, bool use_gpu_visible, bool allow_fast_moe_down) {
+            float *d_he          = static_cast<float *>(d_ds4_he_.ptr);
+            const q4_wdesc &w0   = use_gpu_visible ? expert_pool_.wdesc_gpu_visible(gid, 0)
+                                                   : expert_pool_.wdesc(gid, 0);
+            const q4_wdesc &ed_w = use_gpu_visible ? expert_pool_.wdesc_gpu_visible(gid, fused_gu ? 1u : 2u)
+                                                   : expert_pool_.wdesc(gid, fused_gu ? 1u : 2u);
+            if (fused_gu) {
+                q4a_ds4 a{};
+                a.op = q4_ds4_moe_gu_clamp; a.T = static_cast<int32_t>(count);
+                a.n_expert = static_cast<int32_t>(NE_c); a.top_k = static_cast<int32_t>(k_eff);
+                a.mode = fast_m; a.swiglu_lim = ds4_cfg_.swiglu_limit;
+                a.x = d_x; a.sel_in = d_sel_run; a.out = d_he; a.w_g = w0;
+                gpu_ds4(a);
+            } else {
+                const q4_wdesc &w1 = use_gpu_visible ? expert_pool_.wdesc_gpu_visible(gid, 1)
+                                                     : expert_pool_.wdesc(gid, 1);
+                if (w0.type == w1.type) {
+                    q4a_ds4 a{};
+                    a.op = q4_ds4_moe_gu_clamp; a.T = static_cast<int32_t>(count);
+                    a.n_expert = static_cast<int32_t>(NE_c); a.top_k = static_cast<int32_t>(k_eff);
+                    a.mode = fast_m; a.swiglu_lim = ds4_cfg_.swiglu_limit;
+                    a.x = d_x; a.sel_in = d_sel_run; a.out = d_he; a.w_g = w0; a.w_u = w1;
+                    gpu_ds4(a);
+                } else {
+                    float *d_eg = static_cast<float *>(d_ds4_eg_.ptr);
+                    float *d_eu = static_cast<float *>(d_ds4_eu_.ptr);
+                    q4a_ds4 pg{};
+                    pg.op = q4_ds4_moe_proj; pg.T = static_cast<int32_t>(count);
+                    pg.n_expert = static_cast<int32_t>(NE_c); pg.top_k = static_cast<int32_t>(k_eff);
+                    pg.mode = fast_m; pg.x = d_x; pg.sel_in = d_sel_run; pg.out = d_eg; pg.w_g = w0;
+                    gpu_ds4(pg);
+                    pg.out = d_eu; pg.w_g = w1;
+                    gpu_ds4(pg);
+                    q4a_ds4 sw{};
+                    sw.op = q4_ds4_swiglu_clamp; sw.T = static_cast<int32_t>(count * k_eff);
+                    sw.E = static_cast<int32_t>(FF_c); sw.swiglu_lim = ds4_cfg_.swiglu_limit;
+                    sw.x = d_eg; sw.x2 = d_eu; sw.out = d_he;
+                    gpu_ds4(sw);
+                }
+            }
+            // Only dispatch dev_ops_->moe_down when NO masked (-1) or CPU-RAM-excluded slots exist;
+            // otherwise use q4_ds4_moe_down which skips masked/null slots natively (P0-5).
+            if (allow_fast_moe_down && !repeatable_ && launch_.mode.fast && !has_masked && (FF_c % 32u) == 0u) {
+                q4a_moe ma{};
+                if (fused_gu) { ma.gate_up = w0; }
+                else {
+                    ma.gate = w0;
+                    ma.up   = use_gpu_visible ? expert_pool_.wdesc_gpu_visible(gid, 1)
+                                              : expert_pool_.wdesc(gid, 1);
+                }
+                ma.down = ed_w; ma.cur = d_x; ma.ldx = static_cast<int32_t>(E);
+                ma.T = static_cast<int32_t>(count); ma.sel = d_sel_run; ma.lsel = static_cast<int32_t>(k_eff);
+                ma.k0 = static_cast<int32_t>(k_eff); ma.k_il = static_cast<int32_t>(k_eff);
+                ma.wts = d_wts_use; ma.lwt = static_cast<int32_t>(k_eff);
+                ma.act = d_he; ma.lda = static_cast<int32_t>(FF_c);
+                ma.lane = static_cast<float *>(d_ds4_de_.ptr); ma.ldlane = static_cast<int32_t>(E);
+                ma.sh = d_sout; ma.ldh = static_cast<int32_t>(E);
+                ma.out = d_moe; ma.ldo = static_cast<int32_t>(E);
+                ma.n_ff = static_cast<int32_t>(FF_c); ma.n_embd = static_cast<int32_t>(E);
+                ma.n_expert = static_cast<int32_t>(NE_c);
+                q4_launch l_moe = launch_;
+                l_moe.mode.fast_cls = q4fast_experts;
+                dev_ops_->moe_down(l_moe, ma);
+                ++stats_.gpu_launches;
+            } else {
+                q4a_ds4 dn{};
+                dn.op = q4_ds4_moe_down; dn.T = static_cast<int32_t>(count);
+                dn.n_expert = static_cast<int32_t>(NE_c); dn.top_k = static_cast<int32_t>(k_eff);
+                dn.mode = fast_m;
+                dn.x = d_he; dn.x2 = d_sout; dn.sel_in = d_sel_run; dn.scores = const_cast<float *>(d_wts_use);
+                dn.out = d_moe; dn.w_g = ed_w;
+                gpu_ds4(dn);
+            }
+        };
 
         // Exclude masked (-1) remote experts BEFORE any CpuRamExpertLane / ExpertPool lookup (P0-5).
         const bool use_cpu_ram_lane =
@@ -34191,83 +34355,55 @@ struct gpu_model::impl {
             expert_pool_.discrete_device() && expert_pool_.has_ram_experts(gid) &&
             !(prefer_gpu_mapped_ram_experts() && expert_pool_.all_gpu_accessible(gid));
         if (use_cpu_ram_lane) {
-            if (!tp_on || !has_masked) {
-                maya::exec::HybridMoEArgs ds4_ha{};
-                ds4_ha.merged_gu    = fused_gu;
-                ds4_ha.gate_idx     = 0;
-                ds4_ha.up_idx       = fused_gu ? 0u : 1u;
-                ds4_ha.down_idx     = fused_gu ? 1u : 2u;
-                ds4_ha.act          = maya::exec::MoEActKind::SwiGLU;
-                ds4_ha.swiglu_clamp = ds4_cfg_.swiglu_limit;
-                ds4_ha.T            = static_cast<int32_t>(count);
-                ds4_ha.E            = static_cast<int32_t>(E);
-                ds4_ha.NFF          = static_cast<int32_t>(FF_c);
-                ds4_ha.k_used       = static_cast<int32_t>(K_exp);
-                ds4_ha.d_x          = d_x;
-                ds4_ha.d_shared_add = d_sout;
-                ds4_ha.d_out        = d_moe;
-                if (try_run_cpu_ram_lane_moe(gid, ds4_ha, d_sel_use, d_wts_use,
-                                             tp_on ? sel_h.data() : nullptr, tp_on ? wts_h.data() : nullptr)) {
-                    return;
-                }
-            } else {
-                // Masked EP-sharded slots: invoke CpuRamExpertLane strictly with compacted valid local IDs per token.
-                // If try_run_cpu_ram_lane_moe declines (e.g. --repeatable P1 B-05 without MAYA_Q4_CPU_RAM_LANE=1),
-                // fall through cleanly to the GPU mapped-RAM/VRAM/Disk path instead of silently dropping routed MoE.
-                bool ran_all_cpu = true;
-                for (uint32_t t = 0u; t < count; ++t) {
-                    const float *d_xt   = d_x + static_cast<size_t>(t) * E;
-                    const float *d_st   = d_sout + static_cast<size_t>(t) * E;
-                    float       *d_mt   = d_moe + static_cast<size_t>(t) * E;
-                    if (tok_k[t] == 0u) {
-                        gpu_elem(q4_elem_copy, d_st, static_cast<int32_t>(E), nullptr, 0, d_mt,
-                                 static_cast<int32_t>(E), 1, static_cast<int32_t>(E));
-                        continue;
-                    }
-                    maya::exec::HybridMoEArgs ds4_ha{};
-                    ds4_ha.merged_gu    = fused_gu;
-                    ds4_ha.gate_idx     = 0;
-                    ds4_ha.up_idx       = fused_gu ? 0u : 1u;
-                    ds4_ha.down_idx     = fused_gu ? 1u : 2u;
-                    ds4_ha.act          = maya::exec::MoEActKind::SwiGLU;
-                    ds4_ha.swiglu_clamp = ds4_cfg_.swiglu_limit;
-                    ds4_ha.T            = 1;
-                    ds4_ha.E            = static_cast<int32_t>(E);
-                    ds4_ha.NFF          = static_cast<int32_t>(FF_c);
-                    ds4_ha.k_used       = static_cast<int32_t>(tok_k[t]);
-                    ds4_ha.d_x          = d_xt;
-                    ds4_ha.d_shared_add = d_st;
-                    ds4_ha.d_out        = d_mt;
-                    if (!try_run_cpu_ram_lane_moe(gid, ds4_ha, nullptr, nullptr,
-                                                  sel_valid.data() + tok_off[t], wts_valid.data() + tok_off[t])) {
-                        ran_all_cpu = false;
-                        break;
+            maya::exec::HybridMoEArgs ds4_ha{};
+            ds4_ha.merged_gu        = fused_gu;
+            ds4_ha.gate_idx         = 0;
+            ds4_ha.up_idx           = fused_gu ? 0u : 1u;
+            ds4_ha.down_idx         = fused_gu ? 1u : 2u;
+            ds4_ha.act              = maya::exec::MoEActKind::SwiGLU;
+            ds4_ha.swiglu_clamp     = ds4_cfg_.swiglu_limit;
+            ds4_ha.T                = static_cast<int32_t>(count);
+            ds4_ha.E                = static_cast<int32_t>(E);
+            ds4_ha.NFF              = static_cast<int32_t>(FF_c);
+            ds4_ha.k_used           = static_cast<int32_t>(k_eff);
+            ds4_ha.d_x              = d_x;
+            ds4_ha.d_shared_add     = d_sout;
+            ds4_ha.d_out            = d_moe;
+            ds4_ha.allow_masked_sel = has_masked;
+            {
+                const size_t need_he_b = static_cast<size_t>(count) * static_cast<size_t>(k_eff) *
+                                         static_cast<size_t>(FF_c) * sizeof(float);
+                const q4_wdesc &w0_chk = expert_pool_.wdesc_gpu_visible(gid, 0);
+                const q4_wdesc &ed_chk = expert_pool_.wdesc_gpu_visible(gid, fused_gu ? 1u : 2u);
+                bool proj_ok = true;
+                if (fused_gu) {
+                    proj_ok = ((w0_chk.n_out & 1) == 0);
+                } else {
+                    const q4_wdesc &w1_chk = expert_pool_.wdesc_gpu_visible(gid, 1);
+                    if (w0_chk.type != w1_chk.type) {
+                        proj_ok = (d_ds4_eg_.ptr != nullptr && d_ds4_eg_.bytes >= need_he_b &&
+                                   d_ds4_eu_.ptr != nullptr && d_ds4_eu_.bytes >= need_he_b);
                     }
                 }
-                if (ran_all_cpu) {
-                    return;
+                const bool can_batch_gpu =
+                    (d_ds4_he_.ptr != nullptr && d_ds4_he_.bytes >= need_he_b && proj_ok &&
+                     d_sel_use != nullptr && d_wts_use != nullptr &&
+                     (w0_chk.data != nullptr || w0_chk.experts != nullptr) &&
+                     (ed_chk.data != nullptr || ed_chk.experts != nullptr));
+                if (can_batch_gpu) {
+                    ds4_ha.gpu_vram_inits_out           = true;
+                    ds4_ha.gpu_needs_masked_sel_prefill =
+                        (!repeatable_ && launch_.mode.prompt_fast && launch_.mode.fast && !launch_.mode.verify_window);
+                    ds4_ha.gpu_vram_batch_fn = [&](int32_t *d_sel_vram) {
+                        emit_ds4_tp_gpu_pooled((d_sel_vram != nullptr) ? d_sel_vram : d_sel_use,
+                                               /*use_gpu_visible=*/true, /*allow_fast_moe_down=*/false);
+                    };
                 }
             }
-        }
-
-        if (tp_on) {
-            if (count == 1u) {
-                // Decode T=1: compact to exact valid local experts (zero -1 slots so fast moe_down stays safe!).
-                k_eff      = tok_k[0];
-                has_masked = false;
-                int32_t *d_sel_m = static_cast<int32_t *>(ensure_buf(d_ds4_sel_remap_, k_eff * sizeof(int32_t)));
-                float   *d_wts_m = static_cast<float *>(ensure_buf(d_exl3_tok_wt_, k_eff * sizeof(float)));
-                dev_ops_->copy(launch_, d_sel_m, sel_valid.data(), k_eff * sizeof(int32_t));
-                dev_ops_->copy(launch_, d_wts_m, wts_valid.data(), k_eff * sizeof(float));
-                d_sel_use = d_sel_m;
-                d_wts_use = d_wts_m;
-            } else {
-                int32_t *d_sel_m = static_cast<int32_t *>(ensure_buf(d_ds4_sel_remap_, n_sel * sizeof(int32_t)));
-                float   *d_wts_m = static_cast<float *>(ensure_buf(d_exl3_tok_wt_, n_sel * sizeof(float)));
-                dev_ops_->copy(launch_, d_sel_m, sel_h.data(), n_sel * sizeof(int32_t));
-                dev_ops_->copy(launch_, d_wts_m, wts_h.data(), n_sel * sizeof(float));
-                d_sel_use = d_sel_m;
-                d_wts_use = d_wts_m;
+            if (try_run_cpu_ram_lane_moe(gid, ds4_ha, d_sel_use, d_wts_use,
+                                         tp_on ? h_sel_compact : nullptr,
+                                         tp_on ? h_wts_compact : nullptr)) {
+                return;
             }
         }
 
@@ -34289,70 +34425,7 @@ struct gpu_model::impl {
         } else if (expert_pool_.all_vram(gid)) {
             expert_pool_.record_lookup_summary(n_sel, 0u, 0u);
         }
-        float *d_he          = static_cast<float *>(d_ds4_he_.ptr);
-        const q4_wdesc &w0   = expert_pool_.wdesc(gid, 0);
-        const q4_wdesc &ed_w = expert_pool_.wdesc(gid, fused_gu ? 1u : 2u);
-        if (fused_gu) {
-            q4a_ds4 a{};
-            a.op = q4_ds4_moe_gu_clamp; a.T = static_cast<int32_t>(count);
-            a.n_expert = static_cast<int32_t>(NE_c); a.top_k = static_cast<int32_t>(k_eff);
-            a.mode = fast_m; a.swiglu_lim = ds4_cfg_.swiglu_limit;
-            a.x = d_x; a.sel_in = d_sel_use; a.out = d_he; a.w_g = w0;
-            gpu_ds4(a);
-        } else {
-            const q4_wdesc &w1 = expert_pool_.wdesc(gid, 1);
-            if (w0.type == w1.type) {
-                q4a_ds4 a{};
-                a.op = q4_ds4_moe_gu_clamp; a.T = static_cast<int32_t>(count);
-                a.n_expert = static_cast<int32_t>(NE_c); a.top_k = static_cast<int32_t>(k_eff);
-                a.mode = fast_m; a.swiglu_lim = ds4_cfg_.swiglu_limit;
-                a.x = d_x; a.sel_in = d_sel_use; a.out = d_he; a.w_g = w0; a.w_u = w1;
-                gpu_ds4(a);
-            } else {
-                float *d_eg = static_cast<float *>(d_ds4_eg_.ptr);
-                float *d_eu = static_cast<float *>(d_ds4_eu_.ptr);
-                q4a_ds4 pg{};
-                pg.op = q4_ds4_moe_proj; pg.T = static_cast<int32_t>(count);
-                pg.n_expert = static_cast<int32_t>(NE_c); pg.top_k = static_cast<int32_t>(k_eff);
-                pg.mode = fast_m; pg.x = d_x; pg.sel_in = d_sel_use; pg.out = d_eg; pg.w_g = w0;
-                gpu_ds4(pg);
-                pg.out = d_eu; pg.w_g = w1;
-                gpu_ds4(pg);
-                q4a_ds4 sw{};
-                sw.op = q4_ds4_swiglu_clamp; sw.T = static_cast<int32_t>(count * k_eff);
-                sw.E = static_cast<int32_t>(FF_c); sw.swiglu_lim = ds4_cfg_.swiglu_limit;
-                sw.x = d_eg; sw.x2 = d_eu; sw.out = d_he;
-                gpu_ds4(sw);
-            }
-        }
-        // Only dispatch dev_ops_->moe_down when NO masked (-1) slots exist; otherwise use q4_ds4_moe_down
-        // which skips masked slots without reading unpopulated d_ds4_de_ (P0-5).
-        if (!repeatable_ && launch_.mode.fast && !has_masked && (FF_c % 32u) == 0u) {
-            q4a_moe ma{};
-            if (fused_gu) { ma.gate_up = w0; }
-            else { ma.gate = w0; ma.up = expert_pool_.wdesc(gid, 1); }
-            ma.down = ed_w; ma.cur = d_x; ma.ldx = static_cast<int32_t>(E);
-            ma.T = static_cast<int32_t>(count); ma.sel = d_sel_use; ma.lsel = static_cast<int32_t>(k_eff);
-            ma.k0 = static_cast<int32_t>(k_eff); ma.k_il = static_cast<int32_t>(k_eff);
-            ma.wts = d_wts_use; ma.lwt = static_cast<int32_t>(k_eff);
-            ma.act = d_he; ma.lda = static_cast<int32_t>(FF_c);
-            ma.lane = static_cast<float *>(d_ds4_de_.ptr); ma.ldlane = static_cast<int32_t>(E);
-            ma.sh = d_sout; ma.ldh = static_cast<int32_t>(E);
-            ma.out = d_moe; ma.ldo = static_cast<int32_t>(E);
-            ma.n_ff = static_cast<int32_t>(FF_c); ma.n_embd = static_cast<int32_t>(E);
-            ma.n_expert = static_cast<int32_t>(NE_c);
-            q4_launch l_moe = launch_;
-            l_moe.mode.fast_cls = q4fast_experts;
-            dev_ops_->moe_down(l_moe, ma);
-            ++stats_.gpu_launches;
-        } else {
-            q4a_ds4 dn{};
-            dn.op = q4_ds4_moe_down; dn.T = static_cast<int32_t>(count);
-            dn.n_expert = static_cast<int32_t>(NE_c); dn.top_k = static_cast<int32_t>(k_eff);
-            dn.x = d_he; dn.x2 = d_sout; dn.sel_in = d_sel_use; dn.scores = const_cast<float *>(d_wts_use);
-            dn.out = d_moe; dn.w_g = ed_w;
-            gpu_ds4(dn);
-        }
+        emit_ds4_tp_gpu_pooled(d_sel_use, /*use_gpu_visible=*/false, /*allow_fast_moe_down=*/true);
     }
 
     bool ds4_tp_layer_is_exl3_sliced(uint32_t il) const {

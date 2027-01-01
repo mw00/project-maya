@@ -597,35 +597,38 @@ class Dashboard(VerticalScroll):
         w.update(content, layout=not same)
 
 
-def _gpu_readings():
+_DRM_ROOT = Path("/sys/class/drm")
+
+
+def _gpu_readings(drm_root: Path | None = None):
     """Optional driver counters. The plain CPU runtime needs no GPU libraries."""
-    smi = shutil.which("nvidia-smi")
-    if smi:
-        fields = ("index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,"
-                  "power.draw,power.limit,pcie.link.gen.max,pcie.link.width.current")
-        try:
-            result = subprocess.run([smi, "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
-                                    capture_output=True, text=True, timeout=1, check=True,
-                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            for row in csv.reader(result.stdout.splitlines(), skipinitialspace=True):
-                if len(row) == 10:
-                    card = dict(zip(("util", "mem_used", "mem_total", "temp", "power", "power_limit",
-                                     "pcie_gen_max", "pcie_width"), map(num, row[2:])))
-                    for k in ("mem_used", "mem_total"):
-                        if card[k] is not None:
-                            card[k] *= 2**20
-                    yield dict(card, index=row[0], name=row[1])
-            return
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
-    for total in sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_total")):
-        try:
-            device = total.parent
-            yield dict(index=device.parent.name[4:], name="GPU", mem_total=int(total.read_text()),
-                       mem_used=int((device / "mem_info_vram_used").read_text()),
-                       util=int((device / "gpu_busy_percent").read_text()))
-        except (ValueError, OSError):
-            continue
+    if drm_root is None:
+        smi = shutil.which("nvidia-smi")
+        if smi:
+            fields = ("index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,"
+                      "power.draw,power.limit,pcie.link.gen.max,pcie.link.width.current")
+            try:
+                result = subprocess.run([smi, "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
+                                        capture_output=True, text=True, timeout=1, check=True,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                for row in csv.reader(result.stdout.splitlines(), skipinitialspace=True):
+                    if len(row) == 10:
+                        card = dict(zip(("util", "mem_used", "mem_total", "temp", "power", "power_limit",
+                                         "pcie_gen_max", "pcie_width"), map(num, row[2:])))
+                        for k in ("mem_used", "mem_total"):
+                            if card[k] is not None:
+                                card[k] *= 2**20
+                        yield dict(card, index=row[0], name=row[1])
+                return
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+    from maya_app.serve.web_api import _drm_cards
+    for i, card in enumerate(_drm_cards(drm_root or _DRM_ROOT)):
+        entry = {**card, "index": i}
+        entry.setdefault("name", "GPU")
+        if "pcie_gen" in entry and "pcie_gen_max" not in entry:
+            entry["pcie_gen_max"] = entry["pcie_gen"]
+        yield entry
 
 
 class Hardware:

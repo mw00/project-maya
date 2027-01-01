@@ -1271,7 +1271,7 @@ if info:
                 $scObj.TargetPath = Join-Path $InstallDir "bin\maya.cmd"
                 $scObj.Arguments = "--data-dir `"$NormDataArg`""
                 $scObj.WorkingDirectory = $NormInstArg
-                $scObj.Description = "Launch MayaEngine v2.0.2"
+                $scObj.Description = "Launch MayaEngine v2.0.3"
                 $scObj.Save()
                 if (-not (Test-Path -LiteralPath $tmpScPath)) {
                     throw "Failed to save temporary shortcut '$tmpScPath'."
@@ -1435,7 +1435,7 @@ if info:
     }
     $ManifestObj = [ordered]@{
         schema = 4
-        version = "2.0.2"
+        version = "2.0.3"
         platform = "windows"
         install_dir = (Resolve-Path -LiteralPath $InstallDir).Path
         data_dir = $(if (Test-Path -LiteralPath $DataDir) { (Resolve-Path -LiteralPath $DataDir).Path } else { [System.IO.Path]::GetFullPath($DataDir) })
@@ -1879,7 +1879,7 @@ if info:
     }
 }
 
-Write-Output "MayaEngine 2.0.2 installed cleanly to $InstallDir (probes_executed=$ProbesExecuted; ed25519_backend=$InnerEd25519Backend)"
+Write-Output "MayaEngine 2.0.3 installed cleanly to $InstallDir (probes_executed=$ProbesExecuted; ed25519_backend=$InnerEd25519Backend)"
 exit 0
 
 } finally {

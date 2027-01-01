@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import csv
+from dataclasses import dataclass
 from datetime import date, timedelta
 import hashlib
 import io
@@ -262,6 +263,226 @@ def extract_image_bytes(spec: Mapping[str, Any], *, remaining_encoded_bytes: int
     return decoded
 
 
+@dataclass(frozen=True)
+class VisionProtocolSpec:
+    """Validated multimodal placeholder IDs and projector geometry from ready engine INFO."""
+
+    image_token: int = 0
+    image_start: int | None = None
+    image_break: int | None = None
+    image_end: int | None = None
+    vision_patch: int | None = None
+    vision_merge: int | None = None
+    vision_min_pixels: int | None = None
+    vision_max_pixels: int | None = None
+    is_hy4_flash: bool = False
+
+    @property
+    def has_authoritative_geometry(self) -> bool:
+        return bool(
+            self.vision_patch is not None
+            and self.vision_patch > 0
+            and self.vision_merge is not None
+            and self.vision_merge > 0
+        )
+
+    @property
+    def geometry_key(self) -> tuple[int | None, int | None, int | None, int | None, bool]:
+        return (
+            self.vision_patch,
+            self.vision_merge,
+            self.vision_min_pixels,
+            self.vision_max_pixels,
+            self.is_hy4_flash,
+        )
+
+
+def _f32(val: float) -> float:
+    return float(struct.unpack("<f", struct.pack("<f", float(val)))[0])
+
+
+def _parse_int_strict(raw: Any, key: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid boolean value for {key}")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        raise ValueError(f"invalid non-integer float for {key}: {raw!r}")
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            raise ValueError(f"empty integer value for {key}")
+        try:
+            return int(s, 10)
+        except ValueError as exc:
+            raise ValueError(f"invalid integer for {key}: {raw!r}") from exc
+    raise ValueError(f"invalid integer type for {key}: {type(raw).__name__}")
+
+
+def _parse_vision_token_id(
+    info: Mapping[str, Any],
+    key: str,
+    *,
+    vocab_size: int | None = None,
+    default_if_absent: int | None = None,
+) -> int | None:
+    if key not in info or info[key] is None:
+        return default_if_absent
+    raw = info[key]
+    if isinstance(raw, str) and not raw.strip():
+        return default_if_absent
+    val = _parse_int_strict(raw, key)
+    if val == -1:
+        # C++ serve emits -1 as the explicit unset sentinel for optional vision token IDs.
+        return default_if_absent
+    if val < 0:
+        raise ValueError(f"invalid negative {key}: {val}")
+    if vocab_size is not None and vocab_size > 0 and val >= vocab_size:
+        raise ValueError(f"{key} {val} is outside vocabulary size {vocab_size}")
+    return val
+
+
+def _parse_positive_vision_int(info: Mapping[str, Any], key: str) -> int | None:
+    if key not in info or info[key] is None:
+        return None
+    raw = info[key]
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    try:
+        val = _parse_int_strict(raw, key)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def parse_vision_protocol_info(
+    info: Mapping[str, Any] | None,
+    *,
+    vocab_size: int | None = None,
+    model_id: str | None = None,
+) -> VisionProtocolSpec:
+    """Bind validated multimodal token IDs and projector geometry from ready engine INFO."""
+    info_map: Mapping[str, Any] = info if isinstance(info, Mapping) else {}
+    eff_vocab = vocab_size if (isinstance(vocab_size, int) and not isinstance(vocab_size, bool) and vocab_size > 0) else None
+    if eff_vocab is None:
+        for vk in ("n_vocab", "vocab_size"):
+            cand = _parse_positive_vision_int(info_map, vk)
+            if cand is not None:
+                eff_vocab = cand
+                break
+
+    image_token = _parse_vision_token_id(
+        info_map,
+        "image_token",
+        vocab_size=eff_vocab,
+        default_if_absent=0,
+    )
+    assert image_token is not None
+    image_start = _parse_vision_token_id(info_map, "image_start", vocab_size=eff_vocab, default_if_absent=None)
+    image_break = _parse_vision_token_id(info_map, "image_break", vocab_size=eff_vocab, default_if_absent=None)
+    image_end = _parse_vision_token_id(info_map, "image_end", vocab_size=eff_vocab, default_if_absent=None)
+
+    vision_patch = _parse_positive_vision_int(info_map, "vision_patch")
+    vision_merge = _parse_positive_vision_int(info_map, "vision_merge")
+    vision_min_pixels = _parse_positive_vision_int(info_map, "vision_min_pixels")
+    vision_max_pixels = _parse_positive_vision_int(info_map, "vision_max_pixels")
+
+    arch_hint = " ".join(
+        str(x or "").strip().lower()
+        for x in (info_map.get("vision_projector"), info_map.get("arch"), info_map.get("model"), model_id)
+    )
+    is_hy4_flash = bool(info_map.get("vision_hy4_flash")) or ("hy_v4_flash" in arch_hint)
+
+    return VisionProtocolSpec(
+        image_token=image_token,
+        image_start=image_start,
+        image_break=image_break,
+        image_end=image_end,
+        vision_patch=vision_patch,
+        vision_merge=vision_merge,
+        vision_min_pixels=vision_min_pixels,
+        vision_max_pixels=vision_max_pixels,
+        is_hy4_flash=is_hy4_flash,
+    )
+
+
+def vision_smart_resize(
+    width: int,
+    height: int,
+    factor: int,
+    min_pixels: int,
+    max_pixels: int,
+) -> tuple[int, int]:
+    """Authoritative float32 smart-resize matching maya-core/q4_vision.cpp."""
+    f = int(factor)
+    if f <= 0:
+        raise ValueError(f"smart_resize: factor {f} is not positive")
+    w = int(width)
+    h = int(height)
+    if w <= 0 or h <= 0:
+        return (0, 0)
+
+    ff = _f32(f)
+    wf = _f32(w)
+    hf = _f32(h)
+
+    def _round_by_factor(x: float) -> int:
+        return int(round(_f32(x / ff))) * f
+
+    def _ceil_by_factor(x: float) -> int:
+        return int(math.ceil(_f32(x / ff))) * f
+
+    def _floor_by_factor(x: float) -> int:
+        return int(math.floor(_f32(x / ff))) * f
+
+    w_bar = max(f, _round_by_factor(wf))
+    h_bar = max(f, _round_by_factor(hf))
+    max_px = int(max_pixels)
+    min_px = int(min_pixels)
+    if max_px > 0 and h_bar * w_bar > max_px:
+        beta = _f32(math.sqrt(_f32(_f32(hf * wf) / _f32(max_px))))
+        h_bar = max(f, _floor_by_factor(_f32(hf / beta)))
+        w_bar = max(f, _floor_by_factor(_f32(wf / beta)))
+    elif min_px > 0 and h_bar * w_bar < min_px:
+        beta = _f32(math.sqrt(_f32(_f32(min_px) / _f32(hf * wf))))
+        h_bar = _ceil_by_factor(_f32(hf * beta))
+        w_bar = _ceil_by_factor(_f32(wf * beta))
+
+    if w_bar > 0x7FFFFFFF or h_bar > 0x7FFFFFFF:
+        raise ValueError(f"smart_resize: {w}x{h} gives a size out of range")
+    return (int(w_bar), int(h_bar))
+
+
+def compute_vision_image_grid(
+    width: int,
+    height: int,
+    *,
+    vision_patch: int,
+    vision_merge: int,
+    vision_min_pixels: int | None = None,
+    vision_max_pixels: int | None = None,
+    is_hy4_flash: bool = False,
+) -> tuple[int, int, int, int, int]:
+    """Return ``(target_w, target_h, nx, ny, rows)`` matching ``q4_vision.cpp``."""
+    patch = int(vision_patch)
+    merge = int(vision_merge)
+    factor = patch * merge
+    if patch <= 0 or merge <= 0 or factor <= 0:
+        raise ValueError(f"invalid vision patch/merge: {patch}x{merge}")
+    patch_area = factor * factor
+    min_px = int(vision_min_pixels) if (vision_min_pixels is not None and int(vision_min_pixels) > 0) else (8 * patch_area)
+    max_px = int(vision_max_pixels) if (vision_max_pixels is not None and int(vision_max_pixels) > 0) else (4096 * patch_area)
+    tw, th = vision_smart_resize(width, height, factor, min_px, max_px)
+    if tw <= 0 or th <= 0 or tw % factor != 0 or th % factor != 0:
+        raise ValueError(f"picture of {width}x{height} pixels cannot be sized with factor {factor}")
+    nx = tw // factor
+    ny = th // factor
+    rows = (ny * (nx + 1)) if is_hy4_flash else (nx * ny)
+    if rows <= 0:
+        raise ValueError(f"picture of {width}x{height} pixels yields non-positive row count")
+    return (tw, th, nx, ny, rows)
+
+
 def estimate_vision_tokens_cold(
     width: int,
     height: int,
@@ -283,9 +504,10 @@ class VisionTokenCounter:
     """Exact vision token counter with digest cache and cold fallback (#2322).
 
     Never spawns a vision engine merely to count tokens; when an exact
-    ``exact_probe`` callback is attached (for an already-loaded engine), its
-    result is cached by image SHA-256 and returned with ``exact=True``.
-    Otherwise falls back cleanly to deterministic geometry counting.
+    ``exact_probe`` callback is attached or authoritative projector geometry
+    from a ready engine's ``INFO`` handshake is available, its result is cached
+    by ``(image_sha256, geometry_key)`` and returned with ``exact=True``.
+    Otherwise falls back cleanly to deterministic cold geometry counting.
     """
 
     def __init__(
@@ -294,49 +516,101 @@ class VisionTokenCounter:
         exact_probe: Callable[[int, int, bytes], int | None] | None = None,
         patch_size: int = 14,
         merge_size: int = 2,
+        vision_info: Mapping[str, Any] | None = None,
     ) -> None:
         self._lock = threading.Lock()
-        self._cache: dict[str, tuple[int, bool]] = {}
+        self._cache: dict[tuple[str, tuple[Any, ...]], tuple[int, bool, tuple[int, int] | None]] = {}
         self._generation: int = 0
         self._exact_probe = exact_probe
         self._patch_size = patch_size
         self._merge_size = merge_size
+        self._vision_spec = self._safe_spec_from_info(vision_info)
 
-    def invalidate_cache(self, *, exact_probe: Callable[[int, int, bytes], int | None] | None = None) -> None:
+    @staticmethod
+    def _safe_spec_from_info(vision_info: Mapping[str, Any] | None) -> VisionProtocolSpec | None:
+        if not isinstance(vision_info, Mapping) or not vision_info:
+            return None
+        try:
+            spec = parse_vision_protocol_info(vision_info)
+            return spec if spec.has_authoritative_geometry else None
+        except ValueError:
+            return None
+
+    def invalidate_cache(
+        self,
+        *,
+        exact_probe: Callable[[int, int, bytes], int | None] | None = None,
+        vision_info: Mapping[str, Any] | None = None,
+    ) -> None:
         """Invalidate cached cold/warm vision token estimates AND bump generation so in-flight probes cannot repopulate stale entries (A25 / P1-03)."""
         with self._lock:
             self._generation += 1
             self._cache.clear()
             self._exact_probe = exact_probe
+            self._vision_spec = self._safe_spec_from_info(vision_info)
 
-    def count_image(
+    def count_image_geometry(
         self,
         raw_bytes: bytes,
         *,
         max_decoded_bytes: int | None = None,
-    ) -> tuple[int, bool, tuple[int, int, bytes]]:
-        """Return ``(token_count, is_exact, (width, height, rgb_bytes))``."""
+        vision_spec: VisionProtocolSpec | None = None,
+    ) -> tuple[int, bool, tuple[int, int, bytes], tuple[int, int] | None]:
+        """Return ``(row_count, is_exact, (width, height, rgb_bytes), (nx, ny) | None)``."""
         w, h, rgb = decode_image_bytes(raw_bytes, max_decoded_bytes=max_decoded_bytes)
         digest = hashlib.sha256(raw_bytes).hexdigest()
         with self._lock:
-            cached = self._cache.get(digest)
             gen = self._generation
             probe_fn = self._exact_probe
+            eff_spec = vision_spec if vision_spec is not None else self._vision_spec
+            geom_key = (
+                eff_spec.geometry_key
+                if (eff_spec is not None and eff_spec.has_authoritative_geometry)
+                else (None, None, None, None, False)
+            )
+            cache_key = (digest, geom_key)
+            cached = self._cache.get(cache_key)
         if cached is not None:
-            return cached[0], cached[1], (w, h, rgb)
+            return cached[0], cached[1], (w, h, rgb), cached[2]
+
+        grid: tuple[int, int] | None = None
+        if eff_spec is not None and eff_spec.has_authoritative_geometry:
+            assert eff_spec.vision_patch is not None and eff_spec.vision_merge is not None
+            try:
+                _tw, _th, nx, ny, rows = compute_vision_image_grid(
+                    w,
+                    h,
+                    vision_patch=eff_spec.vision_patch,
+                    vision_merge=eff_spec.vision_merge,
+                    vision_min_pixels=eff_spec.vision_min_pixels,
+                    vision_max_pixels=eff_spec.vision_max_pixels,
+                    is_hy4_flash=eff_spec.is_hy4_flash,
+                )
+                grid = (nx, ny)
+            except ValueError:
+                rows = 0
+        else:
+            rows = 0
 
         if probe_fn is not None:
             try:
                 exact_n = probe_fn(w, h, rgb)
                 if exact_n is not None and int(exact_n) > 0:
-                    val = (int(exact_n), True)
+                    val = (int(exact_n), True, grid)
                     with self._lock:
                         # A25: Only populate cache if runtime generation has NOT advanced since probe started!
                         if self._generation == gen and len(self._cache) < 512:
-                            self._cache[digest] = val
-                    return val[0], val[1], (w, h, rgb)
+                            self._cache[cache_key] = val
+                    return val[0], val[1], (w, h, rgb), val[2]
             except Exception:
                 pass
+
+        if rows > 0 and grid is not None:
+            val = (int(rows), True, grid)
+            with self._lock:
+                if self._generation == gen and len(self._cache) < 512:
+                    self._cache[cache_key] = val
+            return val[0], val[1], (w, h, rgb), val[2]
 
         est = estimate_vision_tokens_cold(
             w,
@@ -346,8 +620,23 @@ class VisionTokenCounter:
         )
         with self._lock:
             if self._generation == gen and len(self._cache) < 512:
-                self._cache[digest] = (est, False)
-        return est, False, (w, h, rgb)
+                self._cache[cache_key] = (est, False, None)
+        return est, False, (w, h, rgb), None
+
+    def count_image(
+        self,
+        raw_bytes: bytes,
+        *,
+        max_decoded_bytes: int | None = None,
+        vision_spec: VisionProtocolSpec | None = None,
+    ) -> tuple[int, bool, tuple[int, int, bytes]]:
+        """Return ``(token_count, is_exact, (width, height, rgb_bytes))``."""
+        cnt, is_exact, img, _grid = self.count_image_geometry(
+            raw_bytes,
+            max_decoded_bytes=max_decoded_bytes,
+            vision_spec=vision_spec,
+        )
+        return cnt, is_exact, img
 
 
 # ---------------------------------------------------------------------------
@@ -1311,23 +1600,50 @@ _last_cards: tuple[float, list[dict[str, Any]]] = (0, [])
 _last_host: tuple[float, int, int, int] | None = None
 
 
+def _extract_node_id(card: Mapping[str, Any]) -> int | None:
+    """Return a non-negative integer KFD Node ID from a card dict when present."""
+    for key in ("_node_id", "node_id", "Node ID"):
+        raw = card.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            value = int(str(raw).strip())
+            if value >= 0:
+                return value
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
 def _rocm_cards() -> dict[str, dict[str, Any]]:
     smi = shutil.which("rocm-smi")
     if not smi:
         return {}
-    try:
-        result = subprocess.run([smi, "--showbus", "--showproductname", "--showmeminfo", "vram", "--showuse",
-                                 "--showtemp", "--showpower", "--json"], timeout=0.8, check=True,
-                                capture_output=True, text=True, errors="replace")
-        rows = json.loads(result.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError):
+    rows = None
+    for mem_args in (("--showmeminfo", "vram", "gtt"), ("--showmeminfo", "vram")):
+        try:
+            result = subprocess.run(
+                [smi, "--showbus", "--showproductname", *mem_args, "--showuse",
+                 "--showtemp", "--showpower", "--json"],
+                timeout=0.8, check=True, capture_output=True, text=True, errors="replace",
+            )
+            parsed = json.loads(result.stdout)
+            if isinstance(parsed, dict) and parsed:
+                rows = parsed
+                break
+        except OSError:
+            return {}
+        except (subprocess.SubprocessError, ValueError):
+            continue
+    if not isinstance(rows, dict):
         return {}
-    cards = {}
-    for dev, row in rows.items() if isinstance(rows, dict) else ():
+    entries: list[tuple[int, int | None, str, dict[str, Any]]] = []
+    for idx, (dev, row) in enumerate(rows.items()):
         if not dev.startswith("card") or not dev[4:].isdigit() or not isinstance(row, dict):
             continue
-        card = {"name": str(row.get("Card Series") or "AMD Radeon")[:100]}
+        card: dict[str, Any] = {"name": str(row.get("Card Series") or "AMD Radeon")[:100]}
         for field, key in (("VRAM Total Memory (B)", "mem_total"), ("VRAM Total Used Memory (B)", "mem_used"),
+                           ("GTT Total Memory (B)", "_gtt_total"), ("GTT Total Used Memory (B)", "_gtt_used"),
                            ("GPU use (%)", "util"), ("Temperature (Sensor edge) (C)", "temp"),
                            ("Average Graphics Package Power (W)", "power"),
                            ("Current Socket Graphics Package Power (W)", "power")):
@@ -1337,60 +1653,327 @@ def _rocm_cards() -> dict[str, dict[str, Any]]:
                     card[key] = number
             except (ValueError, TypeError, OverflowError):
                 pass
+        if (row.get("Current Socket Graphics Package Power (W)") is not None
+                and row.get("Average Graphics Package Power (W)") is None):
+            card["_socket_power"] = True
+        gfx = str(row.get("GFX Version") or "").strip().lower()
+        if gfx:
+            card["_gfx_version"] = gfx
+        node_id = _extract_node_id(row)
+        if node_id is not None:
+            card["_node_id"] = node_id
         # ROCm ordinal and DRM card number can be reversed on hosts with an APU.
         pci = str(row.get("PCI Bus") or "").lower()
-        cards[pci or dev] = card
-    return cards
+        entries.append((idx, node_id, pci or dev, card))
+    entries.sort(key=lambda item: (0, item[1], item[0]) if item[1] is not None else (1, 0, item[0]))
+    return {key: card for _, _, key, card in entries}
+
+
+def _kfd_gpu_nodes(root: Path) -> list[dict[str, Any]]:
+    """Read AMD KFD topology GPU nodes in ascending node order (matching HIP hip:0, hip:1, ...)."""
+    kfd_root = root.parent / "kfd/kfd/topology/nodes"
+    if not kfd_root.is_dir():
+        return []
+    nodes: list[dict[str, Any]] = []
+    try:
+        candidates = sorted(
+            (p for p in kfd_root.iterdir() if p.is_dir() and p.name.isdigit()),
+            key=lambda p: int(p.name),
+        )
+    except OSError:
+        return []
+    for node_dir in candidates:
+        props_file = node_dir / "properties"
+        try:
+            text = props_file.read_text()
+        except OSError:
+            continue
+        props: dict[str, int] = {}
+        for line in text.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2:
+                try:
+                    props[parts[0]] = int(parts[1].strip())
+                except ValueError:
+                    pass
+        simd_count = props.get("simd_count", 0)
+        render_minor = props.get("drm_render_minor", 0)
+        if simd_count <= 0 or render_minor <= 0:
+            continue
+        banks: list[tuple[int | None, int]] = []
+        mem_banks = node_dir / "mem_banks"
+        if mem_banks.is_dir():
+            try:
+                bank_dirs = sorted(
+                    (p for p in mem_banks.iterdir() if p.is_dir() and p.name.isdigit()),
+                    key=lambda p: int(p.name),
+                )
+            except OSError:
+                bank_dirs = []
+            for bank_dir in bank_dirs:
+                try:
+                    btext = (bank_dir / "properties").read_text()
+                except OSError:
+                    continue
+                heap_type: int | None = None
+                size_bytes = 0
+                for line in btext.splitlines():
+                    parts = line.split(None, 1)
+                    if len(parts) != 2:
+                        continue
+                    try:
+                        if parts[0] == "heap_type":
+                            heap_type = int(parts[1].strip())
+                        elif parts[0] == "size_in_bytes":
+                            size_bytes = int(parts[1].strip())
+                    except ValueError:
+                        pass
+                if size_bytes > 0:
+                    banks.append((heap_type, size_bytes))
+        kfd_bytes: int | None = None
+        fb_bytes = sum(sz for ht, sz in banks if ht in (1, 2))
+        if fb_bytes > 0:
+            kfd_bytes = fb_bytes
+        else:
+            untyped_bytes = sum(sz for ht, sz in banks if ht is None)
+            if untyped_bytes > 0:
+                kfd_bytes = untyped_bytes
+            else:
+                sys_bytes = sum(sz for ht, sz in banks if ht == 0)
+                if sys_bytes > 0:
+                    kfd_bytes = sys_bytes
+                elif banks:
+                    kfd_bytes = banks[0][1]
+        render_dev = root / f"renderD{render_minor}" / "device"
+        resolved_path: Path | None = None
+        pci_bus = ""
+        try:
+            if render_dev.exists():
+                resolved_path = render_dev.resolve()
+                pci_bus = resolved_path.name.lower()
+        except OSError:
+            pass
+        if not pci_bus and props.get("location_id", 0) > 0:
+            loc = props["location_id"]
+            dom = props.get("domain", 0)
+            pci_bus = f"{dom:04x}:{(loc >> 8) & 0xff:02x}:{(loc >> 3) & 0x1f:02x}.{loc & 0x7}"
+        nodes.append({
+            "node_id": int(node_dir.name),
+            "drm_render_minor": render_minor,
+            "resolved_path": resolved_path,
+            "pci_bus": pci_bus,
+            "kfd_bytes": kfd_bytes,
+        })
+    return nodes
+
+
+def _has_amd_apu_indicators(card: Mapping[str, Any]) -> bool:
+    """Return True when telemetry indicates an integrated AMD APU (when KFD is absent)."""
+    name = str(card.get("name") or "").lower()
+    if any(tok in name for tok in ("apu", "integrated", "radeon graphics")):
+        return True
+    if any(tok in name for tok in (" rx ", "instinct", "radeon pro", "firepro")):
+        return False
+    gfx = str(card.get("_gfx_version") or card.get("gfx_version") or "").lower()
+    if gfx.startswith("gfx115") or gfx in ("gfx1103", "gfx1035", "gfx1036", "gfx90c"):
+        return True
+    if card.get("_socket_power"):
+        return True
+    return False
+
+
+def _read_drm_sysfs(card: dict[str, Any], dev: Path, intel: bool) -> None:
+    """Populate counters on a card dict from a Linux DRM device sysfs directory."""
+    if not card.get("name"):
+        try:
+            name = (dev / "product_name").read_text().strip()
+        except OSError:
+            name = ""
+        card["name"] = name or ("Intel Graphics" if intel else "AMD Radeon")
+    sensor = next((dev / "hwmon").glob("hwmon*"), dev)
+    for key, filename, scale in (
+        ("mem_total", dev / "mem_info_vram_total", 1), ("mem_used", dev / "mem_info_vram_used", 1),
+        ("_gtt_total", dev / "mem_info_gtt_total", 1), ("_gtt_used", dev / "mem_info_gtt_used", 1),
+        ("mem_total", dev / "lmem_total_bytes", 1), ("mem_used", dev / "lmem_used_bytes", 1),
+        ("util", dev / "gpu_busy_percent", 1), ("pcie_width", dev / "current_link_width", 1),
+        ("power", sensor / "power1_input", 1e6), ("power", sensor / "power1_average", 1e6),
+        ("power_limit", sensor / "power1_cap", 1e6), ("temp", sensor / "temp1_input", 1000),
+        ("clock_mhz", dev.parent / "gt_cur_freq_mhz", 1),
+        ("clock_mhz", dev.parent / "gt/gt0/rps_cur_freq_mhz", 1),
+        ("clock_mhz", dev / "tile0/gt0/freq0/cur_freq", 1),
+    ):
+        try:
+            card[key] = int(filename.read_text()) / scale
+        except (OSError, ValueError, OverflowError):
+            pass
+    try:
+        speed = float((dev / "current_link_speed").read_text().split()[0])
+        card["pcie_gen"] = (2.5, 5, 8, 16, 32, 64).index(speed) + 1
+    except (OSError, IndexError, ValueError):
+        pass
+    if intel and card.get("mem_total") and card["name"] == "Intel Graphics":
+        card["name"] = "Intel Arc"
+
+
+def _apply_amd_memory_policy(card: dict[str, Any], kfd_bytes: int | None) -> None:
+    """Apply KFD/GTT unified-memory sizing for AMD APUs without inflating discrete GPUs."""
+    vram_total = card.get("mem_total")
+    vram_used = card.get("mem_used")
+    gtt_total = card.get("_gtt_total", card.get("gtt_total"))
+    gtt_used = card.get("_gtt_used", card.get("gtt_used"))
+    if kfd_bytes is not None and kfd_bytes > 0:
+        if vram_total is not None and vram_total > 0 and kfd_bytes > vram_total * 1.1:
+            card["integrated"] = 1
+            card["vram_dedicated"] = vram_total
+            card["mem_total"] = float(kfd_bytes)
+            if vram_used is not None or gtt_used is not None:
+                card["mem_used"] = min(card["mem_total"], (vram_used or 0.0) + (gtt_used or 0.0))
+        elif vram_total is None or vram_total <= 0:
+            card["mem_total"] = float(kfd_bytes)
+    elif (
+        vram_total is not None
+        and 0 < vram_total <= 2 * 1024**3
+        and gtt_total is not None
+        and gtt_total >= 4 * vram_total
+        and _has_amd_apu_indicators(card)
+    ):
+        card["integrated"] = 1
+        card["vram_dedicated"] = vram_total
+        card["mem_total"] = float(gtt_total)
+        if vram_used is not None or gtt_used is not None:
+            card["mem_used"] = min(card["mem_total"], (vram_used or 0.0) + (gtt_used or 0.0))
+
+
+def _clean_card(card: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in card.items() if not k.startswith("_")}
 
 
 def _drm_cards(root: Path) -> list[dict[str, Any]]:
-    """Merge ROCm device names and counters with amdgpu, i915 and xe sysfs."""
-    amd = _rocm_cards()
-    # Keep ROCm's order for the GPU picker. Add other devices after those.
-    cards = list(amd.values())
-    for dev in sorted(root.glob("card[0-9]*/device")):
-        if not dev.parent.name[4:].isdigit():
-            continue
+    """Merge KFD topology, ROCm device names and counters with amdgpu, i915 and xe sysfs."""
+    raw_amd = _rocm_cards()
+    amd: dict[str, dict[str, Any]] = {}
+    amd_by_node_id: dict[int, str] = {}
+    for key, val in raw_amd.items():
+        norm_key = key.lower() if ":" in key else key
+        copy = dict(val)
+        amd[norm_key] = copy
+        nid = _extract_node_id(copy)
+        if nid is not None and nid not in amd_by_node_id:
+            amd_by_node_id[nid] = norm_key
+
+    drm_entries: list[dict[str, Any]] = []
+    for dev in sorted(
+        (p for p in root.glob("card[0-9]*/device") if p.parent.name[4:].isdigit()),
+        key=lambda p: int(p.parent.name[4:]),
+    ):
         try:
             vendor = (dev / "vendor").read_text().strip().lower()
         except OSError:
             continue
         if vendor not in ("0x1002", "0x8086"):
             continue
-        intel = vendor == "0x8086"
-        card = None if intel else amd.get(dev.resolve().name.lower(), amd.get(dev.parent.name))
+        resolved = dev.resolve()
+        drm_entries.append({
+            "dev": dev,
+            "card_name": dev.parent.name,
+            "intel": vendor == "0x8086",
+            "resolved": resolved,
+            "pci_bus": resolved.name.lower(),
+        })
+
+    kfd_nodes = _kfd_gpu_nodes(root)
+    if kfd_nodes:
+        cards: list[dict[str, Any]] = []
+        used_amd: set[str] = set()
+        used_drm: set[str] = set()
+
+        def match_amd(pci_bus: str, node_id: int | None, card_name: str | None) -> tuple[str | None, dict[str, Any] | None]:
+            if pci_bus and pci_bus in amd and pci_bus not in used_amd:
+                return pci_bus, amd[pci_bus]
+            if node_id is not None and node_id in amd_by_node_id:
+                ak = amd_by_node_id[node_id]
+                if ak not in used_amd:
+                    return ak, amd[ak]
+            if card_name and card_name in amd and card_name not in used_amd:
+                return card_name, amd[card_name]
+            return None, None
+
+        for knode in kfd_nodes:
+            drm_entry = None
+            if knode["resolved_path"] is not None:
+                for e in drm_entries:
+                    if not e["intel"] and e["card_name"] not in used_drm and e["resolved"] == knode["resolved_path"]:
+                        drm_entry = e
+                        break
+            if drm_entry is None and knode["pci_bus"]:
+                for e in drm_entries:
+                    if not e["intel"] and e["card_name"] not in used_drm and e["pci_bus"] == knode["pci_bus"]:
+                        drm_entry = e
+                        break
+            pci_bus = (drm_entry["pci_bus"] if drm_entry else "") or knode["pci_bus"]
+            ak, amd_card = match_amd(pci_bus, knode["node_id"], drm_entry["card_name"] if drm_entry else None)
+            if drm_entry is None and amd_card is None and knode["kfd_bytes"] is None:
+                continue
+            card = amd_card if amd_card is not None else {}
+            if ak is not None:
+                used_amd.add(ak)
+            if drm_entry is not None:
+                used_drm.add(drm_entry["card_name"])
+                _read_drm_sysfs(card, drm_entry["dev"], intel=False)
+            elif not card.get("name"):
+                card["name"] = "AMD Radeon"
+            _apply_amd_memory_policy(card, knode["kfd_bytes"])
+            cards.append(_clean_card(card))
+
+        rem_amd = [
+            (idx, key, val)
+            for idx, (key, val) in enumerate(amd.items())
+            if key not in used_amd
+        ]
+        rem_amd.sort(
+            key=lambda item: (0, nid, item[0]) if (nid := _extract_node_id(item[2])) is not None else (1, 0, item[0])
+        )
+        for _, key, card in rem_amd:
+            used_amd.add(key)
+            for e in drm_entries:
+                if not e["intel"] and e["card_name"] not in used_drm and (e["pci_bus"] == key or e["card_name"] == key):
+                    used_drm.add(e["card_name"])
+                    _read_drm_sysfs(card, e["dev"], intel=False)
+                    break
+            _apply_amd_memory_policy(card, None)
+            cards.append(_clean_card(card))
+
+        for e in drm_entries:
+            if e["card_name"] in used_drm:
+                continue
+            card = {}
+            _read_drm_sysfs(card, e["dev"], intel=e["intel"])
+            if not e["intel"]:
+                _apply_amd_memory_policy(card, None)
+            cards.append(_clean_card(card))
+        return cards
+
+    # No KFD topology present: sort ROCm cards by integer Node ID when available, else keep rocm-smi order.
+    amd_items = sorted(
+        enumerate(amd.items()),
+        key=lambda pair: (
+            (0, nid, pair[0]) if (nid := _extract_node_id(pair[1][1])) is not None else (1, 0, pair[0])
+        ),
+    )
+    ordered_cards: list[tuple[dict[str, Any], bool]] = [(card, False) for _, (_, card) in amd_items]
+    for e in drm_entries:
+        intel = e["intel"]
+        card = None if intel else amd.get(e["pci_bus"], amd.get(e["card_name"]))
         if card is None:
             card = {}
-            cards.append(card)
-        if not card.get("name"):
-            try:
-                name = (dev / "product_name").read_text().strip()
-            except OSError:
-                name = ""
-            card["name"] = name or ("Intel Graphics" if intel else "AMD Radeon")
-        sensor = next((dev / "hwmon").glob("hwmon*"), dev)
-        for key, filename, scale in (
-            ("mem_total", dev / "mem_info_vram_total", 1), ("mem_used", dev / "mem_info_vram_used", 1),
-            ("mem_total", dev / "lmem_total_bytes", 1), ("mem_used", dev / "lmem_used_bytes", 1),
-            ("util", dev / "gpu_busy_percent", 1), ("pcie_width", dev / "current_link_width", 1),
-            ("power", sensor / "power1_input", 1e6), ("power", sensor / "power1_average", 1e6),
-            ("power_limit", sensor / "power1_cap", 1e6), ("temp", sensor / "temp1_input", 1000),
-            ("clock_mhz", dev.parent / "gt_cur_freq_mhz", 1),
-            ("clock_mhz", dev.parent / "gt/gt0/rps_cur_freq_mhz", 1),
-            ("clock_mhz", dev / "tile0/gt0/freq0/cur_freq", 1),
-        ):
-            try:
-                card[key] = int(filename.read_text()) / scale
-            except (OSError, ValueError, OverflowError):
-                pass
-        try:
-            speed = float((dev / "current_link_speed").read_text().split()[0])
-            card["pcie_gen"] = (2.5, 5, 8, 16, 32, 64).index(speed) + 1
-        except (OSError, IndexError, ValueError):
-            pass
-        if intel and card.get("mem_total") and card["name"] == "Intel Graphics":
-            card["name"] = "Intel Arc"
-    return cards
+            ordered_cards.append((card, intel))
+        _read_drm_sysfs(card, e["dev"], intel=intel)
+    result_cards: list[dict[str, Any]] = []
+    for card, intel in ordered_cards:
+        if not intel:
+            _apply_amd_memory_policy(card, None)
+        result_cards.append(_clean_card(card))
+    return result_cards
 
 
 def _gpu_readings() -> list[dict[str, Any]]:
@@ -1496,7 +2079,7 @@ def monitor_readings(snapshot: Mapping[str, Any], model: str) -> dict[str, Any]:
     for i, card in enumerate(cards):
         if not isinstance(card, Mapping):
             continue
-        gpu = numbers(card, "index util mem_used mem_total power power_limit temp pcie_gen pcie_width integrated clock_mhz")
+        gpu = numbers(card, "index util mem_used mem_total vram_dedicated power power_limit temp pcie_gen pcie_width integrated clock_mhz")
         gpu.setdefault("index", i)
         gpu["name"] = str(card.get("name") or f"GPU {i}")[:100]
         gpus.append(gpu)

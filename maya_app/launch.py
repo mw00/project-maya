@@ -3132,7 +3132,7 @@ def _print_top_help() -> None:
     print(
         "usage: maya [command] [options]\n"
         "\n"
-        "MayaEngine v2.0.2 installed launcher & CLI\n"
+        "MayaEngine v2.0.3 installed launcher & CLI\n"
         "\n"
         "commands:\n"
         "  launch               Start verified MayaEngine installation (default when no command given)\n"
@@ -3260,7 +3260,7 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
         _print_top_help()
         return 0
     if clean_raw and clean_raw[0] == "--version":
-        print("MayaEngine 2.0.2")
+        print("MayaEngine 2.0.3")
         return 0
     if clean_raw and clean_raw[0] == "paths":
         paths_tail = clean_raw[1:]

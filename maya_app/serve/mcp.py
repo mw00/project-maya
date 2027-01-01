@@ -417,7 +417,7 @@ class _StdioMCPClient:
         env: Mapping[str, str] | None = None,
         timeout: float = MCP_DEFAULT_TIMEOUT_S,
         start_timeout: float = MCP_DEFAULT_START_TIMEOUT_S,
-        client_version: str = "2.0.2",
+        client_version: str = "2.0.3",
     ) -> None:
         self.name = name
         self.command = [str(c) for c in command]
@@ -1243,7 +1243,7 @@ class _StreamableHTTPMCPClient:
         allow_loopback: bool = False,
         timeout: float = MCP_DEFAULT_TIMEOUT_S,
         start_timeout: float = MCP_DEFAULT_START_TIMEOUT_S,
-        client_version: str = "2.0.2",
+        client_version: str = "2.0.3",
         controller_port: int | None = None,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
@@ -1980,7 +1980,7 @@ class ServerMCPManager:
         cfg: MCPConfig,
         *,
         controller_port: int | None = None,
-        client_version: str = "2.0.2",
+        client_version: str = "2.0.3",
     ) -> int:
         """Activate all active servers from a validated ``MCPConfig`` staging discovery OFF the registry lock (1A)."""
         with self._lock:

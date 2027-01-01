@@ -14,7 +14,7 @@ RUNTIME_DIR=""
 ALLOW_DEV_UNSIGNED=0
 REQUIRE_RUNTIME=0
 TEST_PUBKEY_HEX=""
-VERSION="2.0.2"
+VERSION="2.0.3"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -29,7 +29,7 @@ while [ $# -gt 0 ]; do
     --test-pubkey-hex) TEST_PUBKEY_HEX="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     -h|--help)
-      echo "usage: $0 --out <installer.sh> --signed-bundle <bundle.zip> --signing-key-file <seed> [--runtime-dir <dir>] [--require-runtime] [--version 2.0.2]"
+      echo "usage: $0 --out <installer.sh> --signed-bundle <bundle.zip> --signing-key-file <seed> [--runtime-dir <dir>] [--require-runtime] [--version 2.0.3]"
       exit 0
       ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;

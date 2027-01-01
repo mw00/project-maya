@@ -34,9 +34,10 @@
 namespace maya::exec {
 
 enum class ExpertTier : uint8_t {
-    Disk = 0,
-    Ram  = 1,
-    Vram = 2,
+    Disk    = 0,
+    Ram     = 1,
+    Vram    = 2,
+    Unowned = 3,
 };
 
 // #2113: Thread-safe RAII worker pool supporting concurrent multi-caller batch
@@ -174,6 +175,7 @@ struct LateAllocDecision {
 
 struct ExpertPoolStats {
     uint64_t total_experts        = 0;
+    uint64_t unowned_experts      = 0;
     uint64_t vram_experts         = 0;
     uint64_t ram_experts          = 0;
     uint64_t disk_experts         = 0;
@@ -315,6 +317,12 @@ public:
         uint32_t layer_id     = 0;
         uint32_t n_expert     = 0;
         uint64_t expert_bytes = 0;  // aligned bytes per expert across coupled tensors
+        uint32_t owner_mod    = 1;  // >1: rank owns experts with (expert_id % owner_mod) == owner_rank
+        uint32_t owner_rank   = 0;
+
+        bool owns_expert(uint32_t e) const noexcept {
+            return owner_mod <= 1u || (e % owner_mod) == owner_rank;
+        }
     };
 
     // Full-model logical-to-physical mapping for NCEPROF1 profiles (built before stage splits)
@@ -422,6 +430,8 @@ public:
     bool all_vram(uint32_t g) const;
     bool all_gpu_accessible(uint32_t g) const;
     bool has_ram_experts(uint32_t g) const;
+    bool owns_expert(uint32_t g, uint32_t e) const;
+    uint32_t group_owned_count(uint32_t g) const { return groups_.at(g).owned_count; }
     uint32_t group_ram_count(uint32_t g) const { return groups_.at(g).ram_count; }
     const ExpertPoolStats &stats() const { return stats_; }
     void note_hysteresis_skips(uint64_t n) { stats_.hysteresis_skips += n; }
@@ -441,9 +451,10 @@ private:
     struct GroupState {
         GroupSpec          spec;
         std::vector<Entry> entries;
-        uint32_t           vram_count = 0;
-        uint32_t           ram_count  = 0;
-        uint32_t           disk_count = 0;
+        uint32_t           owned_count = 0;
+        uint32_t           vram_count  = 0;
+        uint32_t           ram_count   = 0;
+        uint32_t           disk_count  = 0;
     };
 
     void recompute_tier_stats();
@@ -491,9 +502,12 @@ public:
     ExpertPool &operator=(const ExpertPool &) = delete;
 
     // Register a MoE layer's coupled 3-D expert tensors (1..3 tensors sharing n_expert).
+    // When owner_mod > 1, this rank owns only experts with (expert_id % owner_mod) == owner_rank;
+    // unowned IDs preserve global indexing while consuming zero VRAM, RAM, or Disk budget.
     // Returns the group handle.
     uint32_t register_group(uint32_t layer_id, uint32_t n_expert,
-                            const std::vector<const q4::gguf_tensor *> &tensors);
+                            const std::vector<const q4::gguf_tensor *> &tensors,
+                            uint32_t owner_mod = 1u, uint32_t owner_rank = 0u);
 
     // #2119: Configure external VRAM reserve consumers before or after finalize().
     void set_external_reserve(const ExternalVramReserve &ext);
@@ -636,6 +650,11 @@ public:
 
     uint32_t disk_ring_slots(uint32_t group) const;
     uint64_t disk_ring_bytes(uint32_t group) const;
+    // The staging area the layers of a card share for experts held on the drive (0 when none).
+    uint64_t stage_arena_bytes() const { return stage_arena_bytes_; }
+    // Tests: the RAM tier bytes the pools of this process hold that may use pageable RAM.
+    static uint64_t test_pageable_ram_tier_bytes_held() noexcept;
+    static void     test_add_pageable_ram_tier_bytes_held(int64_t delta) noexcept;
     uint64_t live_device_bytes() const;
     uint64_t peak_device_bytes() const;
 
@@ -802,10 +821,16 @@ private:
     };
 
     struct GroupRuntime {
-        uint32_t                   group_id     = 0;
-        uint32_t                   layer_id     = 0;
-        uint32_t                   n_expert     = 0;
-        uint64_t                   expert_bytes = 0;
+        uint32_t                   group_id      = 0;
+        uint32_t                   layer_id      = 0;
+        uint32_t                   n_expert      = 0;
+        uint32_t                   owner_mod     = 1;
+        uint32_t                   owner_rank    = 0;
+        uint32_t                   owned_experts = 0;
+        uint64_t                   expert_bytes  = 0;
+        bool owns_expert(uint32_t e) const noexcept {
+            return owner_mod <= 1u || (e % owner_mod) == owner_rank;
+        }
         std::vector<TensorRuntime> tensors;
         // Per-slot base pointers for VRAM and RAM slabs (indexed by policy slot).
         std::vector<uint8_t *>     vram_slot_ptrs;
@@ -823,16 +848,24 @@ private:
         std::vector<uint64_t>      disk_ring_slot_gen;  // generation tag of current occupant in ring slot
         std::vector<int32_t>       expert_ring_slot;    // current ring slot backing expert e, or -1
         std::vector<uint64_t>      expert_ring_gen;     // generation tag matching disk_ring_slot_gen
-        uint64_t                   disk_ring_gen_seq = 0;
-        uint32_t                   disk_ring_cursor  = 0;
-        bool                       disk_ring_missing = false;
-        bool                       quarantined       = false;
+        uint64_t                   disk_ring_gen_seq   = 0;
+        uint32_t                   disk_ring_cursor    = 0;
+        bool                       disk_ring_missing   = false;
+        // While the group leases the pool's staging area these hold its own small ring.
+        void                      *disk_ring_own_ptr   = nullptr;
+        uint64_t                   disk_ring_own_bytes = 0;
+        uint32_t                   disk_ring_own_slots = 0;
+        bool                       disk_ring_leased    = false;
+        bool                       quarantined         = false;
     };
 
     void *alloc_tracked(size_t bytes, q4_mem kind);
     void *try_alloc_aux_pinned_locked(size_t bytes);
     bool free_tracked(void *&p, q4_mem kind) noexcept;
     void free_tracked_val(void *p, q4_mem kind) noexcept { (void) free_tracked(p, kind); }
+    void *lease_stage_arena_locked(q4_dev_ops &ops, const q4_launch &launch, uint32_t group, uint64_t need_bytes);
+    void  detach_stage_arena_holder_locked(q4_dev_ops &ops, const q4_launch &launch);
+    void  account_pageable_ram_tier_locked() noexcept;
     int32_t register_chunk_locked(const AllocChunk &chunk);
     int32_t add_chunk_locked(const AllocChunk &ch) { return register_chunk_locked(ch); }
     void retain_undrained_alloc_locked(void *&p, uint64_t bytes, q4_mem kind, bool pageable) noexcept;
@@ -1017,6 +1050,11 @@ private:
     q4::gguf_model_file::mmap_lease persistent_mmap_lease_;
     HostMemoryQueryFn              host_mem_query_;
     DeviceLedgerRemainingFn        device_ledger_remaining_fn_;
+    void                          *stage_arena_ptr_           = nullptr;
+    uint64_t                       stage_arena_bytes_         = 0;
+    uint64_t                       stage_arena_planned_bytes_ = 0;
+    int32_t                        stage_arena_holder_        = -1;
+    uint64_t                       pageable_ram_tier_counted_ = 0;
     std::string                    quarantine_reason_;
     std::atomic<bool>              vision_borrow_active_{false};
 };
