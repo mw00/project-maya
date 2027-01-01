@@ -126,7 +126,10 @@ def download_model(plan: ModelPlan, models_dir: Path, *,
                     raise DownloadError(f"Unsafe download destination: {target.name}")
             if not dest.exists():
                 offset = part.stat().st_size if part.exists() else 0
-                needed += asset.size - (offset if offset <= asset.size else 0)
+                if offset > asset.size:
+                    part.unlink()
+                    offset = 0
+                needed += asset.size - offset
         free = shutil.disk_usage(folder).free
         if needed > free:
             raise DownloadError(f"Insufficient disk space: need {needed:,} more bytes, {free:,} free.")
@@ -173,7 +176,11 @@ def register_download(receipt: DownloadedModel, data_dir: Path, configs_dir: Pat
     if any(_is_reparse_or_link_path(p) for p in (data_dir, configs_dir, config)):
         raise InstallError("Refusing a linked managed configuration path")
     manager = InstallManager(data_dir, cancel_controller=controller)
-    imported = manager.import_model_dir(root, model_id=plan.model, commit=False)
+    # A per-quant library ID is a custom label, so the importer skips its catalog family check.
+    imported = manager.import_model_dir(root, model_id=config.stem, commit=False)
+    family = imported["model_identity"].get("canonical_family")
+    if family != plan.model:
+        raise InstallError(f"Downloaded model family {family!r} does not match {plan.model!r}.")
     receipt.bind_import(imported)
     entry = resolve_catalog_model(plan.model)
     weight = Path(BootstrapRunner._select_weight_path_for_quant(
