@@ -163,6 +163,11 @@ __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_x_bf16_entry(const q4a_tc_x a)
     q4k_tc_x_bf16<Q4_TC_NT>(q4_item(), a);
 }
 
+template <uint32_t WTYPE>
+__global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_w_bf16_entry(const q4a_tc_w a) {
+    q4k_tc_w_bf16<Q4_TC_NT, WTYPE>(q4_item(), a);
+}
+
 template <int BM, int BN, uint32_t WTYPE>
 __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_hgemm_hip_bf16_entry(const q4a_tc_gemm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -552,6 +557,21 @@ void q4g_tc_launch_hgemm_x22(q4g_stream_t s, const q4a_tc_gemm & g, int scale_n_
 }
 
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+void q4g_tc_dequant_w_bf16(q4g_stream_t s, const q4a_tc_w & wa) {
+    const int64_t tot_blk = (int64_t) wa.n_rows * (int64_t) (wa.w.n_in >> 5);
+    const unsigned gx     = (unsigned) ((tot_blk + (Q4_TC_NT >> 2) - 1) / (Q4_TC_NT >> 2));
+    void (*k)(const q4a_tc_w) = nullptr;
+    switch (wa.w.type) {
+        case q4::T_Q8_0: k = &q4k_tc_w_bf16_entry<q4::T_Q8_0>; break;
+        case q4::T_Q4_K: k = &q4k_tc_w_bf16_entry<q4::T_Q4_K>; break;
+        case q4::T_Q5_K: k = &q4k_tc_w_bf16_entry<q4::T_Q5_K>; break;
+        case q4::T_Q6_K: k = &q4k_tc_w_bf16_entry<q4::T_Q6_K>; break;
+        default: return;
+    }
+    Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) Q4_TC_NT), 0u, s, wa);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 template <uint32_t WTYPE>
 void q4g_tc_launch_hgemm_hip_bf16_t(q4g_stream_t s, const q4a_tc_gemm & g, int n_cu) {
     q4g_tc_tile tile{64, 64};
@@ -712,15 +732,28 @@ bool q4g_tc_bf16_direct_ok(const q4_wdesc & w) {
 
 bool q4g_tc_hip_bf16_direct_ok(const q4_wdesc & w) {
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
-    if (w.data == nullptr || w.experts != nullptr || w.n_in <= 0 ||
-        ((uintptr_t) w.data & 15u) != 0u || (w.row_bytes & 15u) != 0u) {
+    if (w.data == nullptr || w.experts != nullptr || w.n_in <= 0) {
         return false;
     }
     if (w.type == q4::T_BF16) {
-        return (w.n_in & 63) == 0 && w.row_bytes == (uint64_t) w.n_in * 2u;
+        return ((uintptr_t) w.data & 15u) == 0u && (w.row_bytes & 15u) == 0u && (w.n_in & 63) == 0 &&
+               w.row_bytes == (uint64_t) w.n_in * 2u;
     }
     if (w.type == q4::T_I8G128) {
-        return (w.n_in & 127) == 0 && w.row_bytes == q4_i8g128_row_bytes(w.n_in);
+        return ((uintptr_t) w.data & 15u) == 0u && (w.row_bytes & 15u) == 0u && (w.n_in & 127) == 0 &&
+               w.row_bytes == q4_i8g128_row_bytes(w.n_in);
+    }
+    if (w.type == q4::T_Q8_0) {
+        return (w.n_in & 63) == 0 && w.row_bytes == (uint64_t) (w.n_in >> 5) * 34u;
+    }
+    if (w.type == q4::T_Q4_K) {
+        return (w.n_in & 255) == 0 && w.row_bytes == (uint64_t) (w.n_in >> 8) * 144u;
+    }
+    if (w.type == q4::T_Q5_K) {
+        return (w.n_in & 255) == 0 && w.row_bytes == (uint64_t) (w.n_in >> 8) * 176u;
+    }
+    if (w.type == q4::T_Q6_K) {
+        return (w.n_in & 255) == 0 && w.row_bytes == (uint64_t) (w.n_in >> 8) * 210u;
     }
     return false;
 #else
@@ -807,11 +840,40 @@ void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool r
         ga.ldk     = ldk;
         ga.is_f8   = 0;
         ga.swz     = swz;
-        const int eff_cu = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 0;
-        if (a.w.type == q4::T_I8G128) {
-            q4g_tc_launch_hgemm_hip_bf16_t<q4::T_I8G128>(s, ga, eff_cu);
-        } else {
-            q4g_tc_launch_hgemm_hip_bf16_t<q4::T_BF16>(s, ga, eff_cu);
+        const int  eff_cu    = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 0;
+        const bool is_quant  = (a.w.type == q4::T_Q8_0 || a.w.type == q4::T_Q4_K || a.w.type == q4::T_Q5_K ||
+                                a.w.type == q4::T_Q6_K);
+        // For T > 512 (many token tiles reusing each weight row), 1-pass vectorized Q->BF16 into MALL-resident w16
+        // avoids 16-32x redundant dequant VALU inside the GEMM K-loop and unlocks the 128x256 BF16 tile.
+        if (is_quant && a.T > 512 && b.w16 != nullptr && b.cap_w16 >= (uint64_t) ldk * 128u) {
+            int64_t strip = (int64_t) (b.cap_w16 / (uint64_t) ldk);
+            strip         = (strip / 128) * 128;
+            if (strip < 128) {
+                strip = a.w.n_out;
+            }
+            for (int32_t r0 = 0; r0 < a.w.n_out; r0 += (int32_t) strip) {
+                const int32_t nr = (a.w.n_out - r0 < strip) ? (a.w.n_out - r0) : (int32_t) strip;
+                q4a_tc_w      wa{};
+                wa.w       = a.w;
+                wa.row_off = r0;
+                wa.n_rows  = nr;
+                wa.ldk     = ldk;
+                wa.w16     = b.w16;
+                q4g_tc_dequant_w_bf16(s, wa);
+                ga.w16     = b.w16;
+                ga.row_off = r0;
+                ga.n_rows  = nr;
+                q4g_tc_launch_hgemm_hip_bf16_t<q4::T_BF16>(s, ga, eff_cu);
+            }
+            return;
+        }
+        switch (a.w.type) {
+            case q4::T_I8G128: q4g_tc_launch_hgemm_hip_bf16_t<q4::T_I8G128>(s, ga, eff_cu); break;
+            case q4::T_Q8_0:   q4g_tc_launch_hgemm_hip_bf16_t<q4::T_Q8_0>(s, ga, eff_cu); break;
+            case q4::T_Q4_K:   q4g_tc_launch_hgemm_hip_bf16_t<q4::T_Q4_K>(s, ga, eff_cu); break;
+            case q4::T_Q5_K:   q4g_tc_launch_hgemm_hip_bf16_t<q4::T_Q5_K>(s, ga, eff_cu); break;
+            case q4::T_Q6_K:   q4g_tc_launch_hgemm_hip_bf16_t<q4::T_Q6_K>(s, ga, eff_cu); break;
+            default:           q4g_tc_launch_hgemm_hip_bf16_t<q4::T_BF16>(s, ga, eff_cu); break;
         }
         return;
     }
@@ -1036,8 +1098,15 @@ void q4g_hc_down_hip_bf16(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & a1, 
     }
     const dim3   gr((unsigned) ((a0.w.n_out + 127) / 128), (unsigned) ((a0.T + 127) / 128), 1u);
     const size_t sm = q4k_tc_hc_down_hip_bf16_lds();
-    auto *       k  = (a0.w.type == q4::T_I8G128) ? &q4k_tc_hc_down_hip_bf16_entry<q4::T_I8G128>
-                                                  : &q4k_tc_hc_down_hip_bf16_entry<q4::T_BF16>;
+    void (*k)(const q4a_mm, const q4a_mm, const uint16_t *, int32_t) = &q4k_tc_hc_down_hip_bf16_entry<q4::T_BF16>;
+    switch (a0.w.type) {
+        case q4::T_I8G128: k = &q4k_tc_hc_down_hip_bf16_entry<q4::T_I8G128>; break;
+        case q4::T_Q8_0:   k = &q4k_tc_hc_down_hip_bf16_entry<q4::T_Q8_0>; break;
+        case q4::T_Q4_K:   k = &q4k_tc_hc_down_hip_bf16_entry<q4::T_Q4_K>; break;
+        case q4::T_Q5_K:   k = &q4k_tc_hc_down_hip_bf16_entry<q4::T_Q5_K>; break;
+        case q4::T_Q6_K:   k = &q4k_tc_hc_down_hip_bf16_entry<q4::T_Q6_K>; break;
+        default: break;
+    }
     Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, a0, a1, b.x16, ldk);
     Q4G_CHECK(Q4G(GetLastError)());
 #else
@@ -1144,8 +1213,15 @@ void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & 
         ga.swz     = swz;
         const dim3       grid((unsigned) a.n_embd / 32, (unsigned) (a.T + 63) / 64);
         constexpr size_t sm = q4k_tc_hgemm_amd_lds<128, 64>();
-        auto *           k  = (a.w_up.type == q4::T_I8G128) ? &q4k_tc_mix4_hip_bf16_entry<q4::T_I8G128>
-                                                            : &q4k_tc_mix4_hip_bf16_entry<q4::T_BF16>;
+        void (*k)(const q4a_tc_gemm, const float *, int) = &q4k_tc_mix4_hip_bf16_entry<q4::T_BF16>;
+        switch (a.w_up.type) {
+            case q4::T_I8G128: k = &q4k_tc_mix4_hip_bf16_entry<q4::T_I8G128>; break;
+            case q4::T_Q8_0:   k = &q4k_tc_mix4_hip_bf16_entry<q4::T_Q8_0>; break;
+            case q4::T_Q4_K:   k = &q4k_tc_mix4_hip_bf16_entry<q4::T_Q4_K>; break;
+            case q4::T_Q5_K:   k = &q4k_tc_mix4_hip_bf16_entry<q4::T_Q5_K>; break;
+            case q4::T_Q6_K:   k = &q4k_tc_mix4_hip_bf16_entry<q4::T_Q6_K>; break;
+            default: break;
+        }
         Q4_LAUNCH(k, grid, dim3(Q4_TC_NT), sm, s, ga, a.xn, a.ldx);
         Q4G_CHECK(Q4G(GetLastError)());
         return;
@@ -1264,7 +1340,8 @@ void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & 
 }
 
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
-void q4g_hc_up_mix_hip_bf16_direct(q4g_stream_t s, const q4a_hc_mix & a, const uint16_t * xn16, int32_t ldx16) {
+void q4g_hc_up_mix_hip_bf16_direct(q4g_stream_t s, const q4a_hc_mix & a, const uint16_t * xn16, int32_t ldx16,
+                                   uint16_t * w16_scratch, uint64_t cap_w16) {
     if (a.T <= 0 || a.n_embd <= 0 || a.hc <= 0) {
         return;
     }
@@ -1282,20 +1359,49 @@ void q4g_hc_up_mix_hip_bf16_direct(q4g_stream_t s, const q4a_hc_mix & a, const u
 
     q4a_tc_gemm ga{};
     ga.mm      = gm;
+    ga.w16     = nullptr;
     ga.x16     = nullptr;
     ga.row_off = 0;
     ga.n_rows  = D;
     ga.ldk     = ldk;
     ga.swz     = 0;
+    const bool is_quant = (a.w_up.type == q4::T_Q8_0 || a.w_up.type == q4::T_Q4_K || a.w_up.type == q4::T_Q5_K ||
+                           a.w_up.type == q4::T_Q6_K);
+    uint32_t wtype_run  = a.w_up.type;
+    if (is_quant && a.T > 512 && w16_scratch != nullptr && cap_w16 >= (uint64_t) D * (uint64_t) ldk) {
+        q4a_tc_w wa{};
+        wa.w       = a.w_up;
+        wa.row_off = 0;
+        wa.n_rows  = D;
+        wa.ldk     = ldk;
+        wa.w16     = w16_scratch;
+        q4g_tc_dequant_w_bf16(s, wa);
+        ga.w16    = w16_scratch;
+        wtype_run = q4::T_BF16;
+    }
     const dim3       grid((unsigned) a.n_embd / 32, (unsigned) (a.T + 63) / 64);
     constexpr size_t sm = q4k_tc_hgemm_amd_lds<128, 64>();
     if (xn16 != nullptr) {
-        auto * k = (a.w_up.type == q4::T_I8G128) ? &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_I8G128, true>
-                                                 : &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_BF16, true>;
+        void (*k)(const q4a_tc_gemm, const void *, int) = &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_BF16, true>;
+        switch (wtype_run) {
+            case q4::T_I8G128: k = &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_I8G128, true>; break;
+            case q4::T_Q8_0:   k = &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_Q8_0, true>; break;
+            case q4::T_Q4_K:   k = &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_Q4_K, true>; break;
+            case q4::T_Q5_K:   k = &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_Q5_K, true>; break;
+            case q4::T_Q6_K:   k = &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_Q6_K, true>; break;
+            default: break;
+        }
         Q4_LAUNCH(k, grid, dim3(Q4_TC_NT), sm, s, ga, (const void *) xn16, ldx16);
     } else {
-        auto * k = (a.w_up.type == q4::T_I8G128) ? &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_I8G128, false>
-                                                 : &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_BF16, false>;
+        void (*k)(const q4a_tc_gemm, const void *, int) = &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_BF16, false>;
+        switch (wtype_run) {
+            case q4::T_I8G128: k = &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_I8G128, false>; break;
+            case q4::T_Q8_0:   k = &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_Q8_0, false>; break;
+            case q4::T_Q4_K:   k = &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_Q4_K, false>; break;
+            case q4::T_Q5_K:   k = &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_Q5_K, false>; break;
+            case q4::T_Q6_K:   k = &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_Q6_K, false>; break;
+            default: break;
+        }
         Q4_LAUNCH(k, grid, dim3(Q4_TC_NT), sm, s, ga, (const void *) a.xn, a.ldx);
     }
     Q4G_CHECK(Q4G(GetLastError)());
@@ -1463,6 +1569,12 @@ void q4g_gemm_tc_check() {
                          "q4k_tc_mix4_hip_bf16_direct<I8G128,true>");
         q4g_check_kernel(&q4k_tc_hc_down_hip_bf16_entry<q4::T_BF16>, Q4_TC_NT, "q4k_tc_hc_down_hip_bf16<BF16>");
         q4g_check_kernel(&q4k_tc_hc_down_hip_bf16_entry<q4::T_I8G128>, Q4_TC_NT, "q4k_tc_hc_down_hip_bf16<I8G128>");
+        q4g_check_kernel(&q4k_tc_w_bf16_entry<q4::T_Q8_0>, Q4_TC_NT, "q4k_tc_w_bf16<Q8_0>");
+        q4g_check_kernel(&q4k_tc_hgemm_hip_bf16_entry<128, 128, q4::T_Q8_0>, Q4_TC_NT,
+                         "q4k_tc_hgemm_hip_bf16<128,128,Q8_0>");
+        q4g_check_kernel(&q4k_tc_mix4_hip_bf16_direct_entry<q4::T_Q8_0, true>, Q4_TC_NT,
+                         "q4k_tc_mix4_hip_bf16_direct<Q8_0,true>");
+        q4g_check_kernel(&q4k_tc_hc_down_hip_bf16_entry<q4::T_Q8_0>, Q4_TC_NT, "q4k_tc_hc_down_hip_bf16<Q8_0>");
         q4g_check_kernel(&q4k_tc_hgemm_hip_i8g128_entry<128, 128>, Q4_TC_NT, "q4k_tc_hgemm_hip_i8g128<128,128>");
         q4g_check_kernel(&q4k_tc_hgemm_hip_i8g128_entry<128, 64>, Q4_TC_NT, "q4k_tc_hgemm_hip_i8g128<128,64>");
         q4g_check_kernel(&q4k_tc_hgemm_hip_i8g128_entry<64, 128>, Q4_TC_NT, "q4k_tc_hgemm_hip_i8g128<64,128>");

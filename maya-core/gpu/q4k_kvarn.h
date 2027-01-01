@@ -53,6 +53,7 @@ Q4_DEV void seal(const q4_item & it, unsigned char * lds, const uint16_t * input
     const int t = it.tid(), lane = t % 32, group = t / 32;
     constexpr int groups = seal_threads / 32;
     constexpr int nr = width / groups;
+    unsigned char * lds_base = lds;
     auto * sums = q4_lds_take<float[width]>(lds, groups);
     auto * squares = q4_lds_take<float[width]>(lds, groups);
     float * cols = q4_lds_take<float>(lds, width);
@@ -155,7 +156,6 @@ Q4_DEV void seal(const q4_item & it, unsigned char * lds, const uint16_t * input
         q4_sync(it);
     }
 
-    auto * meta = reinterpret_cast<uint16_t *>(tile);
     Q4_UNROLL
     for (int j = 0; j < 4; ++j) {
         float peak = 0.f;
@@ -164,14 +164,23 @@ Q4_DEV void seal(const q4_item & it, unsigned char * lds, const uint16_t * input
         sums[group][32 * j + lane] = peak;
     }
     q4_sync(it);
+    uint16_t scale_h = 0;
     if (t < width) {
         float scale = best[t];
         Q4_UNROLL
         for (int g = 0; g < groups; ++g) scale = fmaxf(scale, sums[g][t] / 32768.f);
-        meta[t] = q4_f32_to_f16(scale);
-        cols[t] = q4_f16_to_f32(meta[t]);
+        scale_h = q4_f32_to_f16(scale);
+        cols[t] = q4_f16_to_f32(scale_h);
     }
     q4_sync(it);
+    float col[4];
+    Q4_UNROLL
+    for (int j = 0; j < 4; ++j) col[j] = cols[32 * j + lane];
+    q4_sync(it);
+    static_assert(768 + width * 16 * 8 <= seal_lds_bytes, "seal LDS staging buffer must fit bits<=8");
+    uint8_t * stage = lds_base;
+    auto * meta = reinterpret_cast<uint16_t *>(stage);
+    if (t < width) meta[t] = scale_h;
     const int levels = (1 << bits) - 1;
     Q4_UNROLL
     for (int i = 0; i < nr; ++i) {
@@ -179,7 +188,7 @@ Q4_DEV void seal(const q4_item & it, unsigned char * lds, const uint16_t * input
         float lo = 65504.f, hi = -65504.f;
         Q4_UNROLL
         for (int j = 0; j < 4; ++j) {
-            x[i][j] /= cols[32 * j + lane];
+            x[i][j] /= col[j];
             lo = fminf(lo, x[i][j]);
             hi = fmaxf(hi, x[i][j]);
         }
@@ -200,12 +209,17 @@ Q4_DEV void seal(const q4_item & it, unsigned char * lds, const uint16_t * input
             for (int p = 0; p < bits; ++p) {
                 const auto mask = q4_ballot(it, (code >> p) & 1);
                 if (!lane) {
-                    auto * words = reinterpret_cast<uint32_t *>(tile + plane_offset(bits, row, p));
+                    auto * words = reinterpret_cast<uint32_t *>(stage + plane_offset(bits, row, p));
                     words[j] = uint32_t(mask >> (q4_lane(it) & 32));
                 }
             }
         }
     }
+    q4_sync(it);
+    const int nwords = tile_bytes(bits) / 4;
+    const auto * src32 = reinterpret_cast<const uint32_t *>(stage);
+    auto * dst32 = reinterpret_cast<uint32_t *>(tile);
+    for (int w = t; w < nwords; w += seal_threads) dst32[w] = src32[w];
 }
 
 }  // namespace q4::kvarn
