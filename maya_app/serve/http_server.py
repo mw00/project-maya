@@ -5443,7 +5443,15 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         image_counts: list[dict[str, Any]] = []
         total_vision_tokens = 0
         vision_exact = True
+        # Qwen4 validates that picture placeholders use the image token id it
+        # advertises in INFO (e.g. 248056); a generic pad id is refused.
         pad_tid = 0
+        _engine_info = getattr(getattr(self.server, "engine", None), "info", None)
+        if isinstance(_engine_info, Mapping):
+            try:
+                pad_tid = int(_engine_info.get("image_token", 0) or 0)
+            except (TypeError, ValueError):
+                pass
 
         if not decoded_images:
             return list(tokenizer.encode(rendered)), mmi_pics, image_counts, 0, True

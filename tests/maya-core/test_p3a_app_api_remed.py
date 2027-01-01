@@ -564,6 +564,8 @@ class TestPhase3AWebSupervisorAndAPIs(unittest.TestCase):
             EngineEvent(kind="done", done=DoneStats(generated=1, prompt_tokens=4, finish="stop")),
         ]
         eng = _ScriptedEngine(model_id="qwen4moe", running=True, responses=[evs, evs])
+        # Qwen4 validates each picture placeholder against the engine's image token.
+        eng.info["image_token"] = 4242
         srv = create_server(eng, host="127.0.0.1", port=0, model_id="qwen4moe", tokenizer=tok)
         with srv:
             png_b64 = base64.b64encode(png).decode("ascii")
@@ -586,6 +588,7 @@ class TestPhase3AWebSupervisorAndAPIs(unittest.TestCase):
             )
             self.assertEqual(st, 200)
             self.assertIsNotNone(eng.requests[0].pictures_path)
+            self.assertIn(4242, eng.requests[0].prompt_ids)
             # Temp MMI1 file cleaned up after generation completes.
             self.assertFalse(Path(str(eng.requests[0].pictures_path)).exists())
 
