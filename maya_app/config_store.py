@@ -119,35 +119,12 @@ LEGACY_CONFIG_KEY_MAP: Mapping[str, str] = {
     "threads": "settings.cpu_threads",
     "cpu_threads": "settings.cpu_threads",
     "prefill": "settings.prefill_chunk",
-    "prefill_chunk": "settings.prefill_chunk",
-    "parallel": "settings.parallel",
-    "drafting": "settings.drafting",
-    "spec_min_p": "settings.spec_min_p",
-    "vram_reserve_mib": "settings.vram_reserve_mib",
-    "reserve_gb": "settings.reserve_gb",
-    "layer_split": "settings.layer_split",
-    "prompt_cache": "settings.prompt_cache",
-    "expert_cache": "settings.expert_cache",
-    "kv_streaming": "settings.kv_streaming",
-    "kv_resident": "settings.kv_resident",
-    "mmproj": "settings.mmproj",
-    "ple": "settings.ple",
-    "mtp": "settings.mtp",
-    "dflash": "settings.dflash",
-    "dspark": "settings.dspark",
-    "dfly2": "settings.dfly2",
-    "ablate": "settings.ablate",
-    "ablate_default": "settings.ablate_default",
-    "control_vector": "settings.control_vector",
-    "cvec_mode": "settings.cvec_mode",
-    "cvec_dir": "settings.cvec_dir",
-    "temperature": "settings.temperature",
-    "top_p": "settings.top_p",
-    "min_p": "settings.min_p",
-    "top_k": "settings.top_k",
-    "seed": "settings.seed",
-    "greedy": "settings.greedy",
-    "repeatable": "settings.repeatable",
+    **{key: f"settings.{key}" for key in (
+        "prefill_chunk", "parallel", "drafting", "spec_min_p", "vram_reserve_mib", "reserve_gb",
+        "layer_split", "prompt_cache", "expert_cache", "kv_streaming", "kv_resident", "mmproj",
+        "ple", "mtp", "dflash", "dspark", "dfly2", "ablate", "ablate_default", "control_vector",
+        "cvec_mode", "cvec_dir", "temperature", "top_p", "min_p", "top_k", "seed", "greedy", "repeatable",
+    )},
     # Server settings
     "port": "server.port",
     "host": "server.host",
@@ -1001,28 +978,36 @@ def _parse_arg_pairs(args: Sequence[str]) -> List[Tuple[str, Optional[str]]]:
 
 
 def _flatten_arg_pairs(pairs: Sequence[Tuple[str, Optional[str]]]) -> List[str]:
-    out: List[str] = []
-    for flag, val in pairs:
-        out.append(flag)
-        if val is not None:
-            out.append(val)
-    return out
+    return [token for pair in pairs for token in pair if token is not None]
 
 
 def _coerce_arg_value(kind: str, raw: str) -> Any:
-    if kind == "int":
-        try:
-            return int(raw, 10)
-        except ValueError:
-            return raw
-    if kind == "auto_int":
-        if raw.strip().lower() == "auto":
-            return "auto"
+    if kind == "auto_int" and raw.strip().lower() == "auto":
+        return "auto"
+    if kind in ("int", "auto_int"):
         try:
             return int(raw, 10)
         except ValueError:
             return raw
     return raw
+
+
+def _legacy_ablate_settings(meta: Mapping[str, Any]) -> Dict[str, Any]:
+    """Extract only engine settings from a v1.2.x refusal direction record."""
+    path = meta.get("file", "")
+    if not isinstance(path, str):
+        raise ConfigStoreError("setting 'ablate' must be a string")
+    fields = {f"ablate_{k}": meta[k] for k in ("scale", "layer") if k in meta}
+    if path.strip():
+        fields["ablate"] = path
+    if "default" in meta:
+        toggle = meta["default"]
+        if isinstance(toggle, bool):
+            toggle = "on" if toggle else "off"
+        if toggle not in ("on", "off"):
+            raise ConfigStoreError("setting 'ablate_default' must be a boolean or 'on'/'off'")
+        fields["ablate_default"] = toggle
+    return fields
 
 
 def _empty_user_overrides() -> Dict[str, Any]:
@@ -1206,6 +1191,7 @@ def migrate_legacy_config(
     if extra_key_map:
         key_map.update(extra_key_map)
 
+    ablate_opts: Optional[Dict[str, Any]] = None
     canonical_top_keys = set(canonical.keys()) | {"core_engine"} | _MCP_TOP_KEYS
     for key, value in raw.items():
         if key in canonical_top_keys or value is None:
@@ -1213,6 +1199,13 @@ def migrate_legacy_config(
         if key in key_map:
             target = key_map[key]
             _mark_migrated(key)
+            if key == "ablate" and target == "settings.ablate":
+                if isinstance(value, Mapping):
+                    ablate_opts = _legacy_ablate_settings(value)
+                    continue
+                prior = canonical["settings"].get("ablate")
+                if not isinstance(value, str) or (prior is not None and not isinstance(prior, str)):
+                    raise ConfigStoreError("setting 'ablate' must be a string")
             if target == "model_id":
                 if not resolved_id and isinstance(value, str) and value.strip():
                     resolved_id = normalize_model_key(value)
@@ -1251,10 +1244,30 @@ def migrate_legacy_config(
             _mark_migrated("installer.family")
 
     # Migrate legacy CLI flags embedded inside `args`, keeping manual/canonical flags intact.
-    if isinstance(raw.get("args"), list):
-        _reject_app_only_saved_args(raw["args"], field_name="args")
+    args = raw.get("args")
+    if ablate_opts is not None:
+        from .cli import select_effective_saved_args, validate_engine_flag_value
+
+        # Keep the launcher's single effective list. Consuming its last flag must not activate stale aliases.
+        args = select_effective_saved_args(raw)
+        canonical.pop("extra_args", None)
+        for alias in ("args", "extra_args"):
+            canonical["settings"].pop(alias, None)
+        ablate_args: Dict[str, Any] = {}
+    if isinstance(args, list):
+        _reject_app_only_saved_args(args, field_name="args")
         kept_pairs: List[Tuple[str, Optional[str]]] = []
-        for flag, val in _parse_arg_pairs(raw["args"]):
+        for flag, val in _parse_arg_pairs(args):
+            # Only v1 direction records promote manual flags. The last runtime value wins over metadata.
+            if ablate_opts is not None and flag in ("--ablate", "--ablate-default", "--ablate-scale", "--ablate-layer"):
+                setting = flag[2:].replace("-", "_")
+                try:
+                    validate_engine_flag_value(setting, val, require_nonempty=True)
+                except ValueError as exc:
+                    raise ConfigStoreError(str(exc)) from exc
+                ablate_args[setting] = float(val) if setting == "ablate_scale" else val
+                _mark_migrated(f"args:{flag}")
+                continue
             if flag in _LEGACY_ARG_TO_FIELD and val is not None:
                 target, kind = _LEGACY_ARG_TO_FIELD[flag]
                 coerced = _coerce_arg_value(kind, val)
@@ -1263,6 +1276,13 @@ def migrate_legacy_config(
                 continue
             kept_pairs.append((flag, val))
         canonical["args"] = _flatten_arg_pairs(kept_pairs)
+
+    if ablate_opts is not None:
+        if not any(src.get("ablate") for src in (canonical["settings"], ablate_args, ablate_opts)):
+            ablate_opts.clear()
+        for key, value in (ablate_opts | ablate_args).items():
+            if canonical["settings"].get(key) in (None, ""):
+                canonical["settings"][key] = value
 
     if not resolved_id:
         raise ConfigStoreError("cannot determine canonical model_id for configuration")
@@ -1331,30 +1351,10 @@ def migrate_legacy_config(
         "kv_resident": (0, 2147483644),
         "n_predict": (0, 2147483647),
     }
-    _CORE_FLOAT_SETTINGS = {
-        "temperature",
-        "top_p",
-        "min_p",
-        "spec_min_p",
-        "ablate_scale",
-    }
+    _CORE_FLOAT_SETTINGS = {"temperature", "top_p", "min_p", "spec_min_p", "ablate_scale"}
     _CORE_STR_SETTINGS = {
-        "kv",
-        "draft",
-        "drafting",
-        "draft_model",
-        "dspark",
-        "dfly2",
-        "mtp",
-        "ple",
-        "reasoning",
-        "reasoning_effort",
-        "layer_split",
-        "kv_cold_dir",
-        "mmproj",
-        "vision",
-        "engram_table",
-        "ablate",
+        "kv", "draft", "drafting", "draft_model", "dspark", "dfly2", "mtp", "ple", "reasoning",
+        "reasoning_effort", "layer_split", "kv_cold_dir", "mmproj", "vision", "engram_table", "ablate",
     }
     if "settings" in raw and raw["settings"] is not None and not isinstance(raw["settings"], Mapping):
         raise ConfigStoreError("settings must be a JSON object")
