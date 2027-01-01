@@ -33,6 +33,7 @@
 #include "include/maya/ops.h"
 #include "include/maya/vision_lend.h"
 #include "multi_gpu_tp.h"
+#include "tp_comm_vram_policy.h"
 #include "tp_worker_pool.h"
 #include "q4_dev_forward.h"
 #include "q4_exl3_load.h"
@@ -1508,78 +1509,19 @@ void retire_raw_dev_ops_state(const q4_dev_ops *raw) noexcept {
     }
 }
 
-uint64_t estimate_tp_comm_per_dev_bytes(size_t n_devs, size_t max_floats, uint8_t eff_mode, bool full_p2p) noexcept {
-    if (n_devs <= 1u) return 0u;
-    const uint64_t n           = static_cast<uint64_t>(n_devs);
-    const uint64_t mf          = static_cast<uint64_t>(max_floats);
-    const uint64_t slot_stride = (mf > UINT64_MAX - 3ull) ? UINT64_MAX : ((mf + 3ull) & ~3ull);
-    const uint64_t bf16_bytes  = (slot_stride > UINT64_MAX / 2ull) ? UINT64_MAX : (slot_stride * 2ull);
-    const bool     p2p_direct  = (eff_mode == 1u || (eff_mode == 0u && full_p2p));
-    const bool     p2p_copy    = (eff_mode == 2u);
-    auto sat_add = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
-        return (b > UINT64_MAX - a) ? UINT64_MAX : (a + b);
-    };
-    auto sat_mul = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
-        if (a == 0u || b == 0u) return 0u;
-        return (a > UINT64_MAX / b) ? UINT64_MAX : (a * b);
-    };
-    auto env_enabled_default_on = [](const char *name) noexcept -> bool {
-        const char *e = std::getenv(name);
-        return !(e != nullptr && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0));
-    };
-    uint64_t total = p2p_direct ? sat_mul(2ull, bf16_bytes) : bf16_bytes;  // d_send_bf16
-    if (p2p_direct) {
-        total = sat_add(total, sat_mul(n - 1ull, sat_mul(2ull, bf16_bytes)));  // d_recv_bf16
-        if (full_p2p) {
-            // d_sync_recv[0..1] + d_sync_flags + d_sync_seq (q4g_tp_allreduce.cu:1854-1892)
-            if (env_enabled_default_on("MAYA_TP_DEVICE_SYNC")) {
-                constexpr uint64_t kSyncMaxFloats = 65536ull;  // q4k_tp_sync_max_floats
-                constexpr uint64_t kSyncMaxBlocks = 16ull;     // q4k_tp_sync_max_blocks
-                constexpr uint64_t kMaxRanks      = 8ull;      // q4k_tp_max_ranks
-                const uint64_t sync_recv_b  = sat_mul(n, sat_mul(kSyncMaxFloats, sizeof(uint16_t)));
-                const uint64_t sync_flags_b = kSyncMaxBlocks * kMaxRanks * sizeof(uint64_t);
-                const uint64_t sync_seq_b   = kSyncMaxBlocks * sizeof(uint64_t);
-                total = sat_add(total, sat_mul(2ull, sync_recv_b));
-                total = sat_add(total, sat_add(sync_flags_b, sync_seq_b));
-            }
-            // d_fast_buf[0..1] + d_fast_flag (kFast1kMaxFloats = 16384, q4g_tp_allreduce.cu:41,1984-1990)
-            if (env_enabled_default_on("MAYA_TP_1K_P2P")) {
-                constexpr uint64_t kFast1kMaxFloats = 16384ull;
-                constexpr uint64_t kMaxRanks        = 8ull;
-                const uint64_t fast_slot_b = sat_mul(n, sat_mul(kFast1kMaxFloats, sizeof(uint16_t)));
-                const uint64_t fast_flag_b = kMaxRanks * sizeof(uint64_t);
-                total = sat_add(total, sat_add(sat_mul(2ull, fast_slot_b), fast_flag_b));
-            }
-            // Graph barrier d_bar_recv_bf16 + d_bar_flags + d_bar_seq (q4k_tp_bar_slots = 4, q4g_tp_allreduce.cu:2001-2014)
-            const char *env_bar = std::getenv("MAYA_TP_GRAPH_AR");
-            const bool allow_bar = (env_bar == nullptr || std::strcmp(env_bar, "0") != 0);
-            if (allow_bar) {
-                constexpr uint64_t kBarSlots      = 4ull;   // q4k_tp_bar_slots
-                constexpr uint64_t kBarMaxBlocks  = 16ull;  // q4k_tp_bar_max_blocks
-                constexpr uint64_t kBarFlagStride = 16ull;  // q4k_tp_bar_flag_stride
-                const uint64_t bmax = std::min<uint64_t>(std::max<uint64_t>(mf, 4096ull), 32768ull);
-                const uint64_t bstr = (bmax + 7ull) & ~7ull;
-                const uint64_t bar_recv_b  = sat_mul(n, sat_mul(kBarSlots, sat_mul(bstr, sizeof(uint16_t))));
-                const uint64_t bar_flags_b = sat_mul(n, kBarSlots * kBarMaxBlocks * kBarFlagStride * sizeof(uint32_t));
-                const uint64_t bar_seq_b   = sizeof(uint32_t);
-                total = sat_add(total, sat_add(bar_recv_b, sat_add(bar_flags_b, bar_seq_b)));
-            }
-        }
-        // Multi-NUMA large-DMA d_h2d_bf16 staging buffer (q4g_tp_allreduce.cu:1950-1970)
-        const char *env_ldma = std::getenv("MAYA_TP_LARGE_DMA");
-        const bool large_dma_en = (env_ldma != nullptr && *env_ldma != '\0')
-                                      ? !(std::strcmp(env_ldma, "0") == 0 || std::strcmp(env_ldma, "off") == 0)
-                                      : (n_devs >= 5u);
-        if (max_floats >= 65536u && large_dma_en) {
-            total = sat_add(total, bf16_bytes);
-        }
-    } else if (p2p_copy) {
-        total = sat_add(total, sat_mul(n - 1ull, bf16_bytes));
-    } else {
-        // HostSummerBf16: d_h2d_bf16
-        total = sat_add(total, bf16_bytes);
+// Match q4g_tp_device_numa_node. The CUDA provider supplies a lowercase PCI
+// address for the runtime device, including when the device list is reordered.
+int tp_device_numa_node(const q4_dev_info &di) {
+#if defined(__linux__)
+    if (di.backend == "cuda" && !di.pci.empty() && di.pci.find('/') == std::string::npos) {
+        std::ifstream f("/sys/bus/pci/devices/" + di.pci + "/numa_node");
+        int node = -1;
+        if (f >> node) return node;
     }
-    return total;
+#else
+    (void) di;
+#endif
+    return -1;
 }
 
 struct LedgerTracker {
@@ -1666,12 +1608,12 @@ public:
         return own_live_device_bytes_.load(std::memory_order_relaxed);
     }
 
-    int resolve_ledger_dev(int dev) const noexcept {
+    int resolve_ledger_dev(int dev, const q4_dev_info *known = nullptr) const noexcept {
         if (dev == local_dev_ && physical_dev_index_ >= 0) return physical_dev_index_;
         if (dev < 0) return -1;
         try {
-            const q4_dev_info di = raw_.info(dev);
-            if (di.index >= 0) return di.index;
+            const int index = known ? known->index : raw_.info(dev).index;
+            if (index >= 0) return index;
         } catch (...) {
         }
         return dev;
@@ -1894,7 +1836,9 @@ public:
 
     bool tp_comm_create(const int32_t *devs, size_t n_devs, size_t max_floats, uint8_t mode, bool high_prio,
                         int32_t *comm_id_out, uint8_t *effective_mode_out, bool *full_p2p_out) override {
-        const uint64_t est_b = estimate_tp_comm_per_dev_bytes(n_devs, max_floats, mode, /*full_p2p=*/true);
+        maya::exec::TpCommVramOptions vram{};
+        bool is_cuda_backend = false;
+        int rank_zero_phys = -1;
         std::vector<std::pair<std::shared_ptr<SharedDeviceLedgerOwner>, uint64_t>> reserved_owners;
         struct TpCommPendingRollback {
             std::vector<std::pair<std::shared_ptr<SharedDeviceLedgerOwner>, uint64_t>> *list = nullptr;
@@ -1908,19 +1852,40 @@ public:
             }
         } pend_rb{&reserved_owners};
 
-        if (devs != nullptr && n_devs > 1u && est_b > 0u) {
+        if (devs != nullptr && n_devs > 1u) {
+            using maya::exec::tp_comm_bool;
+            vram.large_dma = tp_comm_bool(std::getenv("MAYA_TP_LARGE_DMA"));
             std::vector<int> phys_devs;
             phys_devs.reserve(n_devs);
+            int first_node = -1;
+            bool can_spin = true;
             for (size_t i = 0; i < n_devs; ++i) {
-                const int pd = resolve_ledger_dev(devs[i]);
-                if (pd < 0) throw std::invalid_argument("gpu_model: negative device index in tp_comm_create");
-                phys_devs.push_back(pd);
+                if (devs[i] < 0) throw std::invalid_argument("gpu_model: negative device index in tp_comm_create");
+                const q4_dev_info di = raw_.info(devs[i]);
+                phys_devs.push_back(resolve_ledger_dev(devs[i], &di));
+                if (i == 0) is_cuda_backend = di.backend == "cuda";
+                can_spin = can_spin && (is_cuda_backend ? di.cc >= 70 : di.backend == "hip");
+                if (is_cuda_backend && !vram.multi_numa &&
+                    vram.dma_candidate(n_devs, max_floats, mode, is_cuda_backend)) {
+                    const int node = tp_device_numa_node(di);
+                    if (first_node < 0) first_node = node;
+                    if (node >= 0 && node != first_node) vram.multi_numa = true;
+                }
             }
+            // The provider does not expose ordered peer signals or host mapping
+            // success. Budget eligible spin paths with device-resident banks.
+            vram.device_sync = can_spin && tp_comm_bool(std::getenv("MAYA_TP_DEVICE_SYNC")).value_or(true);
+            vram.fast_1k = can_spin && tp_comm_bool(std::getenv("MAYA_TP_1K_P2P")).value_or(true);
+            vram.graph_barrier = can_spin && tp_comm_bool(std::getenv("MAYA_TP_GRAPH_AR")).value_or(true);
+            rank_zero_phys = phys_devs.front();
             // Reserve in sorted physical-device order to avoid lock-order inversion.
             std::sort(phys_devs.begin(), phys_devs.end());
             // P1-2: Pre-reserve vector capacity BEFORE incrementing any pending_reserved!
             reserved_owners.reserve(phys_devs.size());
             for (int pd : phys_devs) {
+                const uint64_t est_b = maya::exec::estimate_tp_comm_per_dev_bytes(
+                    n_devs, max_floats, mode, /*full_p2p=*/true, is_cuda_backend, pd == rank_zero_phys, vram);
+                if (est_b == 0) continue;
                 auto own = owner_for_phys(pd);
                 std::lock_guard<std::mutex> lk(own->mtx);
                 const auto *le = own->ledger.find(pd);
@@ -1960,7 +1925,6 @@ public:
                 void dismiss() noexcept { cid = -1; }
             } comm_guard{raw_, local_cid};
 
-            const uint64_t actual_b = estimate_tp_comm_per_dev_bytes(n_devs, max_floats, local_mode, local_p2p);
             SharedTpCommRecord rec{};
             rec.dev_bytes.reserve(reserved_owners.size());
             // Clear any stale uncertain entry for a recycled communicator ID first.
@@ -1978,6 +1942,9 @@ public:
             // P1-9: Check strict record_alloc return on every device; roll back & destroy comm if refused!
             bool charge_failed = false;
             for (auto &pr : reserved_owners) {
+                const int pd = pr.first->physical_dev_index;
+                const uint64_t actual_b = maya::exec::estimate_tp_comm_per_dev_bytes(
+                    n_devs, max_floats, local_mode, local_p2p, is_cuda_backend, pd == rank_zero_phys, vram);
                 std::lock_guard<std::mutex> lk(pr.first->mtx);
                 pr.first->pending_reserved =
                     (pr.first->pending_reserved > pr.second) ? (pr.first->pending_reserved - pr.second) : 0u;
