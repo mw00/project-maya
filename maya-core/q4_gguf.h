@@ -119,6 +119,8 @@ struct gguf_tensor {
     uint32_t                 part        = 0;        // which file holds it: an index for gguf_model_file::part_path()
     const uint8_t *          data   = nullptr;       // mapped bytes
     uint64_t                 nbytes = 0;
+    const std::string *      file_path = nullptr;    // FITQ container holding data, when it maps one
+    uint64_t                 file_off  = 0;          // byte offset of data in file_path (0 when unknown)
     const fitq_tensor_desc * fq     = nullptr;       // non-null when type == T_FITQ
     const fitq_table_desc *  fqt    = nullptr;       // non-null when type == T_FITQ_TABLE
     const exl3_tensor_desc * exl3   = nullptr;       // non-null when type == T_EXL3

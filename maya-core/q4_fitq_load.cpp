@@ -1,6 +1,7 @@
 // Project Maya - Maya-Core
 // SPDX-License-Identifier: Apache-2.0
 // Spec: docs/maya-core/SPEC.md
+// Spec: docs/maya-core/spec/gguf-quant-blocks.md
 //
 // FITQ 1.0 -> gguf_model_file view loader for Qwen4 MoE checkpoints.
 // Maps a FITQ 1.0 model folder (or .fitq file) onto the standard q4::gguf_model_file interface so
@@ -12,7 +13,9 @@
 #include "q4_quant.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +24,13 @@
 #include <memory>
 #include <string>
 #include <vector>
+#if defined(__linux__)
+#    include <fcntl.h>
+#    include <unistd.h>
+#    if defined(O_DIRECT)
+#        define Q4F_DIRECT_IO 1
+#    endif
+#endif
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -35,6 +45,99 @@
 namespace q4 {
 
 namespace {
+
+// Direct (O_DIRECT) reads of a FITQ container part: the mapped file's page faults over NFS/FS-Cache are CPU-bound
+// per 4 KiB page, while a direct read of the same bytes streams at wire speed. Falls back to the mapping if the
+// platform, file or read does not support it.
+bool direct_io_enabled() {
+    const char * e = std::getenv("MAYA_Q4_O_DIRECT");
+    if (e == nullptr || *e == '\0') {
+        return true;
+    }
+    return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0 ||
+             std::strcmp(e, "no") == 0);
+}
+
+struct direct_read_buf {
+    uint8_t * p   = nullptr;
+    size_t    cap = 0;
+    direct_read_buf() = default;
+    ~direct_read_buf() { std::free(p); }
+    direct_read_buf(const direct_read_buf &)             = delete;
+    direct_read_buf & operator=(const direct_read_buf &) = delete;
+    bool              ensure(size_t n) {
+        if (n <= cap) {
+            return true;
+        }
+        std::free(p);
+        p   = nullptr;
+        cap = 0;
+#if defined(Q4F_DIRECT_IO)
+        void * q = nullptr;
+        if (posix_memalign(&q, 4096, n) != 0) {
+            return false;
+        }
+        p   = static_cast<uint8_t *>(q);
+        cap = n;
+        return true;
+#else
+        (void) n;
+        return false;
+#endif
+    }
+};
+
+bool direct_read_span(int fd, uint64_t foff, size_t n, direct_read_buf & buf, const uint8_t *& out) {
+#if defined(Q4F_DIRECT_IO)
+    if (fd < 0 || n > (size_t) -1 - 16384u) {
+        return false;
+    }
+    if (n == 0) {
+        out = nullptr;
+        return true;
+    }
+    if (!buf.ensure(n + 16384u)) {
+        return false;
+    }
+    const size_t   a      = 4096;
+    const uint64_t astart = foff & ~((uint64_t) a - 1);
+    const size_t   prefix = (size_t) (foff - astart);
+    const size_t   want   = prefix + n;
+    const size_t   alen   = (want + a - 1) / a * a;
+    if (alen > buf.cap) {
+        return false;
+    }
+    size_t have = 0;
+    while (have < alen) {
+        const ssize_t r = ::pread(fd, buf.p + have, alen - have, (off_t) (astart + have));
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (r == 0) {
+            break;
+        }
+        have += (size_t) r;
+        if (have % a != 0) {
+            break;
+        }
+    }
+    if (have < want) {
+        return false;
+    }
+    out = buf.p + prefix;
+    return true;
+#else
+    (void) fd;
+    (void) foff;
+    (void) n;
+    (void) buf;
+    (void) out;
+    return false;
+#endif
+}
 
 struct fitq_view_backing final : fitq_backing {
     std::unique_ptr<fitq_file>                         ff;
@@ -351,6 +454,9 @@ struct fitq_view_builder {
         return *r;
     }
 
+    const std::string * container_path() const { return &ff.path(); }
+    uint64_t            container_off(const fitq_part * p) const { return ff.payload_offset() + p->offset; }
+
     // Adds a 1D/ND F32 vector from an owned float buffer.
     void add_f32_vec(const std::string & gname, const std::vector<float> & vals,
                      const std::vector<int64_t> & shape_ggml) {
@@ -431,7 +537,9 @@ struct fitq_view_builder {
             t.type               = gt;
             t.nbytes             = pt->nbytes;
             if (rows_map == nullptr && in_perm == nullptr) {
-                t.data = pt->ptr;
+                t.data      = pt->ptr;
+                t.file_path = container_path();
+                t.file_off  = container_off(pt);
             } else {
                 bk.bufs.emplace_back((size_t) pt->nbytes);
                 uint8_t * dst = bk.bufs.back().data();
@@ -477,19 +585,23 @@ struct fitq_view_builder {
             tq.n_dims = 2;
             tq.ne[0]  = E;
             tq.ne[1]  = q_rows;
-            tq.type   = gt;
-            tq.data   = pt->ptr;
-            tq.nbytes = (uint64_t) q_rows * rb;
+            tq.type      = gt;
+            tq.data      = pt->ptr;
+            tq.nbytes    = (uint64_t) q_rows * rb;
+            tq.file_path = container_path();
+            tq.file_off  = container_off(pt);
             add_tensor(std::move(tq));
 
             gguf_tensor tk;
-            tk.name   = gk;
-            tk.n_dims = 2;
-            tk.ne[0]  = E;
-            tk.ne[1]  = k_rows;
-            tk.type   = gt;
-            tk.data   = pt->ptr + (uint64_t) q_rows * rb;
-            tk.nbytes = (uint64_t) k_rows * rb;
+            tk.name      = gk;
+            tk.n_dims    = 2;
+            tk.ne[0]     = E;
+            tk.ne[1]     = k_rows;
+            tk.type      = gt;
+            tk.data      = pt->ptr + (uint64_t) q_rows * rb;
+            tk.nbytes    = (uint64_t) k_rows * rb;
+            tk.file_path = container_path();
+            tk.file_off  = container_off(pt) + (uint64_t) q_rows * rb;
             add_tensor(std::move(tk));
             return;
         }
@@ -638,25 +750,55 @@ struct fitq_view_builder {
             if ((expect_E & 31) != 0) {
                 throw error(ff.path() + ": int8row embedding width must be a multiple of 32 for lossless Q8_0");
             }
-            const int64_t   nb      = expect_E / 32;
-            const uint64_t  rb      = (uint64_t) nb * 34ull;
-            const uint64_t  tot     = (uint64_t) expect_V * rb;
-            const uint8_t * u8      = rec.part("u8")->ptr;
-            const uint8_t * sc_ptr  = rec.part("scale")->ptr;
+            const int64_t        nb     = expect_E / 32;
+            const uint64_t       rb     = (uint64_t) nb * 34ull;
+            const uint64_t       tot    = (uint64_t) expect_V * rb;
+            const fitq_part *    pu8    = rec.part("u8");
+            const fitq_part *    psc    = rec.part("scale");
             bk.bufs.emplace_back((size_t) tot);
-            uint8_t * dst = bk.bufs.back().data();
-            for (int64_t r = 0; r < expect_V; ++r) {
-                const uint8_t * srow = u8 + (uint64_t) r * (uint64_t) expect_E;
-                uint8_t *       drow = dst + (uint64_t) r * rb;
-                const uint8_t * f16  = sc_ptr + (uint64_t) r * 2ull;
-                for (int64_t b = 0; b < nb; ++b) {
-                    uint8_t * blk = drow + (uint64_t) b * 34ull;
-                    blk[0]        = f16[0];
-                    blk[1]        = f16[1];
-                    for (int k = 0; k < 32; ++k) {
-                        blk[2 + k] = (uint8_t) ((int32_t) srow[b * 32 + k] - 128);
+            uint8_t *            dst    = bk.bufs.back().data();
+            const uint64_t       u8_off = ff.payload_offset() + pu8->offset;
+            const uint64_t       sc_off = ff.payload_offset() + psc->offset;
+            int                  dfd    = -1;
+#if defined(Q4F_DIRECT_IO)
+            if (direct_io_enabled()) {
+                dfd = ::open(ff.path().c_str(), O_RDONLY | O_DIRECT);
+            }
+#endif
+            direct_read_buf ubuf, sbuf;
+            const int64_t   row_chunk = std::max<int64_t>(1, (16ll << 20) / std::max<int64_t>(1, expect_E));
+            for (int64_t r0 = 0; r0 < expect_V; r0 += row_chunk) {
+                const int64_t   rn        = std::min(row_chunk, expect_V - r0);
+                const uint8_t * srow_base = pu8->ptr + (uint64_t) r0 * (uint64_t) expect_E;
+                const uint8_t * f16_base  = psc->ptr + (uint64_t) r0 * 2ull;
+                if (dfd >= 0) {
+                    const uint8_t * sp = nullptr;
+                    const uint8_t * fp = nullptr;
+                    if (direct_read_span(dfd, u8_off + (uint64_t) r0 * (uint64_t) expect_E,
+                                         (size_t) ((uint64_t) rn * (uint64_t) expect_E), ubuf, sp) &&
+                        direct_read_span(dfd, sc_off + (uint64_t) r0 * 2ull, (size_t) ((uint64_t) rn * 2ull), sbuf, fp)) {
+                        srow_base = sp;
+                        f16_base  = fp;
                     }
                 }
+                for (int64_t rr = 0; rr < rn; ++rr) {
+                    const uint8_t * srow = srow_base + (uint64_t) rr * (uint64_t) expect_E;
+                    const uint8_t * f16  = f16_base + (uint64_t) rr * 2ull;
+                    uint8_t *       drow = dst + (uint64_t) (r0 + rr) * rb;
+                    for (int64_t b = 0; b < nb; ++b) {
+                        uint8_t * blk = drow + (uint64_t) b * 34ull;
+                        blk[0]        = f16[0];
+                        blk[1]        = f16[1];
+                        for (int k = 0; k < 32; ++k) {
+                            blk[2 + k] = (uint8_t) ((int32_t) srow[b * 32 + k] - 128);
+                        }
+                    }
+                }
+            }
+            if (dfd >= 0) {
+#if defined(Q4F_DIRECT_IO)
+                ::close(dfd);
+#endif
             }
             t.type   = T_Q8_0;
             t.data   = dst;
@@ -665,9 +807,12 @@ struct fitq_view_builder {
             return;
         }
         if (rec.kind == fitq_kind::exact) {
-            t.type   = exact_ggml_type(rec.dtype, ff.path() + ": " + fname);
-            t.data   = rec.part("data")->ptr;
-            t.nbytes = rec.part("data")->nbytes;
+            const fitq_part * pt = rec.part("data");
+            t.type      = exact_ggml_type(rec.dtype, ff.path() + ": " + fname);
+            t.data      = pt->ptr;
+            t.nbytes    = pt->nbytes;
+            t.file_path = container_path();
+            t.file_off  = container_off(pt);
             add_tensor(std::move(t));
             return;
         }
@@ -1009,15 +1154,18 @@ struct fitq_view_builder {
                 if (pc.kind != fitq_kind::exact) {
                     throw error(ff.path() + ": ple.conv1d.weight must be exact");
                 }
+                const fitq_part * pt = pc.part("data");
                 gguf_tensor t;
-                t.name   = gp + "ple_conv1d.weight";
-                t.n_dims = 3;
-                t.ne[0]  = ple_conv_k;
-                t.ne[1]  = 1;
-                t.ne[2]  = hc_dim;
-                t.type   = exact_ggml_type(pc.dtype, ff.path() + ": " + pc.name);
-                t.data   = pc.part("data")->ptr;
-                t.nbytes = pc.part("data")->nbytes;
+                t.name      = gp + "ple_conv1d.weight";
+                t.n_dims    = 3;
+                t.ne[0]     = ple_conv_k;
+                t.ne[1]     = 1;
+                t.ne[2]     = hc_dim;
+                t.type      = exact_ggml_type(pc.dtype, ff.path() + ": " + pc.name);
+                t.data      = pt->ptr;
+                t.nbytes    = pt->nbytes;
+                t.file_path = container_path();
+                t.file_off  = container_off(pt);
                 add_tensor(std::move(t));
             }
         }

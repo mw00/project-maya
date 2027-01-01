@@ -13,14 +13,22 @@
 #include "q4_threads.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #if defined(__linux__)
+#    include <fcntl.h>
 #    include <sys/mman.h>
+#    include <unistd.h>
+#    if defined(O_DIRECT)
+#        define Q4W_DIRECT_IO 1
+#    endif
 #endif
 
 namespace {
@@ -997,6 +1005,135 @@ void wait_event(q4_dev_ops & ops, int ev) {
     }
 }
 
+// Bulk reads from a FITQ container with O_DIRECT. Walking the mapped file's page faults through NFS/FS-Cache costs
+// ~100 us of kernel CPU per 4 KiB page (a few MiB/s per core, worse in parallel); an O_DIRECT pread of the same span
+// streams at wire speed with almost no CPU. Directories/systems without O_DIRECT keep the mapping fallback.
+struct direct_buf {
+    uint8_t * p   = nullptr;
+    size_t    cap = 0;
+    direct_buf()  = default;
+    ~direct_buf() { std::free(p); }
+    direct_buf(const direct_buf &)             = delete;
+    direct_buf & operator=(const direct_buf &) = delete;
+    bool         ensure(size_t n) {
+        if (n <= cap) {
+            return true;
+        }
+        std::free(p);
+        p   = nullptr;
+        cap = 0;
+#if defined(Q4W_DIRECT_IO)
+        void * q = nullptr;
+        if (posix_memalign(&q, 4096, n) != 0) {
+            return false;
+        }
+        p   = static_cast<uint8_t *>(q);
+        cap = n;
+        return true;
+#else
+        (void) n;
+        return false;
+#endif
+    }
+};
+
+bool direct_io_enabled() {
+    const char * e = std::getenv("MAYA_Q4_O_DIRECT");
+    if (e == nullptr || *e == '\0') {
+        return true;
+    }
+    return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0 ||
+             std::strcmp(e, "no") == 0);
+}
+
+struct direct_pool {
+    std::unordered_map<const std::string *, int> fds;
+    ~direct_pool() {
+#if defined(Q4W_DIRECT_IO)
+        for (auto & kv : fds) {
+            if (kv.second >= 0) {
+                ::close(kv.second);
+            }
+        }
+#endif
+    }
+    void add(const std::string * path) {
+        if (!direct_io_enabled() || path == nullptr || fds.count(path) != 0) {
+            return;
+        }
+        int fd = -1;
+#if defined(Q4W_DIRECT_IO)
+        fd = ::open(path->c_str(), O_RDONLY | O_DIRECT);
+#endif
+        fds.emplace(path, fd);
+    }
+    int get(const std::string * path) const {
+        if (path == nullptr) {
+            return -1;
+        }
+        auto it = fds.find(path);
+        return it == fds.end() ? -1 : it->second;
+    }
+};
+
+// Reads [foff, foff + n) from fd into a 4 KiB aligned buffer (pread O_DIRECT wants aligned offsets, lengths and
+// destination), pointing `out` at the first wanted byte. The buffer may be up to n + 8 KiB.
+bool read_span_direct(int fd, uint64_t foff, uint64_t n, direct_buf & buf, const uint8_t *& out) {
+#if defined(Q4W_DIRECT_IO)
+    if (fd < 0) {
+        return false;
+    }
+    if (n == 0) {
+        out = nullptr;
+        return true;
+    }
+    if (n > (uint64_t) ((size_t) -1) - 16384u) {
+        return false;
+    }
+    const size_t need = (size_t) n;
+    if (!buf.ensure(need + 16384u)) {
+        return false;
+    }
+    const size_t   a       = 4096;
+    const uint64_t astart  = foff & ~((uint64_t) a - 1);
+    const size_t   prefix  = (size_t) (foff - astart);
+    const size_t   want    = prefix + need;
+    const size_t   alen    = (want + a - 1) / a * a;
+    if (alen > buf.cap) {
+        return false;
+    }
+    size_t have = 0;
+    while (have < alen) {
+        const ssize_t r = ::pread(fd, buf.p + have, alen - have, (off_t) (astart + have));
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (r == 0) {
+            break;
+        }
+        have += (size_t) r;
+        if (have % a != 0) {
+            break;  // a short non-aligned read cannot be continued with O_DIRECT
+        }
+    }
+    if (have < want) {
+        return false;
+    }
+    out = buf.p + prefix;
+    return true;
+#else
+    (void) fd;
+    (void) foff;
+    (void) n;
+    (void) buf;
+    (void) out;
+    return false;
+#endif
+}
+
 // copies host bytes to a device through two pinned staging chunks on the device's copy queue
 struct stager {
     q4_dev_ops & ops;
@@ -1005,6 +1142,7 @@ struct stager {
     void *       buf[2] = {nullptr, nullptr};
     int          ev[2]  = {-1, -1};
     int          next   = 0;
+    direct_buf   file_buf;
 
     stager(q4_dev_ops & o, int d, uint64_t c) : ops(o), dev(d), chunk(c) {}
 
@@ -1047,6 +1185,38 @@ struct stager {
         }
     }
 
+    // Like put(), reading each chunk from `fd` at [file_off, file_off + n) with O_DIRECT; a chunk that cannot be read
+    // directly is copied from the mapped `fallback` bytes instead.
+    void put_file(void * dst, int fd, uint64_t file_off, const void * fallback, uint64_t n) {
+        if (fd < 0) {
+            put(dst, fallback, n);
+            return;
+        }
+        const q4_launch l{dev, q4_queue_copy};
+        for (uint64_t off = 0; off < n;) {
+            const uint64_t len = std::min(chunk, n - off);
+            const int      k   = next;
+            next ^= 1;
+            if (ev[k] >= 0) {
+                wait_event(ops, ev[k]);
+                ops.event_free(ev[k]);
+                ev[k] = -1;
+            }
+            if (buf[k] == nullptr) {
+                buf[k] = ops.alloc(dev, (size_t) chunk, q4_mem::host_pinned);
+            }
+            const uint8_t * src = nullptr;
+            if (read_span_direct(fd, file_off + off, len, file_buf, src)) {
+                std::memcpy(buf[k], src, (size_t) len);
+            } else {
+                std::memcpy(buf[k], static_cast<const uint8_t *>(fallback) + off, (size_t) len);
+            }
+            ops.copy(l, static_cast<uint8_t *>(dst) + off, buf[k], (size_t) len);
+            ev[k] = ops.event_record(l);
+            off += len;
+        }
+    }
+
     void finish() {
         for (int k = 0; k < 2; ++k) {
             if (ev[k] >= 0) {
@@ -1078,6 +1248,24 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
     };
     std::unordered_map<const float *, const float *> vec_dev;
     std::unique_ptr<q4::thread_pool> repack_pool;
+    direct_pool                       directs;
+    for (const q4w_tensor & e : p.tensors) {
+        if (e.t == nullptr) {
+            continue;
+        }
+        directs.add(e.t->file_path);
+        if (e.t->type == q4::T_FITQ && e.t->fq != nullptr) {
+            for (int64_t s = 0; s < e.t->fq->n_slices(); ++s) {
+                directs.add(e.t->fq->slice(s).file_path);
+            }
+        }
+    }
+    const auto span_fd = [&](const q4::fitq_matrix_desc & md) -> int {
+        return (md.file_path != nullptr && md.span_off != 0) ? directs.get(md.file_path) : -1;
+    };
+    const auto tensor_fd = [&](const q4w_tensor & e) -> int {
+        return (e.t != nullptr && e.t->file_path != nullptr && e.t->file_off != 0) ? directs.get(e.t->file_path) : -1;
+    };
     for (int d = 0; d < p.n_dev; ++d) {
         stager st(ops, d, chunk_bytes);
         // the vectors: one pool per device
@@ -1282,10 +1470,11 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 i = j;
             }
         }
-        auto repack_fitq_slice = [](const q4::fitq_matrix_desc & md, std::vector<uint8_t> & out) {
+        auto repack_fitq_slice = [](const q4::fitq_matrix_desc & md, const uint8_t * span_src,
+                                    std::vector<uint8_t> & out) {
             out.resize((size_t) md.span_bytes);
             if (md.off_streams > 0) {
-                std::memcpy(out.data(), md.span_base, (size_t) md.off_streams);
+                std::memcpy(out.data(), span_src, (size_t) md.off_streams);
             }
             const int32_t  n_slabs = md.raw_n_out / 128;
             const int32_t  K       = md.n_in;
@@ -1296,9 +1485,9 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             const uint64_t stream_b = (uint64_t) n_slabs * (uint64_t) kt64 * (uint64_t) wch * 32ull * 16ull;
             const uint64_t send     = md.off_streams + stream_b;
             if (send < md.span_bytes) {
-                std::memcpy(out.data() + send, md.span_base + send, (size_t) (md.span_bytes - send));
+                std::memcpy(out.data() + send, span_src + send, (size_t) (md.span_bytes - send));
             }
-            const uint8_t * src = md.span_base + md.off_streams;
+            const uint8_t * src = span_src + md.off_streams;
             uint8_t *       dst = out.data() + md.off_streams;
             if (md.code < 0) {
                 for (int32_t sb = 0; sb < n_slabs; ++sb) {
@@ -1336,6 +1525,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
         };
         std::vector<uint8_t> repack_tmp;
+        direct_buf           repack_src;
         for (q4w_tensor & e : p.tensors) {
             if (e.kind != q4w_kind::raw || e.dev != d) {
                 continue;
@@ -1347,7 +1537,15 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                     if (it != fitq_span_dev.end()) {
                         e.dptr = it->second;
                     } else if (e.fitq_repack) {
-                        repack_fitq_slice(md, repack_tmp);
+                        const int      rfd = span_fd(md);
+                        const uint8_t * src = md.span_base;
+                        if (rfd >= 0) {
+                            const uint8_t * p = nullptr;
+                            if (read_span_direct(rfd, md.span_off, md.span_bytes, repack_src, p)) {
+                                src = p;
+                            }
+                        }
+                        repack_fitq_slice(md, src, repack_tmp);
                         st.put(e.dptr, repack_tmp.data(), repack_tmp.size());
                         fitq_span_dev.emplace(md.span_base, e.dptr);
                     } else if (e.bp4_head) {
@@ -1356,13 +1554,31 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                         const uint64_t row_half   = K / 2;
                         const uint64_t half_bytes = N * row_half;
                         const uint64_t stream_end = md.off_streams + N * K;
+                        const int      hfd        = span_fd(md);
+                        direct_buf     bp4_src;
+                        const uint8_t * span_root = md.span_base;
+                        if (hfd >= 0) {
+                            const uint8_t * p = nullptr;
+                            if (read_span_direct(hfd, md.span_off, md.span_bytes, bp4_src, p)) {
+                                span_root = p;
+                            }
+                        }
                         if (md.off_streams > 0) {
-                            st.put(e.dptr, md.span_base, md.off_streams);
+                            if (hfd >= 0) {
+                                st.put_file(e.dptr, hfd, md.span_off, md.span_base, md.off_streams);
+                            } else {
+                                st.put(e.dptr, span_root, md.off_streams);
+                            }
                         }
                         if (stream_end < md.span_bytes) {
-                            st.put(e.dptr + stream_end, md.span_base + stream_end, md.span_bytes - stream_end);
+                            if (hfd >= 0) {
+                                st.put_file(e.dptr + stream_end, hfd, md.span_off + stream_end,
+                                            md.span_base + stream_end, md.span_bytes - stream_end);
+                            } else {
+                                st.put(e.dptr + stream_end, span_root + stream_end, md.span_bytes - stream_end);
+                            }
                         }
-                        const uint8_t * const src_base  = md.span_base + md.off_streams;
+                        const uint8_t * const src_base  = span_root + md.off_streams;
                         const uint64_t        k8_n      = K / 8;
                         const uint64_t        chunk_r   = 4096;
                         const unsigned        hw        = std::max(1u, std::thread::hardware_concurrency());
@@ -1430,7 +1646,12 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                         p.bp4_head_max_lo_n2 = (float) std::sqrt(max_sq) + 0.5f;
                         fitq_span_dev.emplace(md.span_base, e.dptr);
                     } else {
-                        st.put(e.dptr, md.span_base, md.span_bytes);
+                        const int gfd = span_fd(md);
+                        if (gfd >= 0) {
+                            st.put_file(e.dptr, gfd, md.span_off, md.span_base, md.span_bytes);
+                        } else {
+                            st.put(e.dptr, md.span_base, md.span_bytes);
+                        }
                         fitq_span_dev.emplace(md.span_base, e.dptr);
                     }
                     continue;
@@ -1441,7 +1662,17 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                     const int64_t  ng    = n_in / 128;
                     const uint64_t rb    = q4_i8g128_row_bytes(n_in);
                     std::vector<uint8_t> qbuf((size_t) ((uint64_t) nrows * rb), 0u);
-                    const uint16_t *     src = reinterpret_cast<const uint16_t *>(e.t->data);
+                    direct_buf     srcbuf;
+                    const uint8_t * raw_src = e.t->data;
+                    const int       tfd     = tensor_fd(e);
+                    const uint64_t  src_n   = (uint64_t) nrows * (uint64_t) n_in * 2ull;
+                    if (tfd >= 0) {
+                        const uint8_t * p = nullptr;
+                        if (read_span_direct(tfd, e.t->file_off, src_n, srcbuf, p)) {
+                            raw_src = p;
+                        }
+                    }
+                    const uint16_t * src = reinterpret_cast<const uint16_t *>(raw_src);
                     auto quant_range = [&](int64_t r0, int64_t r1) {
                         for (int64_t r = r0; r < r1; ++r) {
                             const uint16_t * srow = src + r * n_in;
@@ -1512,7 +1743,16 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                     const unsigned hw    = std::max(1u, std::thread::hardware_concurrency());
                     const int      nt    = (int) std::min<unsigned>(hw, 16u);
                     std::vector<uint8_t> qbuf((size_t) ((uint64_t) std::min(nrows, chunk) * drb), 0u);
-                    const uint8_t *      src = reinterpret_cast<const uint8_t *>(e.t->data);
+                    direct_buf           srcbuf;
+                    const uint8_t *      raw_src = e.t->data;
+                    const int            tfd     = tensor_fd(e);
+                    if (tfd >= 0) {
+                        const uint8_t * p = nullptr;
+                        if (read_span_direct(tfd, e.t->file_off, (uint64_t) nrows * srb, srcbuf, p)) {
+                            raw_src = p;
+                        }
+                    }
+                    const uint8_t * src = raw_src;
                     for (int64_t r0 = 0; r0 < nrows; r0 += chunk) {
                         const int64_t rn = std::min(chunk, nrows - r0);
                         auto quant_chunk = [&](int64_t a, int64_t b) {
@@ -1540,7 +1780,12 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                     }
                     continue;
                 }
-                st.put(e.dptr, e.t->data, e.bytes);
+                const int tfd = tensor_fd(e);
+                if (tfd >= 0 && e.t->nbytes == e.bytes) {
+                    st.put_file(e.dptr, tfd, e.t->file_off, e.t->data, e.bytes);
+                } else {
+                    st.put(e.dptr, e.t->data, e.bytes);
+                }
                 continue;
             }
             const q4w_layer & L        = p.host.layers[(size_t) e.layer];
@@ -1567,8 +1812,19 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 for (size_t i0 = 0; i0 < vram_ids.size(); i0 += batch) {
                     const size_t bn = std::min(batch, vram_ids.size() - i0);
                     repack_pool->parallel_for((int64_t) bn, [&](int64_t a, int64_t b) {
+                        direct_buf srcbuf;
                         for (size_t k = (size_t) a; k < (size_t) b; ++k) {
-                            repack_fitq_slice(e.t->fq->slice((int64_t) vram_ids[i0 + k]), rbufs[k]);
+                            const q4::fitq_matrix_desc & md =
+                                e.t->fq->slice((int64_t) vram_ids[i0 + k]);
+                            const uint8_t * src = md.span_base;
+                            const int       fd  = span_fd(md);
+                            if (fd >= 0) {
+                                const uint8_t * p = nullptr;
+                                if (read_span_direct(fd, md.span_off, md.span_bytes, srcbuf, p)) {
+                                    src = p;
+                                }
+                            }
+                            repack_fitq_slice(md, src, rbufs[k]);
                         }
                     });
                     for (size_t k = 0; k < bn; ++k) {
@@ -1579,7 +1835,17 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             } else {
                 for (size_t x = 0; x < n_expert; ++x) {
                     if (L.expert_tier[x] == q4w_tier::vram) {
-                        st.put(e.expert_ptrs[x], e.expert_host_src(x), e.expert_size(x));
+                        if (e.is_fitq()) {
+                            const q4::fitq_matrix_desc & md = e.t->fq->slice((int64_t) x);
+                            const int                     fd = span_fd(md);
+                            if (fd >= 0) {
+                                st.put_file(e.expert_ptrs[x], fd, md.span_off, md.span_base, md.span_bytes);
+                            } else {
+                                st.put(e.expert_ptrs[x], md.span_base, md.span_bytes);
+                            }
+                        } else {
+                            st.put(e.expert_ptrs[x], e.expert_host_src(x), e.expert_size(x));
+                        }
                     }
                 }
             }
