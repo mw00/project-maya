@@ -223,6 +223,16 @@ struct q4_gpu_caps {
         return (fast_tc_caps() || n_cu >= 80) ? 512 : 2048;
     }
 
+    // Recommended CUDA threshold for the grouped MoE prefill GEMM path (moe_pf_grouped_mm, overridden by
+    // MAYA_Q4_GPU_PFTC_MIN_T): from 64 slots (e.g. 7 tokens x top-10) the pf_tc kernel's narrow 16/32-column tiles
+    // beat the scalar grouped fallback on Volta and Ampere+ Tensor Cores; Turing keeps cuda_pftc_min_t().
+    int32_t cuda_moe_pftc_min_t() const {
+        if (cc == 70 || cc >= 80) {
+            return 64;
+        }
+        return cuda_pftc_min_t();
+    }
+
     // Fast decode attention partial-slot count for a model with `nkv` KV heads per full-attention layer.
     // Each slot launches `nkv` work-groups per token, so one block of `base_slots` (64) launches `64 * nkv` WGs.
     // Below or at 80 units (or with scaling off): keeps `base_slots` (64). Above 80 units: scales in whole blocks

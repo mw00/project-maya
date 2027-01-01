@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/modules.md
 // Project Maya - Maya-Core
 //
 // The protocol loop (q4_serve.h; docs/maya-core/PROTOCOL.md). The reader thread applies the control lines and queues
@@ -1433,7 +1435,7 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                        (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads),
                        token_safe(bi.name).c_str()));
     for (const auto &line : be.device_info()) out.push_back(line);
-    const bool mtp_on     = opt.parallel > 1 ? opt.draft.mtp && bi.mtp : opt.mtp;
+    const bool mtp_on     = opt.parallel > 1 ? opt.draft.mtp && (bi.mtp || be.has_native_spec()) : opt.mtp;
     const bool lookup_on  = opt.draft.lookup;
     const bool trained_on = !opt.extra_drafters.empty() && opt.draft.window > 1;
     std::string spec_str  = opt.parallel <= 1 ? token_safe(opt.spec)
@@ -4308,7 +4310,7 @@ struct serve_session::impl {
         gen_req            tmp;
         std::vector<field> fs;
         std::string        why = parse_gen(line, n_vocab, opt.logprobs_max, opt.draft, fs, tmp);
-        tmp.draft.mtp    = tmp.draft.mtp && opt.draft.mtp && be.info().mtp;
+        tmp.draft.mtp    = tmp.draft.mtp && opt.draft.mtp && (be.info().mtp || be.has_native_spec());
         par_lookup_.adjust_draft_params(tmp.draft, opt.draft.lookup);
         if (rid < 0) {
             // (no valid numeric rid: no request to end; the engine says so as an engine-wide line, 3.4, and logs it)

@@ -12,5 +12,8 @@
   "legacy_engine": true,
   "hardware": {"backends": ["cpu", "cuda", "hip", "sycl"]},
   "capabilities": {"parallel": true, "vision": true, "mtp": true},
+  "defaults": {
+    "ctx_max": 1048576
+  },
   "chat": {"template": "from_model"}
 }

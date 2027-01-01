@@ -250,6 +250,11 @@ typedef struct maya_backend_ops_v1 {
                                                 uint8_t *flags_out, uint8_t *valid_out);
     maya_backend_error (*tp_comm_flush_rank_accounting)(void *, int32_t comm_id, uint8_t from_graph_replay,
                                                         uint32_t replayed_collectives, uint64_t replayed_wire_bytes);
+    /* Nullable fast IEEE FP32 wire TP AllReduce (zero BF16 rounding, zero host sync for small decode tensors). */
+    maya_backend_error (*tp_comm_all_reduce_fp32)(void *, int32_t comm_id, const float *const *rank_in,
+                                                  float *const *rank_out, size_t n_floats,
+                                                  const float *const *rank_residual, uint8_t sync_after,
+                                                  uint8_t *used);
 } maya_backend_ops_v1;
 
 const maya_backend_ops_v1 *maya_gpu_ops_v1(void);

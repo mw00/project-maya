@@ -2232,7 +2232,7 @@ def inspect_model_file_identity(path: str | Path) -> Tuple[str, Optional[Dict[st
     separate from runnable weight candidates.
     """
     p = Path(path)
-    if p.is_symlink() or not p.exists():
+    if not p.exists() or (p.is_symlink() and p.suffix.lower() not in (".gguf", ".gguf_file")):
         return "missing", None
     if p.is_file():
         ln = p.name.lower()
@@ -2301,7 +2301,7 @@ def validate_model_variant(
     file_arch = ""
     if file_path is not None:
         fp = Path(file_path)
-        if fp.exists() and not fp.is_symlink():
+        if fp.exists() and (not fp.is_symlink() or fp.suffix.lower() in (".gguf", ".gguf_file")):
             fmt_kind, inspected = inspect_model_file_identity(fp)
             if fmt_kind == "gguf":
                 if inspected is None:
@@ -2482,12 +2482,24 @@ def inspect_gguf_files_identity(files: Sequence[str | Path]) -> Optional[Dict[st
         return None
     shard_re = re.compile(r"^(?P<prefix>.+)-(?P<idx>\d{5})-of-(?P<tot>\d{5})\.(?:gguf|gguf_file)$", re.IGNORECASE)
     metas: List[Tuple[Path, Dict[str, Any]]] = []
+    seen_parts = set()
     for cand in paths:
-        if cand.is_symlink() or not cand.is_file():
+        if not cand.is_file():
             return None
         cm = inspect_gguf_header_metadata(cand)
         if cm is None:
             return None
+        # GGUF split.no is zero-based. A renamed single part is not a complete model.
+        match = shard_re.match(cand.name)
+        total = int(match["tot"]) if match else 1
+        index = int(match["idx"]) - 1 if match else 0
+        if cm.get("split.count", total) != total or cm.get("split.no", index) != index:
+            return None
+        if match:
+            key = (cand.parent, match["prefix"], cand.resolve())
+            if key in seen_parts:
+                return None
+            seen_parts.add(key)
         metas.append((cand, cm))
 
     # Pick a primary (shard 1 or non-sharded) file as reference; if all are higher shards, fail closed.
@@ -2523,7 +2535,7 @@ def inspect_gguf_header_metadata(path: str | Path) -> Optional[Dict[str, Any]]:
     import struct
 
     p = Path(path)
-    if p.is_symlink() or not p.exists():
+    if not p.exists():
         return None
     if p.is_dir():
         ptr = p / ".gguf_file"
@@ -2538,7 +2550,6 @@ def inspect_gguf_header_metadata(path: str | Path) -> Optional[Dict[str, Any]]:
             cands = sorted(
                 c for c in p.iterdir()
                 if c.is_file()
-                and not c.is_symlink()
                 and c.suffix.lower() in (".gguf", ".gguf_file")
                 and "mmproj" not in c.name.lower()
                 and not c.name.lower().startswith(("mmproj", "mtp-", "ple-", "dfly2", "dflash", "dspark"))
@@ -2546,7 +2557,7 @@ def inspect_gguf_header_metadata(path: str | Path) -> Optional[Dict[str, Any]]:
                 and "drafter" not in c.name.lower()
             )
             return inspect_gguf_files_identity(cands)
-    if p.is_symlink() or not p.is_file():
+    if not p.is_file():
         return None
     try:
         with p.open("rb") as fh:
@@ -2601,7 +2612,10 @@ def inspect_gguf_header_metadata(path: str | Path) -> Optional[Dict[str, Any]]:
             for _ in range(n_kv):
                 k = _read_str()
                 vtype = struct.unpack("<I", fh.read(4))[0]
-                keep = k.endswith(keep_suffixes) or k in ("general.architecture", "general.name", "general.type")
+                keep = k.endswith(keep_suffixes) or k in (
+                    "general.type", "general.file_type", "general.quantization", "general.quantization_type",
+                    "general.quant", "split.count", "split.no",
+                )
                 val = _read_val(vtype, keep)
                 if keep and val is not None:
                     meta[k] = val

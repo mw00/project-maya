@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/gguf-quant-blocks.md
 // Spec: docs/maya-core/SPEC.md
 // Project Maya - Maya-Core
 //
@@ -835,21 +836,23 @@ parsed_file parse_mapped_file(std::unique_ptr<mapped_file> mf_in) {
         pf.tensors.push_back(std::move(ti));
     }
 
-    // the data section starts at the next multiple of the alignment
-    const uint64_t data_off = (c.pos() + alignment - 1) / alignment * alignment;
-    if (data_off > mf.size()) {
-        throw error(path + ": truncated before the tensor data");
-    }
-    const uint64_t data_size = mf.size() - data_off;
-    for (gguf_tensor & ti : pf.tensors) {
-        if (ti.offset % alignment != 0) {
-            throw error(path + ": tensor " + ti.name + " is not aligned");
+    // the data section starts at the next multiple of the alignment (only when the file holds tensors)
+    if (!pf.tensors.empty()) {
+        const uint64_t data_off = (c.pos() + alignment - 1) / alignment * alignment;
+        if (data_off > mf.size()) {
+            throw error(path + ": truncated before the tensor data");
         }
-        if (ti.offset > data_size || ti.nbytes > data_size - ti.offset) {
-            throw error(path + ": tensor " + ti.name + " runs past the end of the file (truncated download?)");
+        const uint64_t data_size = mf.size() - data_off;
+        for (gguf_tensor & ti : pf.tensors) {
+            if (ti.offset % alignment != 0) {
+                throw error(path + ": tensor " + ti.name + " is not aligned");
+            }
+            if (ti.offset > data_size || ti.nbytes > data_size - ti.offset) {
+                throw error(path + ": tensor " + ti.name + " runs past the end of the file (truncated download?)");
+            }
+            ti.file_offset = data_off + ti.offset;
+            ti.data        = mf.data() + ti.file_offset;
         }
-        ti.file_offset = data_off + ti.offset;
-        ti.data        = mf.data() + ti.file_offset;
     }
     return pf;
 }
@@ -931,6 +934,24 @@ std::string find_sibling_engram_shard(const std::string & first_path, uint32_t p
 
 gguf_model_file::gguf_model_file()  = default;
 gguf_model_file::~gguf_model_file() = default;
+
+void gguf_model_file::release_exl3_range_cache(uint32_t part, uint64_t off, uint64_t len) const noexcept {
+    if (exl3_range_obs_) exl3_range_obs_(part, off, len, exl3_obs_ctx_);
+    if (exl3_) exl3_->release_shard_range_cache(part, off, len);
+}
+
+void gguf_model_file::release_all_exl3_caches() const noexcept {
+    if (exl3_all_obs_) exl3_all_obs_(exl3_obs_ctx_);
+    if (exl3_) exl3_->release_all_shard_caches();
+}
+
+void gguf_model_file::set_exl3_cache_release_observer(exl3_range_release_observer_fn range_fn,
+                                                      exl3_all_release_observer_fn   all_fn,
+                                                      void *                         ctx) noexcept {
+    exl3_range_obs_ = range_fn;
+    exl3_all_obs_   = all_fn;
+    exl3_obs_ctx_   = ctx;
+}
 
 std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::string & path) {
     return open(std::vector<std::string>{path});

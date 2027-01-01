@@ -30,6 +30,7 @@
 #include <vector>
 
 namespace maya::exec {
+class ExpertWorkerPool;
 class MultiGpuAllReduce;
 }
 
@@ -213,6 +214,28 @@ struct dfly2_snap_info {
     uint64_t snap_invalidations = 0;
     uint64_t shared_head_bytes_saved = 0;
     uint32_t max_draft_tokens = 0;
+};
+
+// Shared T=1 routing handoff from TP rank 0 to peer ranks 1..W-1 in prepare_ds4_exl3_moe_layer
+// (eliminates per-rank D2H + stream sync on ranks 1..W-1 while keeping strict stream ordering).
+struct Ds4TpSharedRouteT1 {
+    std::atomic<int> state{0};  // 0 = pending, 1 = ready, -1 = failed
+    uint32_t         k_exp = 0u;
+    int32_t          sel[16]{};
+    float            wts[16]{};
+};
+
+// In-pool atomic consensus state for fused single-barrier T=1 EXL3 FFN
+// (prepare + parallel late-bank wait + atomic consensus + execute inside one TpWorkerPool::run).
+struct Ds4TpConsensusT1 {
+    std::atomic<uint32_t> can_gpu_mask{0xffffffffu};  // bit k set iff every rank can execute sel[k] on GPU
+    std::atomic<uint32_t> arrived{0u};
+    std::atomic<int32_t>  aborted{0};                 // set to 1 on any rank exception to wake siblings
+
+    // Atomically ANDs this rank's bitmask into can_gpu_mask, arrives at the barrier, and
+    // spin-waits until all n_ranks arrive (throwing immediately if any sibling sets aborted
+    // or if timeout_ms elapses).
+    uint32_t exchange(uint32_t my_mask, uint32_t n_ranks, uint64_t timeout_ms = 30000ull);
 };
 
 // Unified GPU executor for Maya-Core plug-in model modules (W1-W7: qwen38,
@@ -509,7 +532,8 @@ public:
     void compute_tp_head_argmax(const float *d_hidden_normed, float &local_max_val, uint32_t &local_best_id);
 
     // Multi-GPU pipeline & Lead+Helper stage execution helpers (used by module_backend / run_multistage_step).
-    void prepare_stage_step(const uint32_t *tokens, uint32_t count, bool bind_tp_finish = false);
+    void prepare_stage_step(const uint32_t *tokens, uint32_t count, bool bind_tp_finish = false,
+                            bool need_all_logits = false);
     void run_stage_t1(uint32_t token, bool want_argmax, bool want_logits, uint32_t *argmax_out,
                       std::vector<float> *logits_out);
     void run_stage_prefill(const uint32_t *tokens, uint32_t count, std::vector<float> *logits_out);
@@ -624,6 +648,8 @@ public:
     void attach_dspark(const std::string &dspark_path);
     bool has_dspark() const;
     bool has_dspark_xs2() const;
+    int32_t draft_dspark(uint32_t last_token, int32_t n_max,
+                         std::vector<int32_t> &tokens_out, std::vector<float> &p_out);
     bool dspark_auto_yielded() const;
     const std::string &dspark_yield_reason() const;
     uint32_t dspark_block_size() const;
@@ -765,7 +791,7 @@ public:
     void hy4_tp_decode_tokens_host(const uint32_t *tokens, uint32_t count, float *out_f32) const;
     uint64_t hy4_tp_host_emb_decodes() const;
     void hy4_tp_begin_step(const uint32_t *tokens, uint32_t count, const float *predecoded_emb = nullptr,
-                           uint32_t logical_count = 0u);
+                           uint32_t logical_count = 0u, bool need_all_logits = false);
     hy4_eg_slice_info hy4_tp_engram_bufs(uint32_t count, bool ensure_scales = false);
     float *hy4_tp_layer_attn(uint32_t il, uint32_t count, uint32_t pos0);
     std::pair<float *, uint64_t> hy4_tp_layer_ffn(uint32_t il, uint32_t count, bool skip_attn_post_norm = false);
@@ -871,10 +897,14 @@ public:
     void glm53_tp_launch_whole_graph(const uint32_t *tokens, uint32_t count, uint32_t pos0, uint32_t seg_id);
 
     // H42c3: DS4 intra-layer TP=2..8 hooks, hot-expert VRAM cache cap, and reversible DS4_TP_BORROW lending.
+    bool is_repeatable() const noexcept;
+    maya::exec::ExpertWorkerPool *ds4_numa_worker_pool() noexcept;
     bool ds4_tp_can_shard(uint32_t tp_degree) const;
     bool ds4_has_exl3_experts() const;
     bool ds4_exl3_active() const;
     bool ds4_exl3_tp_sliced() const;
+    bool ds4_tp_late_part_allowed() const;
+    uint32_t ds4_expert_top_k() const;
     void set_ds4_tp_comm_preallocated(bool preallocated);
     uint32_t ds4_exl3_effective_prefill_chunk() const;
     uint32_t ds4_exl3_max_exec_chunk() const;
@@ -889,12 +919,22 @@ public:
     uint32_t ds4_exl3_borrowed_slots() const;
     uint32_t ds4_exl3_stream_slot_count() const;
     std::vector<uint64_t> ds4_exl3_resident_keys() const;
+    std::vector<uint64_t> ds4_exl3_static_resident_keys() const;
+    std::vector<uint64_t> ds4_exl3_recent_resident_keys() const;
+    std::vector<uint64_t> ds4_exl3_layer_recent_lru_keys(uint32_t il) const;
+    uint32_t ds4_exl3_layer_vram_slots(uint32_t il) const;
+    uint32_t ds4_exl3_layer_static_slots(uint32_t il) const;
+    uint32_t ds4_exl3_layer_recent_slots(uint32_t il) const;
+    size_t   ds4_exl3_layer_slot_bytes(uint32_t il) const;
+    uint64_t ds4_exl3_exp_promotions() const;
+    uint32_t ds4_exl3_async_promo_in_flight() const;
     void sync_ds4_exl3_vram_slots_cap(uint32_t aligned_slots);
     void sync_ds4_exl3_tp_group_caps(uint32_t aligned_res_slots, uint32_t aligned_stream_slots);
     void prepopulate_ds4_exl3_expert_cache();
     void prepopulate_ds4_exl3_cold_store();
     uint64_t ds4_exl3_cold_store_experts() const;
     uint64_t ds4_exl3_cold_store_bytes() const;
+    bool     ds4_exl3_cold_store_has_expert(uint32_t il, uint32_t eid) const;
     uint32_t ds4_tp_borrow_plan_slots(uint64_t requested_bytes) const;
     uint64_t ds4_tp_borrow_slots_for_prompt(uint32_t slots);
     uint64_t ds4_tp_borrow_for_prompt(uint64_t requested_bytes);
@@ -909,8 +949,14 @@ public:
     float *ds4_tp_layer_attn(uint32_t il, uint32_t count, uint32_t pos0);
     bool ds4_tp_layer_is_exl3_sliced(uint32_t il) const;
     void ds4_tp_layer_ffn_prepare(uint32_t il, uint32_t count, bool run_cpu_cold,
-                                  std::vector<uint8_t> &can_gpu_out);
-    float *ds4_tp_layer_ffn_execute(uint32_t il, uint32_t count, const std::vector<uint8_t> &group_can_gpu);
+                                  std::vector<uint8_t> &can_gpu_out,
+                                  Ds4TpSharedRouteT1 *shared_route = nullptr);
+    float *ds4_tp_layer_ffn_execute(uint32_t il, uint32_t count, const std::vector<uint8_t> &group_can_gpu,
+                                    bool defer_cpu_wait = false, uint32_t late_cpu_bank = 0u);
+    const float *ds4_tp_finish_late_cpu(size_t te_n, uint32_t bank);
+    void ds4_tp_abort_late_cpu() noexcept;
+    void ds4_tp_add_late_cpu_part(const float *h_cpu_out, uint32_t count, uint32_t bank);
+    void ds4_tp_wait_late_cpu_bank(uint32_t bank, bool throw_on_err = true);
     float *ds4_tp_layer_ffn(uint32_t il, uint32_t count, bool run_cpu_cold);
     void ds4_tp_layer_post_ffn(uint32_t il, uint32_t count);
     void ds4_tp_run_single_stage(uint32_t count, uint32_t pos0);
@@ -918,6 +964,7 @@ public:
                             uint32_t *argmax_out, std::vector<float> *logits_out,
                             std::vector<int32_t> *argmax_all_out,
                             bool record_window = false, const uint32_t *tokens = nullptr);
+    void ds4_tp_dispatch_async_promos() noexcept;
 
     // Cold weight upload & H41j1 lifecycle hooks (parallel per-GPU upload, 1-copy TP host KV, lease-safe GGUF unmap).
     bool weights_preloaded() const;

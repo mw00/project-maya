@@ -1,8 +1,7 @@
 name: macos
 
+# macOS/Metal stays on v1.2.48 and is excluded from v2.0.x.
 on:
-  push:
-  pull_request:
   workflow_dispatch:
 
 permissions:

@@ -173,15 +173,17 @@ double min_row_cosine(const float *a, const float *b, size_t n_rows, size_t dim)
 
 // Reference scalar dot8 matching q4_cpu's old scalar fallback path.
 float scalar_dot8(const float *a, const float *b, int64_t n) {
+    if (n <= 0) return 0.0f;
+    const size_t un = static_cast<size_t>(n);
+    const size_t n8 = un & ~size_t{7u};
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    int64_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        for (int k = 0; k < 8; ++k) {
+    for (size_t i = 0u; i < n8; i += 8u) {
+        for (size_t k = 0u; k < 8u; ++k) {
             acc[k] += a[i + k] * b[i + k];
         }
     }
     float s = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
-    for (; i < n; ++i) s += a[i] * b[i];
+    for (size_t k = 0u; k < (un & 7u); ++k) s += a[n8 + k] * b[n8 + k];
     return s;
 }
 
@@ -721,17 +723,299 @@ void test_hetero_lead_helper_nested_bracket_parse() {
 void test_ds4_exl3_promos_cold_store_and_4x_budget() {
     using namespace maya::policy;
 
-    // 4a. Dynamic promotion budget: non-frozen in non-repeatable mode, strictly 0 in repeatable mode.
+    // 4a. Dynamic promotion budget: RC3 per-layer (statics, recent) hysteresis policy + global step_cap.
+    //     - T == 1 decode: bounded by DS4_RECENT_FILLS (default 1) and n_recent.
+    //     - T < 64 warmup prompts: strictly 0 so warmup never flushes pre-seeded profile experts.
+    //     - T >= 64 prompts: bounded by min(n_recent / 2, 8).
+    //     - Repeatable mode: strictly 0 across all token counts.
     require(ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/1u, /*tp_on=*/false) == 1u &&
-                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/1u, /*tp_on=*/true) == 1u,
-            "4a: DS4 EXL3 T=1 decode max_layer_promos is non-frozen (1) in non-repeatable mode");
-    require(ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/512u, /*tp_on=*/true) == 24u &&
-                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/512u, /*tp_on=*/false) == 12u,
-            "4a: DS4 EXL3 p512+ prefill allows bounded hot-expert promotion in non-repeatable mode");
+                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/1u, /*tp_on=*/true) == 1u &&
+                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/1u, /*tp_on=*/true, /*n_recent=*/32u, /*decode_fills=*/2u) == 2u &&
+                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/1u, /*tp_on=*/true, /*n_recent=*/1u, /*decode_fills=*/2u) == 1u &&
+                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/1u, /*tp_on=*/true, /*n_recent=*/0u) == 0u,
+            "4a: DS4 EXL3 T=1 decode max_layer_promos enforces default DS4_RECENT_FILLS=1 and explicit overrides bounded by n_recent");
+    {
+        ScopedEnv e_w1("MAYA_DS4_RECENT_WIN", nullptr);
+        ScopedEnv e_w2("DS4_RECENT_WIN", nullptr);
+        ScopedEnv e_n1("MAYA_DS4_RECENT_NEED", nullptr);
+        ScopedEnv e_n2("DS4_RECENT_NEED", nullptr);
+        ScopedEnv e_f1("MAYA_DS4_RECENT_FILLS", nullptr);
+        ScopedEnv e_f2("DS4_RECENT_FILLS", nullptr);
+        ScopedEnv e_s1("MAYA_DS4_RECENT_STEP_CAP", nullptr);
+        ScopedEnv e_s2("DS4_RECENT_STEP_CAP", nullptr);
+        ScopedEnv e_pw1("MAYA_DS4_PREFILL_WARM_RECENT", nullptr);
+        ScopedEnv e_pw2("DS4_PREFILL_WARM_RECENT", nullptr);
+        require(resolve_ds4_recent_win() == 8u &&
+                    resolve_ds4_recent_need() == 2u &&
+                    resolve_ds4_recent_fills() == 1u &&
+                    resolve_ds4_recent_step_cap() == 4u &&
+                    resolve_ds4_prefill_warm_recent() == 0u,
+                "4a: DS4_RECENT policy defaults tuned to WIN=8, NEED=2, FILLS=1, STEP_CAP=4, PREFILL_WARM=0");
+        require(resolve_ds4_recent_win("12") == 12u &&
+                    resolve_ds4_recent_need("3") == 3u &&
+                    resolve_ds4_recent_fills("2") == 2u &&
+                    resolve_ds4_recent_step_cap("0") == 0u &&
+                    resolve_ds4_recent_step_cap("12") == 12u &&
+                    resolve_ds4_recent_step_cap("999") == 256u &&
+                    resolve_ds4_recent_step_cap("bad") == 4u &&
+                    resolve_ds4_prefill_warm_recent("0") == 0u &&
+                    resolve_ds4_prefill_warm_recent("12") == 12u &&
+                    resolve_ds4_prefill_warm_recent("99") == 32u &&
+                    resolve_ds4_prefill_warm_recent("bad") == 0u,
+                "4a: DS4_RECENT & PREFILL_WARM resolvers parse overrides, clamp bounds, and treat 0 as off/unlimited");
+        {
+            ScopedEnv e_sc_legacy("DS4_RECENT_STEP_CAP", "9");
+            require(resolve_ds4_recent_step_cap() == 9u,
+                    "4a: DS4_RECENT_STEP_CAP env override resolves cleanly");
+            ScopedEnv e_sc_maya("MAYA_DS4_RECENT_STEP_CAP", "0");
+            require(resolve_ds4_recent_step_cap() == 0u,
+                    "4a: MAYA_DS4_RECENT_STEP_CAP takes precedence and 0 disables global cap");
+            ScopedEnv e_pw_legacy("DS4_PREFILL_WARM_RECENT", "6");
+            require(resolve_ds4_prefill_warm_recent() == 6u,
+                    "4a: DS4_PREFILL_WARM_RECENT env override resolves cleanly");
+            ScopedEnv e_pw_maya("MAYA_DS4_PREFILL_WARM_RECENT", "0");
+            require(resolve_ds4_prefill_warm_recent() == 0u,
+                    "4a: MAYA_DS4_PREFILL_WARM_RECENT takes precedence and 0 disables prefill warmup");
+        }
+    }
+    // 4a-pass2-numa: Per-NUMA-node zero-swap Pass-2 headroom guard (never sums across nodes!).
+    {
+        constexpr uint64_t kG = 1ull << 30;
+        const uint64_t ram_247g = 247ull * kG;
+        require(compute_ds4_pass2_per_node_margin(ram_247g, 2) == 8ull * kG &&
+                    compute_ds4_pass2_per_node_margin(32ull * kG, 2) == 8ull * kG &&
+                    compute_ds4_pass2_per_node_margin(16ull * kG, 1) == 4ull * kG,
+                "4a-pass2-numa: compute_ds4_pass2_per_node_margin enforces 8 GiB/node on >=64 GiB hosts");
+
+        // Asymmetric hot-node trap: Node 0 has 60 GiB free, Node 1 has 6 GiB free + 1 GiB file
+        // (6.7 GiB < 1 GiB + 8 GiB = 9 GiB). Summed check would pass (66.7 >= 18), per-node MUST reject!
+        std::vector<uint64_t> reclaim_req;
+        const std::vector<q4::os::numa_node_mem> asym_fail = {{60ull * kG, 0ull}, {6ull * kG, 1ull * kG}};
+        const std::vector<uint64_t> batch_1g_1g            = {1ull * kG, 1ull * kG};
+        require(!ds4_pass2_per_node_headroom_ok(asym_fail, batch_1g_1g, ram_247g, &reclaim_req),
+                "4a-pass2-numa: asymmetric hot NUMA node (6.7 GiB < 9 GiB) is strictly rejected despite 60 GiB on Node 0");
+
+        // Balanced nodes comfortably above 8 GiB + 1 GiB -> passes with 0 reclaim needed.
+        const std::vector<q4::os::numa_node_mem> bal_ok = {{12ull * kG, 0ull}, {12ull * kG, 0ull}};
+        require(ds4_pass2_per_node_headroom_ok(bal_ok, batch_1g_1g, ram_247g, &reclaim_req) &&
+                    reclaim_req.size() == 2u && reclaim_req[0] == 0ull && reclaim_req[1] == 0ull,
+                "4a-pass2-numa: balanced nodes >= 9 GiB free pass with 0 file-cache reclaim");
+
+        // Node 1 relies on clean file cache at 0.7 factor: 4 + 0.7*8 = 9.6 GiB >= 9 GiB -> passes with 5 GiB reclaim.
+        const std::vector<q4::os::numa_node_mem> cache_ok = {{12ull * kG, 0ull}, {4ull * kG, 8ull * kG}};
+        require(ds4_pass2_per_node_headroom_ok(cache_ok, batch_1g_1g, ram_247g, &reclaim_req) &&
+                    reclaim_req.size() == 2u && reclaim_req[0] == 0ull && reclaim_req[1] == 5ull * kG,
+                "4a-pass2-numa: node satisfied by 0.7x clean file cache passes and reports exact reclaim need");
+
+        // Node 1 clean file cache insufficient at 0.7 factor: 4 + 0.7*6 = 8.2 GiB < 9 GiB -> rejects!
+        const std::vector<q4::os::numa_node_mem> cache_short = {{12ull * kG, 0ull}, {4ull * kG, 6ull * kG}};
+        require(!ds4_pass2_per_node_headroom_ok(cache_short, batch_1g_1g, ram_247g, &reclaim_req),
+                "4a-pass2-numa: node below 9 GiB at 0.7x clean file cache factor is rejected");
+    }
+    // 4a-consensus: Direct unit test of Ds4TpConsensusT1::exchange bitmask AND and exception-safe abort.
+    {
+        maya::exec::TpWorkerPool cpool;
+        {
+            maya::e2e::Ds4TpConsensusT1 cons{};
+            const uint32_t masks[4] = {0b1111u, 0b1011u, 0b1101u, 0b1110u};
+            uint32_t out_masks[4]   = {0u, 0u, 0u, 0u};
+            cpool.run(4u, [&](size_t r) {
+                out_masks[r] = cons.exchange(masks[r], 4u, 5000ull);
+            });
+            require(out_masks[0] == 0b1000u && out_masks[1] == 0b1000u &&
+                        out_masks[2] == 0b1000u && out_masks[3] == 0b1000u,
+                    "4a-consensus: Ds4TpConsensusT1::exchange computes exact bitwise AND across all 4 ranks");
+        }
+        for (size_t fail_rank : {size_t(0), size_t(2)}) {
+            maya::e2e::Ds4TpConsensusT1 cons{};
+            bool threw = false;
+            const auto t0 = std::chrono::steady_clock::now();
+            try {
+                cpool.run(4u, [&](size_t r) {
+                    struct AbortGuard {
+                        maya::e2e::Ds4TpConsensusT1 *c = nullptr;
+                        bool                         ok = false;
+                        ~AbortGuard() noexcept {
+                            if (!ok && c) c->aborted.store(1, std::memory_order_release);
+                        }
+                    } abort_g{&cons, false};
+                    if (r == fail_rank) {
+                        throw std::runtime_error("injected consensus rank failure");
+                    }
+                    (void) cons.exchange(0xffu, 4u, 5000ull);
+                    abort_g.ok = true;
+                });
+            } catch (const std::exception &) {
+                threw = true;
+            }
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            require(threw && elapsed_ms < 2000,
+                    "4a-consensus: Ds4TpConsensusT1::exchange never deadlocks when rank " +
+                        std::to_string(fail_rank) + " throws (elapsed=" + std::to_string(elapsed_ms) + "ms)");
+        }
+    }
+    require(ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/4u, /*tp_on=*/true) == 0u &&
+                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/8u, /*tp_on=*/true) == 0u &&
+                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/15u, /*tp_on=*/false) == 0u,
+            "4a: DS4 EXL3 tiny verify windows (1 < T < 16) strictly allow 0 promotions");
+    require(ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/16u, /*tp_on=*/true, /*n_recent=*/32u) == 0u &&
+                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/64u, /*tp_on=*/true, /*n_recent=*/32u) == 0u &&
+                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/512u, /*tp_on=*/true, /*n_recent=*/32u) == 0u &&
+                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/16u, /*tp_on=*/true, /*n_recent=*/32u, 1u, 8u) == 8u &&
+                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/64u, /*tp_on=*/true, /*n_recent=*/32u, 1u, 8u) == 8u &&
+                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/512u, /*tp_on=*/true, /*n_recent=*/32u, 1u, 8u) == 8u &&
+                ds4_exl3_decode_max_layer_promos(/*repeatable=*/false, /*count=*/512u, /*tp_on=*/false, /*n_recent=*/6u, 1u, 8u) == 3u,
+            "4a: DS4 EXL3 T>=16 prompts default to 0 (off) and bound opt-in warmup to min(n_recent / 2, prefill_warm_cap)");
     require(ds4_exl3_decode_max_layer_promos(/*repeatable=*/true, /*count=*/1u, /*tp_on=*/false) == 0u &&
                 ds4_exl3_decode_max_layer_promos(/*repeatable=*/true, /*count=*/128u, /*tp_on=*/true) == 0u &&
                 ds4_exl3_decode_max_layer_promos(/*repeatable=*/true, /*count=*/512u, /*tp_on=*/true) == 0u,
             "4a: DS4 EXL3 max_layer_promos is strictly 0 across all token counts in repeatable mode");
+
+    // Part I (Policy): 43-layer raw profile (66,048 B), maya-ds4/expert-profile.bin discovery,
+    // per-byte `share / unit_bytes` pricing (3-bpw vs 4-bpw), and (statics, recent) pool split.
+    {
+        const std::filesystem::path prof_dir =
+            std::filesystem::temp_directory_path() /
+            ("maya_p6_rc3_prof_" + std::to_string(reinterpret_cast<uintptr_t>(&prof_dir)));
+        std::error_code ec;
+        std::filesystem::remove_all(prof_dir, ec);
+        std::filesystem::create_directories(prof_dir / "maya-ds4");
+        struct DirGuard {
+            std::filesystem::path p;
+            ~DirGuard() {
+                std::error_code e;
+                std::filesystem::remove_all(p, e);
+            }
+        } dg{prof_dir};
+
+        constexpr uint32_t kTrunkL = 40u, kFileL = 43u, kNE = 384u;
+        std::vector<uint32_t> raw43(static_cast<size_t>(kFileL) * kNE, 1u);
+        for (uint32_t il = 0u; il < kTrunkL; ++il) {
+            raw43[static_cast<size_t>(il) * kNE + 7u]  = 5000u + il * 10u;
+            raw43[static_cast<size_t>(il) * kNE + 42u] = 2500u + il * 5u;
+        }
+        for (uint32_t il = kTrunkL; il < kFileL; ++il) {
+            raw43[static_cast<size_t>(il) * kNE + 0u] = 999999u;  // MTP sentinel rows
+        }
+        const std::filesystem::path sub_prof  = prof_dir / "maya-ds4" / "expert-profile.bin";
+        const std::filesystem::path root_prof = prof_dir / "expert-profile.bin";
+        const std::filesystem::path ds4_prof  = prof_dir / "expert-profile-ds4.bin";
+        {
+            std::ofstream f(sub_prof, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char *>(raw43.data()),
+                    static_cast<std::streamsize>(raw43.size() * sizeof(uint32_t)));
+        }
+        require(std::filesystem::file_size(sub_prof) == 66048u,
+                "Part I1: 43x384 raw profile file is exact 66,048 bytes");
+        {
+            std::vector<uint32_t> root_dummy(static_cast<size_t>(kTrunkL) * kNE, 7u);
+            std::ofstream f1(root_prof, std::ios::binary | std::ios::trunc);
+            f1.write(reinterpret_cast<const char *>(root_dummy.data()),
+                     static_cast<std::streamsize>(root_dummy.size() * sizeof(uint32_t)));
+            std::ofstream f2(ds4_prof, std::ios::binary | std::ios::trunc);
+            f2.write(reinterpret_cast<const char *>(root_dummy.data()),
+                     static_cast<std::streamsize>(root_dummy.size() * sizeof(uint32_t)));
+        }
+
+        // Discovery prefers <model>/maya-ds4/expert-profile.bin when MAYA_PROFILE_RESET is unset,
+        // and skips all model-dir sidecars when MAYA_PROFILE_RESET=1.
+        {
+            ScopedEnv e_p1("MAYA_Q4_EXPERT_PROFILE", nullptr);
+            ScopedEnv e_p2("MAYA_DS4_EXPERT_PROFILE", nullptr);
+            ScopedEnv e_rst("MAYA_PROFILE_RESET", nullptr);
+            const std::string found = find_ds4_expert_profile(prof_dir.string(), "", "/nonexistent/exe");
+            require(std::filesystem::path(found) == sub_prof,
+                    "Part I1: find_ds4_expert_profile discovers <model>/maya-ds4/expert-profile.bin before root sidecars");
+
+            Ds4ExpertProfile loaded{};
+            require(load_ds4_expert_profile_file(found, kTrunkL, kNE, loaded) && loaded.valid() &&
+                        loaded.n_layers == kTrunkL && loaded.n_experts == kNE &&
+                        loaded.count_at(0u, 7u) == 5000ull && loaded.count_at(39u, 7u) == 5390ull &&
+                        loaded.count_at(20u, 42u) == 2600ull,
+                    "Part I1: 66,048 B 43-layer raw profile loads first 40 trunk rows cleanly");
+
+            // Negative controls: misaligned (+4 B) and truncated (39 rows) raw files rejected.
+            const std::filesystem::path bad_align = prof_dir / "bad_align.bin";
+            const std::filesystem::path bad_short = prof_dir / "bad_short.bin";
+            {
+                std::ofstream fa(bad_align, std::ios::binary | std::ios::trunc);
+                fa.write(reinterpret_cast<const char *>(raw43.data()),
+                         static_cast<std::streamsize>(raw43.size() * sizeof(uint32_t)));
+                uint32_t extra = 0u;
+                fa.write(reinterpret_cast<const char *>(&extra), sizeof(extra));
+                std::ofstream fs(bad_short, std::ios::binary | std::ios::trunc);
+                fs.write(reinterpret_cast<const char *>(raw43.data()),
+                         static_cast<std::streamsize>(39u * kNE * sizeof(uint32_t)));
+            }
+            Ds4ExpertProfile bad_out{};
+            require(!load_ds4_expert_profile_file(bad_align.string(), kTrunkL, kNE, bad_out) &&
+                        !load_ds4_expert_profile_file(bad_short.string(), kTrunkL, kNE, bad_out),
+                    "Part I1: misaligned and truncated raw profile binaries are rejected");
+        }
+        {
+            ScopedEnv e_p1("MAYA_Q4_EXPERT_PROFILE", nullptr);
+            ScopedEnv e_p2("MAYA_DS4_EXPERT_PROFILE", nullptr);
+            ScopedEnv e_rst("MAYA_PROFILE_RESET", "1");
+            const std::string found_rst = find_ds4_expert_profile(prof_dir.string(), "", "/nonexistent/exe");
+            require(found_rst != sub_prof.string() && found_rst != root_prof.string() &&
+                        found_rst != ds4_prof.string(),
+                    "Part I1: MAYA_PROFILE_RESET=1 skips maya-ds4/expert-profile.bin and root sidecars");
+        }
+
+        // Part I2 (Policy): Per-byte `share / unit_bytes` pricing gives cheaper 3-bpw layers strictly
+        // more slots than 4-bpw layers at identical share distributions.
+        {
+            Ds4ExpertProfile p4{};
+            p4.n_layers  = 4u;
+            p4.n_experts = 64u;
+            p4.counts.assign(4u * 64u, 0ull);
+            for (uint32_t il = 0u; il < 4u; ++il) {
+                for (uint32_t e = 0u; e < 64u; ++e) {
+                    // Identical smooth Zipf-like counts across all 4 layers.
+                    p4.counts[static_cast<size_t>(il) * 64u + e] = 10000ull / (static_cast<uint64_t>(e) + 4ull);
+                }
+            }
+            constexpr uint64_t kU4 = 4951040ull;  // 4-bpw outer layers (0, 3)
+            constexpr uint64_t kU3 = 3722240ull;  // 3-bpw middle layers (1, 2)
+            const std::vector<uint64_t> units_u64 = {kU4, kU3, kU3, kU4};
+            const std::vector<double>   units_dbl = {static_cast<double>(kU4), static_cast<double>(kU3),
+                                                     static_cast<double>(kU3), static_cast<double>(kU4)};
+            const uint64_t byte_budget = 40ull * kU4;  // enough for 40 4-bpw slots or >45 mixed slots
+            const auto quotas = plan_ds4_exl3_layer_slots(&p4, 0u, 4u, 64u, units_u64, byte_budget);
+            uint64_t used_b   = 0ull;
+            for (size_t i = 0u; i < 4u; ++i) used_b += static_cast<uint64_t>(quotas[i]) * units_u64[i];
+            require(quotas.size() == 4u && used_b <= byte_budget &&
+                        quotas[1] > quotas[0] && quotas[2] > quotas[3] &&
+                        (quotas[0] + quotas[1] + quotas[2] + quotas[3]) > 40u,
+                    "Part I2: plan_ds4_exl3_layer_slots gives 3-bpw layers strictly more slots than 4-bpw at identical share"
+                    " (q=[" + std::to_string(quotas[0]) + "," + std::to_string(quotas[1]) + "," +
+                    std::to_string(quotas[2]) + "," + std::to_string(quotas[3]) + "])");
+
+            const auto ranked = rank_ds4_exl3_hot_experts(&p4, 0u, 4u, 64u, /*total_slots=*/80u, 1u, 0u, &units_dbl);
+            uint32_t cnt[4]   = {0, 0, 0, 0};
+            for (const auto &ch : ranked) ++cnt[ch.layer];
+            require(ranked.size() == 80u && cnt[1] > cnt[0] && cnt[2] > cnt[3],
+                    "Part I2: rank_ds4_exl3_hot_experts(..., &layer_unit_bytes) prices marginal share/unit_bytes");
+
+            // (statics, recent) split invariants.
+            const auto sp_rep  = compute_ds4_layer_pool_split(60u, 384u, /*repeatable=*/true, 32u);
+            const auto sp_full = compute_ds4_layer_pool_split(384u, 384u, /*repeatable=*/false, 32u);
+            const auto sp_one  = compute_ds4_layer_pool_split(1u, 384u, /*repeatable=*/false, 32u);
+            const auto sp_big  = compute_ds4_layer_pool_split(60u, 384u, /*repeatable=*/false, 32u);
+            const auto sp_edge = compute_ds4_layer_pool_split(34u, 384u, /*repeatable=*/false, 32u);
+            const auto sp_mid  = compute_ds4_layer_pool_split(10u, 384u, /*repeatable=*/false, 32u);
+            const auto sp_two  = compute_ds4_layer_pool_split(2u, 8u, /*repeatable=*/false, 32u);
+            require(sp_rep.statics == 60u && sp_rep.recent == 0u &&
+                        sp_full.statics == 384u && sp_full.recent == 0u &&
+                        sp_one.statics == 1u && sp_one.recent == 0u &&
+                        sp_big.statics == 28u && sp_big.recent == 32u &&
+                        sp_edge.statics == 2u && sp_edge.recent == 32u &&
+                        sp_mid.statics == 5u && sp_mid.recent == 5u &&
+                        sp_two.statics == 1u && sp_two.recent == 1u,
+                    "Part I2: compute_ds4_layer_pool_split enforces exact (statics, recent) partition rules");
+        }
+    }
 
     // 4b. Concurrent TSan-clean Exl3NumaColdStore eager pre-population + budget bound + zero MADV_DONTNEED damage.
     {
@@ -1324,6 +1608,10 @@ public:
                             const float *const *rank_residual, bool sync_after) override {
         inner_->tp_comm_all_reduce(comm_id, rank_in, rank_out, n_floats, rank_residual, sync_after);
     }
+    bool tp_comm_all_reduce_fp32(int32_t comm_id, const float *const *rank_in, float *const *rank_out, size_t n_floats,
+                                 const float *const *rank_residual, bool sync_after) override {
+        return inner_->tp_comm_all_reduce_fp32(comm_id, rank_in, rank_out, n_floats, rank_residual, sync_after);
+    }
     void tp_comm_sync(int32_t comm_id) override { inner_->tp_comm_sync(comm_id); }
     bool tp_comm_get_meta(int32_t comm_id, q4_tp_comm_meta *out) const override {
         return inner_->tp_comm_get_meta(comm_id, out);
@@ -1341,7 +1629,15 @@ public:
     void release(int dev, void *p, q4_mem kind) override { inner_->release(dev, p, kind); }
     void *mapped_host_base(void *m) const override { return inner_->mapped_host_base(m); }
     void *device_ptr(void *m) const override { return inner_->device_ptr(m); }
-    void copy(const q4_launch &l, void *dst, const void *src, size_t n) override { inner_->copy(l, dst, src, n); }
+    void copy(const q4_launch &l, void *dst, const void *src, size_t n) override {
+        if (l.queue == q4_queue_copy) {
+            copy_queue_calls_.fetch_add(1u, std::memory_order_relaxed);
+            if (tp_layer_copy_window_.load(std::memory_order_acquire)) {
+                copy_queue_in_layer_window_.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        inner_->copy(l, dst, src, n);
+    }
     void copy_peer(int dd, void *dst, int sd, const void *src, size_t n) override { inner_->copy_peer(dd, dst, sd, src, n); }
     void fill(const q4_launch &l, void *dst, int byte, size_t n) override { inner_->fill(l, dst, byte, n); }
     int event_record(const q4_launch &l) override { return inner_->event_record(l); }
@@ -1408,6 +1704,26 @@ public:
     }
 
     void ds4_ext(const q4_launch &l, const q4a_ds4 &a) override {
+        if (tp_layer_copy_watch_expected_.load(std::memory_order_acquire) > 0u) {
+            if (a.op == q4_ds4_hc_init) {
+                tp_layer_hc_posts_.store(0u, std::memory_order_relaxed);
+                tp_layer_copy_window_.store(true, std::memory_order_release);
+            } else if (a.op == q4_ds4_hc_post) {
+                const uint64_t seen = tp_layer_hc_posts_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                if (seen >= tp_layer_copy_watch_expected_.load(std::memory_order_acquire)) {
+                    tp_layer_copy_window_.store(false, std::memory_order_release);
+                }
+            }
+        }
+        if (ds4_op_fail_armed_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(inj_mtx_);
+            if (ds4_op_fail_armed_.load(std::memory_order_relaxed) &&
+                l.dev == ds4_op_fail_dev_ && a.op == static_cast<int32_t>(ds4_op_fail_op_)) {
+                ds4_op_fail_fired_ = true;
+                ds4_op_fail_armed_.store(false, std::memory_order_release);
+                throw std::runtime_error("injected ds4_ext op failure on dev " + std::to_string(l.dev));
+            }
+        }
         maybe_inject_failure(l.dev, /*kind_tag=*/0, q4_mem::device);
         if (a.op == q4_ds4_exl3_trellis_had128) {
             const uint32_t T   = static_cast<uint32_t>(a.T);
@@ -1543,6 +1859,48 @@ public:
         inj_armed_.store(true, std::memory_order_release);
     }
 
+    void arm_fail_ds4_op(int dev, q4_ds4_op op) {
+        std::lock_guard<std::mutex> lk(inj_mtx_);
+        ds4_op_fail_dev_   = dev;
+        ds4_op_fail_op_    = op;
+        ds4_op_fail_fired_ = false;
+        ds4_op_fail_armed_.store(true, std::memory_order_release);
+    }
+
+    void disarm_ds4_op_fail() {
+        ds4_op_fail_armed_.store(false, std::memory_order_release);
+    }
+
+    bool ds4_op_fail_fired() const {
+        std::lock_guard<std::mutex> lk(inj_mtx_);
+        return ds4_op_fail_fired_;
+    }
+
+    void reset_copy_queue_stats() {
+        copy_queue_calls_.store(0u, std::memory_order_release);
+        copy_queue_in_layer_window_.store(0u, std::memory_order_release);
+        tp_layer_hc_posts_.store(0u, std::memory_order_release);
+        tp_layer_copy_window_.store(false, std::memory_order_release);
+    }
+
+    void arm_tp_layer_copy_watch(uint64_t expected_hc_posts) {
+        reset_copy_queue_stats();
+        tp_layer_copy_watch_expected_.store(expected_hc_posts, std::memory_order_release);
+    }
+
+    void disarm_tp_layer_copy_watch() {
+        tp_layer_copy_watch_expected_.store(0u, std::memory_order_release);
+        tp_layer_copy_window_.store(false, std::memory_order_release);
+    }
+
+    uint64_t copy_queue_calls() const noexcept {
+        return copy_queue_calls_.load(std::memory_order_acquire);
+    }
+
+    uint64_t copy_queue_in_layer_window() const noexcept {
+        return copy_queue_in_layer_window_.load(std::memory_order_acquire);
+    }
+
     void disarm_injection() {
         inj_armed_.store(false, std::memory_order_release);
         std::lock_guard<std::mutex> lk(inj_mtx_);
@@ -1593,6 +1951,15 @@ private:
     bool                        injected_fired_    = false;
     bool                        observed_busy_     = false;
     uint64_t                    completed_at_fail_ = 0u;
+    std::atomic<bool>           ds4_op_fail_armed_{false};
+    int                         ds4_op_fail_dev_   = -1;
+    q4_ds4_op                   ds4_op_fail_op_    = q4_ds4_moe_route;
+    bool                        ds4_op_fail_fired_ = false;
+    std::atomic<uint64_t>       copy_queue_calls_{0u};
+    std::atomic<uint64_t>       copy_queue_in_layer_window_{0u};
+    std::atomic<uint64_t>       tp_layer_copy_watch_expected_{0u};
+    std::atomic<uint64_t>       tp_layer_hc_posts_{0u};
+    std::atomic<bool>           tp_layer_copy_window_{false};
 };
 
 uint16_t exl3_f32_to_f16(float f) {
@@ -1663,7 +2030,7 @@ struct Exl3ShardBuilder {
 // router steering on layer 0 so tok 0 -> {0,1} (A,B), tok 1 -> {1,2} (B,C), tok 2 -> {2,3},
 // tok 3 -> {4,5}, tok 4 -> {6,7}.
 void build_tiny_ds4_exl3_dir(const std::filesystem::path &dir, uint32_t nl = 2u, uint32_t ne = 8u,
-                             uint32_t ff = 128u) {
+                             uint32_t ff = 128u, const std::vector<uint32_t> *layer_k2 = nullptr) {
     std::filesystem::create_directories(dir);
     uint32_t rng_s = 0x40d6cafeu;
     auto rng_u32 = [&]() -> uint32_t {
@@ -1848,13 +2215,16 @@ void build_tiny_ds4_exl3_dir(const std::filesystem::path &dir, uint32_t nl = 2u,
         add_exl3(lp + "ffn.shared_experts.w3", E, FF, 8u, 0.10f, 0.10f);
         add_exl3(lp + "ffn.shared_experts.w2", FF, E, 8u, 0.10f, 0.10f);
 
+        const uint32_t exp_k2 = (layer_k2 != nullptr && il < layer_k2->size() && (*layer_k2)[il] > 0u)
+                                    ? (*layer_k2)[il]
+                                    : 6u;
         for (uint32_t e = 0u; e < ne; ++e) {
             const std::string eb = lp + "ffn.experts." + std::to_string(e) + ".";
             // Give each expert large, distinct scale signs so any slot aliasing produces huge divergence!
             const float amp = 0.25f + 0.06f * static_cast<float>(e);
-            add_exl3(eb + "w1", E, FF, 6u, amp, amp);
-            add_exl3(eb + "w3", E, FF, 6u, amp, amp);
-            add_exl3(eb + "w2", FF, E, 6u, amp, amp);
+            add_exl3(eb + "w1", E, FF, exp_k2, amp, amp);
+            add_exl3(eb + "w3", E, FF, exp_k2, amp, amp);
+            add_exl3(eb + "w2", FF, E, exp_k2, amp, amp);
         }
     }
 
@@ -2499,14 +2869,15 @@ void test_ds4_exl3_slot_reservation_chunking_and_tp_rollback() {
             maya::e2e::run_ds4_multigroup_tp_step(ops, {st}, prompt16.data(), static_cast<uint32_t>(prompt16.size()),
                                                   /*all_logits=*/true, /*want_argmax=*/false, /*want_logits=*/true,
                                                   nullptr, &got384_all);
-            const float d384 = max_abs_diff(ref384_all.data(), got384_all.data(), ref384_all.size());
-            require(d384 < 1e-4f && m0->ds4_exl3_active_vram_slots() == 6u &&
+            const float  d384   = max_abs_diff(ref384_all.data(), got384_all.data(), ref384_all.size());
+            const double cos384 = min_row_cosine(ref384_all.data(), got384_all.data(), prompt16.size(), 128u);
+            require(d384 < 5e-4f && cos384 > 0.999999 && m0->ds4_exl3_active_vram_slots() == 6u &&
                         m1->ds4_exl3_active_vram_slots() == 6u && m0->ds4_tp_borrowed_bytes() == 0u &&
                         m1->ds4_tp_borrowed_bytes() == 0u && m0->stats().ds4_tp_borrow_lends == 1u &&
                         m1->stats().ds4_tp_borrow_lends == 1u && m0->stats().ds4_tp_borrow_reclaims == 1u &&
                         m1->stats().ds4_tp_borrow_reclaims == 1u,
                     "R7-F1 uneven n_ff=384 aligned min_take borrow+reclaim & full-output parity d=" +
-                        std::to_string(d384));
+                        std::to_string(d384) + " min_cos=" + std::to_string(cos384));
         }
 
         // ---------------------------------------------------------------------
@@ -2867,6 +3238,1146 @@ void test_ds4_exl3_slot_reservation_chunking_and_tp_rollback() {
                 require(threw_sl && out_sl_zero.empty() && m0->position() == 0u && m1->position() == 0u &&
                             m0->ds4_exl3_active_vram_slots() == 0u && m1->ds4_exl3_active_vram_slots() == 0u,
                         "R8-1 P0 sliced 2-rank EXL3 zero-cap under MAYA_Q4_CPU_RAM_LANE=0 rejects cleanly");
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Part H (PR 1 + PR 2 static-skip): Pass 1 + Pass 2 cold-store population &
+        // scoped release_exl3_range_cache hygiene.
+        //   - !repeatable_ + sufficient budget (cap=6 -> 4 res = 2 static + 2 recent, 12 cold):
+        //     Pass 1 copies 12 initially-cold experts AND Pass 2 copies ONLY the 2 evictable
+        //     `recent` residents while SKIPPING the 2 permanently pinned `static` residents
+        //     (14/16 in cold store); cache release fires ONLY for copied ranges, NEVER blanket
+        //     release_all_exl3_caches().
+        //   - repeatable_ == true: Pass 2 skipped (only 12/16 cold experts in cold store);
+        //     0 release_exl3_range_cache calls on uncopied initially-VRAM experts!
+        //   - !repeatable_ + tight budget (exhausts mid-Pass-2 AND exhausts mid-Pass-1):
+        //     exact 1:1 match between copied experts and released ranges; 0 calls on uncopied
+        //     ranges and 0 calls to release_all_exl3_caches().
+        // ---------------------------------------------------------------------
+        {
+            ScopedEnv e_drop("MAYA_DS4_LOAD_DROP_CACHE", "1");
+            ScopedEnv e_eager("MAYA_DS4_EXL3_EAGER_COLD", "1");
+            ScopedEnv e_numa("MAYA_DS4_EXL3_NUMA_COPY", "1");
+            ScopedEnv e_rc1("MAYA_DS4_RECENT", nullptr);
+            ScopedEnv e_rc2("DS4_RECENT", nullptr);
+            ScopedEnv e_pre1("MAYA_DS4_RECENT_PRESEED", nullptr);
+            ScopedEnv e_pre2("DS4_RECENT_PRESEED", nullptr);
+
+            struct RangeKey {
+                uint32_t part = 0;
+                uint64_t off  = 0;
+                uint64_t len  = 0;
+                bool operator==(const RangeKey &o) const noexcept {
+                    return part == o.part && off == o.off && len == o.len;
+                }
+            };
+            struct CacheObs {
+                std::vector<RangeKey> ranges;
+                uint64_t              all_calls = 0;
+                static void on_range(uint32_t part, uint64_t off, uint64_t len, void *ctx) noexcept {
+                    auto *self = static_cast<CacheObs *>(ctx);
+                    try {
+                        self->ranges.push_back(RangeKey{part, off, len});
+                    } catch (...) {
+                    }
+                }
+                static void on_all(void *ctx) noexcept {
+                    ++static_cast<CacheObs *>(ctx)->all_calls;
+                }
+            };
+
+            // Collect the exact (part, off, len) trellis ranges of all 16 (2L x 8E) experts in src256.
+            std::vector<RangeKey> exp_ranges[2][8];
+            for (uint32_t il = 0u; il < 2u; ++il) {
+                const std::string gp = "blk." + std::to_string(il) + ".";
+                const q4::gguf_tensor *gt = src256->file().tensor(gp + "ffn_gate_exps.weight");
+                const q4::gguf_tensor *ut = src256->file().tensor(gp + "ffn_up_exps.weight");
+                const q4::gguf_tensor *dt = src256->file().tensor(gp + "ffn_down_exps.weight");
+                require(gt && ut && dt && gt->exl3 && ut->exl3 && dt->exl3,
+                        "PR1 Pass2 test: located EXL3 expert tensors in src256");
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const auto &p1 = gt->exl3->pieces[e];
+                    const auto &p3 = ut->exl3->pieces[e];
+                    const auto &p2 = dt->exl3->pieces[e];
+                    exp_ranges[il][e] = {
+                        RangeKey{p1.trellis_part, p1.trellis_off, p1.trellis_bytes},
+                        RangeKey{p3.trellis_part, p3.trellis_off, p3.trellis_bytes},
+                        RangeKey{p2.trellis_part, p2.trellis_off, p2.trellis_bytes},
+                    };
+                }
+            }
+
+            auto run_pass2_case = [&](const char *label, bool repeatable, uint64_t ram_cap_bytes,
+                                      uint64_t &stored_out, uint64_t &res_in_cold_out, uint64_t &res_total_out,
+                                      uint64_t &static_in_cold_out, uint64_t &recent_in_cold_out) {
+                CacheObs obs{};
+                src256->mutable_file().set_exl3_cache_release_observer(&CacheObs::on_range, &CacheObs::on_all, &obs);
+                struct ObsGuard {
+                    q4::gguf_model_file *f = nullptr;
+                    ~ObsGuard() noexcept {
+                        if (f) f->set_exl3_cache_release_observer(nullptr, nullptr, nullptr);
+                    }
+                } clear_obs{&src256->mutable_file()};
+
+                q4::gpu_backend_options gopt{};
+                gopt.devices    = {0};
+                gopt.repeatable = repeatable;
+                Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                maya::e2e::gpu_model gm(mod, inst256.get(), *src256, *binder256, 2u, geom256, ops, 0, repeatable);
+                gm.set_cpu_ram_lane(true, 2);
+                gm.set_expert_profile(prof_a_path.string());
+                gm.set_ds4_exl3_vram_slots_cap(6u);  // 4 resident VRAM slots (2 static + 2 recent) + 2 stream slots
+                if (ram_cap_bytes > 0ull) {
+                    gm.set_ram_budget_cap(ram_cap_bytes);
+                }
+                gm.preload_weights();
+                gm.prepopulate_ds4_exl3_expert_cache();
+
+                const auto res_keys    = gm.ds4_exl3_resident_keys();
+                const auto static_keys = gm.ds4_exl3_static_resident_keys();
+                const auto recent_keys = gm.ds4_exl3_recent_resident_keys();
+                res_total_out          = res_keys.size();
+                stored_out             = gm.ds4_exl3_cold_store_experts();
+                res_in_cold_out        = 0ull;
+                static_in_cold_out     = 0ull;
+                recent_in_cold_out     = 0ull;
+                for (uint64_t k : static_keys) {
+                    if (gm.ds4_exl3_cold_store_has_expert(static_cast<uint32_t>(k >> 32),
+                                                          static_cast<uint32_t>(k & 0xffffffffu))) {
+                        ++static_in_cold_out;
+                        ++res_in_cold_out;
+                    }
+                }
+                for (uint64_t k : recent_keys) {
+                    if (gm.ds4_exl3_cold_store_has_expert(static_cast<uint32_t>(k >> 32),
+                                                          static_cast<uint32_t>(k & 0xffffffffu))) {
+                        ++recent_in_cold_out;
+                        ++res_in_cold_out;
+                    }
+                }
+
+                // Blanket release_all_exl3_caches() must NEVER be called!
+                require(obs.all_calls == 0ull,
+                        std::string("PR1 Pass2 [") + label + "] never calls blanket release_all_exl3_caches()");
+
+                // Exact 1:1 check: every copied expert had all 3 ranges released, and ZERO uncopied
+                // experts (including skipped statics) had release_exl3_range_cache() called on them!
+                uint64_t expected_releases = 0ull;
+                bool     exact_match       = true;
+                for (uint32_t il = 0u; il < 2u; ++il) {
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        const bool copied = gm.ds4_exl3_cold_store_has_expert(il, e);
+                        if (copied) expected_releases += 3ull;
+                        for (const RangeKey &rk : exp_ranges[il][e]) {
+                            const size_t cnt = static_cast<size_t>(std::count(obs.ranges.begin(), obs.ranges.end(), rk));
+                            if ((copied && cnt != 1u) || (!copied && cnt != 0u)) {
+                                exact_match = false;
+                            }
+                        }
+                    }
+                }
+                require(exact_match && obs.ranges.size() == expected_releases &&
+                            stored_out * 3ull == expected_releases,
+                        std::string("PR1 Pass2 [") + label + "] release_exl3_range_cache called ONLY on copied experts" +
+                            " (stored=" + std::to_string(stored_out) + " releases=" +
+                            std::to_string(obs.ranges.size()) + ")");
+            };
+
+            uint64_t stored = 0, res_in_cold = 0, res_total = 0, static_in_cold = 0, recent_in_cold = 0;
+
+            // H1: !repeatable_ with ample budget -> Pass 1 (12 cold) + Pass 2 (2 evictable recent ONLY,
+            // skipping 2 permanently pinned statics) populates 14/16 experts!
+            run_pass2_case("non-repeatable ample budget", /*repeatable=*/false, 4ull << 20,
+                           stored, res_in_cold, res_total, static_in_cold, recent_in_cold);
+            require(res_total == 4ull && stored == 14ull && res_in_cold == 2ull &&
+                        recent_in_cold == 2ull && static_in_cold == 0ull,
+                    "PR1+PR2 Pass2 H1: !repeatable_ copies 12 cold + 2 recent and skips 2 pinned static experts"
+                    " (stored=" + std::to_string(stored) + " recent_in_cold=" + std::to_string(recent_in_cold) +
+                    " static_in_cold=" + std::to_string(static_in_cold) + ")");
+
+            // H2: repeatable_ == true with ample budget -> Pass 2 skipped, only 12 cold experts populated,
+            // 0 initially-VRAM experts copied or cache-released!
+            run_pass2_case("repeatable ample budget", /*repeatable=*/true, 4ull << 20,
+                           stored, res_in_cold, res_total, static_in_cold, recent_in_cold);
+            require(res_total == 4ull && stored == 12ull && res_in_cold == 0ull && static_in_cold == 0ull,
+                    "PR1 Pass2 H2: --repeatable skips Pass 2 (stored=" + std::to_string(stored) +
+                        " res_in_cold=" + std::to_string(res_in_cold) + ")");
+
+            // H3: !repeatable_ with tight budget exhausting mid-Pass-2 (512 KiB fits 12 cold ~460 KiB + 1 of 2 recent ~500 KiB < 512 KiB < 536 KiB).
+            run_pass2_case("non-repeatable tight budget mid-Pass-2", /*repeatable=*/false, 512ull << 10,
+                           stored, res_in_cold, res_total, static_in_cold, recent_in_cold);
+            require(res_total == 4ull && stored > 12ull && stored < 14ull &&
+                        res_in_cold == stored - 12ull && static_in_cold == 0ull,
+                    "PR1+PR2 Pass2 H3: tight budget populates partial Pass 2 recent cleanly and skips statics"
+                    " (stored=" + std::to_string(stored) + " res_in_cold=" + std::to_string(res_in_cold) + ")");
+
+            // H4: !repeatable_ with tight budget exhausting mid-Pass-1 (~256 KiB < 460 KiB -> 0 VRAM experts).
+            run_pass2_case("non-repeatable tight budget mid-Pass-1", /*repeatable=*/false, 256ull << 10,
+                           stored, res_in_cold, res_total, static_in_cold, recent_in_cold);
+            require(res_total == 4ull && stored > 0ull && stored < 12ull &&
+                        res_in_cold == 0ull && static_in_cold == 0ull,
+                    "PR1 Pass2 H4: budget exhausted in Pass 1 skips Pass 2 and keeps uncopied cache intact"
+                    " (stored=" + std::to_string(stored) + " res_in_cold=" + std::to_string(res_in_cold) + ")");
+        }
+
+        // ---------------------------------------------------------------------
+        // Part I (Live CPU-EMU RC3 + Pass-2 static-skip verification):
+        //   - I-Live-1: Mixed 4-bpw (L0, k2=8) vs 3-bpw (L1, k2=6) per-layer slot byte sizing +
+        //     auto-discovered 4-row raw profile in <model>/maya-ds4/expert-profile.bin -> L1 gets
+        //     strictly smaller slot_bytes and strictly more VRAM slots at identical share!
+        //   - I-Live-2: Per-layer (statics, recent) isolation, decode hysteresis (>=2 hits in 8 steps,
+        //     <=2 fills/layer/step, age-out after 8 steps), warmup T<64 no-promo, prompt T>=64 M>=4
+        //     recent-only promo, dispatch_epoch reservation anti-aliasing, --repeatable freeze, and
+        //     Pass-2 copying evictable `recent` while skipping permanently pinned `static` residents.
+        // ---------------------------------------------------------------------
+        {
+            // I-Live-1: Live mixed-bpw (L0=4-bpw, L1=3-bpw) + <model>/maya-ds4/expert-profile.bin (4 rows for 2 trunk layers).
+            const std::filesystem::path mix_dir =
+                std::filesystem::temp_directory_path() /
+                ("maya_p6_rc3_mixbpw_" + std::to_string(reinterpret_cast<uintptr_t>(&e_devs)));
+            std::filesystem::remove_all(mix_dir, ec);
+            const std::vector<uint32_t> k2_mix = {8u, 6u};  // L0: 4-bpw, L1: 3-bpw
+            build_tiny_ds4_exl3_dir(mix_dir, /*nl=*/2u, /*ne=*/8u, /*ff=*/256u, &k2_mix);
+            CleanupGuard cleanup_mix{mix_dir};
+
+            // Place a 4-layer (2 trunk + 2 MTP) raw binary profile in <model>/maya-ds4/expert-profile.bin
+            // with IDENTICAL smooth distributions on L0 & L1 so per-byte `share / unit_bytes` favors L1 (3-bpw).
+            std::filesystem::create_directories(mix_dir / "maya-ds4");
+            {
+                const uint32_t row[8] = {2000u, 1800u, 1600u, 1400u, 1200u, 1000u, 800u, 600u};
+                std::vector<uint32_t> raw4(4u * 8u, 99999u);
+                for (uint32_t il = 0u; il < 2u; ++il) {
+                    for (uint32_t e = 0u; e < 8u; ++e) raw4[il * 8u + e] = row[e];
+                }
+                std::ofstream pf(mix_dir / "maya-ds4" / "expert-profile.bin", std::ios::binary | std::ios::trunc);
+                pf.write(reinterpret_cast<const char *>(raw4.data()),
+                         static_cast<std::streamsize>(raw4.size() * sizeof(uint32_t)));
+            }
+
+            ScopedEnv e_p1("MAYA_Q4_EXPERT_PROFILE", nullptr);
+            ScopedEnv e_p2("MAYA_DS4_EXPERT_PROFILE", nullptr);
+            ScopedEnv e_rst("MAYA_PROFILE_RESET", nullptr);
+            auto src_mix    = maya::loader::gguf_source::open(mix_dir.string());
+            auto mfiles_mix = maya::loader::make_model_files(*src_mix);
+            auto inst_mix   = maya::loader::create(mod, nullptr, &mfiles_mix->files);
+            auto geom_mix   = maya::loader::read_geometry(*src_mix);
+            auto binder_mix = std::make_unique<maya::loader::role_binder>(*src_mix, mfiles_mix->files.n_layer);
+            require(binder_mix->bind(mod, inst_mix.get(), geom_mix) == 0,
+                    "Part I-Live-1: mixed-bpw binder.bind succeeded");
+
+            q4::gpu_backend_options gopt{};
+            gopt.devices    = {0};
+            gopt.repeatable = false;
+            Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+            maya::e2e::gpu_model gm(mod, inst_mix.get(), *src_mix, *binder_mix, 2u, geom_mix, ops, 0, false);
+            gm.set_cpu_ram_lane(true, 2);
+            gm.set_ds4_exl3_vram_slots_cap(8u);  // 6 resident + 2 stream
+            gm.preload_weights();
+            gm.prepopulate_ds4_exl3_expert_cache();
+
+            const size_t sb0   = gm.ds4_exl3_layer_slot_bytes(0u);
+            const size_t sb1   = gm.ds4_exl3_layer_slot_bytes(1u);
+            const uint32_t ns0 = gm.ds4_exl3_layer_vram_slots(0u);
+            const uint32_t ns1 = gm.ds4_exl3_layer_vram_slots(1u);
+            const uint32_t t0  = 0u;
+            const auto lg_mix  = gm.forward(&t0, 1u);
+            const auto keys    = gm.ds4_exl3_resident_keys();
+            require(sb1 > 0u && sb1 < sb0 && ns0 + ns1 == 6u && ns1 > ns0 &&
+                        keys.size() == 6u && !lg_mix.empty() && std::isfinite(lg_mix[0]),
+                    "Part I-Live-1: 3-bpw L1 has strictly smaller slot_bytes (" + std::to_string(sb1) + " < " +
+                        std::to_string(sb0) + ") and strictly more VRAM slots (" + std::to_string(ns1) + " > " +
+                        std::to_string(ns0) + ") via auto-discovered 4-row maya-ds4/expert-profile.bin");
+        }
+
+        {
+            // I-Live-2: Per-layer (statics, recent) isolation, decode hysteresis (2-of-8, <=2/layer/step),
+            // warmup T<64 no-promo, prompt T>=64 M>=4 recent-only promo, dispatch_epoch reservation,
+            // --repeatable 100% freeze, and Pass-2 static-skip vs recent-copy.
+            const std::filesystem::path prof_iso_path = tmp_dir_256 / "expert-profile-iso.bin";
+            {
+                const uint32_t row[8] = {10000u, 8000u, 6000u, 4000u, 1u, 1u, 1u, 1u};
+                std::vector<uint32_t> raw(16u, 1u);
+                for (uint32_t il = 0u; il < 2u; ++il) {
+                    for (uint32_t e = 0u; e < 8u; ++e) raw[il * 8u + e] = row[e];
+                }
+                std::ofstream pf(prof_iso_path, std::ios::binary | std::ios::trunc);
+                pf.write(reinterpret_cast<const char *>(raw.data()),
+                         static_cast<std::streamsize>(raw.size() * sizeof(uint32_t)));
+            }
+            auto key_of = [](uint32_t il, uint32_t e) -> uint64_t {
+                return (static_cast<uint64_t>(il) << 32) | static_cast<uint64_t>(e);
+            };
+            auto filter_layer = [](const std::vector<uint64_t> &keys, uint32_t il) {
+                std::vector<uint64_t> out;
+                for (uint64_t k : keys) {
+                    if (static_cast<uint32_t>(k >> 32) == il) out.push_back(k);
+                }
+                return out;
+            };
+
+            // (a) Non-repeatable decode hysteresis (WIN=8, NEED=2, FILLS=1, STEP_CAP=8) + tiny verify window +
+            //     T>=16 end-of-prefill warmup (default OFF, explicit opt-in ON) + Pass-2 static skip.
+            {
+                ScopedEnv e_noborrow("MAYA_DS4_TP_BORROW", "0");
+                ScopedEnv e_eager("MAYA_DS4_EXL3_EAGER_COLD", "1");
+                ScopedEnv e_numa("MAYA_DS4_EXL3_NUMA_COPY", "1");
+                ScopedEnv e_rc1("MAYA_DS4_RECENT", nullptr);
+                ScopedEnv e_rc2("DS4_RECENT", nullptr);
+                ScopedEnv e_w1("MAYA_DS4_RECENT_WIN", nullptr);
+                ScopedEnv e_w2("DS4_RECENT_WIN", nullptr);
+                ScopedEnv e_n1("MAYA_DS4_RECENT_NEED", nullptr);
+                ScopedEnv e_n2("DS4_RECENT_NEED", nullptr);
+                ScopedEnv e_f1("MAYA_DS4_RECENT_FILLS", nullptr);
+                ScopedEnv e_f2("DS4_RECENT_FILLS", nullptr);
+                ScopedEnv e_s1("MAYA_DS4_RECENT_STEP_CAP", nullptr);
+                ScopedEnv e_s2("DS4_RECENT_STEP_CAP", nullptr);
+                ScopedEnv e_pw1("MAYA_DS4_PREFILL_WARM_RECENT", nullptr);
+                ScopedEnv e_pw2("DS4_PREFILL_WARM_RECENT", nullptr);
+                ScopedEnv e_p1("MAYA_DS4_RECENT_PRESEED", nullptr);
+                ScopedEnv e_p2("DS4_RECENT_PRESEED", nullptr);
+                q4::gpu_backend_options gopt{};
+                gopt.devices    = {0};
+                gopt.repeatable = false;
+                Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                maya::e2e::gpu_model gm(mod, inst256.get(), *src256, *binder256, 2u, geom256, ops, 0, false);
+                gm.set_cpu_ram_lane(true, 2);
+                gm.set_expert_profile(prof_iso_path.string());
+                gm.set_ds4_exl3_vram_slots_cap(10u);  // 8 res + 2 stream -> L0: 2s+2r, L1: 2s+2r
+                gm.set_ram_budget_cap(4ull << 20);
+                gm.preload_weights();
+                gm.prepopulate_ds4_exl3_expert_cache();
+
+                const auto statics_init = gm.ds4_exl3_static_resident_keys();
+                const auto recents_init = gm.ds4_exl3_recent_resident_keys();
+                const auto l0_stat_init = filter_layer(statics_init, 0u);
+                const auto l0_rec_init  = filter_layer(recents_init, 0u);
+                const auto l1_stat_init = filter_layer(statics_init, 1u);
+                require(gm.ds4_exl3_layer_static_slots(0u) == 2u && gm.ds4_exl3_layer_recent_slots(0u) == 2u &&
+                            gm.ds4_exl3_layer_static_slots(1u) == 2u && gm.ds4_exl3_layer_recent_slots(1u) == 2u &&
+                            l0_stat_init == std::vector<uint64_t>({key_of(0u, 0u), key_of(0u, 1u)}) &&
+                            l0_rec_init == std::vector<uint64_t>({key_of(0u, 2u), key_of(0u, 3u)}),
+                        "Part I-Live-2: exact initial per-layer (2 static + 2 pre-seeded recent) partition");
+
+                // Pass-2 static skip: 8 cold + 4 recent copied (12/16), ALL 4 statics skipped!
+                bool pass2_split_ok = (gm.ds4_exl3_cold_store_experts() == 12ull);
+                for (uint64_t k : statics_init) {
+                    if (gm.ds4_exl3_cold_store_has_expert(static_cast<uint32_t>(k >> 32),
+                                                          static_cast<uint32_t>(k & 0xffffffffu))) {
+                        pass2_split_ok = false;
+                    }
+                }
+                for (uint64_t k : recents_init) {
+                    if (!gm.ds4_exl3_cold_store_has_expert(static_cast<uint32_t>(k >> 32),
+                                                           static_cast<uint32_t>(k & 0xffffffffu))) {
+                        pass2_split_ok = false;
+                    }
+                }
+                require(pass2_split_ok,
+                        "Part I-Live-2: Pass 2 copies all 4 evictable recent residents and skips all 4 pinned statics");
+
+                // 1st cold decode miss (tok=3 -> L0 cold {4, 5}): < NEED=2 hits in 8 steps -> NO promotion!
+                const uint32_t tok_hit  = 0u;  // L0 static {0, 1}
+                const uint32_t tok_45   = 3u;  // L0 cold {4, 5}
+                const uint32_t tok_67   = 4u;  // L0 cold {6, 7}
+                (void) gm.forward(&tok_45, 1u);
+                require(filter_layer(gm.ds4_exl3_recent_resident_keys(), 0u) == l0_rec_init &&
+                            gm.ds4_exl3_static_resident_keys() == statics_init,
+                        "Part I-Live-2: single cold decode hit (1/8 < NEED=2) does NOT promote into recent or evict statics");
+
+                // 8 all-hit decode steps age the prior miss out of L0's 8-step sliding window!
+                for (int s = 0; s < 8; ++s) (void) gm.forward(&tok_hit, 1u);
+                (void) gm.forward(&tok_45, 1u);
+                require(filter_layer(gm.ds4_exl3_recent_resident_keys(), 0u) == l0_rec_init &&
+                            gm.ds4_exl3_static_resident_keys() == statics_init,
+                        "Part I-Live-2: cold miss after 8-step age-out still has only 1 hit in window (no promotion)");
+
+                // 2nd cold decode miss within 8 steps -> promotes ONLY 1 expert (FILLS=1 -> {4}, ascending id),
+                // leaving all statics and L1 statics 100% untouched!
+                (void) gm.forward(&tok_45, 1u);
+                const auto l0_rec_after_2nd = filter_layer(gm.ds4_exl3_recent_resident_keys(), 0u);
+                const bool has_4_only =
+                    std::find(l0_rec_after_2nd.begin(), l0_rec_after_2nd.end(), key_of(0u, 4u)) != l0_rec_after_2nd.end() &&
+                    std::find(l0_rec_after_2nd.begin(), l0_rec_after_2nd.end(), key_of(0u, 5u)) == l0_rec_after_2nd.end();
+                require(has_4_only && gm.ds4_exl3_static_resident_keys() == statics_init &&
+                            filter_layer(gm.ds4_exl3_static_resident_keys(), 1u) == l1_stat_init,
+                        "Part I-Live-2: 2nd cold hit within 8 decode steps promotes 1 expert {4} (FILLS=1, statics untouched)");
+
+                // 3rd cold decode miss -> expert 4 hits VRAM, expert 5 (3/8 hits) promotes into L0 recent -> {4, 5}!
+                (void) gm.forward(&tok_45, 1u);
+                const auto l0_rec_after_dec = filter_layer(gm.ds4_exl3_recent_resident_keys(), 0u);
+                require(l0_rec_after_dec == std::vector<uint64_t>({key_of(0u, 4u), key_of(0u, 5u)}) &&
+                            gm.ds4_exl3_static_resident_keys() == statics_init &&
+                            filter_layer(gm.ds4_exl3_static_resident_keys(), 1u) == l1_stat_init &&
+                            gm.ds4_exl3_resident_keys().size() == 8u,
+                        "Part I-Live-2: 3rd decode step promotes remaining cold expert {5} so L0 recent={4,5} (statics untouched)");
+
+                // Tiny verify window (T=8 < 16) routing L0 cold {6, 7} (M=8 >= 4): MUST NOT promote!
+                std::vector<uint32_t> tiny8(8u, tok_67);
+                (void) gm.forward(tiny8.data(), static_cast<uint32_t>(tiny8.size()));
+                require(filter_layer(gm.ds4_exl3_recent_resident_keys(), 0u) == l0_rec_after_dec &&
+                            gm.ds4_exl3_static_resident_keys() == statics_init,
+                        "Part I-Live-2: tiny multi-token step (T=8 < 16) triggers 0 promotions and leaves statics/recent intact");
+
+                // Batch prefill (T=16 >= 16) under DEFAULT (MAYA_DS4_PREFILL_WARM_RECENT=0): 0 promotions!
+                std::vector<uint32_t> prompt16(16u, tok_67);
+                (void) gm.forward(prompt16.data(), static_cast<uint32_t>(prompt16.size()));
+                require(filter_layer(gm.ds4_exl3_recent_resident_keys(), 0u) == l0_rec_after_dec &&
+                            gm.ds4_exl3_static_resident_keys() == statics_init,
+                        "Part I-Live-2: T=16 prefill triggers 0 promotions by default (PREFILL_WARM=0)");
+
+                // Explicit opt-in MAYA_DS4_PREFILL_WARM_RECENT=8: T=16 prefill warms M>=4 expert into
+                // L0 recent ONLY, capped at min(n_recent/2, 8) == 1 (expert 6, ascending id), statics untouched!
+                {
+                    ScopedEnv e_pw_optin("MAYA_DS4_PREFILL_WARM_RECENT", "8");
+                    (void) gm.forward(prompt16.data(), static_cast<uint32_t>(prompt16.size()));
+                }
+                const auto l0_rec_after_pf = filter_layer(gm.ds4_exl3_recent_resident_keys(), 0u);
+                const bool has_6           = std::find(l0_rec_after_pf.begin(), l0_rec_after_pf.end(), key_of(0u, 6u)) !=
+                                             l0_rec_after_pf.end();
+                const bool has_7           = std::find(l0_rec_after_pf.begin(), l0_rec_after_pf.end(), key_of(0u, 7u)) !=
+                                             l0_rec_after_pf.end();
+                require(has_6 && !has_7 && gm.ds4_exl3_static_resident_keys() == statics_init &&
+                            gm.ds4_exl3_resident_keys().size() == 8u,
+                        "Part I-Live-2: opt-in T=16 prefill warms M>=4 expert capped at min(n_recent/2, 8)=1 with 0 static evictions");
+            }
+
+            // (b) dispatch_epoch reservation check: all recent slots reserved on current token -> zero aliasing!
+            {
+                ScopedEnv e_rc1("MAYA_DS4_RECENT", nullptr);
+                ScopedEnv e_rc2("DS4_RECENT", nullptr);
+                ScopedEnv e_w1("MAYA_DS4_RECENT_WIN", nullptr);
+                ScopedEnv e_w2("DS4_RECENT_WIN", nullptr);
+                ScopedEnv e_n1("MAYA_DS4_RECENT_NEED", nullptr);
+                ScopedEnv e_n2("DS4_RECENT_NEED", nullptr);
+                ScopedEnv e_f1("MAYA_DS4_RECENT_FILLS", nullptr);
+                ScopedEnv e_f2("DS4_RECENT_FILLS", nullptr);
+                ScopedEnv e_s1("MAYA_DS4_RECENT_STEP_CAP", nullptr);
+                ScopedEnv e_s2("DS4_RECENT_STEP_CAP", nullptr);
+                q4::gpu_backend_options gopt{};
+                gopt.devices    = {0};
+                gopt.repeatable = false;
+                Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                maya::e2e::gpu_model gm(mod, inst256.get(), *src256, *binder256, 2u, geom256, ops, 0, false);
+                gm.set_cpu_ram_lane(true, 2);
+                gm.set_expert_profile(prof_a_path.string());
+                gm.set_ds4_exl3_vram_slots_cap(4u);  // 2 res + 2 stream -> L0: 1 static {0} + 1 recent {2}
+                gm.preload_weights();
+                gm.prepopulate_ds4_exl3_expert_cache();
+
+                require(gm.ds4_exl3_static_resident_keys() == std::vector<uint64_t>({key_of(0u, 0u)}) &&
+                            gm.ds4_exl3_recent_resident_keys() == std::vector<uint64_t>({key_of(0u, 2u)}),
+                        "Part I-Live-2b: cap=4 initializes L0 to 1 static {0} + 1 recent {2}");
+                // tok=1 routes {1, 2}: 2 hits the ONLY recent slot (reserved by dispatch_epoch), so even on
+                // the 2nd hit (== NEED=2) of cold expert 1, recent slot {2} MUST NOT be evicted mid-token!
+                const uint32_t tok_12 = 1u;
+                const uint32_t tok_01 = 0u;
+                (void) gm.forward(&tok_12, 1u);
+                (void) gm.forward(&tok_12, 1u);
+                require(gm.ds4_exl3_recent_resident_keys() == std::vector<uint64_t>({key_of(0u, 2u)}) &&
+                            gm.ds4_exl3_static_resident_keys() == std::vector<uint64_t>({key_of(0u, 0u)}),
+                        "Part I-Live-2b: dispatch_epoch reservation prevents evicting an active recent slot on same token");
+                // tok=0 routes {0, 1}: 2 is no longer routed (unreserved), so cold expert 1 (3 hits in window)
+                // cleanly promotes into the recent slot while static {0} stays pinned!
+                (void) gm.forward(&tok_01, 1u);
+                require(gm.ds4_exl3_recent_resident_keys() == std::vector<uint64_t>({key_of(0u, 1u)}) &&
+                            gm.ds4_exl3_static_resident_keys() == std::vector<uint64_t>({key_of(0u, 0u)}),
+                        "Part I-Live-2b: cold expert promotes once recent slot is unreserved, leaving static pinned");
+            }
+
+            // (c) --repeatable mode freezes 100% of slots (n_recent == 0, 0 promotions across decode & prompt).
+            {
+                q4::gpu_backend_options gopt{};
+                gopt.devices    = {0};
+                gopt.repeatable = true;
+                Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                maya::e2e::gpu_model gm(mod, inst256.get(), *src256, *binder256, 2u, geom256, ops, 0, true);
+                gm.set_cpu_ram_lane(true, 2);
+                gm.set_expert_profile(prof_iso_path.string());
+                gm.set_ds4_exl3_vram_slots_cap(10u);
+                gm.preload_weights();
+                gm.prepopulate_ds4_exl3_expert_cache();
+
+                const auto keys_before = gm.ds4_exl3_resident_keys();
+                const uint32_t tok_45  = 3u;
+                for (int s = 0; s < 4; ++s) (void) gm.forward(&tok_45, 1u);
+                std::vector<uint32_t> p64(64u, 4u);
+                (void) gm.forward(p64.data(), static_cast<uint32_t>(p64.size()));
+                require(gm.ds4_exl3_layer_recent_slots(0u) == 0u && gm.ds4_exl3_layer_recent_slots(1u) == 0u &&
+                            gm.ds4_exl3_exp_promotions() == 0ull && gm.ds4_exl3_resident_keys() == keys_before,
+                        "Part I-Live-2c: --repeatable keeps 100% static frozen slots with 0 promotions across decode & prompt");
+            }
+
+            // (d) 2-stage async DS4_RECENT promotions (MAYA_DS4_ASYNC_PROMO=1) under tuned defaults
+            //     (WIN=8, NEED=2, FILLS=1, STEP_CAP=8): runs cold on CPU on promo step (0 stall in prepare),
+            //     polls & commits via Stage A + Stage B on next tokens to hit VRAM, and drains cleanly on reset().
+            {
+                ScopedEnv e_ap("MAYA_DS4_ASYNC_PROMO", "1");
+                ScopedEnv e_noborrow("MAYA_DS4_TP_BORROW", "0");
+                ScopedEnv e_rc1("MAYA_DS4_RECENT", nullptr);
+                ScopedEnv e_rc2("DS4_RECENT", nullptr);
+                ScopedEnv e_w1("MAYA_DS4_RECENT_WIN", nullptr);
+                ScopedEnv e_w2("DS4_RECENT_WIN", nullptr);
+                ScopedEnv e_n1("MAYA_DS4_RECENT_NEED", nullptr);
+                ScopedEnv e_n2("DS4_RECENT_NEED", nullptr);
+                ScopedEnv e_f1("MAYA_DS4_RECENT_FILLS", nullptr);
+                ScopedEnv e_f2("DS4_RECENT_FILLS", nullptr);
+                ScopedEnv e_s1("MAYA_DS4_RECENT_STEP_CAP", nullptr);
+                ScopedEnv e_s2("DS4_RECENT_STEP_CAP", nullptr);
+                ScopedEnv e_p1("MAYA_DS4_RECENT_PRESEED", nullptr);
+                ScopedEnv e_p2("DS4_RECENT_PRESEED", nullptr);
+                q4::gpu_backend_options gopt{};
+                gopt.devices    = {0};
+                gopt.repeatable = false;
+                Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                maya::e2e::gpu_model gm(mod, inst256.get(), *src256, *binder256, 2u, geom256, ops, 0, false);
+                gm.set_cpu_ram_lane(true, 2);
+                gm.set_expert_profile(prof_iso_path.string());
+                gm.set_ds4_exl3_vram_slots_cap(10u);  // L0: 2 static {0,1} + 2 recent {2,3}
+                gm.set_ram_budget_cap(4ull << 20);
+                gm.preload_weights();
+                gm.prepopulate_ds4_exl3_expert_cache();
+
+                const auto statics_init = gm.ds4_exl3_static_resident_keys();
+                const uint32_t tok_hit  = 0u;  // L0 static {0,1}
+                const uint32_t tok_45   = 3u;  // L0 cold {4,5}
+                const uint32_t tok_67   = 4u;  // L0 cold {6,7}
+
+                // Miss #1: 1/8 (< NEED=2) -> no promo, runs on CPU.
+                (void) gm.forward(&tok_45, 1u);
+                const uint64_t promos_before_2nd = gm.ds4_exl3_exp_promotions();
+                const uint64_t cpu_before_p      = gm.stats().ds4_exl3_exp_cpu_evals;
+                // Miss #2: 2/8 -> runs {4,5} on CPU THIS token (0 sync upload in prepare!) and enqueues 1 async promo (FILLS=1 -> {4})!
+                (void) gm.forward(&tok_45, 1u);
+                const uint64_t cpu_after_p = gm.stats().ds4_exl3_exp_cpu_evals;
+                require((gm.ds4_exl3_exp_promotions() - promos_before_2nd) >= 1ull &&
+                            (cpu_after_p - cpu_before_p) >= 2ull,
+                        "Part I-Live-2d: async promo runs cold experts on CPU this token and enqueues background fill");
+
+                // Poll naturally across subsequent decode steps (without calling resident_keys() drain!) until ready.
+                for (int w = 0; w < 50 && gm.ds4_exl3_async_promo_in_flight() > 0u; ++w) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    (void) gm.forward(&tok_hit, 1u);
+                }
+                require(gm.ds4_exl3_async_promo_in_flight() == 0u,
+                        "Part I-Live-2d: Stage A + Stage B async promo must commit cleanly via non-blocking poll");
+
+                // Miss #3: committed expert {4} hits VRAM while cold expert {5} (3/8) enqueues 2nd async promo!
+                const uint64_t hits_before = gm.stats().ds4_exl3_exp_vram_hits;
+                (void) gm.forward(&tok_45, 1u);
+                const uint64_t hits_after = gm.stats().ds4_exl3_exp_vram_hits;
+                require((hits_after - hits_before) >= 1ull,
+                        "Part I-Live-2d: committed async-promoted expert {4} hits VRAM on next decode");
+
+                for (int w = 0; w < 50 && gm.ds4_exl3_async_promo_in_flight() > 0u; ++w) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    (void) gm.forward(&tok_hit, 1u);
+                }
+                require(gm.ds4_exl3_async_promo_in_flight() == 0u,
+                        "Part I-Live-2d: 2nd async promo commits cleanly via non-blocking poll");
+
+                // Subsequent decode of tok_45 hits BOTH {4,5} in VRAM!
+                const uint64_t hits_before2 = gm.stats().ds4_exl3_exp_vram_hits;
+                (void) gm.forward(&tok_45, 1u);
+                const uint64_t hits_after2 = gm.stats().ds4_exl3_exp_vram_hits;
+                require((hits_after2 - hits_before2) >= 2ull &&
+                            gm.ds4_exl3_static_resident_keys() == statics_init,
+                        "Part I-Live-2d: committed async-promoted experts {4,5} must hit VRAM on subsequent decode");
+
+                // Trigger another async promo ({6,7}) and immediately reset() -> clean drain with 0 in-flight & 0 leaks.
+                (void) gm.forward(&tok_67, 1u);
+                (void) gm.forward(&tok_67, 1u);
+                gm.reset();
+                require(gm.ds4_exl3_async_promo_in_flight() == 0u &&
+                            gm.ds4_exl3_static_resident_keys() == statics_init,
+                        "Part I-Live-2d: reset() must drain in-flight async promos cleanly without evicting statics");
+            }
+
+            // (e) Global per-token DS4_RECENT_STEP_CAP enforcement + clean reset on next token
+            //     (verifies BOTH single-GPU emit_ds4_step and 2-rank TP ds4_tp_begin_step, plus
+            //     preserving cold hit history on capped steps and unlimited STEP_CAP=0 control).
+            {
+                ScopedEnv e_ap("MAYA_DS4_ASYNC_PROMO", "0");
+                ScopedEnv e_noborrow("MAYA_DS4_TP_BORROW", "0");
+                ScopedEnv e_rc1("MAYA_DS4_RECENT", nullptr);
+                ScopedEnv e_rc2("DS4_RECENT", nullptr);
+                ScopedEnv e_w1("MAYA_DS4_RECENT_WIN", "8");
+                ScopedEnv e_w2("DS4_RECENT_WIN", nullptr);
+                ScopedEnv e_n1("MAYA_DS4_RECENT_NEED", "2");
+                ScopedEnv e_n2("DS4_RECENT_NEED", nullptr);
+                ScopedEnv e_f1("MAYA_DS4_RECENT_FILLS", "2");
+                ScopedEnv e_f2("DS4_RECENT_FILLS", nullptr);
+                ScopedEnv e_p1("MAYA_DS4_RECENT_PRESEED", nullptr);
+                ScopedEnv e_p2("DS4_RECENT_PRESEED", nullptr);
+                const uint32_t tok_45 = 3u;  // L0 cold {4, 5}
+
+                // Single-GPU: STEP_CAP=1 caps a token that would otherwise promote >=2 (FILLS=2),
+                // then resets cleanly on the next token so expert 5 immediately promotes!
+                {
+                    ScopedEnv e_sc1("MAYA_DS4_RECENT_STEP_CAP", "1");
+                    ScopedEnv e_sc2("DS4_RECENT_STEP_CAP", nullptr);
+                    q4::gpu_backend_options gopt{};
+                    gopt.devices    = {0};
+                    gopt.repeatable = false;
+                    Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                    maya::e2e::gpu_model gm(mod, inst256.get(), *src256, *binder256, 2u, geom256, ops, 0, false);
+                    gm.set_cpu_ram_lane(true, 2);
+                    gm.set_expert_profile(prof_iso_path.string());
+                    gm.set_ds4_exl3_vram_slots_cap(10u);  // L0: 2s+2r, L1: 2s+2r
+                    gm.preload_weights();
+                    gm.prepopulate_ds4_exl3_expert_cache();
+
+                    (void) gm.forward(&tok_45, 1u);
+                    const uint64_t p1 = gm.ds4_exl3_exp_promotions();
+                    (void) gm.forward(&tok_45, 1u);
+                    const uint64_t p2 = gm.ds4_exl3_exp_promotions();
+                    (void) gm.forward(&tok_45, 1u);
+                    const uint64_t p3 = gm.ds4_exl3_exp_promotions();
+                    require(p1 == 0ull && p2 == 1ull && p3 == 2ull,
+                            "Part I-Live-2e: single-GPU STEP_CAP=1 bounds decode promos to <=1/tok across layers "
+                            "and resets cleanly on next token (p1=" + std::to_string(p1) +
+                            " p2=" + std::to_string(p2) + " p3=" + std::to_string(p3) + ")");
+                }
+
+                // Single-GPU control: STEP_CAP=0 disables global cap so step 2 promotes >=2 experts!
+                {
+                    ScopedEnv e_sc1("MAYA_DS4_RECENT_STEP_CAP", "0");
+                    ScopedEnv e_sc2("DS4_RECENT_STEP_CAP", nullptr);
+                    q4::gpu_backend_options gopt{};
+                    gopt.devices    = {0};
+                    gopt.repeatable = false;
+                    Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                    maya::e2e::gpu_model gm(mod, inst256.get(), *src256, *binder256, 2u, geom256, ops, 0, false);
+                    gm.set_cpu_ram_lane(true, 2);
+                    gm.set_expert_profile(prof_iso_path.string());
+                    gm.set_ds4_exl3_vram_slots_cap(10u);
+                    gm.preload_weights();
+                    gm.prepopulate_ds4_exl3_expert_cache();
+
+                    (void) gm.forward(&tok_45, 1u);
+                    (void) gm.forward(&tok_45, 1u);
+                    require(gm.ds4_exl3_exp_promotions() >= 2ull,
+                            "Part I-Live-2e: STEP_CAP=0 unlimited control promotes >=2 experts in one decode step");
+                }
+
+                // 2-rank TP: ds4_tp_begin_step resets ds4_recent_step_promos_ cleanly on every T=1 token.
+                {
+                    ScopedEnv e_sc1("MAYA_DS4_RECENT_STEP_CAP", "1");
+                    ScopedEnv e_sc2("DS4_RECENT_STEP_CAP", nullptr);
+                    q4::gpu_backend_options gopt{};
+                    gopt.devices    = {0, 1};
+                    gopt.repeatable = false;
+                    Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                    auto m0 = std::make_unique<maya::e2e::gpu_model>(mod, inst256.get(), *src256, *binder256, 2u,
+                                                                     geom256, ops, 0, false);
+                    auto m1 = std::make_unique<maya::e2e::gpu_model>(mod, inst256.get(), *src256, *binder256, 2u,
+                                                                     geom256, ops, 1, false);
+                    for (uint32_t r = 0u; r < 2u; ++r) {
+                        maya::e2e::gpu_model *mr = (r == 0u) ? m0.get() : m1.get();
+                        mr->set_cpu_ram_lane(true, 2);
+                        mr->set_expert_profile(prof_iso_path.string());
+                        mr->set_ds4_exl3_vram_slots_cap(10u);
+                        maya::e2e::gpu_model::tp_rank_config rcfg{};
+                        rcfg.tp_degree                = 2u;
+                        rcfg.tp_rank                  = r;
+                        rcfg.tp_devices               = {0, 1};
+                        rcfg.homogeneous              = true;
+                        rcfg.replicate_shared_experts = true;
+                        mr->configure_tp(rcfg);
+                        mr->set_stage_roles(0u, 2u, /*is_first=*/true, /*is_last=*/true, /*holds_head=*/(r == 0u));
+                    }
+                    maya::exec::MultiGpuAllReduce comm(ops, {0, 1}, /*root_rank=*/0, /*repeatable=*/false, 4096u);
+                    maya::e2e::ds4_tp_stage_exec st{};
+                    st.ranks       = {m0.get(), m1.get()};
+                    st.devs        = {0, 1};
+                    st.layer_begin = 0u;
+                    st.layer_end   = 2u;
+                    st.holds_head  = true;
+                    st.comm        = &comm;
+
+                    std::vector<float> lg;
+                    maya::e2e::run_ds4_multigroup_tp_step(ops, {st}, &tok_45, 1u, false, false, true, nullptr, &lg);
+                    const uint64_t r0_p1 = m0->ds4_exl3_exp_promotions();
+                    const uint64_t r1_p1 = m1->ds4_exl3_exp_promotions();
+                    maya::e2e::run_ds4_multigroup_tp_step(ops, {st}, &tok_45, 1u, false, false, true, nullptr, &lg);
+                    const uint64_t r0_p2 = m0->ds4_exl3_exp_promotions();
+                    const uint64_t r1_p2 = m1->ds4_exl3_exp_promotions();
+                    maya::e2e::run_ds4_multigroup_tp_step(ops, {st}, &tok_45, 1u, false, false, true, nullptr, &lg);
+                    const uint64_t r0_p3 = m0->ds4_exl3_exp_promotions();
+                    const uint64_t r1_p3 = m1->ds4_exl3_exp_promotions();
+                    require(r0_p1 == 0ull && r1_p1 == 0ull &&
+                                r0_p2 == 1ull && r1_p2 == 1ull &&
+                                r0_p3 == 2ull && r1_p3 == 2ull,
+                            "Part I-Live-2e: 2-rank TP STEP_CAP=1 caps each rank to <=1 promo/tok and resets in ds4_tp_begin_step");
+                }
+            }
+
+            // (f) Live 2-rank Fused Single-Barrier T=1 FFN Consensus vs 2-phase consensus on mixed &
+            //     asymmetric GPU/CPU residency (Rank 0 has {0,2}, Rank 1 has {2,4}: expert 2 agrees GPU,
+            //     expert 0 on Rank 0 ONLY is forced cleanly to CPU fallback), plus live exception throw
+            //     on Rank 1 and Rank 0 proving ZERO deadlock.
+            {
+                ScopedEnv e_rc1("MAYA_DS4_RECENT", "0");
+                ScopedEnv e_rc2("DS4_RECENT", nullptr);
+                ScopedEnv e_lp("MAYA_DS4_MOE_LATE_PART", "1");
+                const uint32_t tok_bc = 1u;  // L0 routes {1, 2}: 2 resident on BOTH -> GPU; 1 cold -> CPU
+                const uint32_t tok_ab = 0u;  // L0 routes {0, 1}: 0 resident on R0 ONLY -> forced CPU fallback!
+                const std::vector<uint32_t> seq = {tok_bc, tok_ab, tok_bc, tok_ab};
+
+                // Solo FP32 reference for the 4-token sequence.
+                std::vector<std::vector<float>> solo_ref_lgs;
+                {
+                    q4::gpu_backend_options gopt{};
+                    gopt.devices    = {0};
+                    gopt.repeatable = false;
+                    Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                    maya::e2e::gpu_model gm(mod, inst256.get(), *src256, *binder256, 2u, geom256, ops, 0, false);
+                    gm.set_cpu_ram_lane(true, 2);
+                    gm.set_expert_profile(prof_a_path.string());
+                    gm.set_ds4_exl3_vram_slots_cap(18u);
+                    gm.preload_weights();
+                    gm.prepopulate_ds4_exl3_expert_cache();
+                    for (uint32_t tok : seq) solo_ref_lgs.push_back(gm.forward(&tok, 1u));
+                }
+
+                struct FusedTpRun {
+                    std::vector<std::vector<float>> logits;
+                    std::vector<uint64_t>           cpu_deltas;
+                };
+                auto run_2rank_consensus = [&](bool fused) -> FusedTpRun {
+                    ScopedEnv e_fused("MAYA_DS4_FUSED_T1_FFN", fused ? "1" : "0");
+                    q4::gpu_backend_options gopt{};
+                    gopt.devices    = {0, 1};
+                    gopt.repeatable = false;
+                    Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                    auto m0 = std::make_unique<maya::e2e::gpu_model>(mod, inst256.get(), *src256, *binder256, 2u,
+                                                                     geom256, ops, 0, false);
+                    auto m1 = std::make_unique<maya::e2e::gpu_model>(mod, inst256.get(), *src256, *binder256, 2u,
+                                                                     geom256, ops, 1, false);
+                    for (uint32_t r = 0u; r < 2u; ++r) {
+                        maya::e2e::gpu_model *mr = (r == 0u) ? m0.get() : m1.get();
+                        mr->set_cpu_ram_lane(true, 2);
+                        mr->set_expert_profile(r == 0u ? prof_a_path.string() : prof_c_path.string());
+                        mr->set_ds4_exl3_vram_slots_cap(4u);  // 2 resident static slots: R0={0,2}, R1={2,4}
+                        maya::e2e::gpu_model::tp_rank_config rcfg{};
+                        rcfg.tp_degree                = 2u;
+                        rcfg.tp_rank                  = r;
+                        rcfg.tp_devices               = {0, 1};
+                        rcfg.homogeneous              = true;
+                        rcfg.replicate_shared_experts = true;
+                        mr->configure_tp(rcfg);
+                        mr->set_stage_roles(0u, 2u, /*is_first=*/true, /*is_last=*/true, /*holds_head=*/(r == 0u));
+                    }
+                    maya::exec::MultiGpuAllReduce comm(ops, {0, 1}, /*root_rank=*/0, /*repeatable=*/false, 4096u);
+                    maya::e2e::ds4_tp_stage_exec st{};
+                    st.ranks       = {m0.get(), m1.get()};
+                    st.devs        = {0, 1};
+                    st.layer_begin = 0u;
+                    st.layer_end   = 2u;
+                    st.holds_head  = true;
+                    st.comm        = &comm;
+
+                    FusedTpRun out{};
+                    for (uint32_t tok : seq) {
+                        const uint64_t cpu_before = m0->stats().ds4_exl3_exp_cpu_evals;
+                        std::vector<float> lg;
+                        maya::e2e::run_ds4_multigroup_tp_step(ops, {st}, &tok, 1u, false, false, true, nullptr, &lg);
+                        out.cpu_deltas.push_back(m0->stats().ds4_exl3_exp_cpu_evals - cpu_before);
+                        out.logits.push_back(std::move(lg));
+                    }
+                    return out;
+                };
+
+                const FusedTpRun res_2phase = run_2rank_consensus(/*fused=*/false);
+                const FusedTpRun res_fused  = run_2rank_consensus(/*fused=*/true);
+                bool parity_ok = (res_2phase.logits.size() == seq.size() && res_fused.logits.size() == seq.size());
+                float max_d_fused_2p = 0.0f;
+                double min_cos_solo  = 1.0;
+                for (size_t i = 0u; i < seq.size() && parity_ok; ++i) {
+                    const float d = max_abs_diff(res_2phase.logits[i].data(), res_fused.logits[i].data(),
+                                                 res_fused.logits[i].size());
+                    if (d > max_d_fused_2p) max_d_fused_2p = d;
+                    const double cs = cosine_sim(solo_ref_lgs[i].data(), res_fused.logits[i].data(),
+                                                 res_fused.logits[i].size());
+                    if (cs < min_cos_solo) min_cos_solo = cs;
+                    if (res_2phase.cpu_deltas[i] != res_fused.cpu_deltas[i]) parity_ok = false;
+                }
+                // tok_bc: L0 expert 2 runs GPU on both ranks, expert 1 + 2 L1 experts on CPU => delta == 3.
+                // tok_ab: L0 expert 0 resident ONLY on R0 -> forced CPU fallback + expert 1 + 2 L1 => delta == 4!
+                require(parity_ok && max_d_fused_2p < 1e-5f && min_cos_solo > 0.995 &&
+                            res_fused.cpu_deltas[0] == 3ull && res_fused.cpu_deltas[1] == 4ull &&
+                            res_fused.cpu_deltas[2] == 3ull && res_fused.cpu_deltas[3] == 4ull,
+                        "Part I-Live-2f: fused single-barrier T=1 FFN matches 2-phase consensus on mixed GPU/CPU & "
+                        "asymmetric Rank-0-only residency (max_diff=" + std::to_string(max_d_fused_2p) +
+                        " min_cos_solo=" + std::to_string(min_cos_solo) +
+                        " cpu_deltas=[" + std::to_string(res_fused.cpu_deltas[0]) + "," +
+                        std::to_string(res_fused.cpu_deltas[1]) + "])");
+
+                // Live exception safety: throw on Rank 1 and Rank 0 inside fused single-barrier FFN -> ZERO deadlock!
+                for (int fail_dev : {1, 0}) {
+                    ScopedEnv e_fused("MAYA_DS4_FUSED_T1_FFN", "1");
+                    q4::gpu_backend_options gopt{};
+                    gopt.devices    = {0, 1};
+                    gopt.repeatable = false;
+                    Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                    auto m0 = std::make_unique<maya::e2e::gpu_model>(mod, inst256.get(), *src256, *binder256, 2u,
+                                                                     geom256, ops, 0, false);
+                    auto m1 = std::make_unique<maya::e2e::gpu_model>(mod, inst256.get(), *src256, *binder256, 2u,
+                                                                     geom256, ops, 1, false);
+                    for (uint32_t r = 0u; r < 2u; ++r) {
+                        maya::e2e::gpu_model *mr = (r == 0u) ? m0.get() : m1.get();
+                        mr->set_cpu_ram_lane(true, 2);
+                        mr->set_expert_profile(prof_a_path.string());
+                        mr->set_ds4_exl3_vram_slots_cap(4u);
+                        maya::e2e::gpu_model::tp_rank_config rcfg{};
+                        rcfg.tp_degree                = 2u;
+                        rcfg.tp_rank                  = r;
+                        rcfg.tp_devices               = {0, 1};
+                        rcfg.homogeneous              = true;
+                        rcfg.replicate_shared_experts = true;
+                        mr->configure_tp(rcfg);
+                        mr->set_stage_roles(0u, 2u, /*is_first=*/true, /*is_last=*/true, /*holds_head=*/(r == 0u));
+                    }
+                    maya::exec::MultiGpuAllReduce comm(ops, {0, 1}, /*root_rank=*/0, /*repeatable=*/false, 4096u);
+                    maya::e2e::ds4_tp_stage_exec st{};
+                    st.ranks       = {m0.get(), m1.get()};
+                    st.devs        = {0, 1};
+                    st.layer_begin = 0u;
+                    st.layer_end   = 2u;
+                    st.holds_head  = true;
+                    st.comm        = &comm;
+
+                    ops.arm_fail_ds4_op(fail_dev, q4_ds4_moe_route);
+                    bool threw = false;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    try {
+                        std::vector<float> lg;
+                        maya::e2e::run_ds4_multigroup_tp_step(ops, {st}, &tok_ab, 1u, false, false, true, nullptr, &lg);
+                    } catch (const std::exception &) {
+                        threw = true;
+                    }
+                    ops.disarm_ds4_op_fail();
+                    const auto dt_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+                    require(threw && ops.ds4_op_fail_fired() && dt_ms < 5000,
+                            "Part I-Live-2f: fused single-barrier T=1 FFN propagates throw on rank " +
+                                std::to_string(fail_dev) + " without deadlock (dt=" + std::to_string(dt_ms) + "ms)");
+                }
+            }
+
+            // (g) Opt-in end-of-prefill warmup when ALL `recent` slots were hit during Phase-1 prepare (re-touching
+            //     LRU in ascending frequency order evicts lowest-M resident instead of highest-M resident),
+            //     default PREFILL_WARM=0 disable check, zero-collision end-of-token Stage-B FIFO lockstep
+            //     q4_queue_copy H2D dispatch on 2-rank TP, AND hard zero-disk-fault eviction guard.
+            {
+                // (g1) T=20 prefill hitting BOTH L0 recent residents {2 (M=10), 3 (M=1)} + cold {4,5 (M=10)}:
+                //      opt-in MAYA_DS4_PREFILL_WARM_RECENT=8 warms {4} into recent, evicting M=1 {3} and keeping M=10 {2} & statics!
+                ScopedEnv e_noborrow("MAYA_DS4_TP_BORROW", "0");
+                ScopedEnv e_rc1("MAYA_DS4_RECENT", nullptr);
+                ScopedEnv e_rc2("DS4_RECENT", nullptr);
+                ScopedEnv e_p1("MAYA_DS4_RECENT_PRESEED", nullptr);
+                ScopedEnv e_p2("DS4_RECENT_PRESEED", nullptr);
+                std::vector<uint32_t> mixed_pf20;
+                for (int i = 0; i < 10; ++i) mixed_pf20.push_back(3u);  // L0 cold {4, 5}, M=10 each
+                for (int i = 0; i < 9; ++i) mixed_pf20.push_back(1u);   // L0 {1, 2}, recent 2 gets M=9
+                mixed_pf20.push_back(2u);                               // L0 {2, 3}, recent 2 gets M=10, recent 3 gets M=1
+                {
+                    ScopedEnv e_pw1("MAYA_DS4_PREFILL_WARM_RECENT", "8");
+                    ScopedEnv e_pw2("DS4_PREFILL_WARM_RECENT", nullptr);
+                    q4::gpu_backend_options gopt{};
+                    gopt.devices    = {0};
+                    gopt.repeatable = false;
+                    Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                    maya::e2e::gpu_model gm(mod, inst256.get(), *src256, *binder256, 2u, geom256, ops, 0, false);
+                    gm.set_cpu_ram_lane(true, 2);
+                    gm.set_expert_profile(prof_iso_path.string());
+                    gm.set_ds4_exl3_vram_slots_cap(10u);  // L0: 2 static {0,1} + 2 recent {2,3}
+                    gm.preload_weights();
+                    gm.prepopulate_ds4_exl3_expert_cache();
+                    const auto statics_init = gm.ds4_exl3_static_resident_keys();
+
+                    (void) gm.forward(mixed_pf20.data(), static_cast<uint32_t>(mixed_pf20.size()));
+                    const auto l0_rec_warm = filter_layer(gm.ds4_exl3_recent_resident_keys(), 0u);
+                    require(l0_rec_warm == std::vector<uint64_t>({key_of(0u, 2u), key_of(0u, 4u)}) &&
+                                gm.ds4_exl3_static_resident_keys() == statics_init,
+                            "Part I-Live-2g1: opt-in T=20 end-of-prefill warmup promotes {4} even when all recent slots "
+                            "were hit during prepare, evicting M=1 {3} and keeping M=10 {2} + statics");
+                }
+                {
+                    ScopedEnv e_pw1("MAYA_DS4_PREFILL_WARM_RECENT", nullptr);
+                    ScopedEnv e_pw2("DS4_PREFILL_WARM_RECENT", nullptr);
+                    q4::gpu_backend_options gopt{};
+                    gopt.devices    = {0};
+                    gopt.repeatable = false;
+                    Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                    maya::e2e::gpu_model gm(mod, inst256.get(), *src256, *binder256, 2u, geom256, ops, 0, false);
+                    gm.set_cpu_ram_lane(true, 2);
+                    gm.set_expert_profile(prof_iso_path.string());
+                    gm.set_ds4_exl3_vram_slots_cap(10u);
+                    gm.preload_weights();
+                    gm.prepopulate_ds4_exl3_expert_cache();
+                    const auto l0_rec_init = filter_layer(gm.ds4_exl3_recent_resident_keys(), 0u);
+
+                    (void) gm.forward(mixed_pf20.data(), static_cast<uint32_t>(mixed_pf20.size()));
+                    require(filter_layer(gm.ds4_exl3_recent_resident_keys(), 0u) == l0_rec_init &&
+                                gm.ds4_exl3_exp_promotions() == 0ull,
+                            "Part I-Live-2g1: default PREFILL_WARM=0 disables end-of-prefill warmup");
+                }
+
+                // (g2) Zero-collision end-of-token Stage-B q4_queue_copy H2D dispatch on 2-rank TP:
+                //      0 q4_queue_copy copies during layers 0..1 even when Stage-A finishes mid-token,
+                //      Stage-B dispatches at end-of-token, and next token's ds4_tp_begin_step commits & hits VRAM!
+                {
+                    ScopedEnv e_ap("MAYA_DS4_ASYNC_PROMO", "1");
+                    ScopedEnv e_w1("MAYA_DS4_RECENT_WIN", nullptr);
+                    ScopedEnv e_w2("DS4_RECENT_WIN", nullptr);
+                    ScopedEnv e_n1("MAYA_DS4_RECENT_NEED", nullptr);
+                    ScopedEnv e_n2("DS4_RECENT_NEED", nullptr);
+                    ScopedEnv e_f1("MAYA_DS4_RECENT_FILLS", nullptr);
+                    ScopedEnv e_f2("DS4_RECENT_FILLS", nullptr);
+                    ScopedEnv e_s1("MAYA_DS4_RECENT_STEP_CAP", nullptr);
+                    ScopedEnv e_s2("DS4_RECENT_STEP_CAP", nullptr);
+
+                    q4::gpu_backend_options gopt{};
+                    gopt.devices    = {0, 1};
+                    gopt.repeatable = false;
+                    Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                    auto m0 = std::make_unique<maya::e2e::gpu_model>(mod, inst256.get(), *src256, *binder256, 2u,
+                                                                     geom256, ops, 0, false);
+                    auto m1 = std::make_unique<maya::e2e::gpu_model>(mod, inst256.get(), *src256, *binder256, 2u,
+                                                                     geom256, ops, 1, false);
+                    for (uint32_t r = 0u; r < 2u; ++r) {
+                        maya::e2e::gpu_model *mr = (r == 0u) ? m0.get() : m1.get();
+                        mr->set_cpu_ram_lane(true, 2);
+                        mr->set_expert_profile(prof_iso_path.string());
+                        mr->set_ds4_exl3_vram_slots_cap(10u);  // L0: 2s+2r, L1: 2s+2r
+                        maya::e2e::gpu_model::tp_rank_config rcfg{};
+                        rcfg.tp_degree                = 2u;
+                        rcfg.tp_rank                  = r;
+                        rcfg.tp_devices               = {0, 1};
+                        rcfg.homogeneous              = true;
+                        rcfg.replicate_shared_experts = true;
+                        mr->configure_tp(rcfg);
+                        mr->set_stage_roles(0u, 2u, /*is_first=*/true, /*is_last=*/true, /*holds_head=*/(r == 0u));
+                    }
+                    maya::exec::MultiGpuAllReduce comm(ops, {0, 1}, /*root_rank=*/0, /*repeatable=*/false, 4096u);
+                    maya::e2e::ds4_tp_stage_exec st{};
+                    st.ranks       = {m0.get(), m1.get()};
+                    st.devs        = {0, 1};
+                    st.layer_begin = 0u;
+                    st.layer_end   = 2u;
+                    st.holds_head  = true;
+                    st.comm        = &comm;
+
+                    const uint32_t tok_45 = 3u;  // L0 cold {4, 5}
+                    std::vector<float> lg;
+
+                    // Token 1: 1/12 hit (< NEED=2) -> 0 promos, preloads & prepopulates both ranks cleanly.
+                    maya::e2e::run_ds4_multigroup_tp_step(ops, {st}, &tok_45, 1u, false, false, true, nullptr, &lg);
+
+                    // Token 2 (direct step-by-step): L0 enqueues Stage-A for {4}; sleep 10ms so Stage-A is
+                    // 100% READY before L1 prepare runs -> MUST issue 0 q4_queue_copy copies during L0..L1!
+                    ops.reset_copy_queue_stats();
+                    const uint32_t pos_t2 = m0->position();
+                    m0->ds4_tp_begin_step(&tok_45, 1u);
+                    m1->ds4_tp_begin_step(&tok_45, 1u);
+                    for (uint32_t il = 0u; il < 2u; ++il) {
+                        std::vector<float *> ar_mut = {
+                            m0->ds4_tp_layer_attn(il, 1u, pos_t2),
+                            m1->ds4_tp_layer_attn(il, 1u, pos_t2),
+                        };
+                        comm.all_reduce_sum(ar_mut, 128u, true);
+                        std::vector<uint8_t> cg0, cg1;
+                        m0->ds4_tp_layer_ffn_prepare(il, 1u, true, cg0);
+                        m1->ds4_tp_layer_ffn_prepare(il, 1u, false, cg1);
+                        std::vector<uint8_t> gcg(std::max(cg0.size(), cg1.size()), 0u);
+                        for (size_t e = 0u; e < gcg.size(); ++e) {
+                            if (e < cg0.size() && e < cg1.size() && cg0[e] && cg1[e]) gcg[e] = 1u;
+                        }
+                        ar_mut[0] = m0->ds4_tp_layer_ffn_execute(il, 1u, gcg);
+                        ar_mut[1] = m1->ds4_tp_layer_ffn_execute(il, 1u, gcg);
+                        comm.all_reduce_sum(ar_mut, 128u, true);
+                        m0->ds4_tp_layer_post_ffn(il, 1u);
+                        m1->ds4_tp_layer_post_ffn(il, 1u);
+                        if (il == 0u) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        }
+                    }
+                    const uint64_t copy_during_layers = ops.copy_queue_calls();
+                    require(copy_during_layers == 0ull &&
+                                m0->ds4_exl3_async_promo_in_flight() >= 1u &&
+                                m1->ds4_exl3_async_promo_in_flight() >= 1u,
+                            "Part I-Live-2g2: multi-GPU TP launches 0 q4_queue_copy H2D copies during layer loop "
+                            "even after Stage-A is ready mid-token (copy_during_layers=" +
+                                std::to_string(copy_during_layers) + ")");
+
+                    // End-of-token finish_step dispatches Stage-B q4_queue_copy H2D on both ranks!
+                    m0->ds4_tp_finish_step(1u, true, false, false, true, nullptr, &lg, nullptr);
+                    m1->ds4_tp_finish_step(1u, false, false, false, false, nullptr, nullptr, nullptr);
+                    const uint64_t copy_after_finish = ops.copy_queue_calls();
+                    require(copy_after_finish > 0ull,
+                            "Part I-Live-2g2: end-of-token ds4_tp_finish_step dispatches deferred Stage-B H2D copies");
+
+                    // Token 3 via run_ds4_multigroup_tp_step: ds4_tp_begin_step commits Token 2's H2D before L0
+                    // so expert {4} hits VRAM on BOTH ranks, and layer loop STILL has 0 q4_queue_copy calls!
+                    ops.arm_tp_layer_copy_watch(/*expected_hc_posts=*/8u);
+                    const uint64_t r0_hits_before = m0->stats().ds4_exl3_exp_vram_hits;
+                    const uint64_t r1_hits_before = m1->stats().ds4_exl3_exp_vram_hits;
+                    maya::e2e::run_ds4_multigroup_tp_step(ops, {st}, &tok_45, 1u, false, false, true, nullptr, &lg);
+                    ops.disarm_tp_layer_copy_watch();
+                    const uint64_t r0_hits_t3 = m0->stats().ds4_exl3_exp_vram_hits - r0_hits_before;
+                    const uint64_t r1_hits_t3 = m1->stats().ds4_exl3_exp_vram_hits - r1_hits_before;
+                    const auto r0_l0_lru = m0->ds4_exl3_layer_recent_lru_keys(0u);
+                    const auto r1_l0_lru = m1->ds4_exl3_layer_recent_lru_keys(0u);
+                    const auto r0_l1_lru = m0->ds4_exl3_layer_recent_lru_keys(1u);
+                    const auto r1_l1_lru = m1->ds4_exl3_layer_recent_lru_keys(1u);
+                    require(ops.copy_queue_in_layer_window() == 0ull && r0_hits_t3 >= 1ull && r1_hits_t3 >= 1ull &&
+                                r0_l0_lru == r1_l0_lru && r0_l1_lru == r1_l1_lru,
+                            "Part I-Live-2g2: live run_ds4_multigroup_tp_step commits prior-token promo before L0 "
+                            "with identical recent_lru across TP ranks and 0 q4_queue_copy calls during layer loop "
+                            "(in_window=" + std::to_string(ops.copy_queue_in_layer_window()) + " r0_hits=" +
+                                std::to_string(r0_hits_t3) + " r1_hits=" + std::to_string(r1_hits_t3) + ")");
+                }
+
+                // (g2-fifo) Multi-promo-per-token FIFO lockstep across 2 TP ranks (MAYA_DS4_RECENT_FILLS=2):
+                //           promotes {4} then {5} in the SAME token on L0; next step commits in EXACT FIFO
+                //           enqueue order so BOTH ranks have bit-identical MRU-to-LRU [key(0,5), key(0,4)]!
+                {
+                    ScopedEnv e_ap("MAYA_DS4_ASYNC_PROMO", "1");
+                    ScopedEnv e_w1("MAYA_DS4_RECENT_WIN", "8");
+                    ScopedEnv e_w2("DS4_RECENT_WIN", nullptr);
+                    ScopedEnv e_n1("MAYA_DS4_RECENT_NEED", "2");
+                    ScopedEnv e_n2("DS4_RECENT_NEED", nullptr);
+                    ScopedEnv e_f1("MAYA_DS4_RECENT_FILLS", "2");
+                    ScopedEnv e_f2("DS4_RECENT_FILLS", nullptr);
+                    ScopedEnv e_s1("MAYA_DS4_RECENT_STEP_CAP", "8");
+                    ScopedEnv e_s2("DS4_RECENT_STEP_CAP", nullptr);
+
+                    q4::gpu_backend_options gopt{};
+                    gopt.devices    = {0, 1};
+                    gopt.repeatable = false;
+                    Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                    auto m0 = std::make_unique<maya::e2e::gpu_model>(mod, inst256.get(), *src256, *binder256, 2u,
+                                                                     geom256, ops, 0, false);
+                    auto m1 = std::make_unique<maya::e2e::gpu_model>(mod, inst256.get(), *src256, *binder256, 2u,
+                                                                     geom256, ops, 1, false);
+                    for (uint32_t r = 0u; r < 2u; ++r) {
+                        maya::e2e::gpu_model *mr = (r == 0u) ? m0.get() : m1.get();
+                        mr->set_cpu_ram_lane(true, 2);
+                        mr->set_expert_profile(prof_iso_path.string());
+                        mr->set_ds4_exl3_vram_slots_cap(10u);  // L0: 2s {0,1} + 2r {2,3}
+                        maya::e2e::gpu_model::tp_rank_config rcfg{};
+                        rcfg.tp_degree                = 2u;
+                        rcfg.tp_rank                  = r;
+                        rcfg.tp_devices               = {0, 1};
+                        rcfg.homogeneous              = true;
+                        rcfg.replicate_shared_experts = true;
+                        mr->configure_tp(rcfg);
+                        mr->set_stage_roles(0u, 2u, /*is_first=*/true, /*is_last=*/true, /*holds_head=*/(r == 0u));
+                    }
+                    maya::exec::MultiGpuAllReduce comm(ops, {0, 1}, /*root_rank=*/0, /*repeatable=*/false, 4096u);
+                    maya::e2e::ds4_tp_stage_exec st{};
+                    st.ranks       = {m0.get(), m1.get()};
+                    st.devs        = {0, 1};
+                    st.layer_begin = 0u;
+                    st.layer_end   = 2u;
+                    st.holds_head  = true;
+                    st.comm        = &comm;
+
+                    const uint32_t tok_hit = 0u;  // L0 static {0, 1}
+                    const uint32_t tok_45  = 3u;  // L0 cold {4, 5}
+                    std::vector<float> lg;
+
+                    // Token 1 (1/8) -> 0 promos; Token 2 (2/8) -> enqueues {4} then {5} on L0, dispatched after lm_head!
+                    maya::e2e::run_ds4_multigroup_tp_step(ops, {st}, &tok_45, 1u, false, false, true, nullptr, &lg);
+                    ops.arm_tp_layer_copy_watch(/*expected_hc_posts=*/8u);
+                    maya::e2e::run_ds4_multigroup_tp_step(ops, {st}, &tok_45, 1u, false, false, true, nullptr, &lg);
+                    ops.disarm_tp_layer_copy_watch();
+                    const uint64_t t2_in_win = ops.copy_queue_in_layer_window();
+                    const uint64_t t2_copies = ops.copy_queue_calls();
+
+                    // Token 3 (tok_hit): ds4_tp_begin_step commits {4} then {5} in EXACT FIFO order ->
+                    // MRU-to-LRU on BOTH ranks MUST be [key(0,5), key(0,4)]!
+                    maya::e2e::run_ds4_multigroup_tp_step(ops, {st}, &tok_hit, 1u, false, false, true, nullptr, &lg);
+                    const auto r0_l0_lru = m0->ds4_exl3_layer_recent_lru_keys(0u);
+                    const auto r1_l0_lru = m1->ds4_exl3_layer_recent_lru_keys(0u);
+                    const auto r0_l1_lru = m0->ds4_exl3_layer_recent_lru_keys(1u);
+                    const auto r1_l1_lru = m1->ds4_exl3_layer_recent_lru_keys(1u);
+                    const std::vector<uint64_t> expected_l0_lru = {key_of(0u, 5u), key_of(0u, 4u)};
+                    require(t2_in_win == 0ull && t2_copies > 0ull &&
+                                r0_l0_lru == expected_l0_lru && r1_l0_lru == expected_l0_lru &&
+                                r0_l1_lru == r1_l1_lru,
+                            "Part I-Live-2g2-fifo: FIFO Stage-B dispatch & start-of-step commit keep exact "
+                            "bit-identical MRU-to-LRU [5, 4] across both TP ranks with 0 in-layer copy collisions");
+
+                    // Token 4 (tok_45): BOTH {4, 5} hit VRAM on BOTH ranks!
+                    const uint64_t r0_h0 = m0->stats().ds4_exl3_exp_vram_hits;
+                    const uint64_t r1_h0 = m1->stats().ds4_exl3_exp_vram_hits;
+                    maya::e2e::run_ds4_multigroup_tp_step(ops, {st}, &tok_45, 1u, false, false, true, nullptr, &lg);
+                    require((m0->stats().ds4_exl3_exp_vram_hits - r0_h0) >= 2ull &&
+                                (m1->stats().ds4_exl3_exp_vram_hits - r1_h0) >= 2ull,
+                            "Part I-Live-2g2-fifo: both FIFO-committed experts {4, 5} hit VRAM on both TP ranks");
+                }
+
+                // (g3) Hard zero-disk-fault eviction guard: never evict a valid `recent` victim absent from
+                //      Exl3NumaColdStore when remaining cold-store capacity < 32 MiB (both sync & async paths),
+                //      while permitting eviction cleanly once Pass-2 caches those victims in Exl3NumaColdStore!
+                {
+                    ScopedEnv e_strict("MAYA_DS4_STRICT_EVICT_SAFE", "1");
+                    ScopedEnv e_numa("MAYA_DS4_EXL3_NUMA_COPY", "1");
+                    ScopedEnv e_w1("MAYA_DS4_RECENT_WIN", "8");
+                    ScopedEnv e_w2("DS4_RECENT_WIN", nullptr);
+                    ScopedEnv e_n1("MAYA_DS4_RECENT_NEED", "2");
+                    ScopedEnv e_n2("DS4_RECENT_NEED", nullptr);
+                    ScopedEnv e_f1("MAYA_DS4_RECENT_FILLS", "1");
+                    ScopedEnv e_f2("DS4_RECENT_FILLS", nullptr);
+                    ScopedEnv e_s1("MAYA_DS4_RECENT_STEP_CAP", "8");
+                    ScopedEnv e_s2("DS4_RECENT_STEP_CAP", nullptr);
+                    const uint32_t tok_45 = 3u;  // L0 cold {4, 5}
+
+                    for (bool async_p : {false, true}) {
+                        ScopedEnv e_ap("MAYA_DS4_ASYNC_PROMO", async_p ? "1" : "0");
+                        ScopedEnv e_eager("MAYA_DS4_EXL3_EAGER_COLD", "0");
+                        q4::gpu_backend_options gopt{};
+                        gopt.devices    = {0};
+                        gopt.repeatable = false;
+                        Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                        maya::e2e::gpu_model gm(mod, inst256.get(), *src256, *binder256, 2u, geom256, ops, 0, false);
+                        gm.set_cpu_ram_lane(true, 2);
+                        gm.set_expert_profile(prof_iso_path.string());
+                        gm.set_ds4_exl3_vram_slots_cap(10u);    // L0: 2s {0,1} + 2r {2,3}
+                        gm.set_ram_budget_cap(512ull << 10);    // 512 KiB < 32 MiB; Pass-2 skipped -> {2,3} NOT in cold_store
+                        gm.preload_weights();
+                        gm.prepopulate_ds4_exl3_expert_cache();
+                        const auto l0_rec_init = filter_layer(gm.ds4_exl3_recent_resident_keys(), 0u);
+                        for (int s = 0; s < 3; ++s) (void) gm.forward(&tok_45, 1u);
+                        require(gm.ds4_exl3_exp_promotions() == 0ull &&
+                                    filter_layer(gm.ds4_exl3_recent_resident_keys(), 0u) == l0_rec_init,
+                                std::string("Part I-Live-2g3: hard zero-disk-fault guard blocks evicting uncached recent "
+                                            "victims when cold_store remaining < 32 MiB (async=") +
+                                    (async_p ? "1)" : "0)"));
+                    }
+                    // Contrast control: Pass-2 caches {2, 3} in cold_store (even under 4 MiB < 32 MiB cap) ->
+                    // eviction is 100% RAM-backed (0 disk faults) and promotion succeeds cleanly!
+                    {
+                        ScopedEnv e_ap("MAYA_DS4_ASYNC_PROMO", "0");
+                        ScopedEnv e_eager("MAYA_DS4_EXL3_EAGER_COLD", "1");
+                        q4::gpu_backend_options gopt{};
+                        gopt.devices    = {0};
+                        gopt.repeatable = false;
+                        Exl3EmuDevOps ops(q4::make_gpu_native_test_ops(gopt));
+                        maya::e2e::gpu_model gm(mod, inst256.get(), *src256, *binder256, 2u, geom256, ops, 0, false);
+                        gm.set_cpu_ram_lane(true, 2);
+                        gm.set_expert_profile(prof_iso_path.string());
+                        gm.set_ds4_exl3_vram_slots_cap(10u);
+                        gm.set_ram_budget_cap(4ull << 20);
+                        gm.preload_weights();
+                        gm.prepopulate_ds4_exl3_expert_cache();
+                        for (int s = 0; s < 2; ++s) (void) gm.forward(&tok_45, 1u);
+                        require(gm.ds4_exl3_exp_promotions() >= 1ull,
+                                "Part I-Live-2g3: cached recent victims in Exl3NumaColdStore remain cleanly evictable");
+                    }
+                }
             }
         }
     }

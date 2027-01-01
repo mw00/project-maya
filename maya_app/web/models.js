@@ -2,17 +2,32 @@
 // Spec: docs/maya-core/spec/web-ui.md
 
 import { html, useEffect, useState } from "./preact.js";
-import { fmtBytes, fmtTokens, requestJson } from "./lib.js";
+import { fmtBytes, fmtContext, requestJson } from "./lib.js";
 import { formatPhase, t } from "./i18n.js";
-import { pushToast, useStore } from "./state.js";
+import { familyProfile, MODEL_IDS, pushToast, useStore } from "./state.js";
 import { refreshHealth } from "./server.js";
 import { Badge, Button, Card, EmptyState, FamilyLogo, Field, Modal, ProgressBar } from "./ui.js";
+
+// Older v2 servers expose only the pull route. Retry only a missing route, never
+// a rejected job, a network interruption or an ambiguous server error.
+export async function requestDownload(model, variant) {
+  if (!MODEL_IDS.includes(model)) throw new Error(t("model.unavailable"));
+  const options = { method: "POST", body: { model, variant } };
+  try {
+    return await requestJson("api/models/download", options);
+  } catch (err) {
+    if (err.status !== 404 && err.status !== 405) throw err;
+    return requestJson("api/pull", options);
+  }
+}
 
 export function ModelsView() {
   useStore();
   const [modelsDoc, setModelsDoc] = useState(null);
   const [catalog, setCatalog] = useState(null);
   const [variants, setVariants] = useState({});
+  const [starting, setStarting] = useState(false);
+  const [downloadError, setDownloadError] = useState("");
   const [pullState, setPullState] = useState(null);
   const [leftovers, setLeftovers] = useState([]);
   const [failure, setFailure] = useState("");
@@ -55,20 +70,26 @@ export function ModelsView() {
   }, [modelsDoc]);
 
   useEffect(() => {
-    if (!pullState || !pullState.active) return undefined;
-    const id = window.setInterval(async () => {
+    if (!pullState?.active) return;
+    let disposed = false;
+    let timer;
+    const update = async () => {
       try {
         const next = await requestJson("api/pull/status");
+        if (disposed) return;
         setPullState(next);
         if (!next.active) {
-          reloadAll();
+          await reloadAll();
+          return;
         }
       } catch (_err) {
-        // Ignore transient poll errors.
+        // Keep the last known progress through a transient failure.
       }
-    }, 1500);
-    return () => window.clearInterval(id);
-  }, [pullState && pullState.active]);
+      if (!disposed) timer = window.setTimeout(update, 1500);
+    };
+    timer = window.setTimeout(update, 1500);
+    return () => { disposed = true; window.clearTimeout(timer); };
+  }, [pullState?.active]);
 
   const handleSwitch = async (file) => {
     setBusy(true);
@@ -211,12 +232,20 @@ export function ModelsView() {
   };
 
   const startPull = async (modelId, variant) => {
+    if (starting || pullState?.active) return;
+    setStarting(true);
+    setDownloadError("");
     try {
-      const out = await requestJson("api/pull", { method: "POST", body: { model: modelId, variant } });
-      setPullState(out);
-      pushToast("info", t("model.started"), modelId);
+      const out = await requestDownload(modelId, variant);
+      const state = out.state || out;
+      if (state.error || state.ok === false) throw new Error(state.error?.message || state.error || t("model.pullFail"));
+      setPullState(state);
+      if (!state.active) await reloadAll();
+      pushToast("info", t("model.started"), familyProfile(modelId).label);
     } catch (err) {
-      pushToast("error", t("model.pullFail"), err.message);
+      setDownloadError(err.status === 501 ? t("model.noDownload") : err.message);
+    } finally {
+      setStarting(false);
     }
   };
 
@@ -240,8 +269,12 @@ export function ModelsView() {
     }
   };
 
-  const installed = (modelsDoc && Array.isArray(modelsDoc.models)) ? modelsDoc.models : [];
-  const catalogList = (catalog && Array.isArray(catalog.models)) ? catalog.models : [];
+  const installed = Array.isArray(modelsDoc?.models)
+    ? modelsDoc.models.filter((item) => MODEL_IDS.includes(item.model)) : [];
+  // /api/models lists local configurations. /api/catalog supplies variants for
+  // uninstalled families, including when this is the first run.
+  const entries = Array.isArray(catalog?.models) ? catalog.models : [];
+  const catalogList = MODEL_IDS.map((id) => entries.find((entry) => entry.id === id)).filter(Boolean);
 
   return html`
     <div class="me-view">
@@ -253,7 +286,7 @@ export function ModelsView() {
           ${modelsDoc && modelsDoc.loaded ? html`
             <${Button} size="sm" disabled=${busy || !modelsDoc || modelsDoc.loading} onClick=${() => handleLoadToggle("unload")}>${t("model.unload")}</${Button}>
           ` : html`
-            <${Button} variant="primary" size="sm" disabled=${busy || !modelsDoc || modelsDoc.loading} onClick=${() => handleLoadToggle("load")}>${t("model.load")}</${Button}>
+            <${Button} variant="primary" size="sm" disabled=${busy || !modelsDoc || modelsDoc.loading || (!modelsDoc.active_model && !installed.length)} onClick=${() => handleLoadToggle("load")}>${t("model.load")}</${Button}>
           `}
           <${Button} size="sm" icon="refresh" onClick=${reloadAll}>${t("common.refresh")}</${Button}>
         </div>
@@ -270,12 +303,15 @@ export function ModelsView() {
           </div>
         ` : null}
 
-        ${pullState?.error && html`<p role="alert">${pullState.error}</p>`}
+        ${(downloadError || pullState?.error) && html`<div role="alert" class="me-download-error">
+          <${Badge} tone="warn">${t("model.pullFail")}</${Badge}> ${downloadError || pullState.error}
+        </div>`}
         ${pullState && pullState.active ? html`
           <div class="me-load-banner">
             <div class="me-row">
               <strong>${t("model.downloading", { model: pullState.model || "" })}</strong>
               <span class="me-muted">${formatPhase(pullState.status)}</span>
+              ${pullState.bytes_total > 0 && html`<span>${fmtBytes(pullState.bytes_done)} / ${fmtBytes(pullState.bytes_total)}</span>`}
               <div class="me-spacer"></div>
               <${Button} variant="danger" size="sm" onClick=${cancelPull}>${t("common.cancel")}</${Button}>
             </div>
@@ -291,21 +327,19 @@ export function ModelsView() {
               ${installed.map((item) => html`
                 <div key=${item.file} class=${"me-model-card" + (item.running ? " me-model-card-active" : "")}>
                   <div class="me-model-head">
-                    <${FamilyLogo} model=${item.model || item.file} />
+                    <${FamilyLogo} model=${item.model} />
                     <div class="me-spacer">
-                      <div class="me-card-title">${item.model || item.file}</div>
-                      <div class="me-card-sub me-mono">${item.file}</div>
+                      <div class="me-card-title">${familyProfile(item.model).label}</div>
+                      <div class="me-model-meta">
+                        ${item.backend && html`<span>${item.backend}</span>`}
+                        ${item.quant && html`<span>${item.quant}</span>`}
+                        ${item.settings?.ctx_max > 0 && html`<span>${t("model.ctx", { context: fmtContext(item.settings.ctx_max) })}</span>`}
+                      </div>
                     </div>
                     ${item.running && html`<${Badge} tone="accent" dot="live">${t("model.active")}</${Badge}>`}
                   </div>
-                  <div class="me-model-meta">
-                    ${item.backend ? html`<${Badge}>${item.backend}</${Badge}>` : null}
-                    ${item.quant ? html`<${Badge}>${item.quant}</${Badge}>` : null}
-                    ${item.settings && item.settings.ctx_max ? html`
-                      <${Badge}>${t("model.ctx", { context: fmtTokens(item.settings.ctx_max) })}</${Badge}>
-                    ` : null}
-                  </div>
                   <div class="me-model-actions">
+                    <code class="me-mono">${item.file}</code>
                     ${!item.running ? html`
                       <${Button} variant="primary" size="sm" icon="swap" disabled=${busy} onClick=${() => handleSwitch(item.file)}>
                         ${t("model.switch")}
@@ -327,10 +361,10 @@ export function ModelsView() {
             ${catalogList.map((entry) => html`
               <div key=${entry.id} class="me-model-card">
                 <div class="me-model-head">
-                  <${FamilyLogo} model=${entry.family || entry.id} />
+                  <${FamilyLogo} model=${entry.id} />
                   <div class="me-spacer">
                     <div class="me-card-title">${entry.name}</div>
-                    <div class="me-card-sub">${t("model.maximum", { context: fmtTokens(entry.max_context) })}</div>
+                    <div class="me-card-sub">${t("model.maximum", { context: fmtContext(entry.max_context) })}</div>
                   </div>
                   ${entry.images ? html`<${Badge} tone="sky">${t("model.vision")}</${Badge}>` : null}
                 </div>
@@ -346,11 +380,10 @@ export function ModelsView() {
                     variant="primary"
                     size="sm"
                     icon="download"
-                    disabled=${Boolean((pullState && pullState.active) || (pullState && pullState.supported === false))}
-                    title=${pullState && pullState.supported === false ? t("model.downloadCliHint") : ""}
+                    disabled=${starting || pullState?.active || entry.supported === false}
                     onClick=${() => startPull(entry.id, variants[entry.id] || entry.variants?.[0])}
                   >
-                    ${pullState && pullState.supported === false ? t("model.cliOnly") : t("model.download")}
+                    ${t("model.download")}
                   </${Button}>
                 </div>
               </div>

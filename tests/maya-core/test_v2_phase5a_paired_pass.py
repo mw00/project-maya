@@ -58,6 +58,8 @@ from tools import (  # noqa: E402
     maya_core_release_pack,
 )
 
+VERSION = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+
 
 def _http_req(
     port: int,
@@ -203,8 +205,7 @@ class TestR13PolishClosures(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             plat = ri.current_platform_id()
-            is_win = plat.startswith("windows-")
-            if is_win:
+            if plat.startswith("windows-"):
                 bin_hdr = b"MZ" + b"\x00" * 58 + b"\x40\x00\x00\x00PE\x00\x00" + b"\x64\x86" + b"\x00" * 32
                 exe_name = "maya-core.exe"
                 lib_ext = ".dll"
@@ -233,14 +234,14 @@ class TestR13PolishClosures(unittest.TestCase):
                     mdoc["formats"] = list(cat_entry["formats"])
                     mdoc["gguf_architecture"] = list(cat_entry["gguf_architecture"])
                     mdoc["hf_model_types"] = list(cat_entry["hf_model_types"])
-                    mdoc["build_id"] = f"2.0.0-{tag}-{mid}"
+                    mdoc["build_id"] = f"{VERSION}-{tag}-{mid}"
                     (mdir / "manifest.json").write_text(json.dumps(mdoc), encoding="utf-8")
                     mlib = mdir / f"maya-model-{mid}{lib_ext}"
                     mlib.write_bytes(bin_hdr + mid.encode("utf-8") + tag.encode("utf-8"))
                     mods[mid] = mdir
                 return eng, {"cuda13": plib}, mods
 
-            good_ver = subprocess.CompletedProcess(["maya-core", "--version"], 0, "maya-core 2.0.0\n", "")
+            good_ver = subprocess.CompletedProcess(["maya-core", "--version"], 0, f"maya-core {VERSION}\n", "")
             with (
                 patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
                 patch("tools.check_version_consistency.subprocess.run", return_value=good_ver),
@@ -249,9 +250,9 @@ class TestR13PolishClosures(unittest.TestCase):
                 maya_core_release_pack.stage_production_release(
                     out_dir=out_dir,
                     engine_bin=eng1,
-                    version="2.0.0",
+                    version=VERSION,
                     platform_id=plat,
-                    base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                    base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                     signing_seed=seed,
                     packs=packs1,
                     modules=mods1,
@@ -269,9 +270,9 @@ class TestR13PolishClosures(unittest.TestCase):
                 maya_core_release_pack.stage_production_release(
                     out_dir=out_dir,
                     engine_bin=eng2,
-                    version="2.0.0",
+                    version=VERSION,
                     platform_id=plat,
-                    base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                    base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                     signing_seed=seed,
                     packs=packs2,
                     modules=mods2,
@@ -302,9 +303,9 @@ class TestR13PolishClosures(unittest.TestCase):
                     maya_core_release_pack.stage_production_release(
                         out_dir=out_dir,
                         engine_bin=eng3,
-                        version="2.0.0",
+                        version=VERSION,
                         platform_id=plat,
-                        base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                        base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                         signing_seed=seed,
                         packs=packs3,
                         modules=mods3,
@@ -384,7 +385,6 @@ class TestR13PolishClosures(unittest.TestCase):
         if os.name == "nt":
             self.skipTest("POSIX Linux installer N25 test")
         import importlib.util
-
         from maya_app.install import repo_identity
 
         r13_path = Path(__file__).resolve().parent / "test_v2_phase5_app_hardening_r13.py"
@@ -396,7 +396,7 @@ class TestR13PolishClosures(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             stage, seed, pub, _, _ = r13_mod._stage_minimal_production_release(
-                root, version="2.0.0", packs=("cuda13",), tag="n25dup", app_dir=REPO_ROOT / "maya_app"
+                root, version=VERSION, packs=("cuda13",), tag="n25dup", app_dir=REPO_ROOT / "maya_app"
             )
             rt_files = {"runtime/python/bin/python3": b"\x7fELF-n25dup-py3"}
             base_inst = r13_mod._build_signed_linux_installer_with_runtime(
@@ -425,7 +425,7 @@ class TestR13PolishClosures(unittest.TestCase):
             with patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False):
                 _ver, findings, rt_out = check_version_consistency._inspect_linux_installer_bounded_with_runtime(
                     dup_inst,
-                    "2.0.0",
+                    VERSION,
                     root=REPO_ROOT,
                     public_key=pub,
                     require_production=True,
@@ -1263,12 +1263,17 @@ class TestProductDecision3AI18nAndCatalogue(unittest.TestCase):
                 )
 
         web_dir = REPO_ROOT / "maya_app" / "web"
-        t_re = re.compile(r'\bt\(\s*"([A-Za-z][A-Za-z0-9_.]*)"')
+        t_re = re.compile(r'\bt\(\s*"([A-Za-z][A-Za-z0-9_.]*)"(?:\s*\+\s*(\w+))?')
         pl_re = re.compile(r'\bplural\(\s*"([A-Za-z][A-Za-z0-9_.]*)"')
         for js_file in sorted(web_dir.glob("*.js")):
             src = js_file.read_text(encoding="utf-8")
-            for key in t_re.findall(src):
-                self.assertIn(key, en, f"missing translation key {key!r} referenced in {js_file.name}")
+            for key, suffix in t_re.findall(src):
+                if suffix:
+                    self.assertEqual((js_file.name, key, suffix), ("ui.js", "status.", "key"))
+                    for status in ("connecting", "loading", "ready", "standby", "offline"):
+                        self.assertIn(key + status, en)
+                else:
+                    self.assertIn(key, en, f"missing translation key {key!r} referenced in {js_file.name}")
             for base in pl_re.findall(src):
                 self.assertIn(f"{base}.one", en, f"missing plural .one key for {base!r} in {js_file.name}")
                 self.assertIn(f"{base}.other", en, f"missing plural .other key for {base!r} in {js_file.name}")
@@ -1397,15 +1402,15 @@ class TestProductDecision3AI18nAndCatalogue(unittest.TestCase):
         j2 = export_release_catalogue.render_release_catalogue_json(doc2)
         self.assertEqual(j1, j2)
         self.assertEqual(doc1["schema"], 1)
-        self.assertEqual(doc1["version"], "2.0.0")
+        self.assertEqual(doc1["version"], VERSION)
         self.assertEqual([m["id"] for m in doc1["models"]], list(pricing.CANONICAL_MODEL_IDS))
         nc = next(m for m in doc1["models"] if m["id"] == "nemochonk")
         self.assertIn("Maya-XS", nc["variants"])
         xs = next(q for q in nc["quants"] if q["quant_id"] == "Maya-XS")
         self.assertEqual(xs["size_bytes"], 28444141024)
         self.assertEqual(xs["sha256"], "d6460f16c4a43f21182299713c6679b0d07b6a0619875cb048ae2820b4f6641d")
-        self.assertEqual(doc1["installers"]["windows"], "MayaEngine-Setup-2.0.0-win-x64.exe")
-        self.assertEqual(doc1["installers"]["linux"], "maya-engine-2.0.0-linux-x86_64.sh")
+        self.assertEqual(doc1["installers"]["windows"], f"MayaEngine-Setup-{VERSION}-win-x64.exe")
+        self.assertEqual(doc1["installers"]["linux"], f"maya-engine-{VERSION}-linux-x86_64.sh")
         self.assertEqual(len(doc1["logos"]), 6)
         self.assertEqual([loc["tag"] for loc in doc1["locales"]], list(i18n.SUPPORTED_LOCALES))
         self.assertIn("--mcp-config", doc1["cli_flags"]["launch"])

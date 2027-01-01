@@ -252,6 +252,11 @@ class q4_dev_ops {
                                     const float *const * /*rank_residual*/, bool /*sync_after*/) {
         throw q4::error("tp_comm_all_reduce: not supported by backend");
     }
+    virtual bool tp_comm_all_reduce_fp32(int32_t /*comm_id*/, const float *const * /*rank_in*/,
+                                         float *const * /*rank_out*/, size_t /*n_floats*/,
+                                         const float *const * /*rank_residual*/, bool /*sync_after*/) {
+        return false;
+    }
     virtual int32_t tp_comm_capture(int32_t /*comm_id*/, const float *const * /*rank_in*/,
                                     float *const * /*rank_out*/, size_t /*n_floats*/,
                                     const float *const * /*rank_residual*/) {

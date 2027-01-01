@@ -6,26 +6,39 @@ Reports and pull requests are welcome. These are what helps most.
 
 Open an issue with:
 
-- **`./maya.sh --bench`** (Maya stopped) **then `./maya.sh --report`**, and attach `maya-report.txt`. Windows:
-  `START-MAYA.bat --bench` / `--report`. The report includes the bench results.
-- **A build from source without the installer** is fine too. Send the same things by hand:
+- **On `v2.0.0` (`maya-core`), capture a hardware and plan snapshot** with
+  **`./maya.sh --bench-export maya-report.json`** (Windows: `START-MAYA.bat --bench-export maya-report.json`,
+  or `maya --bench-export maya-report.json`), and attach the exported JSON.
+  `--bench-export` writes a sanitized hardware probe and execution-plan snapshot only; it does **not** run
+  model inference or measure decode/prefill speeds.
+- **Attach separately measured inference timings** alongside the `--bench-export` snapshot (or by hand on a
+  source build):
   - the exact engine command and environment (`MAYA_*` settings);
-  - GPUs (model, VRAM, PCIe generation and width as `nvidia-smi` shows them), CPU, RAM, disk;
-  - model and context length;
-  - the engine log's `glm fast:`, `glm split`, `glm stat:` and `glm spec:` lines.
+  - GPUs (model, VRAM, PCIe generation and width as `nvidia-smi` / `rocm-smi` shows them), CPU, RAM, disk;
+  - model, quant, and context length (`--max-context`);
+  - the measured prompt-read (prefill) and decode tok/s plus the relevant engine log lines (`maya-<model>.log`
+    or `maya-core` output).
 
-  For numbers comparable with the README's [speed tables](README.md#how-fast-is-it), measure the way `--bench` does: three questions of 256 tokens,
-  greedy, thinking off, one short warm-up first; prefill (reading the prompt) at 2048 and 8192 tokens.
-- **Several conversations at once** (agents, `--parallel`): `--bench` measures one request at a time. Add runs of
-  `tools/agent_bench.py` against your running server ([docs/AGENT_BENCH.md](docs/AGENT_BENCH.md)): a scripted agent
-  workload, the same requests every run, with per-request decode, read speeds and latencies.
+  For numbers comparable with the README's [speed tables](README.md#how-fast-is-it), run three questions of 256
+  tokens, greedy, thinking off, after one short warm-up, plus prompt prefill at 2048 and 8192 tokens.
+- **Several conversations at once** (agents, `--parallel`): run `tools/agent_bench.py` against your running
+  server ([docs/AGENT_BENCH.md](docs/AGENT_BENCH.md)) for a scripted multi-request workload with per-request
+  decode, read speeds, and latencies.
+- **Legacy `v1.2.48` only:** `./maya.sh --bench` (Maya stopped) then `./maya.sh --report` (Windows:
+  `START-MAYA.bat --bench` / `--report`, producing `maya-report.txt`) applies only to legacy `v1.2.48`
+  (or explicit `--engine legacy`). See
+  [docs/LEGACY_MODELS.md](docs/LEGACY_MODELS.md#clone-or-roll-back-to-v1248) for `v1.2.48` checkout and
+  retired-engine details.
 
 Name your Maya version (`VERSION`, or the commit). Say what you measured and what you didn't.
 
 ## A bug
 
-Run `./maya.sh --report` right after the failure and attach `maya-report.txt`. If the engine stopped, add the end
-of its log (the `.log` next to your `maya-*.json`).
+On `v2.0.0`, run `./maya.sh --probe` or `./maya.sh --bench-export maya-report.json` (Windows:
+`START-MAYA.bat --probe` / `--bench-export maya-report.json`) and attach the output together with the end of
+the engine log (`maya-<model>.log`, or the launcher log under your MayaEngine data directory). On legacy
+`v1.2.48`, run `./maya.sh --report` right after the failure and attach `maya-report.txt` (see
+[docs/LEGACY_MODELS.md](docs/LEGACY_MODELS.md#clone-or-roll-back-to-v1248)).
 
 ## A pull request
 
@@ -61,6 +74,13 @@ python3 -m unittest discover -s tests/maya-core/contracts
 ```
 
 GitHub Actions also runs the CPU unit tests, server tests, installer and tools tests, Qwen4 CPU tests, and the clean-room guard. A pull request is merged only when CI passes.
+
+Run `python3 tools/ci/check_clean.py --structural-only` to check a source checkout.
+Both guard modes recognise shared code only for listed file pairs whose paths and
+LF-normalised SHA-256 digests still match `tools/ci/structural_baseline.json`.
+Changing either file invalidates the pair. Full mode checks headers, imports and
+external matches against the frozen index. Pair exemptions never cover external
+matches, module boundaries or licence violations.
 
 - **Before merging, maintainers test on real GPUs** across NVIDIA CUDA, AMD ROCm, and Intel Arc (parity checks, decode/prefill A/B, and end-to-end server checks) and cover or gate any backends you didn't have hardware to test.
 - **Areas where help is welcome:**

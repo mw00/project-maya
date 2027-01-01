@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/gguf-quant-blocks.md
 // Spec: docs/maya-core/SPEC.md
 // Project Maya - Maya-Core
 //
@@ -100,6 +101,12 @@ struct fitq_backing {
 struct exl3_tensor_desc;
 struct exl3_backing {
     virtual ~exl3_backing() = default;
+    virtual void release_shard_range_cache(uint32_t part, uint64_t off, uint64_t len) noexcept {
+        (void) part;
+        (void) off;
+        (void) len;
+    }
+    virtual void release_all_shard_caches() noexcept {}
 };
 
 struct gguf_tensor {
@@ -288,6 +295,13 @@ public:
 
     bool                is_fitq() const { return fitq_ != nullptr; }
     bool                is_exl3() const { return exl3_ != nullptr; }
+    void                release_exl3_range_cache(uint32_t part, uint64_t off, uint64_t len) const noexcept;
+    void                release_all_exl3_caches() const noexcept;
+    using exl3_range_release_observer_fn = void (*)(uint32_t part, uint64_t off, uint64_t len, void * ctx) noexcept;
+    using exl3_all_release_observer_fn   = void (*)(void * ctx) noexcept;
+    void set_exl3_cache_release_observer(exl3_range_release_observer_fn range_fn,
+                                         exl3_all_release_observer_fn   all_fn,
+                                         void *                         ctx) noexcept;
 
     const std::vector<gguf_tensor> & tensors() const { return tensors_; }
     const gguf_tensor *              tensor(const std::string & name) const;
@@ -340,6 +354,9 @@ private:
     std::unordered_map<std::string, size_t>      tensor_index_;
     std::unique_ptr<fitq_backing>                         fitq_;
     std::unique_ptr<exl3_backing>                         exl3_;
+    exl3_range_release_observer_fn                        exl3_range_obs_        = nullptr;
+    exl3_all_release_observer_fn                          exl3_all_obs_          = nullptr;
+    void *                                                exl3_obs_ctx_          = nullptr;
     bool                                                  has_container_backing_ = false;
     backing_immutability                                  container_backing_     = backing_immutability::unverified;
     std::shared_ptr<const h3::verified_shard_set>      verified_proof_;

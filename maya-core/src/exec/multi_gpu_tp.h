@@ -18,11 +18,15 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace maya::exec {
+
+class ExpertWorkerPool;
+class TpWorkerPool;
 
 enum class TpAllReduceTransport : uint8_t {
     Auto          = 0,  // Probe full P2P -> p2p-bf16-direct, else host-bf16 (or p2p-bf16-copy if requested)
@@ -74,6 +78,18 @@ public:
     // storing the sum into rank_bufs[root_rank] and optionally broadcasting to all ranks.
     void all_reduce_sum(const std::vector<float *> &rank_bufs, uint64_t n_floats, bool broadcast,
                         const std::vector<uint8_t> *active_mask = nullptr);
+
+    // Fast preallocated double-buffered pinned host staging + deterministic AVX-512/AVX2/scalar
+    // FP64 reduction (fixed ascending rank order 0..W-1, bit-identical to scalar double sum) with
+    // async H2D broadcast and event-tracked bank reuse (zero blocking post-H2D ops_.sync()).
+    void all_reduce_fp64_pinned(const std::vector<float *> &rank_bufs, uint64_t n_floats,
+                                bool broadcast = true, ExpertWorkerPool *pool = nullptr);
+
+    // Fast exact IEEE FP32 wire AllReduce (zero BF16 rounding, fixed ascending rank order 0..N-1,
+    // zero host sync for n_floats <= 8192 when live fast-1k transport is available), seamlessly
+    // falling back to all_reduce_fp64_pinned() for repeatable, non-broadcast, larger, or host-only runs.
+    void all_reduce_fp32_fast(const std::vector<float *> &rank_bufs, uint64_t n_floats,
+                              bool broadcast = true, ExpertWorkerPool *pool = nullptr);
 
     // Symmetric BF16 AllReduce with optional fused per-rank residual addition:
     //   rank_out[r] = sum_{p=0..N-1}(bf16(rank_in[p])) + (rank_residual ? rank_residual[r] : 0)
@@ -173,6 +189,14 @@ private:
                                   const std::vector<const float *> &rank_residual,
                                   const std::vector<uint8_t> *active_mask,
                                   bool broadcast);
+    void all_reduce_fp64_impl(const std::vector<float *> &rank_bufs, uint64_t n_floats,
+                              bool broadcast, const std::vector<uint8_t> *active_mask,
+                              ExpertWorkerPool *pool);
+    bool ensure_fp64_pinned_pool(size_t n_floats);
+    void wait_fp64_bank(size_t bank, bool rethrow_errors);
+    void release_fp64_pinned_pool() noexcept;
+    void reduce_fp64_parallel(const float *const *in_ptrs, size_t n_active, float *out,
+                              size_t n_floats, ExpertWorkerPool *pool);
 
     q4_dev_ops            &ops_;
     std::vector<int>       devices_;
@@ -214,6 +238,17 @@ private:
     std::vector<uint16_t>              h_bf16_reduced_;
     std::vector<float>                 h_reduced_;
     std::vector<float>                 h_res_tmp_;
+    struct Fp64PinnedBank {
+        std::vector<float *> h_in;
+        float               *h_out = nullptr;
+        std::vector<int>     ev_h2d;
+        std::vector<uint8_t> has_ev;
+    };
+    Fp64PinnedBank                     fp64_banks_[2]{};
+    size_t                             fp64_cap_floats_      = 0u;
+    uint32_t                           fp64_bank_            = 0u;
+    bool                               fp64_pinned_disabled_ = false;
+    std::unique_ptr<TpWorkerPool>      fp64_reduce_pool_;
     struct alignas(64) RankAcctDelta {
         uint64_t eager_submissions   = 0;
         uint64_t capture_submissions = 0;

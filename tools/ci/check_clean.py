@@ -2776,7 +2776,7 @@ def check_licences(repo, texts, rep, enforce=False):
 # ------------------------------------------------------------------------------------------------------------------
 
 CORPUS_SHA256 = "32acb8ca4136925bcb9450b353c50ae98a6ad2f807c067fa6c2c5eb2029999fb"
-STRUCTURAL_BASELINE_SHA256 = "86adf33d26b0b95a795cd831aa64c586ed76d321f1535e865a6ba6b4137589a5"
+STRUCTURAL_BASELINE_SHA256 = "6e674d9ec260b2027cc0334c4fc512efb9d5f36b1db6777680ff43b282dce1cc"
 # The unified engine implements these built-in backends itself, including three
 # retired families. Only R7's textual name check needs this distinction. The
 # include graph still forbids crossing the core/module boundary for every ID.
@@ -2855,7 +2855,7 @@ def open_index(root, path):
     return stream
 
 
-def structural_baseline(repo, rep):
+def structural_baseline(repo, rep, *, structural_only):
     """Immutable even in a shallow clone, a source archive or an untrusted --root."""
     raw = Path(__file__).with_name("structural_baseline.json").read_bytes().replace(b"\r\n", b"\n")
     if hashlib.sha256(raw).hexdigest() != STRUCTURAL_BASELINE_SHA256:
@@ -2864,11 +2864,17 @@ def structural_baseline(repo, rep):
     # Pin whole files by path. Neither checking in new code nor adding --no-git
     # can make a new file eligible. A changed file must satisfy the current rules.
     pins = {**data["legacy_headers"], **data["support_files"]}
-    unchanged = {rel for rel, digest in pins.items() if rel in repo.file_set and
-                 hashlib.sha256(repo.data(rel).replace(b"\r\n", b"\n")).hexdigest() == digest}
+    # Both modes compare live sources. Only exact pairs with both file digests
+    # intact can waive those R4 matches, never matches in the frozen index.
+    pairs = data["shared_sources"]
+    paths = pins if structural_only else {path for pair in pairs for path in pair}
+    unchanged = {rel for rel in paths if rel in repo.file_set and
+                 hashlib.sha256(repo.data(rel).replace(b"\r\n", b"\n")).hexdigest() == pins.get(rel)}
+    repo.shared_sources = {(rel, src) for rel, src in pairs if rel in unchanged and src in unchanged}
+    if not structural_only:
+        # Full mode gets header and import allowances only from the frozen index.
+        return set()
     repo.test_imports = {rel: lines for rel, lines in data["test_imports"].items() if rel in unchanged}
-    repo.shared_sources = {(rel, src) for rel, src in data["shared_sources"]
-                           if rel in unchanged and src in unchanged}
     headers = unchanged.intersection(data["legacy_headers"])
     rep.stats["structural_baseline_files"] = len(headers)
     rep.note(f"Structural checks only: external fingerprint corpus not provided. "
@@ -2953,9 +2959,9 @@ def run_guard(root, assume_wired=False, base=None, use_git=True, licence_enforce
     if fixture and fixture_boundary:
         check_boundary(repo, scan, texts, rep, baseline=set())
     if not fixture:
+        headers = structural_baseline(repo, rep, structural_only=structural_only)
         if structural_only:
-            baseline = structural_baseline(repo, rep)
-            check_sources(repo, scan, texts, rep, baseline)
+            check_sources(repo, scan, texts, rep, headers)
         else:
             path = corpus or os.environ.get("MAYA_CLEAN_CORPUS") or Path.home() / ".cache/maya/maya-clean.bin"
             with open_index(root, path) as index:

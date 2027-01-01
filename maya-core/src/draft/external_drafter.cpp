@@ -84,7 +84,13 @@ struct JsonVal {
     double num = 0.0;
     std::string str;
     std::vector<JsonVal> arr;
-    std::unordered_map<std::string, JsonVal> obj;
+    std::unordered_map<std::string, std::unique_ptr<JsonVal>> obj;
+
+    JsonVal() = default;
+    JsonVal(const JsonVal &) = delete;
+    JsonVal &operator=(const JsonVal &) = delete;
+    JsonVal(JsonVal &&) = default;
+    JsonVal &operator=(JsonVal &&) = default;
 };
 
 class MiniJsonParser {
@@ -163,7 +169,7 @@ private:
                 skip_ws();
                 std::string k = parse_string();
                 expect(':');
-                v.obj.emplace(std::move(k), parse_value());
+                v.obj.emplace(std::move(k), std::make_unique<JsonVal>(parse_value()));
                 skip_ws();
                 if (peek() == ',') {
                     get();
@@ -688,11 +694,11 @@ std::unique_ptr<DSparkXs2Loader> DSparkXs2Loader::parse_from_manifest(
     out->bin_size_ = bsize;
 
     const auto tit = root.obj.find("tensors");
-    if (tit == root.obj.end() || tit->second.type != JsonVal::Array) {
+    if (tit == root.obj.end() || !tit->second || tit->second->type != JsonVal::Array) {
         throw q4::error(jpath + ": missing \"tensors\" array");
     }
 
-    for (const JsonVal &item : tit->second.arr) {
+    for (const JsonVal &item : tit->second->arr) {
         if (item.type != JsonVal::Array || item.arr.size() != 5 || item.arr[0].type != JsonVal::String ||
             item.arr[1].type != JsonVal::String || item.arr[2].type != JsonVal::Number ||
             item.arr[3].type != JsonVal::Number || item.arr[4].type != JsonVal::Array) {
@@ -722,18 +728,19 @@ std::unique_ptr<DSparkXs2Loader> DSparkXs2Loader::parse_from_manifest(
     }
 
     const auto cit = root.obj.find("config");
-    if (cit != root.obj.end() && cit->second.type == JsonVal::Object) {
-        for (const auto &kv : cit->second.obj) {
-            if (kv.second.type == JsonVal::Number) {
-                const int64_t iv = static_cast<int64_t>(kv.second.num);
+    if (cit != root.obj.end() && cit->second && cit->second->type == JsonVal::Object) {
+        for (const auto &kv : cit->second->obj) {
+            if (!kv.second) continue;
+            if (kv.second->type == JsonVal::Number) {
+                const int64_t iv = static_cast<int64_t>(kv.second->num);
                 out->cfg_.raw_config[kv.first] = std::to_string(iv);
                 if (kv.first == "dspark_block_size") out->cfg_.block_size = static_cast<uint32_t>(std::max<int64_t>(1, iv));
                 else if (kv.first == "dspark_noise_token_id") out->cfg_.noise_token_id = static_cast<int32_t>(iv);
                 else if (kv.first == "dspark_markov_rank") out->cfg_.markov_rank = static_cast<uint32_t>(std::max<int64_t>(1, iv));
                 else if (kv.first == "dspark_num_layers") out->cfg_.num_layers = static_cast<uint32_t>(std::max<int64_t>(0, iv));
                 else if (kv.first == "dspark_num_experts") out->cfg_.num_experts = static_cast<uint32_t>(std::max<int64_t>(0, iv));
-            } else if (kv.second.type == JsonVal::String) {
-                out->cfg_.raw_config[kv.first] = kv.second.str;
+            } else if (kv.second->type == JsonVal::String) {
+                out->cfg_.raw_config[kv.first] = kv.second->str;
             }
         }
     }

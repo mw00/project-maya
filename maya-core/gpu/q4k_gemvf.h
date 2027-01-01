@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // q4k_gemvf.h - the fast GEMV family, T = 1 to 8 columns (repeatable off; docs/maya-core/GPU_DESIGN.md 4.2 "fast"):
@@ -198,7 +200,7 @@ Q4_DEV uint32_t q4f_gld32_u16(const uint8_t * p) {
     __builtin_memcpy(&v, p, sizeof(v));
     return v;
 #else
-    return q4q_ld32(p);
+    return q4q_ld32h(p);
 #endif
 }
 Q4_DEV uint64_t q4f_gld64_u16(const uint8_t * p) {
@@ -207,7 +209,7 @@ Q4_DEV uint64_t q4f_gld64_u16(const uint8_t * p) {
     __builtin_memcpy(&v, p, sizeof(v));
     return v;
 #else
-    return (uint64_t) q4q_ld32(p) | ((uint64_t) q4q_ld32(p + 4) << 32);
+    return (uint64_t) q4q_ld32h(p) | ((uint64_t) q4q_ld32h(p + 4) << 32);
 #endif
 }
 

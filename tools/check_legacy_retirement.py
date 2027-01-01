@@ -3277,7 +3277,7 @@ def _check_hygiene_detailed(
                         "match": str(v_res.get("canonical_version") or ""),
                         "text": (
                             "release-mode hygiene gate requires check_version_consistency release_approved=True "
-                            "(production policy, real native core_bin, full 35-module app, and matching Linux installer payload if supplied)"
+                            "(production policy, real native core_bin, full runnable app, and matching Linux installer payload if supplied)"
                         ),
                     }
                 )
@@ -3845,6 +3845,13 @@ _DIAGNOSTIC_SOURCES = frozenset({
 
 def _is_compatibility_reference(rel: str, line: str, match: re.Match[str]) -> bool:
     """Recognize migration inputs, old log prefixes and versioned comparison data."""
+    if match.group() == "maya-ds4" and rel.endswith((".cpp", ".h")):
+        # The expert profile lives in a data directory named after the former executable.
+        before, after = line[:match.start()], line[match.end():]
+        if after.startswith(("/expert-profile.bin", '" / "expert-profile.bin"')):
+            return True
+        if before.lstrip().startswith("std::filesystem::create_directories(") and before.endswith('/ "'):
+            return after.strip() == '");'
     if rel == "maya_app/serve/engine_process.py" and ("``" + match.group() + "``") in line:
         return line.lstrip().startswith("``")
     if rel == "tests/maya-core/test_check_file.cpp":

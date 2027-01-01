@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Spec: docs/maya-core/SPEC.md
+// Spec: docs/maya-core/spec/modules.md
 // Project Maya - Maya-Core
 //
 // maya-core, the Qwen4 MoE engine process: the command line, the start lines Maya's server and tools read
@@ -2259,8 +2259,11 @@ int run(int argc, char ** argv) {
                     }
                     if (total_sz > 0) freq.model_bytes = static_cast<int64_t>(total_sz);
                 }
-                if (!a.plan_context_given && a.max_context == 0 && rep.has_context_length && rep.context_length > 0) {
-                    freq.context = static_cast<int64_t>(rep.context_length);
+                if (rep.has_context_length && rep.context_length > 0) {
+                    freq.trained_context = static_cast<int64_t>(rep.context_length);
+                    if (!a.plan_context_given && a.max_context == 0) {
+                        freq.context = static_cast<int64_t>(rep.context_length);
+                    }
                 }
             } else if (!freq.model_id.empty() && !maya::exec::is_in_scope_module(freq.model_id)) {
                 const std::string ret = maya::exec::retired_variant_error(freq.model_id, 0, 0, 0, 1, false);
@@ -2314,14 +2317,8 @@ int run(int argc, char ** argv) {
             freq.kv_v_format = a.plan_kv_v;
             freq.repeatable  = a.repeatable;
             {
-                const bool auto_plan_mtp =
-                    (a.drafting == "auto" && freq.parallel == 1 && !a.dflash2 &&
-                     (freq.model_id == "nemochonk" || freq.model_id == "glm53"));
-                freq.mtp_active =
-                    a.require_mtp ||
-                    ((a.drafting != "off") && !a.dflash2 &&
-                     (auto_plan_mtp || a.drafting == "on" || a.drafting == "mtp" ||
-                      a.drafting == "mtp+lookup" || !a.mtp.empty()));
+                // Capability-based: plan_model_fit charges separate draft KV only for profiles that have it.
+                freq.mtp_active = a.require_mtp || (a.drafting != "off" && !a.dflash2);
             }
             if (a.plan_model_bytes_given) {
                 freq.model_bytes = a.plan_model_bytes;
@@ -2714,6 +2711,22 @@ int run(int argc, char ** argv) {
                 } else if (verified_opened_file->get(detected_arch + ".context_length", ct) && ct > 0) {
                     precomputed_plugin_ctx_train = static_cast<int64_t>(ct);
                 }
+                // Capability-based built-in MTP weight/metadata detection (zero model-name branching).
+                bool has_builtin_mtp_meta = false;
+                uint64_t mtp_layers = 0;
+                if ((verified_opened_file->get(verified_identity.canonical_prefix + ".nextn_predict_layers", mtp_layers) && mtp_layers > 0) ||
+                    (verified_opened_file->get(detected_arch + ".nextn_predict_layers", mtp_layers) && mtp_layers > 0) ||
+                    (verified_opened_file->get(verified_identity.canonical_prefix + ".params.mtp.n_layers", mtp_layers) && mtp_layers > 0) ||
+                    (verified_opened_file->get(detected_arch + ".params.mtp.n_layers", mtp_layers) && mtp_layers > 0) ||
+                    (verified_opened_file->get(verified_identity.canonical_prefix + ".mtp.n_layers", mtp_layers) && mtp_layers > 0) ||
+                    (verified_opened_file->get(detected_arch + ".mtp.n_layers", mtp_layers) && mtp_layers > 0)) {
+                    has_builtin_mtp_meta = true;
+                }
+                uint64_t bc_meta = 0;
+                if (!verified_opened_file->get(verified_identity.canonical_prefix + ".block_count", bc_meta)) {
+                    (void) verified_opened_file->get(detected_arch + ".block_count", bc_meta);
+                }
+                const std::string nextn_prefix = (bc_meta > 0) ? ("blk." + std::to_string(bc_meta) + ".") : std::string();
                 precomputed_plugin_info.file_bytes   = verified_opened_file->file_bytes();
                 precomputed_plugin_info.data_bytes   = verified_opened_file->data_bytes();
                 precomputed_plugin_info.n_parts      = verified_opened_file->n_parts();
@@ -2721,7 +2734,14 @@ int run(int argc, char ** argv) {
                 std::map<std::string, uint64_t> tcnt;
                 for (const auto &t : verified_opened_file->tensors()) {
                     tcnt[q4::type_name(t.type)]++;
+                    if (!has_builtin_mtp_meta) {
+                        if (t.name.rfind("mtp.", 0) == 0 ||
+                            (!nextn_prefix.empty() && t.name.rfind(nextn_prefix, 0) == 0)) {
+                            has_builtin_mtp_meta = true;
+                        }
+                    }
                 }
+                precomputed_plugin_info.mtp_available = has_builtin_mtp_meta;
                 std::ostringstream ts;
                 bool first_t = true;
                 for (const auto &kv : tcnt) {
@@ -3087,16 +3107,13 @@ int run(int argc, char ** argv) {
             }
             mopt.profile_path = a.profile;
             mopt.mmproj_path  = (a.vision_opt == "off" || a.vision_opt == "none") ? std::string() : a.mmproj;
-            // P1-04 / P1-05 / P1-07 + #1692: Unified drafting calibration (choose_drafting + real factory +
-            // draft-ids workload + ONE shared resolve_final_drafting_policy) matching native Qwen4 serve,
-            // with parallel > 1 auto-MTP enabled for built-in MTP modules (glm53, nemochonk).
+            // P1-04 / P1-05 / P1-07 + #1692: Unified capability-based drafting calibration (choose_drafting +
+            // real factory + draft-ids workload + ONE shared resolve_final_drafting_policy) across single-slot
+            // and --parallel > 1 for all capable drafters (built-in MTP, DFly2, DSpark, DFlash2, lookup).
             const int64_t mod_resolved_ctx =
                 mopt.n_ctx > 0 ? mopt.n_ctx
                                : std::max<int64_t>(16, std::min<int64_t>(32768, mod_info.n_ctx_train > 0 ? mod_info.n_ctx_train : 32768));
-            const bool mod_cal_ctx_safe = maya::policy::route_persist_ctx_safe(mod_resolved_ctx, a.kv_resident > 0);
-            const bool auto_builtin_mtp =
-                (maya::policy::parallel_auto_mtp_allowed(a.drafting, a.serve, a.dflash2, a.parallel) &&
-                 (mod_info.module_id == "glm53" || mod_info.module_id == "nemochonk"));
+            const bool mod_cal_ctx_safe = maya::policy::draft_cal_persist_ctx_safe(mod_resolved_ctx, a.kv_resident > 0);
             const std::string candidate_mtp_path = !a.mtp.empty() ? a.mtp
                           : !a.dfly2_file.empty() ? a.dfly2_file
                           : !a.dspark_file.empty() ? a.dspark_file
@@ -3109,8 +3126,8 @@ int run(int argc, char ** argv) {
 
             const bool mod_has_mtp =
                 !a.dflash2 &&
-                ((mod_info.module_id == "glm53" || mod_info.module_id == "nemochonk") ||
-                 !a.mtp.empty() || !a.dfly2_file.empty() || !a.dspark_file.empty());
+                (mod_info.mtp_available ||
+                 !a.mtp.empty() || !a.dfly2_file.empty() || !a.dspark_file.empty() || !candidate_mtp_path.empty());
 
             // P1-01 / P2-02: Guard factory creation against same-ID on-disk replacement since binding!
             auto make_revalidated_plugin_backend = [&](const maya::exec::module_backend_options & opt,
@@ -3130,13 +3147,15 @@ int run(int argc, char ** argv) {
                     ids_path = std::getenv("MAYA_Q4_DRAFT_IDS");
                 }
                 const bool has_ext_source =
-                    a.dflash2 || !a.mtp.empty() || !a.dfly2_file.empty() || !a.dspark_file.empty();
+                    a.dflash2 || !a.mtp.empty() || !a.dfly2_file.empty() || !a.dspark_file.empty() ||
+                    !candidate_mtp_path.empty();
                 q4::drafting_request mrq;
                 if (a.parallel > 1 && a.drafting == "auto") {
-                    // P1-05 + #1692: Allow built-in parallel > 1 auto-MTP (glm53, nemochonk) through
-                    // unified choose_drafting; keep fail-closed negative_check_only for other sources/DFlash2.
+                    // Unified capability-based --parallel > 1 --drafting auto: run all capable drafters
+                    // (built-in MTP, DFly2, DSpark, DFlash2, lookup) through choose_drafting rather than
+                    // failing closed via negative_check_only.
                     mrq.mode                = "auto";
-                    mrq.negative_check_only = !auto_builtin_mtp;
+                    mrq.negative_check_only = false;
                 } else if (a.dflash2) {
                     mrq.mode = (a.drafting == "off") ? "off" : (a.drafting == "auto" ? "auto" : "lookup");
                 } else {
@@ -3150,13 +3169,13 @@ int run(int argc, char ** argv) {
                 }
                 mrq.has_mtp               = mod_has_mtp;
                 mrq.has_trained           = a.dflash2;
-                mrq.trained_measurable    = false;
+                mrq.trained_measurable    = a.dflash2 && !a.draft_model.empty() && opened_drafter_companion != nullptr;
                 mrq.require_mtp           = a.require_mtp;
                 mrq.explicit_window       = a.draft_window;
                 mrq.min_p                 = a.spec_min_p;
                 mrq.min_p_given           = a.spec_min_p_given;
                 mrq.cal_file              = (!a.ignore_cal && mod_cal_ctx_safe) ? a.cal_file : std::string();
-                // P1-07: Keep explicit --cal-file resolution failures active even when streaming or >=131072 ctx suppresses persistence!
+                // P1-07: Keep explicit --cal-file resolution failures active even when KV streaming suppresses persistence!
                 mrq.cal_store_unavailable =
                     (!a.ignore_cal && drafting_cal_unavailable && (!explicit_cal_file.empty() || mod_cal_ctx_safe));
                 mrq.cal_store_error       = drafting_cal_error;
@@ -3164,6 +3183,7 @@ int run(int argc, char ** argv) {
                 mrq.engine                = q4::engine_version();
                 mrq.remeasure             = a.recalibrate;
                 mrq.n_ctx                 = mod_resolved_ctx;
+                mrq.max_new               = 128;
 
                 const bool explicit_draft_mode =
                     (a.drafting == "on" || a.drafting == "mtp" || a.drafting == "lookup" ||
@@ -3193,16 +3213,15 @@ int run(int argc, char ** argv) {
                     a, mixed, packs, gpu, verified_shards, precomputed_tokenizer_digest, mrq.requests,
                     mod_sel_devs, static_cast<int64_t>(mod_info.n_layer), mod_resolved_ctx, threads, false,
                     explicit_draft_mode);
-                if (explicit_draft_mode && ids_path.empty() && mcki.workload_digest.empty()) {
-                    mcki.workload_digest = "explicit-no-draft-ids";
+                if (ids_path.empty() && mcki.workload_digest.empty()) {
+                    mcki.workload_digest = explicit_draft_mode ? "explicit-no-draft-ids" : "auto-no-draft-ids";
                 }
                 bool m_unc = false, m_kunc = false;
                 maya::exec::build_calibration_host_identity(mcki.devices, mcki.backend, mcki.driver_version,
                                                             mcki.runtime_version, mrq.host_gpu, mrq.host_driver, &m_unc);
                 mrq.model_key = maya::exec::build_versioned_calibration_key(mcki, &m_kunc);
-                if (!missing_hint.empty() || mcki.workload_digest.empty()) {
-                    mrq.missing_evidence_hint =
-                        !missing_hint.empty() ? missing_hint : "missing --draft-ids workload evidence for calibration key";
+                if (!missing_hint.empty() && !ids_path.empty()) {
+                    mrq.missing_evidence_hint = missing_hint;
                 } else if (m_unc || m_kunc) {
                     mrq.missing_evidence_hint = "uncertain host/device/runtime calibration identity";
                 }
@@ -3210,6 +3229,9 @@ int run(int argc, char ** argv) {
                     say("maya-core: WARNING - calibration identity is uncertain (" +
                         (mrq.missing_evidence_hint.empty() ? std::string("missing evidence") : mrq.missing_evidence_hint) +
                         "); failing closed on cached drafting");
+                    if (explicit_cal_file.empty() && ids_path.empty() && !a.recalibrate && !mrq.cal_store_unavailable) {
+                        mrq.cal_file.clear();
+                    }
                 }
                 const int32_t mod_planned_kv_res =
                     (a.backend == "cpu") ? -1 : static_cast<int32_t>(mopt.kv_resident);
@@ -3218,6 +3240,11 @@ int run(int argc, char ** argv) {
                 mod_planned_exec = build_planned_execution_plan(
                     a, mcki, mod_resolved_ctx, mod_sel_devs.size(), mopt.layer_counts,
                     mod_planned_kv_res, mod_planned_ubatch);
+                if (!mod_planned_exec.kv_explicit && mopt.kv_type.empty() && a.backend != "cpu") {
+                    // Module selects its native default KV precision when --kv is omitted (e.g. f32 MLA KV).
+                    mod_planned_exec.kv_k_type.clear();
+                    mod_planned_exec.kv_v_type.clear();
+                }
                 has_mod_planned_exec = true;
                 // R4-P1-02 + P1-05: Build a clean plain 'off' baseline when try_mtp==false (NEVER copy require_mtp or mtp_path!).
                 const q4::backend_factory mod_make = [&](bool try_mtp) -> std::unique_ptr<q4::backend> {
@@ -3232,6 +3259,19 @@ int run(int argc, char ** argv) {
                     }
                     return make_revalidated_plugin_backend(cand_opt, &mod_info);
                 };
+                if (mrq.trained_measurable) {
+                    mrq.make_trained_backend = [&]() -> std::unique_ptr<q4::backend> {
+                        auto cand_opt          = mopt;
+                        cand_opt.mtp           = false;
+                        cand_opt.dflash2       = true;
+                        cand_opt.require_mtp   = false;
+                        cand_opt.mtp_path.clear();
+                        return make_revalidated_plugin_backend(cand_opt, &mod_info);
+                    };
+                    mrq.make_trained_drafter = [&](q4::backend & cand_be) -> std::unique_ptr<q4::drafter> {
+                        return std::make_unique<maya::draft::ModuleDFlash2Drafter>(a.draft_model, cand_be, threads);
+                    };
+                }
                 mrq.reconcile_measured_backend = [&](const q4::backend & cand_be, std::string & rwhy) -> bool {
                     return maya::exec::reconcile_opened_backend_against_plan(
                         cand_be, mod_planned_exec, rwhy, /*is_module_backend=*/true, mod_info.split_summary);
@@ -3798,7 +3838,7 @@ int run(int argc, char ** argv) {
     } else if (a.serve) {
         q4::drafting_request rq;
         rq.mode                  = a.drafting;
-        rq.negative_check_only   = (a.parallel > 1 && a.drafting == "auto" && a.dflash2);
+        rq.negative_check_only   = false;
         rq.has_mtp               = m->has_mtp() && !a.dflash2;
         rq.has_trained           = a.dflash2;
         rq.trained_measurable    = false;
@@ -3806,9 +3846,9 @@ int run(int argc, char ** argv) {
         rq.explicit_window       = a.draft_window;
         rq.min_p                 = a.spec_min_p;
         rq.min_p_given           = a.spec_min_p_given;
-        const bool cal_ctx_safe  = maya::policy::route_persist_ctx_safe(ctx, a.kv_resident > 0);
+        const bool cal_ctx_safe  = maya::policy::draft_cal_persist_ctx_safe(ctx, a.kv_resident > 0);
         rq.cal_file              = (!a.ignore_cal && cal_ctx_safe) ? a.cal_file : std::string();
-        // P1-07: Keep explicit --cal-file resolution failures active even when streaming or >=131072 ctx suppresses persistence!
+        // P1-07: Keep explicit --cal-file resolution failures active even when KV streaming suppresses persistence!
         rq.cal_store_unavailable =
             (!a.ignore_cal && drafting_cal_unavailable && (!explicit_cal_file.empty() || cal_ctx_safe));
         rq.cal_store_error       = drafting_cal_error;
@@ -3816,6 +3856,7 @@ int run(int argc, char ** argv) {
         rq.engine                = q4::engine_version();
         rq.remeasure             = a.recalibrate;
         rq.n_ctx                 = ctx;
+        rq.max_new               = 128;
 
         std::string ids_path = a.draft_ids;
         if (ids_path.empty() && std::getenv("MAYA_Q4_DRAFT_IDS")) {
@@ -3867,8 +3908,8 @@ int run(int argc, char ** argv) {
             a, mixed, packs, gpu, verified_shards, precomputed_tokenizer_digest, rq.requests,
             selected_gpu_indices, static_cast<int64_t>(hp.n_layer), ctx, threads, dev_sel_uncertain,
             explicit_draft_mode);
-        if (explicit_draft_mode && ids_path.empty() && cki.workload_digest.empty()) {
-            cki.workload_digest = "explicit-no-draft-ids";
+        if (ids_path.empty() && cki.workload_digest.empty()) {
+            cki.workload_digest = explicit_draft_mode ? "explicit-no-draft-ids" : "auto-no-draft-ids";
         }
 
         bool host_uncertain = false;
@@ -3876,9 +3917,8 @@ int run(int argc, char ** argv) {
         maya::exec::build_calibration_host_identity(cki.devices, cki.backend, cki.driver_version, cki.runtime_version,
                                                     rq.host_gpu, rq.host_driver, &host_uncertain);
         rq.model_key = maya::exec::build_versioned_calibration_key(cki, &key_uncertain);
-        if (!missing_hint.empty() || cki.workload_digest.empty()) {
-            rq.missing_evidence_hint =
-                !missing_hint.empty() ? missing_hint : "missing --draft-ids workload evidence for calibration key";
+        if (!missing_hint.empty() && !ids_path.empty()) {
+            rq.missing_evidence_hint = missing_hint;
         } else if (host_uncertain || key_uncertain) {
             rq.missing_evidence_hint = "uncertain host/device/runtime calibration identity";
         }
@@ -3886,6 +3926,9 @@ int run(int argc, char ** argv) {
             say("maya-core: WARNING - calibration identity is uncertain (" +
                 (rq.missing_evidence_hint.empty() ? std::string("missing evidence") : rq.missing_evidence_hint) +
                 "); failing closed on cached drafting");
+            if (explicit_cal_file.empty() && ids_path.empty() && !a.recalibrate && !rq.cal_store_unavailable) {
+                rq.cal_file.clear();
+            }
         }
         const size_t expected_gpu_cnt = mixed ? 2u : selected_gpu_indices.size();
         native_planned_exec = build_planned_execution_plan(

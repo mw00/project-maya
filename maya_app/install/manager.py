@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/packs.md
 """Atomic versioned installer, module verifier, rollback, model import, and offline bundle manager.
 
 Install layout under ``<data>``:
@@ -26,7 +27,7 @@ import threading
 import time
 import urllib.parse
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
@@ -393,7 +394,7 @@ def analyze_directory_shard_groups(
 ) -> Dict[str, Any]:
     """ONE unified shard-group & Hy4.1 Engram pairing resolver shared across import, bootstrap, reuse, and removal (A29).
 
-    Groups regular non-symlink GGUF shard files in ``directory`` by ``(prefix_lower, total)``.
+    Groups GGUF shard files in ``directory`` by ``(prefix_lower, total)``, preserving link names.
     Auto-pairs a Hy4.1 Engram shard-2 (``hy4.1-flash-engram-00002-of-00002``) strictly 1:1
     ONLY when the directory contains EXACTLY ONE incomplete 2-part ``hy4.1-flash-maya-*``
     main group (missing part 2; NEVER pairing onto an already-complete 2-part main group!)
@@ -408,10 +409,6 @@ def analyze_directory_shard_groups(
     if not dir_p.is_dir():
         return {"groups": groups, "pairs": {}}
     for child in sorted(dir_p.iterdir(), key=lambda p: p.name):
-        if _is_reparse_or_link_path(child):
-            if strict:
-                raise ModelImportError(f"symlink disallowed inside shard directory: {child.name}")
-            continue
         if not child.is_file():
             continue
         m = _GGUF_SHARD_RE.match(child.name)
@@ -438,7 +435,7 @@ def analyze_directory_shard_groups(
                 "complete": False,
             },
         )
-        grp["entries"].append((idx, child.resolve()))
+        grp["entries"].append((idx, child.absolute()))
         if idx in grp["indices"]:
             if idx not in grp["duplicate_indices"]:
                 grp["duplicate_indices"].append(idx)
@@ -746,56 +743,79 @@ def _verify_dir_inventory(
     return dict(expected_inventory)
 
 
+def _packs_probe_timeout(timeout: Optional[float]) -> float:
+    if timeout is not None:
+        return timeout
+    return 45.0 if os.name == "nt" else 15.0
+
+
+def _run_probe_process(
+    binary: Path,
+    args: Sequence[str],
+    *,
+    timeout: float,
+    label: str,
+    cancel_controller: Optional[DownloadCancelController],
+) -> Tuple[int, str, str]:
+    # Cold Windows DLL scans can delay both the manifest and installed pack probes.
+    retry = os.name == "nt" and tuple(args) == ("--packs",)
+    while True:
+        if cancel_controller is not None and cancel_controller.is_cancelled:
+            raise ModuleCheckError(f"{label} binary probe cancelled")
+        try:
+            proc = subprocess.Popen(
+                [str(binary), *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=utf8_subprocess_env(),
+            )
+        except OSError as exc:
+            raise ModuleCheckError(f"{label} binary probe failed to execute {binary}: {exc}") from exc
+
+        if cancel_controller is not None and not cancel_controller.register_process(proc):
+            raise ModuleCheckError(f"{label} binary probe cancelled")
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            return proc.returncode, stdout or "", stderr or ""
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.communicate()
+            if not retry:
+                raise ModuleCheckError(f"{label} binary probe timed out after {timeout}s") from exc
+            retry = False
+        finally:
+            if cancel_controller is not None:
+                cancel_controller.unregister_process(proc)
+
+
 def probe_native_binary(
     binary: Path,
     *,
     expected_packs: Sequence[str] = (),
-    timeout: float = 15.0,
+    timeout: Optional[float] = None,
     cancel_controller: Optional[DownloadCancelController] = None,
 ) -> str:
     """Probe a real native ``maya-core`` binary via ``--packs`` (fails closed on error or missing pack)."""
     if not binary.is_file():
         raise ModuleCheckError(f"core binary not found: {binary}")
-    try:
-        proc = subprocess.Popen(
-            [str(binary), "--packs"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=utf8_subprocess_env(),
-        )
-    except OSError as exc:
-        raise ModuleCheckError(f"native binary probe failed to execute {binary}: {exc}") from exc
-
-    if cancel_controller is not None and not cancel_controller.register_process(proc):
-        raise ModuleCheckError("native binary probe cancelled")
-    try:
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            proc.kill()
-            proc.communicate()
-            raise ModuleCheckError(f"native binary probe timed out after {timeout}s") from exc
-    finally:
-        if cancel_controller is not None:
-            cancel_controller.unregister_process(proc)
-
-    combined = ((stdout or "") + "\n" + (stderr or "")).strip()
-    if proc.returncode != 0:
-        raise ModuleCheckError(
-            f"native binary probe (--packs) exited with code {proc.returncode}: {combined}"
-        )
-    tokens = {ln.strip().split()[0].lower() for ln in (stdout or "").splitlines() if ln.strip()}
-    if "cpu" not in tokens and "cpu" not in (stdout or "").lower():
+    returncode, stdout, stderr = _run_probe_process(
+        binary, ["--packs"], timeout=_packs_probe_timeout(timeout), label="native", cancel_controller=cancel_controller,
+    )
+    combined = (stdout + "\n" + stderr).strip()
+    if returncode != 0:
+        raise ModuleCheckError(f"native binary probe (--packs) exited with code {returncode}: {combined}")
+    tokens = {ln.strip().split()[0].lower() for ln in stdout.splitlines() if ln.strip()}
+    if "cpu" not in tokens and "cpu" not in stdout.lower():
         raise ModuleCheckError(f"native binary probe (--packs) did not report cpu backend: {combined!r}")
     for pid in expected_packs:
-        if pid.lower() not in tokens and pid.lower() not in (stdout or "").lower():
+        if pid.lower() not in tokens and pid.lower() not in stdout.lower():
             raise ModuleCheckError(
                 f"native binary probe (--packs) did not load installed backend pack {pid!r}: {combined!r}"
             )
-    return (stdout or "").strip()
+    return stdout.strip()
 
 
 def probed_gpu_devices(output: str, packs: Sequence[str]) -> Dict[str, List[int]]:
@@ -853,13 +873,7 @@ def _validate_module_id(module_id: str) -> str:
 
 
 def _validate_version(version: str) -> str:
-    if (
-        not isinstance(version, str)
-        or not _VERSION_RE.match(version)
-        or ".." in version
-        or "/" in version
-        or "\\" in version
-    ):
+    if not isinstance(version, str) or not _VERSION_RE.fullmatch(version) or ".." in version:
         raise InstallIndexError(f"invalid version string: {version!r}")
     return version
 
@@ -999,25 +1013,20 @@ def _fsync_dir(path: Path, *, report_unsupported: Optional[List[str]] = None) ->
         getattr(_errno, "ENOTSUP", _errno.EINVAL),
         getattr(_errno, "EOPNOTSUPP", _errno.EINVAL),
     }
+    fd = None
     try:
-        fd = os.open(str(path), os.O_RDONLY)
-    except OSError as exc:
-        if exc.errno in _UNSUPPORTED_POSIX:
-            if report_unsupported is not None:
-                report_unsupported.append(f"dir_fsync_unsupported:{path}:errno={exc.errno}")
-            return False
-        raise
-    try:
+        fd = os.open(path, os.O_RDONLY)
         os.fsync(fd)
         return True
     except OSError as exc:
-        if exc.errno in _UNSUPPORTED_POSIX:
-            if report_unsupported is not None:
-                report_unsupported.append(f"dir_fsync_unsupported:{path}:errno={exc.errno}")
-            return False
-        raise
+        if exc.errno not in _UNSUPPORTED_POSIX:
+            raise
+        if report_unsupported is not None:
+            report_unsupported.append(f"dir_fsync_unsupported:{path}:errno={exc.errno}")
+        return False
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def _fsync_tree(root: Path) -> None:
@@ -1622,39 +1631,16 @@ def _run_binary_probe(
 ) -> str:
     if not binary.is_file():
         raise ModuleCheckError(f"{label} probe binary not found: {binary}")
-    try:
-        proc = subprocess.Popen(
-            [str(binary), *args],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=utf8_subprocess_env(),
-        )
-    except OSError as exc:
-        raise ModuleCheckError(f"{label} binary probe failed to execute: {exc}") from exc
-
-    if cancel_controller is not None and not cancel_controller.register_process(proc):
-        raise ModuleCheckError(f"{label} binary probe cancelled")
-    try:
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            proc.kill()
-            proc.communicate()
-            raise ModuleCheckError(f"{label} binary probe timed out after {timeout}s") from exc
-    finally:
-        if cancel_controller is not None:
-            cancel_controller.unregister_process(proc)
-
-    if proc.returncode != 0:
-        detail = (stderr or stdout or "").strip()
+    returncode, stdout, stderr = _run_probe_process(
+        binary, args, timeout=timeout, label=label, cancel_controller=cancel_controller,
+    )
+    if returncode != 0:
+        detail = (stderr or stdout).strip()
         raise ModuleCheckError(
-            f"{label} binary probe exited with code {proc.returncode}"
+            f"{label} binary probe exited with code {returncode}"
             + (f": {detail}" if detail else "")
         )
-    return stdout or ""
+    return stdout
 
 
 def _run_native_module_check_probe(
@@ -2173,7 +2159,7 @@ class InstallManager:
         download_config: Optional[DownloadConfig] = None,
         module_check_hook: Optional[ModuleCheckHook] = None,
         core_binary: Optional[Union[str, os.PathLike[str]]] = None,
-        probe_timeout: float = 15.0,
+        probe_timeout: Optional[float] = None,
         sleep_fn: SleepFn = time.sleep,
         force_pure_python_crypto: bool = False,
         cancel_controller: Optional[DownloadCancelController] = None,
@@ -2193,7 +2179,8 @@ class InstallManager:
         self.download_config = download_config or DownloadConfig()
         self.module_check_hook = module_check_hook
         self.core_binary = Path(core_binary) if core_binary is not None else None
-        self.probe_timeout = probe_timeout
+        self.probe_timeout = 15.0 if probe_timeout is None else probe_timeout
+        self.packs_probe_timeout = _packs_probe_timeout(probe_timeout)
         self.sleep_fn = sleep_fn
         self.force_pure_python_crypto = force_pure_python_crypto
         self.cancel_controller = cancel_controller if cancel_controller is not None else DownloadCancelController()
@@ -2938,7 +2925,7 @@ class InstallManager:
 
     @property
     def core_current_path(self) -> Path:
-        return self.core_root / "current.json"
+        return self.core_root.joinpath("current.json")
 
     @property
     def modules_root(self) -> Path:
@@ -3310,7 +3297,7 @@ class InstallManager:
                 require_catalogue=bool(is_prod_modular),
                 require_libraries=self.production,
             )
-        probe_output = probe_native_binary(exe_path, expected_packs=packs, timeout=self.probe_timeout) if probe_binary else ""
+        probe_output = probe_native_binary(exe_path, expected_packs=packs, timeout=self.packs_probe_timeout) if probe_binary else ""
         eff_native_mod = bool(run_native_module_check) if run_native_module_check is not None else bool(probe_binary)
         if eff_build_mode == _ri.CORE_BUILD_MODE_BUILTIN and eff_native_mod and eff_builtin_models:
             run_native_builtin_inventory_check(
@@ -3528,7 +3515,7 @@ class InstallManager:
                 require_libraries=self.production,
             )
         if probe_binary:
-            probe_native_binary(exe_path, expected_packs=packs, timeout=self.probe_timeout)
+            probe_native_binary(exe_path, expected_packs=packs, timeout=self.packs_probe_timeout)
         eff_native_mod = bool(run_native_module_check) if run_native_module_check is not None else bool(probe_binary)
         if eff_build_mode_ro == _ri.CORE_BUILD_MODE_BUILTIN and eff_native_mod and eff_builtin_models_ro:
             run_native_builtin_inventory_check(
@@ -4144,8 +4131,9 @@ class InstallManager:
                 probe_stdout = _run_binary_probe(
                     entry_path,
                     probe_args,
-                    timeout=self.probe_timeout,
+                    timeout=self.packs_probe_timeout if probe_args == ["--packs"] else self.probe_timeout,
                     label=f"core {version}",
+                    cancel_controller=self.cancel_controller,
                 )
                 probe_out_clean = str(probe_stdout or "").strip()
                 if "--version" in probe_args:
@@ -4273,19 +4261,18 @@ class InstallManager:
                     if not history or history[-1] != version:
                         history.append(version)
 
+                    inventory_digest = sha256_file(final_dir / INVENTORY_FILENAME)
                     pointer_payload: Dict[str, Any] = {
                         "schema": POINTER_SCHEMA_VERSION,
-                        "kind": kind,
-                        "id": item_id,
-                        "version": version,
+                        "kind": kind, "id": item_id, "version": version,
                         "path": str(final_dir),
                         "previous_version": previous_version,
                         "history": history,
                         "sha256": verified_sha256,
+                        "inventory_sha256": inventory_digest,
                         "source": source,
                         "installed_at": _utc_now_iso(),
                         "verified": True,
-                        "inventory_sha256": sha256_file(final_dir / INVENTORY_FILENAME),
                     }
                     if entrypoint:
                         pointer_payload["entrypoint"] = entrypoint
@@ -5076,7 +5063,7 @@ class InstallManager:
                     probe_native_binary(
                         staged_exe,
                         expected_packs=installed_packs,
-                        timeout=self.probe_timeout,
+                        timeout=self.packs_probe_timeout,
                         cancel_controller=self.cancel_controller,
                     )
                 _fsync_tree(stage_dir)
@@ -5369,6 +5356,8 @@ class InstallManager:
     @staticmethod
     def _verify_staged_import_identities_locked(entry: Mapping[str, Any]) -> Dict[str, Any]:
         """Recheck staged model file identities under the shared writer lock before committing library.json (A01)."""
+        from .local_gguf import is_gguf
+
         raw_root = str(entry.get("path") or "").strip()
         if not raw_root:
             raise ModelImportError("staged library entry missing 'path'")
@@ -5381,11 +5370,11 @@ class InstallManager:
                 if not isinstance(rel, str) or not isinstance(exp_ident, (list, tuple)) or len(exp_ident) != 4:
                     continue
                 target = root / rel
-                if target.is_symlink() or not target.is_file():
+                if not target.is_file() or (target.is_symlink() and not is_gguf(target)):
                     raise ModelImportError(
                         f"staged weight file {rel!r} disappeared before library commit (concurrent deletion); retry import"
                     )
-                st = target.lstat()
+                st = target.stat()
                 actual_ident = (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
                 if actual_ident != tuple(int(x) for x in exp_ident):
                     raise ModelImportError(
@@ -5401,12 +5390,12 @@ class InstallManager:
                     if not isinstance(rec, Mapping) or not rec.get("path"):
                         continue
                     target = root / str(rec["path"])
-                    if target.is_symlink() or not target.is_file():
+                    if not target.is_file() or (target.is_symlink() and not is_gguf(target)):
                         raise ModelImportError(
                             f"staged file {rec['path']!r} disappeared before library commit; retry import"
                         )
                     rec_sz = rec.get("size")
-                    if isinstance(rec_sz, int) and not isinstance(rec_sz, bool) and target.lstat().st_size != rec_sz:
+                    if isinstance(rec_sz, int) and not isinstance(rec_sz, bool) and target.stat().st_size != rec_sz:
                         raise ModelImportError(
                             f"staged file {rec['path']!r} changed size before library commit; retry import"
                         )
@@ -6746,7 +6735,7 @@ class InstallManager:
                 probe_out = probe_native_binary(
                     exe_in_stage,
                     expected_packs=installed_packs,
-                    timeout=self.probe_timeout,
+                    timeout=self.packs_probe_timeout,
                     cancel_controller=self.cancel_controller,
                 )
                 if staged_model_commit is not None:
@@ -7429,7 +7418,7 @@ class InstallManager:
                 probe_out = probe_native_binary(
                     exe_path,
                     expected_packs=packs_present,
-                    timeout=self.probe_timeout,
+                    timeout=self.packs_probe_timeout,
                     cancel_controller=self.cancel_controller,
                 )
 
@@ -7675,7 +7664,7 @@ class InstallManager:
 
         Enforces P1-08, R6-5, and R7-1:
         - Traverses incrementally via ``os.scandir`` checking cancellation on every entry.
-        - Rejects symlinks inside the model root or escaping pointer targets.
+        - Follows user-selected GGUF links without recursing into linked subdirectories.
         - Validates shard-group completeness (every shard 1..N present with no gaps),
           restricting cross-prefix shard grouping strictly to declared Hy4.1 split-prefix
           manifest sets (part 1 ``Hy4.1-Flash-Maya-*`` + part 2 ``Hy4.1-Flash-engram``).
@@ -7692,12 +7681,9 @@ class InstallManager:
                 raise DownloadCancelledError("model directory import cancelled by user")
 
         _check_import_cancel()
-        raw_dir = Path(model_dir)
-        if raw_dir.is_symlink():
-            raise ModelImportError(f"model directory cannot be a symlink: {raw_dir}")
-        root = raw_dir.resolve()
-        if not root.exists() or not root.is_dir():
-            raise ModelImportError(f"model directory does not exist: {root}")
+        from .local_gguf import companion_kind, detect_quant, is_gguf, selected_files
+
+        root, selected = selected_files(Path(model_dir))
 
         gguf_files: List[Dict[str, Any]] = []
         fitq_files: List[Dict[str, Any]] = []
@@ -7709,18 +7695,14 @@ class InstallManager:
 
         pointer_target: Optional[str] = None
         ptr_file = root / ".gguf_file"
-        if ptr_file.is_file() and not ptr_file.is_symlink():
+        if selected is None and ptr_file.is_file() and not ptr_file.is_symlink():
             try:
                 raw_ptr = ptr_file.read_text(encoding="utf-8").splitlines()
                 if raw_ptr and raw_ptr[0].strip():
-                    cand = Path(raw_ptr[0].strip())
-                    if not cand.is_absolute():
-                        cand = (root / cand).resolve()
-                    else:
-                        cand = cand.resolve()
+                    cand = Path(os.path.abspath(root / raw_ptr[0].strip()))
                     if root not in cand.parents and cand != root:
                         raise ModelImportError(f".gguf_file pointer escapes model directory: {raw_ptr[0]!r}")
-                    if cand.is_file() and not cand.is_symlink():
+                    if cand.is_file() and (not cand.is_symlink() or is_gguf(cand)):
                         pointer_target = cand.relative_to(root).as_posix()
             except ModelImportError:
                 raise
@@ -7738,20 +7720,21 @@ class InstallManager:
                     for dirent in it:
                         _check_import_cancel()
                         path = Path(dirent.path)
-                        if dirent.is_symlink():
-                            raise ModelImportError(
-                                f"symlinks are disallowed inside model directory: {path.relative_to(root).as_posix()}"
-                            )
-                        if dirent.is_dir(follow_symlinks=False):
-                            pending_dirs.append(path)
+                        if selected is not None and path.name not in selected and not companion_kind(path.name):
                             continue
-                        if not dirent.is_file(follow_symlinks=False):
+                        if dirent.is_symlink() and not is_gguf(path):
+                            continue
+                        if dirent.is_dir(follow_symlinks=False):
+                            if selected is None:
+                                pending_dirs.append(path)
+                            continue
+                        if not dirent.is_file():
                             continue
                         rel = path.relative_to(root).as_posix()
                         lower_name = path.name.lower()
                         if lower_name == ".gguf_file":
                             continue
-                        st_f = path.lstat()
+                        st_f = path.stat()
                         size = int(st_f.st_size)
 
                         def _record(extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -7771,12 +7754,7 @@ class InstallManager:
 
                         if lower_name.endswith(".gguf") or lower_name.endswith(".gguf_file"):
                             is_hub_file = lower_name.endswith(".gguf_file")
-                            is_mmproj = "mmproj" in lower_name
-                            is_drafter = (
-                                "drafter" in lower_name
-                                or lower_name.startswith(("dfly2", "dflash", "dspark", "mtp-"))
-                                or ".dfly2." in lower_name
-                            )
+                            kind = companion_kind(lower_name)
                             is_unnumbered_ple = _is_unnumbered_ple_companion(rel, lower_name)
                             valid_magic = _has_gguf_magic(path)
                             total_bytes += size
@@ -7784,11 +7762,8 @@ class InstallManager:
                             if is_hub_file:
                                 extra_meta["hub_gguf_file"] = True
                                 extra_meta["local_name"] = hub_to_local_gguf_name(path.name)
-                            if is_mmproj:
-                                extra_meta["kind"] = "mmproj"
-                                companion_files.append(_record(extra_meta))
-                            elif is_drafter:
-                                extra_meta["kind"] = "drafter"
+                            if kind:
+                                extra_meta["kind"] = kind
                                 companion_files.append(_record(extra_meta))
                             elif is_unnumbered_ple:
                                 extra_meta["kind"] = "ple"
@@ -7815,6 +7790,9 @@ class InstallManager:
                                         )
                                     grp["found"].append(idx)
                                 gguf_files.append(rec)
+                        elif companion_kind(lower_name) and lower_name.endswith((".bin", ".json", ".bf16")):
+                            total_bytes += size
+                            companion_files.append(_record({"kind": companion_kind(lower_name)}))
                         elif lower_name.endswith(".dfly2"):
                             total_bytes += size
                             companion_files.append(_record({"kind": "drafter", "gguf_magic": _has_gguf_magic(path)}))
@@ -7881,18 +7859,19 @@ class InstallManager:
                 "architecture": str(hdr_meta["general.architecture"]),
                 "source": "gguf_header",
             }
-            for k in (
-                "block_count", "embedding_length", "loop_count", "n_loops", "expert_count",
-                "inkling2.block_count", "inkling2.embedding_length", "inkling2.loop_count",
-                "glm53.block_count", "glm53.expert_count", "glm4_moe.block_count", "glm4_moe.expert_count",
-                "general.name", "name",
-            ):
-                if k in hdr_meta:
-                    gguf_ident[k] = hdr_meta[k]
+            for key, value in hdr_meta.items():
+                if key.rsplit(".", 1)[-1] in (
+                    "block_count", "embedding_length", "loop_count", "num_loops", "n_loops", "expert_count", "name",
+                ):
+                    gguf_ident[key] = value
             try:
                 fam_g = _reg.validate_model_variant(metadata=hdr_meta, require_positive_evidence=True)
             except Exception as exc:
                 raise ModelImportError(f"GGUF model identity failed validation for {root}: {exc}") from exc
+            for rec in gguf_files:
+                if rec.get("shard_index", 1) == 1:
+                    meta = hdr_meta if len(gguf_files) == 1 else None
+                    rec["quant_id"] = detect_quant(root / rec["path"], fam_g, meta)
             format_identities.append(("gguf", gguf_ident, fam_g))
 
         if fitq_files:
@@ -8083,6 +8062,8 @@ class InstallManager:
         approved_revisions: Mapping[str, Sequence[str]],
     ) -> Dict[str, str]:
         """Verify every expected approved shard digest and require full coverage of discovered weights (P1-08 / R6-3)."""
+        from .local_gguf import is_gguf
+
         if not approved_revisions:
             raise ModelImportError("approved_revisions cannot be empty when supplied")
         verified_revisions: Dict[str, str] = {}
@@ -8093,8 +8074,10 @@ class InstallManager:
                 raise ModelImportError(f"invalid expected shard path {exp_rel!r}")
             norm_rel = "/".join(norm_parts)
             approved_norm_keys.add(norm_rel)
-            target = _safe_extract_member_path(root, norm_rel)
-            if target.is_symlink() or not target.is_file():
+            target = root / norm_rel
+            if not is_gguf(target):
+                target = _safe_extract_member_path(root, norm_rel)
+            if not target.is_file():
                 raise ModelImportError(
                     f"missing required approved shard {exp_rel!r} in {root}"
                 )
@@ -8247,24 +8230,23 @@ class InstallManager:
         # Every acquired lease fd is wrapped immediately in try/finally before any path recheck (N28).
         _stage_lease_fd = -1
 
+        if os.name == "nt":
+            import ctypes as _ct
+            import msvcrt as _ms
+            from ctypes import wintypes as _wt
+
+            class _OV(_ct.Structure):
+                _fields_ = [
+                    ("Internal", _ct.c_void_p), ("InternalHigh", _ct.c_void_p),
+                    ("Offset", _wt.DWORD), ("OffsetHigh", _wt.DWORD),
+                    ("hEvent", _wt.HANDLE),
+                ]
+
         def _unlock_and_close_stage_fd(tfd: int) -> None:
             if tfd < 0:
                 return
             try:
                 if os.name == "nt":
-                    import ctypes as _ct
-                    from ctypes import wintypes as _wt
-                    import msvcrt as _ms
-
-                    class _OV(_ct.Structure):
-                        _fields_ = [
-                            ("Internal", _ct.c_void_p),
-                            ("InternalHigh", _ct.c_void_p),
-                            ("Offset", _wt.DWORD),
-                            ("OffsetHigh", _wt.DWORD),
-                            ("hEvent", _wt.HANDLE),
-                        ]
-
                     _k32 = _ct.WinDLL("kernel32", use_last_error=True)
                     _k32.UnlockFileEx.argtypes = [_wt.HANDLE, _wt.DWORD, _wt.DWORD, _wt.DWORD, _ct.POINTER(_OV)]
                     _k32.UnlockFileEx.restype = _wt.BOOL
@@ -8347,16 +8329,12 @@ class InstallManager:
                                 if not pdir.exists():
                                     pdir.mkdir(parents=True, exist_ok=True)
                                     if chmod_parent and os.name != "nt":
-                                        try:
+                                        with suppress(OSError):
                                             os.chmod(str(pdir), 0o755)
-                                        except OSError:
-                                            pass
                                 _fd = os.open(str(lpath), rw_fl, 0o644)
                                 if os.name != "nt":
-                                    try:
+                                    with suppress(OSError):
                                         os.fchmod(_fd, 0o644)
-                                    except OSError:
-                                        pass
                             except OSError as exc:
                                 eno = getattr(exc, "errno", None)
                                 if eno in (_b_errno.EROFS, _b_errno.EACCES, _b_errno.EPERM):
@@ -8374,19 +8352,6 @@ class InstallManager:
                         try:
                             def _do_sh_lock(tfd: int) -> None:
                                 if os.name == "nt":
-                                    import ctypes as _ct
-                                    from ctypes import wintypes as _wt
-                                    import msvcrt as _ms
-
-                                    class _OV(_ct.Structure):
-                                        _fields_ = [
-                                            ("Internal", _ct.c_void_p),
-                                            ("InternalHigh", _ct.c_void_p),
-                                            ("Offset", _wt.DWORD),
-                                            ("OffsetHigh", _wt.DWORD),
-                                            ("hEvent", _wt.HANDLE),
-                                        ]
-
                                     _k32 = _ct.WinDLL("kernel32", use_last_error=True)
                                     _k32.LockFileEx.argtypes = [_wt.HANDLE, _wt.DWORD, _wt.DWORD, _wt.DWORD, _wt.DWORD, _ct.POINTER(_OV)]
                                     _k32.LockFileEx.restype = _wt.BOOL
@@ -8744,14 +8709,10 @@ class InstallManager:
                     fname = _entry_filename(entry, src_path.name)
                     arcname = f"artifacts/{kind}/{item_id}/{ver}/{fname}"
                     zf.write(src_path, arcname=arcname)
-                    bundle_entries.append({
-                        "kind": kind,
-                        "id": item_id,
-                        "version": ver,
-                        "sha256": verified_sha,
-                        "arcname": arcname,
-                        "size": src_path.stat().st_size,
-                    })
+                    bundle_entries.append(dict(
+                        kind=kind, id=item_id, version=ver,
+                        sha256=verified_sha, arcname=arcname, size=src_path.stat().st_size,
+                    ))
 
                 bundle_manifest = {
                     "schema": BUNDLE_SCHEMA_VERSION,

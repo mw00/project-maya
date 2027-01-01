@@ -36,15 +36,19 @@ REQUIRED_APP_PYTHON_MODULES: Tuple[str, ...] = (
     "pricing.py",
     "registry.py",
     "runtime_parity.py",
+    "tui_setup.py",
     "chat/__init__.py",
     "chat/dialects.py",
     "chat/renderer.py",
     "install/__init__.py",
+    "install/_hf_catalog.py",
     "install/bootstrap.py",
     "install/catalog.py",
     "install/crypto.py",
     "install/downloader.py",
     "install/gui.py",
+    "install/hf_models.py",
+    "install/local_gguf.py",
     "install/manager.py",
     "install/release_index.py",
     "install/repo_identity.py",
@@ -336,7 +340,7 @@ def validate_wheel_zip(
       ``entry_points.txt`` (``maya`` + ``maya-gui``).
     - Required parseable ``maya_app/__init__.py`` ``__version__`` AND ``maya_app/web/settings.js`` UI version
       equality (and match against ``expected_version`` / ``METADATA`` Version).
-    - Complete runnable inventory: all 35 ``REQUIRED_APP_PYTHON_MODULES``, all 6 ``REQUIRED_MODEL_MANIFESTS``,
+    - Complete runnable inventory: all ``REQUIRED_APP_PYTHON_MODULES``, all 6 ``REQUIRED_MODEL_MANIFESTS``,
       and all ``REQUIRED_WEB_RESOURCES``.
     """
     errors: List[str] = []

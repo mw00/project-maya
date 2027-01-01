@@ -128,6 +128,12 @@ void hybrid_gemm_iq2_xs(const void * w, size_t rb, int64_t n_in, int64_t n_out, 
 void hybrid_gemm_iq2_s(const void * w, size_t rb, int64_t n_in, int64_t n_out, const float * x, int64_t xs, int64_t T,
                        float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
 
+void hybrid_gemm_iq3_xxs(const void * w, size_t rb, int64_t n_in, int64_t n_out, const float * x, int64_t xs, int64_t T,
+                         float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
+
+void hybrid_gemm_iq3_s(const void * w, size_t rb, int64_t n_in, int64_t n_out, const float * x, int64_t xs, int64_t T,
+                       float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
+
 void hybrid_gemm_iq1_s(const void * w, size_t rb, int64_t n_in, int64_t n_out, const float * x, int64_t xs, int64_t T,
                        float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
 
@@ -137,10 +143,44 @@ void hybrid_gemm_iq1_m(const void * w, size_t rb, int64_t n_in, int64_t n_out, c
 void hybrid_gemm_fitq(const fitq_matrix_desc & m, const float * x, int64_t xs, int64_t T, float * y, int64_t ys,
                       thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
 
-// Unified dispatcher over wmat_view for Q4_0, Q8_0, MXFP4, Q4_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M,
-// and FITQ (T_FITQ with w.fq != nullptr).
+// Unified dispatcher over wmat_view for Q4_0, Q8_0, MXFP4, Q4_K, Q6_K, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S,
+// IQ1_S, IQ1_M, and FITQ (T_FITQ with w.fq != nullptr).
 void hybrid_gemm(const wmat_view & w, const float * x, int64_t xs, int64_t T, float * y, int64_t ys,
                  thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
+
+// Pre-quantized int8 activation pack (quantize once, read by many row-slice GEMMs).
+//
+// hybrid_gemm() quantizes x on every call. A caller that splits one matrix (or several matrices with the
+// same input) into many row slices can quantize x once with hybrid_pack_activations() and hand the same
+// read-only pack to every slice through hybrid_gemm_prepacked(); the result is bit-identical to
+// hybrid_gemm(w, x, ...) because activation quantization does not depend on the weight rows.
+// A pack may be read concurrently by any number of threads once built.
+struct HybridActPack {
+    std::vector<int8_t>  q;                // [T, n] int8 activations
+    std::vector<float>   d;                // [T, nb] per-block activation scales (exact 0.0f for all-zero blocks)
+    std::vector<int16_t> s;                // [T, s_per] per-16 (256-element blocks) or per-block (32) int8 sums
+    int64_t              nb    = 0;        // blocks per token
+    int64_t              s_per = 0;        // sums per token
+    int64_t              n     = 0;        // input width
+    int64_t              T     = 0;        // tokens
+    int32_t              block = 0;        // 32 or 256 (0 = empty)
+    bool                 any_zero_block = false;  // at least one block quantized to an exact zero scale
+};
+
+// Activation block size the hybrid kernels use for a weight type: 32 (Q4_0, Q8_0, MXFP4), 256 (Q4_K, Q6_K,
+// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M), or 0 when the type has no shareable pack (FITQ rotates
+// its input per matrix, other types are not handled by the hybrid kernels).
+int hybrid_act_block_elems(uint32_t type) noexcept;
+
+// Quantizes x[T, n_in] (row stride xs) into ap for `block` (32 or 256). Throws std::invalid_argument on a null
+// pointer, a non-positive shape, a stride below n_in, an unsupported block, or n_in not a multiple of block.
+void hybrid_pack_activations(int32_t block, const float * x, int64_t xs, int64_t T, int64_t n_in, HybridActPack & ap);
+
+// y[t * ys + r] = dot(row r of w, activations of token t) using a pack built for w: ap.block must equal
+// hybrid_act_block_elems(w.type) and ap.n must equal w.n_in. Bit-identical to hybrid_gemm(w, x, ...) for the x the
+// pack was built from. Throws std::invalid_argument on a mismatched pack or an unsupported weight type.
+void hybrid_gemm_prepacked(const wmat_view & w, const HybridActPack & ap, float * y, int64_t ys,
+                           thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
 
 // ===============================================================================================================
 // 3. CpuRamExpertLane GB/s ceiling microbenchmark & JSON emitter

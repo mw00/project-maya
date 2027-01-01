@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/web-ui.md
 """Clean-room HTTP/1.1 chunked keep-alive server for Maya-Core.
 
 Exposes:
@@ -1387,7 +1388,7 @@ class ServeConfig:
     instance_token: str | None = None
     release_key: str | None = None
     active_config_file: str | None = None
-    maya_version: str = "2.0.0"
+    maya_version: str = "2.0.1"
     require_control_session: bool = True
     session_ttl_s: float = 3600.0
 
@@ -1395,7 +1396,7 @@ class ServeConfig:
         if not str(self.maya_version or "").strip():
             from .. import __version__ as _app_ver
 
-            self.maya_version = str(_app_ver or "2.0.0").strip() or "2.0.0"
+            self.maya_version = str(_app_ver or "2.0.1").strip() or "2.0.1"
 
 
 @dataclass
@@ -2270,6 +2271,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 "/api/context",
                 "/api/port",
                 "/api/pull/status",
+                "/api/models/download/status",
                 "/api/report",
                 "/api/savings",
                 "/api/usage",
@@ -2289,6 +2291,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 "/api/context": self._handle_api_context_get,
                 "/api/port": self._handle_api_port_get,
                 "/api/pull/status": self._handle_api_pull_status_get,
+                "/api/models/download/status": self._handle_api_pull_status_get,
                 "/api/report": self._handle_api_report_get,
                 "/api/savings": self._handle_api_savings_get,
                 "/api/usage": self._handle_api_usage_get,
@@ -2348,6 +2351,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             "/api/port",
             "/api/pull",
             "/api/pull/cancel",
+            "/api/models/download",
+            "/api/models/download/cancel",
             "/api/savings/reset",
             "/api/savings/prices",
             "/api/usage/reset",
@@ -2445,6 +2450,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             "/api/port": self._handle_api_port_post,
             "/api/pull": self._handle_api_pull_post,
             "/api/pull/cancel": self._handle_api_pull_cancel_post,
+            "/api/models/download": self._handle_api_pull_post,
+            "/api/models/download/cancel": self._handle_api_pull_cancel_post,
             "/api/savings/reset": self._handle_api_savings_reset_post,
             "/api/savings/prices": self._handle_api_savings_prices_post,
             "/api/usage/reset": self._handle_api_usage_reset_post,
@@ -3053,12 +3060,24 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         else:
             eff_ctx = 32768
         max_ctx = engine_ctx if engine_ctx >= 16 else eff_ctx
+        active_model_id = str(self.server.config.model_id or "")
+        catalog_max_ctx = 0
+        try:
+            cat = build_in_scope_catalog()
+            for entry in cat.get("models", ()):
+                if entry.get("id") == active_model_id or active_model_id in (entry.get("aliases") or ()):
+                    catalog_max_ctx = int(entry.get("max_context") or 0)
+                    break
+        except Exception:
+            catalog_max_ctx = 0
+        range_max = max(int(max_ctx), catalog_max_ctx if catalog_max_ctx >= 4096 else 1048576)
         self._send_json(
             200,
             {
                 "context": int(eff_ctx),
                 "max_context": int(max_ctx),
-                "range": {"min": 4096, "max": max(int(max_ctx), 1048576)},
+                "model_max_context": int(catalog_max_ctx or range_max),
+                "range": {"min": 4096, "max": int(range_max)},
                 "load_s": sup.last_load_s,
                 "model": self.server.config.model_id,
             },
@@ -5151,12 +5170,11 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
     def _handle_api_pull_post(self) -> None:
         try:
             body = self._read_json_body()
-            model = str(body.get("model") or body.get("name") or "").strip()
-            variant = str(body.get("variant") or "").strip() or None
-            state = self.server.pull_manager.start(model, variant)
-        except NotImplementedError as exc:
-            self._send_openai_error(501, str(exc), "not_implemented")
-            return
+            model = str(body.get("model") or body.get("model_id") or body.get("name") or "").strip()
+            variant = str(body.get("variant") or body.get("quant") or body.get("quant_id") or "").strip() or None
+            state = self.server.pull_manager.start(
+                model, variant, vision=body.get("vision", True), drafter=body.get("drafter"),
+            )
         except registry.OutOfScopeModelError as exc:
             self._send_openai_error(400, str(exc))
             return
@@ -5781,7 +5799,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
 
         snap: dict[str, Any] = {
             "service": "maya",
-            "version": str(self.server.config.maya_version or _app_ver or "2.0.0"),
+            "version": str(self.server.config.maya_version or _app_ver or "2.0.1"),
             "status": "ok" if is_ok else str(raw_snap.get("status") or "stopped"),
             "running": running,
             "ui_ready": bool(self.server.ui_ready),
@@ -7979,7 +7997,8 @@ class MayaHTTPServer(ThreadingHTTPServer):
             else None
         )
         self.savings_tracker = SavingsTracker(prices_path=prices_store)
-        self.pull_manager = PullManager()
+        self.pull_manager = PullManager(models_dir=self.config.models_dir, data_dir=self.config.data_dir,
+                                        configs_dir=self.config.configs_dir)
         self.session_manager = _LocalSessionManager(ttl_s=self.config.session_ttl_s)
         self.stream_jobs = _ResumableStreamRegistry()
         self._leftover_lock = threading.Lock()
@@ -8140,6 +8159,8 @@ class MayaHTTPServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         try:
+            if hasattr(self, "pull_manager"):
+                self.pull_manager.cancel()
             if hasattr(self, "mcp_manager") and self.mcp_manager is not None:
                 self.mcp_manager.close()
         finally:
@@ -8363,20 +8384,16 @@ class MayaHTTPServer(ThreadingHTTPServer):
         fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent))
         tmp_path = Path(tmp_name)
         try:
-            try:
+            with contextlib.suppress(OSError):
                 os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(raw)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, p)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            tmp_path.replace(p)
         except BaseException:
-            try:
+            with contextlib.suppress(OSError):
                 tmp_path.unlink()
-            except OSError:
-                pass
             raise
 
     def effective_context_override(self) -> int | None:
@@ -8534,7 +8551,7 @@ def create_server(
     if maya_version is None or not str(maya_version).strip():
         from .. import __version__ as _app_ver
 
-        eff_maya_version = str(_app_ver or "2.0.0").strip() or "2.0.0"
+        eff_maya_version = str(_app_ver or "2.0.1").strip() or "2.0.1"
     else:
         eff_maya_version = str(maya_version).strip()
     cfg = ServeConfig(

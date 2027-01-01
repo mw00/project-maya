@@ -1704,7 +1704,7 @@ def install_maya_linux(
 
             manifest = {
                 "schema": 4,
-                "version": "2.0.0",
+                "version": "2.0.1",
                 "platform": sys.platform,
                 "prefix": str(inst_prefix),
                 "data_dir": str(inst_data),
@@ -2001,7 +2001,7 @@ def install_maya_linux(
             if cleanup_permitted:
                 shutil.rmtree(backup_root, ignore_errors=True)
         # A04: Keep final progress callback strictly OUTSIDE the committed/rollback cleanup boundary!
-        _prog(1.0, "MayaEngine 2.0.0 installed cleanly.", key="linux.progDone")
+        _prog(1.0, "MayaEngine 2.0.1 installed cleanly.", key="linux.progDone")
         assert final_manifest is not None
         return final_manifest
     finally:
@@ -2327,7 +2327,7 @@ def run_gui_installer(
 
     frame = tk.Frame(root, bg="#11101a", padx=20, pady=18)
     frame.pack(fill="both", expand=True)
-    tk.Label(frame, text="MayaEngine 2.0.0", fg="#f3f1ff", bg="#11101a", font=("TkDefaultFont", 15, "bold")).pack(anchor="w")
+    tk.Label(frame, text="MayaEngine 2.0.1", fg="#f3f1ff", bg="#11101a", font=("TkDefaultFont", 15, "bold")).pack(anchor="w")
     tk.Label(frame, textvariable=status_var, fg="#c9c3e6", bg="#11101a", wraplength=490, justify="left").pack(anchor="w", pady=(10, 12))
     bar = ttk.Progressbar(frame, variable=prog_var, maximum=100.0, length=480)
     bar.pack(fill="x", pady=(0, 16))
@@ -2446,7 +2446,7 @@ _LINUX_FALLBACK_STRINGS: Dict[str, str] = {
     "setup.badLanguage": "Unsupported language. Choose one of {languages}.",
     "linux.missing": "Installer payload missing app/maya_app under {path}",
     "linux.unsigned": "Refusing to activate unsigned pre-staged release without signed_index.json or release-bundle.zip",
-    "linux.description": "MayaEngine v2.0.0 per-user Linux installer & uninstaller",
+    "linux.description": "MayaEngine v2.0.1 per-user Linux installer & uninstaller",
     "linux.payload": "Extracted payload directory",
     "linux.prefix": "Install prefix (default: ~/.local/share/maya-engine)",
     "linux.bin": "Bin directory for maya shim (default: ~/.local/bin)",
@@ -2465,11 +2465,11 @@ _LINUX_FALLBACK_STRINGS: Dict[str, str] = {
     "linux.devKeyRequiresIsolated": "ERROR: --dev-public-key requires an isolated --data-dir outside the default live root.",
     "linux.removed.one": "MayaEngine uninstalled from {path} ({count} item removed).",
     "linux.removed.other": "MayaEngine uninstalled from {path} ({count} items removed).",
-    "linux.installed": "MayaEngine 2.0.0 installed cleanly to {path}",
+    "linux.installed": "MayaEngine 2.0.1 installed cleanly to {path}",
     "linux.cli": "CLI: {path}",
     "linux.desktop": "Desktop: {path}",
-    "linux.guiTitle": "MayaEngine 2.0.0 Installer",
-    "linux.guiReady": "Ready to install MayaEngine 2.0.0 per-user.",
+    "linux.guiTitle": "MayaEngine 2.0.1 Installer",
+    "linux.guiReady": "Ready to install MayaEngine 2.0.1 per-user.",
     "linux.guiLaunch": "Launch MayaEngine",
     "linux.guiRetry": "Retry",
     "linux.guiClose": "Close",
@@ -2481,7 +2481,7 @@ _LINUX_FALLBACK_STRINGS: Dict[str, str] = {
     "linux.progVerifyBundle": "Verifying and activating signed release bundle...",
     "linux.progActivateApp": "Activating MayaEngine application files...",
     "linux.progWriteLaunchers": "Writing isolated launchers and desktop entry...",
-    "linux.progDone": "MayaEngine 2.0.0 installed cleanly.",
+    "linux.progDone": "MayaEngine 2.0.1 installed cleanly.",
 }
 
 
@@ -2518,31 +2518,23 @@ def _linux_match_locale(raw: Optional[str]) -> Optional[str]:
 
 
 def _linux_preparse_lang(argv: Sequence[str]) -> Tuple[Optional[str], Optional[str]]:
-    found: Optional[str] = None
-    i = 0
-    args = list(argv)
-    while i < len(args):
-        tok = args[i]
-        if tok == "--":
+    selected: Optional[str] = None
+    it = iter(argv)
+    for item in it:
+        if item == "--":
             break
-        if tok == "--lang":
-            if i + 1 >= len(args):
+        if item == "--lang":
+            nxt = next(it, None)
+            if nxt is None:
                 return None, ""
-            found = args[i + 1]
-            i += 2
-            continue
-        if tok.startswith("--lang="):
-            found = tok.split("=", 1)[1]
-            i += 1
-            continue
-        i += 1
-    if found is None:
+            selected = nxt
+        elif item.startswith("--lang="):
+            selected = item[len("--lang="):]
+    if selected is None:
         return None, None
-    cleaned = found.strip().replace("_", "-").lower()
-    canon = _LINUX_LOCALE_LOWER.get(cleaned)
-    if canon is None:
-        return None, found
-    return canon, None
+    key = selected.strip().replace("_", "-").lower()
+    resolved = _LINUX_LOCALE_LOWER.get(key)
+    return (resolved, None) if resolved is not None else (None, selected)
 
 
 def _linux_detect_locale(cli_lang: Optional[str]) -> str:

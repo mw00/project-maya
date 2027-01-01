@@ -40,6 +40,7 @@ enum class WireFormat : uint8_t {
     None   = 0,
     Bf16   = 1,
     Q8S512 = 2,
+    Fp32   = 3,
 };
 
 struct LastCallInfo {
@@ -241,6 +242,15 @@ public:
                                 size_t n_floats,
                                 const float *const *rank_residual = nullptr);
 
+    // Exact IEEE FP32 wire variant of fast-1k push-barrier AllReduce directly on caller compute
+    // streams for small decode tensors (n_floats <= 8192) with zero BF16 rounding, fixed ascending
+    // rank accumulation order 0..N-1, and identical 2PC commit safety (reuses existing fast-1k buffers).
+    bool try_all_reduce_fast_1k_fp32(void *const *rank_streams,
+                                     const float *const *rank_in,
+                                     float *const *rank_out,
+                                     size_t n_floats,
+                                     const float *const *rank_residual = nullptr);
+
     // Returns true when all_reduce() will select communicator-stream paths (HostSummerBf16,
     // multi-NUMA large Q8S512/BF16 pipelined host summer, or P2P reduce-scatter/all-gather)
     // that outperform direct N*(N-1) all_reduce_on_streams(). Uses the exact same selection helper
@@ -410,6 +420,7 @@ public:
     bool p2p_copy_pull_pair(int exec_rank, int remote_rank) const;
     bool p2p_d2d_pull_pair(int exec_rank, int remote_rank) const;
     bool full_p2p_d2d_pull_mesh() const;
+    bool fast_1k_host_mapped() const;
     AllReduceMode effective_mode() const;
     size_t max_floats() const;
     void *stream_handle(int rank) const;  // opaque native cudaStream_t / hipStream_t

@@ -2,11 +2,60 @@
 // Spec: docs/maya-core/spec/web-ui.md
 
 import { html, useEffect } from "./preact.js";
-import { fmtDuration, fmtNumber, fmtRate, fmtTokens } from "./lib.js";
+import { fmtContext, fmtDuration, fmtNumber, fmtRate, fmtTokens } from "./lib.js";
 import { formatFinishReason, formatPhase, t } from "./i18n.js";
-import { pushToast, useStore } from "./state.js";
+import { familyProfile, pushToast, useStore } from "./state.js";
 import { downloadSanitizedReport, refreshMetrics } from "./server.js";
-import { Badge, Button, Card, EmptyState, Icon } from "./ui.js";
+import { Badge, Button, Card, EmptyState, Icon, ProgressBar } from "./ui.js";
+
+function Speed({ label, value, rows, field }) {
+  // The server sends newest first. Each line has its own scale because prefill
+  // and decode rates can differ by several orders of magnitude.
+  const rates = rows.slice(0, 25).reverse().map((row) => row[field]).filter((n) => Number.isFinite(n) && n >= 0);
+  const peak = Math.max(1, ...rates);
+  const points = rates.map((n, i) => (i * 240 / Math.max(1, rates.length - 1)) + "," + (60 - n * 56 / peak)).join(" ");
+  return html`
+    <div class="speed">
+      <span class="speed__label">${label}</span>
+      <div class="speed__big">${fmtRate(value)}</div>
+      ${rates.length > 1 && html`
+        <svg class="spark" viewBox="0 0 240 64" preserveAspectRatio="none" role="img"
+          aria-label=${t("monitor.recent") + " · " + t(field === "decode_tok_s" ? "monitor.decode" : "monitor.prefill")}>
+          <polygon class="spark__area" points=${"0,64 " + points + " 240,64"} />
+          <polyline class="spark__line" vector-effect="non-scaling-stroke" points=${points} />
+        </svg>
+      `}
+    </div>
+  `;
+}
+
+function ActiveRequest({ row }) {
+  const reading = row.state === "reading";
+  const phase = reading ? t("phase.prefill") : row.phase === "thinking" ? t("mode.think")
+    : row.state === "generating" ? t("phase.decode") : formatPhase(row.phase || row.state);
+  const value = reading ? row.prompt_read : row.generated;
+  const limit = reading ? row.prompt_total : row.max_tokens;
+  return html`
+    <div class="request">
+      <div class="me-row">
+        <strong>${t("monitor.slot")} ${row.slot_id ?? "-"}</strong>
+        <${Badge} tone="sky" title=${row.phase || row.state}>${phase}</${Badge}>
+        <span class="me-spacer"></span>
+        <span title=${t("monitor.elapsed")}>${fmtDuration(row.elapsed_s)}</span>
+      </div>
+      ${limit > 0 && html`<${ProgressBar} value=${value / limit} />`}
+      <dl>
+        <dt>${t("monitor.prompt")}</dt>
+        <dd>${row.prompt_read === row.prompt_total ? fmtTokens(row.prompt_total)
+          : fmtTokens(row.prompt_read) + " / " + fmtTokens(row.prompt_total)}</dd>
+        <dt>${t("monitor.generated")}</dt>
+        <dd>${fmtTokens(row.generated)} / ${fmtTokens(row.max_tokens)}</dd>
+        <dt>${t("monitor.speed")}</dt>
+        <dd>${fmtRate(row.tok_s || row.prefill_tok_s_mean)}</dd>
+      </dl>
+    </div>
+  `;
+}
 
 export function MonitorView() {
   const s = useStore();
@@ -22,19 +71,12 @@ export function MonitorView() {
   const totals = m.totals || {};
   const nvme = Array.isArray(m.nvme_temps) ? m.nvme_temps : [];
 
-  const showSpeed = activeRows.length > 1 || !(live.tok_s > 0);
-  const liveSpeed = live.tok_s > 0 ? fmtRate(live.tok_s) : fmtRate(m.decode_peak);
   if (!s.metrics) return html`<div class="me-view">
     <${EmptyState} title=${s.metricsError ? t("monitor.missing") : t("monitor.loading")}
       detail=${s.metricsError} action=${s.metricsError && html`<${Button} onClick=${refreshMetrics}>${t("common.retry")}</${Button}>`} />
   </div>`;
 
-  const lblSlot = t("monitor.slot");
-  const lblState = t("monitor.state");
   const lblPrompt = t("monitor.prompt");
-  const lblGenerated = t("monitor.generated");
-  const lblSpeed = t("monitor.speed");
-  const lblElapsed = t("monitor.elapsed");
   const lblReused = t("monitor.reused");
   const lblOutput = t("monitor.output");
   const lblDecode = t("monitor.decode");
@@ -47,33 +89,42 @@ export function MonitorView() {
       <div class="me-view-inner">
         ${s.metricsError && html`<div role="status">${t("monitor.last", { error: s.metricsError })}</div>`}
         <div class="me-row">
-          <strong>${t("monitor.context", { context: fmtTokens(m.max_context) })}</strong>
+          <div class="monitor-model">
+            <strong>${m.model ? familyProfile(m.model).label : "MayaEngine"}</strong>
+            <span class="me-muted">${t("monitor.context", { context: fmtContext(m.max_context) })}</span>
+          </div>
           <div class="me-spacer"></div>
           <${Button} size="sm" icon="refresh" onClick=${() => refreshMetrics()}>${t("common.refresh")}</${Button}>
           <${Button} size="sm" icon="report" onClick=${() => downloadSanitizedReport().catch((err) => pushToast("error", t("monitor.exportFail"), err.message))}>${t("monitor.export")}</${Button}>
         </div>
 
-        <div class="me-kpi-grid">
-          <div class="me-kpi">
-            <div class="me-kpi-label"><${Icon} name="gauge" /> ${live.tok_s > 0 ? t("monitor.live") : t("monitor.peakDecode")}</div>
-            <div class="me-kpi-value">${liveSpeed}</div>
-          </div>
-          <div class="me-kpi">
-            <div class="me-kpi-label"><${Icon} name="bolt" /> ${t("monitor.peakPrefill")}</div>
-            <div class="me-kpi-value">${fmtRate(m.prefill_peak)}</div>
-          </div>
-          <div class="me-kpi">
-            <div class="me-kpi-label"><${Icon} name="activity" /> ${t("monitor.slots")}</div>
-            <div class="me-kpi-value">${fmtNumber(live.active || 0)} / ${fmtNumber(m.parallel || 1)}</div>
-            <div class="me-kpi-sub">${t("monitor.queued", { count: fmtNumber(live.queued || 0) })}</div>
-          </div>
-          <div class="me-kpi">
-            <div class="me-kpi-label"><${Icon} name="chart" /> ${t("monitor.served")}</div>
-            <div class="me-kpi-value">${fmtNumber(totals.requests || 0)}</div>
-            <div class="me-kpi-sub">
-              ${t("monitor.io", { input: fmtTokens(totals.prompt_tokens || 0), output: fmtTokens(totals.output_tokens || 0) })}
+        <div class="monitor-top">
+          <${Card} className="tp" title=${t("monitor.throughput")}>
+            <div class="speeds">
+              <${Speed} label=${t(live.tok_s > 0 ? "monitor.live" : "monitor.peakDecode")}
+                value=${live.tok_s > 0 ? live.tok_s : m.decode_peak} field="decode_tok_s" rows=${historyRows} />
+              <${Speed} label=${t("monitor.peakPrefill")} value=${m.prefill_peak} field="prefill_tok_s_mean" rows=${historyRows} />
             </div>
-          </div>
+            <div class="stats">
+              <div class="stat">
+                <span class="stat__label">${t("monitor.slots")}</span>
+                <strong class="stat__value">${fmtNumber(live.active || 0)} / ${fmtNumber(m.parallel || 1)}</strong>
+                <span class="stat__note">${t("monitor.queued", { count: fmtNumber(live.queued || 0) })}</span>
+              </div>
+              <div class="stat">
+                <span class="stat__label">${t("monitor.served")}</span>
+                <strong class="stat__value">${fmtNumber(totals.requests || 0)}</strong>
+                <span class="stat__note">
+                  ${t("monitor.io", { input: fmtTokens(totals.prompt_tokens || 0), output: fmtTokens(totals.output_tokens || 0) })}
+                </span>
+              </div>
+            </div>
+          </${Card}>
+          <${Card} className="requests-now" title=${t("monitor.active")}>
+            ${activeRows.length === 0
+              ? html`<${EmptyState} icon="activity" title=${t("monitor.idle")} detail=${t("monitor.idleHint")} />`
+              : activeRows.map((row) => html`<${ActiveRequest} key=${row.id} row=${row} />`)}
+          </${Card}>
         </div>
 
         ${nvme.length > 0 ? html`
@@ -90,39 +141,6 @@ export function MonitorView() {
             </div>
           </${Card}>
         ` : null}
-
-        <${Card} title=${t("monitor.active")}>
-          ${activeRows.length === 0 ? html`
-            <${EmptyState} icon="activity" title=${t("monitor.idle")} detail=${t("monitor.idleHint")} />
-          ` : html`
-            <div class="me-table-wrap">
-              <table class="me-table me-requests">
-                <thead>
-                  <tr>
-                    <th>${lblSlot}</th>
-                    <th>${lblState}</th>
-                    <th>${lblPrompt}</th>
-                    <th>${lblGenerated}</th>
-                    ${showSpeed && html`<th>${lblSpeed}</th>`}
-                    <th>${lblElapsed}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${activeRows.map((row) => html`
-                    <tr key=${row.id}>
-                      <td data-label=${lblSlot} class="me-mono">${row.slot_id != null ? row.slot_id : "-"}</td>
-                      <td data-label=${lblState}><${Badge} tone="sky" title=${row.phase || row.state || ""}>${formatPhase(row.phase || row.state)}</${Badge}></td>
-                      <td data-label=${lblPrompt}>${row.prompt_read === row.prompt_total ? fmtTokens(row.prompt_total) : fmtTokens(row.prompt_read) + " / " + fmtTokens(row.prompt_total)}</td>
-                      <td data-label=${lblGenerated}>${fmtTokens(row.generated)} / ${fmtTokens(row.max_tokens)}</td>
-                      ${showSpeed && html`<td data-label=${lblSpeed}>${fmtRate(row.tok_s || row.prefill_tok_s_mean)}</td>`}
-                      <td data-label=${lblElapsed}>${fmtDuration(row.elapsed_s)}</td>
-                    </tr>
-                  `)}
-                </tbody>
-              </table>
-            </div>
-          `}
-        </${Card}>
 
         <${Card} title=${t("monitor.recent")}>
           ${historyRows.length === 0 ? html`

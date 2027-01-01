@@ -44,6 +44,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -562,6 +563,7 @@ class TestV2Phase6LegacyImportAndReuse(unittest.TestCase):
 class TestV2Phase6HealthAndUpgradeNoticeHTTP(unittest.TestCase):
     """Test GET /health version, GET /api/upgrade-notice, POST /api/upgrade-notice/dismiss, and auth guards."""
 
+    @mock.patch("maya_app.__version__", "2.0.0")
     def test_health_version_and_upgrade_notice_api_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory(prefix="maya-p6-http-") as td:
             root = Path(td)
@@ -714,7 +716,7 @@ class TestV2Phase6RealGitUpdateAndMayaPyHandoff(unittest.TestCase):
         _git("init", "--bare", str(upstream), cwd=workdir)
         _git("push", str(upstream), f"{v1248_sha}:refs/heads/main", "refs/tags/v1.2.48:refs/tags/v1.2.48", cwd=REPO_ROOT)
 
-        # Build candidate v2.0.0 commit descended from v1.2.48 carrying our current v2.0.0 Python/UI tree.
+        # Build the historical v2.0.0 candidate with the checkout's Python/UI code.
         stage = workdir / "stage"
         _git("clone", str(upstream), str(stage), cwd=workdir)
         _git("checkout", "-B", "main", "v1.2.48", cwd=stage)
@@ -726,6 +728,12 @@ class TestV2Phase6RealGitUpdateAndMayaPyHandoff(unittest.TestCase):
             dest = stage / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(REPO_ROOT / rel, dest)
+        # The one-time migration notice is exclusive to the v2.0.0 app.
+        version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        init = stage / "maya_app" / "__init__.py"
+        source = init.read_text(encoding="utf-8")
+        self.assertIn(f'__version__ = "{version}"', source)
+        init.write_text(source.replace(f'__version__ = "{version}"', '__version__ = "2.0.0"'), encoding="utf-8")
         _git("add", "-f", "--", ".", cwd=stage)
         _git("commit", "-m", "Candidate v2.0.0 upgrade tree descended from v1.2.48", cwd=stage)
         _git("tag", "v2.0.0", cwd=stage)
@@ -1033,6 +1041,7 @@ sys.exit(99)
 class TestV2Phase6LaunchAutoImportAndGuidance(unittest.TestCase):
     """Test launch.py auto-import hook, v1.2.48 guidance updates, 6-locale parity, CSP, and dash hygiene."""
 
+    @mock.patch("maya_app.__version__", "2.0.0")
     def test_launch_auto_import_hook_and_dry_run_non_mutation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="maya-p6-launch-") as td:
             root = Path(td)

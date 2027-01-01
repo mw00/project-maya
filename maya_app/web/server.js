@@ -18,6 +18,7 @@ export async function refreshHealth() {
         const mDoc = await requestJson("api/models");
         if (mDoc) {
           merged.model = mDoc.active_model || merged.model;
+          merged.quant = mDoc.models?.find((item) => item.running)?.quant || "";
           merged.load_phase = mDoc.load_phase || (merged.loaded ? "ready" : "unloaded");
           merged.load_progress = mDoc.load_progress != null ? mDoc.load_progress : merged.load_progress;
           merged.loading = Boolean(mDoc.loading);

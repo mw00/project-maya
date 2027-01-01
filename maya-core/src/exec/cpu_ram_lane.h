@@ -11,6 +11,7 @@
 #pragma once
 
 #include "cpu/q4_cpu.h"
+#include "cpu/q4_cpu_hybrid_sprint.h"
 #include "q4_dev.h"
 #include "q4_os.h"
 #include "src/exec/expert_pool.h"
@@ -91,6 +92,10 @@ public:
     Exl3NumaColdStore(const Exl3NumaColdStore &)            = delete;
     Exl3NumaColdStore &operator=(const Exl3NumaColdStore &) = delete;
 
+    // Proactively releases clean per-node file cache (Linux make_numa_room) and pre-allocates +
+    // first-touches NUMA-local 2 MB THP arenas strictly from local-socket workers before bulk copy.
+    void prepare_numa_arenas(uint64_t node0_bytes, uint64_t node1_bytes, ExpertWorkerPool *pool = nullptr);
+
     // Copies any not-yet-resident experts in `specs` for layer `il` into NUMA-bound RAM slabs
     // within `budget_bytes`. Safe to call concurrently across TP ranks; lock-free fast path
     // when all experts are already resident. Returns number of newly populated experts.
@@ -109,6 +114,7 @@ public:
 
     uint64_t used_bytes() const noexcept { return used_bytes_.load(std::memory_order_relaxed); }
     uint64_t budget_bytes() const noexcept { return budget_bytes_; }
+    uint64_t remaining_capacity_bytes() const noexcept;
     uint64_t stored_experts() const noexcept { return stored_experts_.load(std::memory_order_relaxed); }
     int      numa_parts() const noexcept { return n_parts_; }
     uint32_t n_layers() const noexcept { return n_layers_; }
@@ -147,10 +153,11 @@ private:
     std::atomic<uint64_t> stored_experts_{0};
     std::unique_ptr<std::atomic<const StoredExpert *>[]> slots_;
 
-    std::mutex                                  mtx_;
+    mutable std::mutex                          mtx_;
     std::mutex                                  copy_mtx_;
     std::vector<uint8_t>                        claimed_;
     std::vector<ArenaChunk>                     arenas_[2];
+    size_t                                      arena_cursor_[2] = {0u, 0u};
     std::vector<std::unique_ptr<StoredExpert>>  owned_nodes_;
 };
 
@@ -173,6 +180,7 @@ struct HybridMoEArgs {
     int32_t        NFF             = 0;
     int32_t        k_used          = 0;
     const float   *d_x             = nullptr;  // [T, E] input on GPU
+    const float   *h_x_pre         = nullptr;  // optional [T, E] host input already copied/synced by caller (skips D2H+sync)
     const int32_t *h_sel           = nullptr;  // [T * k_used] expert IDs on host
     const float   *h_wts           = nullptr;  // [T * k_used] routing weights on host
     const float   *h_scale_g       = nullptr;  // optional per-expert gate scale [n_expert] (ik2)
@@ -268,10 +276,11 @@ private:
     q4_dev_ops        *buf_ops_          = nullptr;
     int                buf_dev_          = -1;
     // Pending GPU queue work tracking (independent of buffer ownership across handles/queues).
-    q4_dev_ops        *pending_ops_      = nullptr;
+    q4_dev_ops        *pending_ops_        = nullptr;
     q4_launch          pending_launch_{};
-    bool               has_pending_gpu_  = false;
-    bool               pending_dirty_    = false;
+    bool               has_pending_gpu_    = false;
+    bool               h_pinned_in_flight_ = false;
+    bool               pending_dirty_      = false;
     void              *d_g_              = nullptr;
     void              *d_u_              = nullptr;
     void              *d_tmp_            = nullptr;
@@ -292,18 +301,25 @@ private:
     std::vector<float> cpu_gate_buf_;
     std::vector<float> cpu_up_buf_;
     std::vector<float> cpu_x_pack_;
+    std::vector<q4::cpu::HybridActPack> cpu_up_packs_;
+    std::vector<q4::cpu::HybridActPack> cpu_up_packs_alt_;
+    std::vector<q4::cpu::HybridActPack> cpu_dn_packs_;
     std::unordered_map<const void *, int> ram_numa_cache_;
 
-    // Reusable grow-only host scratch buffers for zero-alloc EXL3 trellis CPU lane (H42c3).
-    std::mutex         exl3_exec_mtx_;
-    std::vector<float> exl3_mx_;
-    std::vector<float> exl3_xrot1_;
-    std::vector<float> exl3_xrot3_;
-    std::vector<float> exl3_mg_;
-    std::vector<float> exl3_mu_;
-    std::vector<float> exl3_xrot2_;
-    std::vector<float> exl3_out_;
-    std::unordered_map<const void *, int> exl3_numa_cache_;
+    struct alignas(64) PaddedAtomicInt {
+        std::atomic<int> v{0};
+    };
+
+    // Reusable grow-only host scratch buffers for zero-alloc EXL3 trellis CPU lane (H42c3 / RC1 Flow DAG).
+    std::mutex                         exl3_exec_mtx_;
+    std::vector<float>                 exl3_xsb_;
+    std::vector<float>                 exl3_acc_;
+    std::vector<float>                 exl3_xhd_;
+    std::vector<float>                 exl3_xsd_;
+    std::vector<float>                 exl3_accd_;
+    std::vector<float>                 exl3_out_;
+    std::unique_ptr<PaddedAtomicInt[]> exl3_flow_cnt_;
+    size_t                             exl3_flow_cnt_cap_ = 0u;
 };
 
 }  // namespace maya::exec

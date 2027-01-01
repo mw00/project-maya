@@ -29,7 +29,7 @@ else:
 
 LINUX = "linux-x86_64"
 WINDOWS = "windows-x86_64"
-VERSION = "2.0.0"
+VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 BASE_URL = f"{repo_identity.CANONICAL_REPO_URL}/releases/download/v{VERSION}"
 REPO = {
     "id": repo_identity.PUBLIC_REPO_ID, "full_name": repo_identity.CANONICAL_REPO_SLUG,
@@ -99,7 +99,7 @@ class TestSignedDelivery(unittest.TestCase):
         for pack in packs:
             libs[pack] = source / (f"maya-backend-{pack}" + (".dll" if windows else ".so"))
             libs[pack].write_bytes(magic + pack.encode())
-        version_result = subprocess.CompletedProcess([str(binary), "--version"], 0, "maya-core 2.0.0\n", "")
+        version_result = subprocess.CompletedProcess([str(binary), "--version"], 0, f"maya-core {VERSION}\n", "")
         with (
             mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, self.trust, clear=True),
             mock.patch.object(gate.subprocess, "run", return_value=version_result),
@@ -251,7 +251,7 @@ class TestSignedDelivery(unittest.TestCase):
             self.assertEqual(checked["linux_installer:embedded_signature_verified"], "exact")
             if not with_sidecar:
                 binary = self.root / ("src-" + LINUX) / "maya-core"
-                version = subprocess.CompletedProcess([str(binary), "--version"], 0, "maya-core 2.0.0\n", "")
+                version = subprocess.CompletedProcess([str(binary), "--version"], 0, f"maya-core {VERSION}\n", "")
                 with (
                     mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, self.trust, clear=True),
                     mock.patch.object(gate.subprocess, "run", return_value=version),
@@ -315,17 +315,21 @@ class TestChatDecodeRate(unittest.TestCase):
         # Run the actual SSE reader, chat state, checkpoint storage, and Preact message template.
         harness = r"""
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createChat, sendMessage, trackDecode, refreshDecodeRate } from "./chats.js";
 import { MessageCard } from "./chat-view.js";
+import { setLocale } from "./i18n.js";
 import { setSessionToken } from "./lib.js";
 import { store } from "./state.js";
 
 const saved = new Map();
-globalThis.window = {localStorage: {
+globalThis.window = {setTimeout, localStorage: {
   setItem: (key, value) => saved.set(key, value),
   removeItem: (key) => saved.delete(key),
   getItem: (key) => saved.get(key) ?? null
 }};
+globalThis.fetch = async url => ({ok: true, json: async () => JSON.parse(readFileSync(new URL(url), "utf8"))});
+assert.equal((await setLocale("en", {persist: false})).ok, true);
 setSessionToken("fixture");
 let now = 0;
 Object.defineProperty(globalThis, "performance", {value: {now: () => now}});
@@ -335,11 +339,13 @@ const current = () => chat.messages.at(-1);
 function badge(msg) {
   const card = MessageCard({msg, isLast: true});
   const footer = card.props.children.at(-1);
-  if (!footer) return null;
-  assert.equal(footer.props.class, "me-row me-token-count");
-  const component = footer.props.children;
-  const rendered = component.type(component.props);
-  return [footer.props.style.visibility, rendered.props.class, component.props.children];
+  assert.equal(footer.props.class, msg.role === "user" ? "you__actions" :
+    msg.streaming ? "answer__live" : "answer__actions");
+  const rates = [footer.props.children].flat().filter(child => child?.props?.class === "answer__rate");
+  assert.ok(rates.length <= 1);
+  if (!rates.length) return null;
+  assert.equal(rates[0].type, "strong");
+  return [footer.props.class, [rates[0].props.children].flat().join("")];
 }
 const snapshots = [];
 let pos = 0;
@@ -384,17 +390,17 @@ globalThis.fetch = async (url, init) => {
 };
 await sendMessage(chat, "Test");
 await new Promise(resolve => setImmediate(resolve));
-assert.equal(current().streamState, "completed", current().error);
-assert.equal(snapshots[0][0], "hidden");
-assert.equal(snapshots[3][0], "hidden");
-assert.deepEqual(snapshots[4], ["visible", "me-badge me-badge-accent", "≈4.0 tok/s"]);
-assert.deepEqual(snapshots[5], ["visible", "me-badge me-badge-accent", "8.7 tok/s"]);
-assert.equal(snapshots[7][2], "≈12.0 tok/s");
-assert.deepEqual(badge(current()), ["visible", "me-badge", "10.7 tok/s"]);
+assert.equal(current().streamState, "completed", current().error || current().notice);
+assert.equal(snapshots[0], null);
+assert.equal(snapshots[3], null);
+assert.deepEqual(snapshots[4], ["answer__live", "≈4.0 tok/s"]);
+assert.deepEqual(snapshots[5], ["answer__live", "8.7 tok/s"]);
+assert.deepEqual(snapshots[7], ["answer__live", "≈12.0 tok/s"]);
+assert.deepEqual(badge(current()), ["answer__actions", "10.7 tok/s"]);
 assert.equal(JSON.parse(saved.get("maya.chats-fallback"))[0].messages.at(-1).decodeTokS, 10.65);
 assert.equal(badge({...current(), role: "user"}), null);
 assert.equal(badge({...current(), streamState: "cancelled"}), null);
-assert.equal(badge({...current(), decodeTokS: Infinity})[0], "hidden");
+assert.equal(badge({...current(), decodeTokS: Infinity}), null);
 // An unrelated API request during replay, even with the exact same token
 // counts, cannot supply either measurement for this reply.
 const replay = {replay: true};
@@ -415,6 +421,8 @@ assert.equal(reply.decodeTokS, 17);
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             (work / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+            (work / "locales").mkdir()
+            shutil.copyfile(ROOT / "maya_app/locales/en.json", work / "locales/en.json")
             for source in (ROOT / "maya_app/web").glob("*.js"):
                 shutil.copyfile(source, work / source.name)
             with (work / "chat-view.js").open("a", encoding="utf-8") as js:

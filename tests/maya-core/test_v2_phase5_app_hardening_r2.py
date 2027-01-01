@@ -602,7 +602,7 @@ class TestP0SecurityAndP1RuntimeServer(unittest.TestCase):
                     set(hdoc.keys()),
                     {"service", "version", "status", "running", "ui_ready", "loaded", "model_loaded", "mcp_tools"},
                 )
-                self.assertEqual(hdoc["version"], "2.0.0")
+                self.assertEqual(hdoc["version"], "2.0.1")
                 self.assertIsInstance(hdoc["mcp_tools"], bool)
                 self.assertNotIn("HEALTH_SECRET", raw.decode("utf-8"))
 
@@ -709,13 +709,16 @@ class TestP0SecurityAndP1RuntimeServer(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertFalse(w_left.exists())
 
-                # 2A: /api/turbo is removed completely in v2.0.0 (404 on GET and POST); /api/pull returns 501.
+                # The retired route stays absent. Both download routes enforce the quant allowlist.
                 st, _, _ = _http_req(port, "GET", "/api/turbo", headers=auth_h)
                 self.assertEqual(st, 404)
                 st, _, _ = _http_req(port, "POST", "/api/turbo", body={"enabled": True}, headers=auth_h)
                 self.assertEqual(st, 404)
-                st, _, _ = _http_req(port, "POST", "/api/pull", body={"model": "qwen4moe"}, headers=auth_h)
-                self.assertEqual(st, 501)
+                for route in ("/api/pull", "/api/models/download"):
+                    st, _, raw = _http_req(port, "POST", route,
+                                           body={"model": "qwen4moe", "variant": "unsupported"}, headers=auth_h)
+                    self.assertEqual(st, 400)
+                    self.assertIn("unsupported quantisation", json.loads(raw)["error"]["message"])
 
                 # P1-03: Durable context/port/thinking-budget persist to server_settings.json.
                 st, _, _ = _http_req(port, "POST", "/api/context", body={"context": 131072}, headers=auth_h)
@@ -970,7 +973,7 @@ class TestP1TokenizersDialectsPricingResourcesAndP2(unittest.TestCase):
         by_id = {m["id"]: m for m in cat["models"]}
         self.assertEqual(by_id["ik2"]["variants"], ["Maya-L", "UD-Q4_K_XL"])
         self.assertEqual(by_id["qwen4moe"]["default_context"], 32768)
-        self.assertEqual(by_id["qwen4moe"]["max_context"], 262144)
+        self.assertEqual(by_id["qwen4moe"]["max_context"], 1048576)
 
     def test_p1_d3_and_p2_resources_versions_hygiene_and_agent_bench(self) -> None:
         # P1-D3: legacy setup.py moved away from repo root; installed resources verify cleanly!
@@ -979,10 +982,11 @@ class TestP1TokenizersDialectsPricingResourcesAndP2(unittest.TestCase):
         ok, missing = resources.verify_installed_resources()
         self.assertTrue(ok, f"missing packaged resources: {missing}")
 
-        # P2-02: Single 2.0.0 version across VERSION, pyproject.toml, maya_app, and MayaEngine.iss
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "2.0.0")
-        self.assertIn('version = "2.0.0"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('#define MyAppVersion "2.0.0"', (REPO_ROOT / "packaging" / "windows" / "MayaEngine.iss").read_text(encoding="utf-8"))
+        # P2-02: Single canonical version across VERSION, pyproject.toml, maya_app, and MayaEngine.iss
+        canon_ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(canon_ver, "2.0.1")
+        self.assertIn(f'version = "{canon_ver}"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn(f'#define MyAppVersion "{canon_ver}"', (REPO_ROOT / "packaging" / "windows" / "MayaEngine.iss").read_text(encoding="utf-8"))
 
         # P2-01: Release-mode hygiene fails on missing mandatory inputs AND missing built package
         with tempfile.TemporaryDirectory() as td:
@@ -997,8 +1001,8 @@ class TestP1TokenizersDialectsPricingResourcesAndP2(unittest.TestCase):
             import hashlib as _hl
 
             plat = release_index.current_platform_id()
-            whl_path = tdp / "maya_engine-2.0.0-py3-none-any.whl"
-            di = "maya_engine-2.0.0.dist-info"
+            whl_path = tdp / f"maya_engine-{canon_ver}-py3-none-any.whl"
+            di = f"maya_engine-{canon_ver}.dist-info"
             rec_rows: list[str] = []
             with zipfile.ZipFile(whl_path, "w") as zf:
                 for pyf in sorted((REPO_ROOT / "maya_app").rglob("*")):
@@ -1008,7 +1012,7 @@ class TestP1TokenizersDialectsPricingResourcesAndP2(unittest.TestCase):
                         zf.writestr(arc, raw)
                         hb = _b64.urlsafe_b64encode(_hl.sha256(raw).digest()).rstrip(b"=").decode("ascii")
                         rec_rows.append(f"{arc},sha256={hb},{len(raw)}")
-                meta_b = b"Metadata-Version: 2.1\nName: maya-engine\nVersion: 2.0.0\n"
+                meta_b = f"Metadata-Version: 2.1\nName: maya-engine\nVersion: {canon_ver}\n".encode("utf-8")
                 whl_b = b"Wheel-Version: 1.0\nGenerator: bdist_wheel\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
                 ep_b = b"[console_scripts]\nmaya = maya_app.launch:main\nmaya-cli = maya_app.cli:main\n\n[gui_scripts]\nmaya-gui = maya_app.launch:gui_main\n"
                 for m_arc, m_b in ((f"{di}/METADATA", meta_b), (f"{di}/WHEEL", whl_b), (f"{di}/entry_points.txt", ep_b)):
@@ -1018,43 +1022,43 @@ class TestP1TokenizersDialectsPricingResourcesAndP2(unittest.TestCase):
                 rec_rows.append(f"{di}/RECORD,,")
                 zf.writestr(f"{di}/RECORD", ("\n".join(rec_rows) + "\n").encode("utf-8"))
             seed, pub = crypto.generate_ed25519_keypair(force_pure_python=True)
-            url_base = "https://github.com/mw00/MayaEngine/releases/download/v2.0.0"
+            url_base = f"https://github.com/mw00/MayaEngine/releases/download/v{canon_ver}"
             staged_dir = tdp / "staged"
             staged_dir.mkdir()
             core_stub = tdp / "maya-core"
             core_stub.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56)
             core_stub.chmod(0o755)
-            core_zip = staged_dir / f"maya-core-2.0.0-{plat}.zip"
+            core_zip = staged_dir / f"maya-core-{canon_ver}-{plat}.zip"
             with zipfile.ZipFile(core_zip, "w") as zf:
                 zf.writestr("maya-core", core_stub.read_bytes())
-                zf.writestr("core_manifest.json", json.dumps({"schema": 1, "version": "2.0.0", "entrypoint": "maya-core"}))
-            app_zip = staged_dir / f"maya-app-2.0.0-{plat}.zip"
+                zf.writestr("core_manifest.json", json.dumps({"schema": 1, "version": canon_ver, "entrypoint": "maya-core"}))
+            app_zip = staged_dir / f"maya-app-{canon_ver}-{plat}.zip"
             with zipfile.ZipFile(app_zip, "w") as zf:
                 zf.writestr(f"app/{whl_path.name}", whl_path.read_bytes())
             raw_idx = {
                 "schema": 2,
                 "channel": "production",
                 "dry_run": False,
-                "version": "2.0.0",
+                "version": canon_ver,
                 "platform": plat,
                 "module_abi": {"major": 1, "minor": 0},
                 "backend_abi_major": 1,
                 "abi_semver": "1.0.0",
                 "repo": "mw00/MayaEngine",
                 "repo_id": 1407997858,
-                "core": {"latest": "2.0.0", "2.0.0": {"version": "2.0.0", "filename": core_zip.name, "entrypoint": "maya-core", "url": f"{url_base}/{core_zip.name}", "sha256": crypto.sha256_file(core_zip), "size": core_zip.stat().st_size}},
-                "app": {"latest": "2.0.0", "2.0.0": {"version": "2.0.0", "filename": app_zip.name, "url": f"{url_base}/{app_zip.name}", "sha256": crypto.sha256_file(app_zip), "size": app_zip.stat().st_size}},
-                "packs": {"cuda12": {"latest": "2.0.0", "2.0.0": {"version": "2.0.0", "backend_abi_major": 1, "url": f"{url_base}/p.zip", "sha256": "c" * 64, "size": 10}}},
+                "core": {"latest": canon_ver, canon_ver: {"version": canon_ver, "filename": core_zip.name, "entrypoint": "maya-core", "url": f"{url_base}/{core_zip.name}", "sha256": crypto.sha256_file(core_zip), "size": core_zip.stat().st_size}},
+                "app": {"latest": canon_ver, canon_ver: {"version": canon_ver, "filename": app_zip.name, "url": f"{url_base}/{app_zip.name}", "sha256": crypto.sha256_file(app_zip), "size": app_zip.stat().st_size}},
+                "packs": {"cuda12": {"latest": canon_ver, canon_ver: {"version": canon_ver, "backend_abi_major": 1, "url": f"{url_base}/p.zip", "sha256": "c" * 64, "size": 10}}},
                 "modules": {
-                    mid: {"latest": "2.0.0", "2.0.0": {"version": "2.0.0", "url": f"{url_base}/m-{mid}.zip", "sha256": "d" * 64, "size": 10}}
+                    mid: {"latest": canon_ver, canon_ver: {"version": canon_ver, "url": f"{url_base}/m-{mid}.zip", "sha256": "d" * 64, "size": 10}}
                     for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")
                 },
                 "releases": {
-                    "2.0.0": {
-                        "core": "2.0.0",
-                        "app": "2.0.0",
+                    canon_ver: {
+                        "core": canon_ver,
+                        "app": canon_ver,
                         "packs": ["cuda12"],
-                        "modules": {mid: "2.0.0" for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")},
+                        "modules": {mid: canon_ver for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")},
                         "platform": plat,
                     }
                 },
@@ -1068,7 +1072,7 @@ class TestP1TokenizersDialectsPricingResourcesAndP2(unittest.TestCase):
                         dst = inst_tree / "app" / info.filename
                         dst.parent.mkdir(parents=True, exist_ok=True)
                         dst.write_bytes(zf.read(info.filename))
-            fake_ver_proc = subprocess.CompletedProcess([str(core_stub), "--version"], 0, "maya-core 2.0.0\n", "")
+            fake_ver_proc = subprocess.CompletedProcess([str(core_stub), "--version"], 0, f"maya-core {canon_ver}\n", "")
             with mock.patch("tools.check_version_consistency.subprocess.run", return_value=fake_ver_proc):
                 real_findings = check_legacy_retirement.check_hygiene(
                     REPO_ROOT,

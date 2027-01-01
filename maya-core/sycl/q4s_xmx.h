@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // q4s_xmx.h - Intel Xe2 matrix-unit (XMX) prompt GEMMs (docs/maya-core/GPU_DESIGN.md 4.3, 4.7, 5.6):
@@ -13,6 +15,7 @@
 #pragma once
 
 #include "../gpu/q4a_attn.h"
+#include "../gpu/q4a_glm53.h"
 #include "../gpu/q4a_hc.h"
 #include "../gpu/q4k_attn.h"
 #include "../gpu/q4k_gemm.h"
@@ -206,6 +209,8 @@ void               q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void
                                      size_t l2_bytes = 0);
 bool               q4s_xmx_attn_pf_supported(sycl::queue & q, const q4a_attn & a);
 void               q4s_xmx_attn_pf(sycl::queue & q, const q4a_attn & a);
+bool               q4s_xmx_glm53_mla_attn_supported(sycl::queue & q, const q4a_glm53 & a);
+void               q4s_xmx_glm53_mla_attn(sycl::queue & q, const q4a_glm53 & a);
 void               q4s_xmx_check(sycl::queue & q);
 #else
 struct q4s_xmx_moe_prep {
@@ -253,6 +258,10 @@ inline void   q4s_xmx_hc_mix_tc(sycl::queue &, const q4a_hc_mix &, void *, size_
 inline bool q4s_xmx_attn_pf_supported(sycl::queue &, const q4a_attn &) { return false; }
 inline void q4s_xmx_attn_pf(sycl::queue &, const q4a_attn &) {
     throw q4::error("q4s_xmx_attn_pf: not built");
+}
+inline bool q4s_xmx_glm53_mla_attn_supported(sycl::queue &, const q4a_glm53 &) { return false; }
+inline void q4s_xmx_glm53_mla_attn(sycl::queue &, const q4a_glm53 &) {
+    throw q4::error("q4s_xmx_glm53_mla_attn: not built");
 }
 inline void q4s_xmx_check(sycl::queue &) {}
 #endif
@@ -1589,6 +1598,279 @@ inline void xmx_attn_pf_body(const q4_item & it, unsigned char * lds, const q4a_
                     a.pregate[off] = att;
                 }
                 a.out[off] = att * q4x_sigmoid(a.gate[off]);
+            }
+        }
+    }
+}
+
+// Tiled 16-head shared-KV FP16->FP32 XMX MLA prefill for GLM-5.3-Flash on Intel Xe2 (SG=16, NT=256, KVR=512).
+// Grid: (ceil(H / 16), T, 1). Each of the 16 sub-groups owns 32 KVR dimensions (2x16 K/N tiles), keeps its
+// 16x32 Q slice in XMX matrix_a registers, and streams 16-key KV tiles through a single shared 16x520 SLM slab.
+inline constexpr size_t q4s_glm53_mla_xmx_lds() {
+    constexpr size_t a32 = 31u;
+    auto             al  = [&](size_t n) -> size_t { return (n + a32) & ~a32; };
+    return al(16u * 520u * sizeof(uint16_t)) + al(16u * 256u * sizeof(float)) + al(16u * 24u * sizeof(uint16_t)) +
+           al(20u * sizeof(int32_t)) + al(48u * sizeof(float));
+}
+
+inline void xmx_glm53_mla_attn_body(const q4_item & it, unsigned char * lds, const q4a_glm53 a) {
+    namespace mx = sycl::ext::oneapi::experimental::matrix;
+    using half_t = sycl::half;
+
+    constexpr int D_FIXED = 512;
+    constexpr int KV_STR  = 520;  // 512 + 8 halfs (16B aligned, bank-conflict-free)
+    constexpr int P_STR   = 24;
+
+    const int32_t h0 = it.bx() * 16;
+    const int32_t t  = it.by();
+    if (h0 >= a.H || t >= a.T) {
+        return;
+    }
+
+    unsigned char * p_lds   = lds;
+    uint16_t *      s_kv    = take32<uint16_t>(p_lds, 16u * (size_t) KV_STR);
+    float *         s_s     = take32<float>(p_lds, 16u * 256u);
+    uint16_t *      s_p     = take32<uint16_t>(p_lds, 16u * (size_t) P_STR);
+    int32_t *       s_kidx  = take32<int32_t>(p_lds, 20u);
+    int32_t *       s_any   = s_kidx + 16;
+    float *         s_ml    = take32<float>(p_lds, 48u);
+    float *         s_m     = s_ml;
+    float *         s_l     = s_ml + 16;
+    float *         s_alpha = s_ml + 32;
+
+    const int             tid    = it.tid();
+    const int             sgi    = tid >> 4;
+    const int             ln     = tid & 15;
+    const int             d_base = sgi * 32;
+    const sycl::sub_group sg     = it.ndi.get_sub_group();
+
+    auto clamp_f16 = [](float v) -> uint16_t {
+        if (!(v == v)) return 0u;
+        if (v > 65504.0f) v = 65504.0f;
+        if (v < -65504.0f) v = -65504.0f;
+        return xmx_f32_to_f16(v);
+    };
+    auto sanitize_f16 = [](uint16_t h) -> uint16_t {
+        const uint16_t abs_h = h & 0x7fffu;
+        if (abs_h >= 0x7c00u) {
+            return (abs_h == 0x7c00u) ? (uint16_t) ((h & 0x8000u) | 0x7bffu) : 0u;
+        }
+        return h;
+    };
+
+    if (tid < 16) {
+        s_m[tid]     = q4_neg_inf();
+        s_l[tid]     = 0.0f;
+        s_alpha[tid] = 0.0f;
+    }
+
+    // Stage Q[h0..h0+15][0..511] into s_kv, load into per-SG XMX matrix_a registers, then reuse s_kv for KV tiles.
+    for (int p = tid; p < 16 * (D_FIXED / 4); p += 256) {
+        const int        rh  = p >> 7;
+        const int        dc  = (p & 127) * 4;
+        const int        gh  = h0 + rh;
+        uint16_t * const dst = s_kv + (size_t) rh * (size_t) KV_STR + (size_t) dc;
+        if (gh < a.H) {
+            const float * const qs = a.x + ((size_t) t * (size_t) a.H + (size_t) gh) * (size_t) D_FIXED + (size_t) dc;
+            dst[0]                 = clamp_f16(qs[0]);
+            dst[1]                 = clamp_f16(qs[1]);
+            dst[2]                 = clamp_f16(qs[2]);
+            dst[3]                 = clamp_f16(qs[3]);
+        } else {
+            dst[0] = 0u;
+            dst[1] = 0u;
+            dst[2] = 0u;
+            dst[3] = 0u;
+        }
+    }
+    q4_sync(it);
+
+    half_t * const kv_h = reinterpret_cast<half_t *>(s_kv);
+    half_t * const p_h  = reinterpret_cast<half_t *>(s_p);
+    mx::joint_matrix<sycl::sub_group, half_t, mx::use::a, 8, 16, mx::layout::row_major> q_frag[2][2];
+    Q4_UNROLL
+    for (int m = 0; m < 2; ++m) {
+        Q4_UNROLL
+        for (int k = 0; k < 2; ++k) {
+            mx::joint_matrix_load(
+                sg, q_frag[m][k],
+                sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                    kv_h + (size_t) (m * 8) * KV_STR + d_base + k * 16),
+                KV_STR);
+        }
+    }
+    q4_sync(it);
+
+    float o_reg[2][2][8];
+    Q4_UNROLL
+    for (int m = 0; m < 2; ++m) {
+        Q4_UNROLL
+        for (int c = 0; c < 2; ++c) {
+            Q4_UNROLL
+            for (int r = 0; r < 8; ++r) {
+                o_reg[m][c][r] = 0.0f;
+            }
+        }
+    }
+
+    const float            scale     = (a.attn_scale > 0.0f) ? a.attn_scale : (1.0f / q4_sqrtf((float) a.DK));
+    const int32_t * const  sel_row   = a.sel_idx + (size_t) t * (size_t) a.n_sel;
+    const uint16_t * const kv16_base = (a.kv_fmt == 1) ? reinterpret_cast<const uint16_t *>(a.state) : nullptr;
+    float * const          wb        = s_s + (size_t) sgi * 256u;
+    constexpr float        kLog2E    = 1.44269504088896340736f;
+
+    for (int32_t j0 = 0; j0 < a.n_sel; j0 += 16) {
+        if (sgi == 0) {
+            const int32_t j    = j0 + ln;
+            int32_t       cell = -1;
+            if (j < a.n_sel) {
+                const int32_t c = sel_row[j];
+                if (c >= 0 && c < a.kv_cap) cell = c;
+            }
+            s_kidx[ln]    = cell;
+            const int any = sycl::reduce_over_group(sg, cell >= 0 ? 1 : 0, sycl::plus<int>());
+            if (ln == 0) s_any[0] = any;
+        }
+        q4_sync(it);
+        if (s_any[0] == 0) {
+            q4_sync(it);
+            continue;
+        }
+
+        for (int p = tid; p < 16 * (D_FIXED / 4); p += 256) {
+            const int        rk   = p >> 7;
+            const int        dc   = (p & 127) * 4;
+            const int32_t    cell = s_kidx[rk];
+            uint16_t * const dst  = s_kv + (size_t) rk * (size_t) KV_STR + (size_t) dc;
+            if (cell >= 0) {
+                if (kv16_base != nullptr) {
+                    const uint16_t * const ks = kv16_base + (size_t) cell * (size_t) D_FIXED + (size_t) dc;
+                    dst[0]                    = sanitize_f16(ks[0]);
+                    dst[1]                    = sanitize_f16(ks[1]);
+                    dst[2]                    = sanitize_f16(ks[2]);
+                    dst[3]                    = sanitize_f16(ks[3]);
+                } else {
+                    const float * const ks = a.state + (size_t) cell * (size_t) D_FIXED + (size_t) dc;
+                    dst[0]                 = clamp_f16(ks[0]);
+                    dst[1]                 = clamp_f16(ks[1]);
+                    dst[2]                 = clamp_f16(ks[2]);
+                    dst[3]                 = clamp_f16(ks[3]);
+                }
+            } else {
+                dst[0] = 0u;
+                dst[1] = 0u;
+                dst[2] = 0u;
+                dst[3] = 0u;
+            }
+        }
+        q4_sync(it);
+
+        // Score GEMM: partial 16x16 = Q[16, d_base..d_base+31] @ K[16, d_base..d_base+31]^T.
+        mx::joint_matrix<sycl::sub_group, half_t, mx::use::b, 16, 16, mx::layout::col_major> kf0, kf1;
+        mx::joint_matrix_load(
+            sg, kf0,
+            sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                kv_h + d_base),
+            KV_STR);
+        mx::joint_matrix_load(
+            sg, kf1,
+            sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                kv_h + d_base + 16),
+            KV_STR);
+        Q4_UNROLL
+        for (int m = 0; m < 2; ++m) {
+            mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, 16, mx::layout::dynamic> s_acc;
+            mx::joint_matrix_fill(sg, s_acc, 0.0f);
+            mx::joint_matrix_mad(sg, s_acc, q_frag[m][0], kf0, s_acc);
+            mx::joint_matrix_mad(sg, s_acc, q_frag[m][1], kf1, s_acc);
+            mx::joint_matrix_store(
+                sg, s_acc,
+                sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                    wb + (size_t) m * 128u),
+                16, mx::layout::row_major);
+        }
+        q4_sync(it);
+
+        // Online softmax across 16 heads x 16 keys (one 16-lane sub-group per head).
+        {
+            const int rh = sgi;
+            const int rk = ln;
+            float     dot = 0.0f;
+            Q4_UNROLL
+            for (int g = 0; g < 16; ++g) {
+                dot += s_s[(size_t) g * 256u + (size_t) tid];
+            }
+            const float sc_raw  = dot * scale;
+            const bool  valid_k = (s_kidx[rk] >= 0) && (h0 + rh < a.H) && ((q4_as_u32(sc_raw) & 0x7f800000u) != 0x7f800000u);
+            const float sc      = valid_k ? sc_raw : q4_neg_inf();
+            const float blk_max = sycl::reduce_over_group(sg, sc, sycl::maximum<float>());
+            const int   blk_cnt = sycl::reduce_over_group(sg, valid_k ? 1 : 0, sycl::plus<int>());
+            const bool  blk_has = (blk_cnt > 0);
+            const float m_old   = sycl::select_from_group(sg, (rk == 0) ? s_m[rh] : 0.0f, 0);
+            const bool  prev_v  = (sycl::select_from_group(sg, (rk == 0) ? (s_l[rh] > 0.0f ? 1 : 0) : 0, 0) != 0);
+            const float m_new   = blk_has ? (prev_v ? ((blk_max > m_old) ? blk_max : m_old) : blk_max) : m_old;
+            const float p_val   = (valid_k && blk_has) ? sycl::exp2((sc - m_new) * kLog2E) : 0.0f;
+            const float blk_l   = sycl::reduce_over_group(sg, p_val, sycl::plus<float>());
+            s_p[rh * P_STR + rk] = xmx_f32_to_f16(p_val);
+            if (rk == 0) {
+                const float alpha = blk_has ? (prev_v ? sycl::exp2((m_old - m_new) * kLog2E) : 0.0f)
+                                            : (prev_v ? 1.0f : 0.0f);
+                s_alpha[rh]       = alpha;
+                s_l[rh]           = s_l[rh] * alpha + blk_l;
+                s_m[rh]           = m_new;
+            }
+        }
+        q4_sync(it);
+
+        // Value GEMM: O[16, d_base..d_base+31] = alpha * O + P[16, 16] @ V[16, d_base..d_base+31].
+        mx::joint_matrix<sycl::sub_group, half_t, mx::use::a, 8, 16, mx::layout::row_major> pf[2];
+        Q4_UNROLL
+        for (int m = 0; m < 2; ++m) {
+            mx::joint_matrix_load(
+                sg, pf[m],
+                sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                    p_h + (size_t) (m * 8) * P_STR),
+                P_STR);
+        }
+        Q4_UNROLL
+        for (int c = 0; c < 2; ++c) {
+            mx::joint_matrix<sycl::sub_group, half_t, mx::use::b, 16, 16, mx::layout::row_major> vf;
+            mx::joint_matrix_load(
+                sg, vf,
+                sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                    kv_h + d_base + c * 16),
+                KV_STR);
+            Q4_UNROLL
+            for (int m = 0; m < 2; ++m) {
+                mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, 16, mx::layout::dynamic> pv_acc;
+                mx::joint_matrix_fill(sg, pv_acc, 0.0f);
+                mx::joint_matrix_mad(sg, pv_acc, pf[m], vf, pv_acc);
+                mx::joint_matrix_store(
+                    sg, pv_acc,
+                    sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(wb),
+                    16, mx::layout::row_major);
+                sycl::group_barrier(sg);
+                Q4_UNROLL
+                for (int r = 0; r < 8; ++r) {
+                    o_reg[m][c][r] = q4_fma(o_reg[m][c][r], s_alpha[m * 8 + r], wb[r * 16 + ln]);
+                }
+                sycl::group_barrier(sg);
+            }
+        }
+        q4_sync(it);
+    }
+
+    Q4_UNROLL
+    for (int m = 0; m < 2; ++m) {
+        Q4_UNROLL
+        for (int r = 0; r < 8; ++r) {
+            const int rh = m * 8 + r;
+            const int gh = h0 + rh;
+            if (gh < a.H) {
+                const float inv_l = (s_l[rh] > 0.0f) ? (1.0f / s_l[rh]) : 0.0f;
+                float * const dst = a.out + ((size_t) t * (size_t) a.H + (size_t) gh) * (size_t) D_FIXED + (size_t) d_base;
+                dst[ln]           = o_reg[m][0][r] * inv_l;
+                dst[16 + ln]      = o_reg[m][1][r] * inv_l;
             }
         }
     }

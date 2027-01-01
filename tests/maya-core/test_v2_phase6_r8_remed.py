@@ -244,7 +244,7 @@ class DeviceAndPackSelection(AppCase):
             mock.patch.object(manager.InstallManager, "_detect_gpu_vendors", return_value=vendors),
             mock.patch.object(manager.InstallManager, "_detect_cuda_pack", return_value=cuda),
             mock.patch.object(manager, "probe_native_binary", return_value=output) as probe,
-            mock.patch.object(manager, "_run_binary_probe", return_value="maya-core 2.0.0"),
+            mock.patch.object(manager, "_run_binary_probe", return_value=f"maya-core {delivery.VERSION}"),
             mock.patch.object(manager, "run_native_builtin_inventory_check"),
             mock.patch.object(manager.InstallManager, "_download_signed_artifact", side_effect=self.download),
             mock.patch.object(manager.InstallManager, "fetch_and_verify_index", return_value=(self.stage.index, "fixture")),

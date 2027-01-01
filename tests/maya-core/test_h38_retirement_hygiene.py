@@ -21,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from tools import check_legacy_retirement as gate  # noqa: E402
 
+VERSION = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
 _TEST_RETIRED_CODENAME = codecs.decode("fgengn", "rot_13")
 _TEST_LEGACY_SLUG = "project-" + "maya"
 
@@ -153,6 +154,19 @@ class TestH38RetirementHygiene(unittest.TestCase):
             self.assertIn(".gitignore", files)
             self.assertIn("legacy_codename", kinds)
             self.assertIn("legacy_reference", kinds)
+
+    def test_full_1a_distinguishes_ds4_profile_directory_from_executables(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "policy.cpp").write_text(
+                'std::filesystem::create_directories(dir / "maya-ds4");\n'
+                'auto profile = dir / "maya-ds4" / "expert-profile.bin";\n'
+                'run("maya-ds4"); // maya-ds4/expert-profile.bin\n'
+                'run("maya-ds4.exe");\n',
+                encoding="utf-8",
+            )
+            findings = gate.check_retired(root, ["all"], mode="full-1a")
+            self.assertEqual([(f["line"], f["match"]) for f in findings], [(3, "maya-ds4"), (4, "maya-ds4.exe")])
 
     def test_legacy_slug_url_audit_and_neutral_cli_alias(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -310,8 +324,8 @@ class TestH38RetirementHygiene(unittest.TestCase):
             import hashlib
             from unittest import mock
 
-            whl = root / "maya_engine-2.0.0-py3-none-any.whl"
-            di = "maya_engine-2.0.0.dist-info"
+            whl = root / f"maya_engine-{VERSION}-py3-none-any.whl"
+            di = f"maya_engine-{VERSION}.dist-info"
             rec_rows: list[str] = []
             with zipfile.ZipFile(whl, "w") as zf:
                 for pyf in sorted((root / "maya_app").rglob("*")):
@@ -321,7 +335,7 @@ class TestH38RetirementHygiene(unittest.TestCase):
                         zf.writestr(arc, data)
                         h_b64 = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
                         rec_rows.append(f"{arc},sha256={h_b64},{len(data)}")
-                meta_b = b"Metadata-Version: 2.1\nName: maya-engine\nVersion: 2.0.0\n"
+                meta_b = f"Metadata-Version: 2.1\nName: maya-engine\nVersion: {VERSION}\n".encode("utf-8")
                 whl_b = b"Wheel-Version: 1.0\nGenerator: bdist_wheel\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
                 ep_b = b"[console_scripts]\nmaya = maya_app.launch:main\nmaya-cli = maya_app.cli:main\n\n[gui_scripts]\nmaya-gui = maya_app.launch:gui_main\n"
                 for m_arc, m_b in ((f"{di}/METADATA", meta_b), (f"{di}/WHEEL", whl_b), (f"{di}/entry_points.txt", ep_b)):
@@ -338,7 +352,7 @@ class TestH38RetirementHygiene(unittest.TestCase):
 
             seed, pub = crypto.generate_ed25519_keypair(force_pure_python=True)
             plat = ri.current_platform_id()
-            url_base = "https://github.com/mw00/MayaEngine/releases/download/v2.0.0"
+            url_base = f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}"
 
             base = Path(td) / "clean"
             whl = _make_complete_tree(base)
@@ -349,11 +363,11 @@ class TestH38RetirementHygiene(unittest.TestCase):
             core_stub = Path(td) / "maya-core"
             core_stub.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56)
             core_stub.chmod(0o755)
-            core_zip = staged_dir / f"maya-core-2.0.0-{plat}.zip"
+            core_zip = staged_dir / f"maya-core-{VERSION}-{plat}.zip"
             with zipfile.ZipFile(core_zip, "w") as zf:
                 zf.writestr("maya-core", core_stub.read_bytes())
-                zf.writestr("core_manifest.json", json.dumps({"schema": 1, "version": "2.0.0", "entrypoint": "maya-core"}))
-            app_zip = staged_dir / f"maya-app-2.0.0-{plat}.zip"
+                zf.writestr("core_manifest.json", json.dumps({"schema": 1, "version": VERSION, "entrypoint": "maya-core"}))
+            app_zip = staged_dir / f"maya-app-{VERSION}-{plat}.zip"
             with zipfile.ZipFile(app_zip, "w") as zf:
                 zf.writestr(f"app/{whl.name}", whl.read_bytes())
 
@@ -361,26 +375,26 @@ class TestH38RetirementHygiene(unittest.TestCase):
                 "schema": 2,
                 "channel": "production",
                 "dry_run": False,
-                "version": "2.0.0",
+                "version": VERSION,
                 "platform": plat,
                 "module_abi": {"major": 1, "minor": 0},
                 "backend_abi_major": 1,
                 "abi_semver": "1.0.0",
                 "repo": "mw00/MayaEngine",
                 "repo_id": 1407997858,
-                "core": {"latest": "2.0.0", "2.0.0": {"version": "2.0.0", "filename": core_zip.name, "entrypoint": "maya-core", "url": f"{url_base}/{core_zip.name}", "sha256": crypto.sha256_file(core_zip), "size": core_zip.stat().st_size}},
-                "app": {"latest": "2.0.0", "2.0.0": {"version": "2.0.0", "filename": app_zip.name, "url": f"{url_base}/{app_zip.name}", "sha256": crypto.sha256_file(app_zip), "size": app_zip.stat().st_size}},
-                "packs": {"cuda12": {"latest": "2.0.0", "2.0.0": {"version": "2.0.0", "backend_abi_major": 1, "url": f"{url_base}/p.zip", "sha256": "c" * 64, "size": 10}}},
+                "core": {"latest": VERSION, VERSION: {"version": VERSION, "filename": core_zip.name, "entrypoint": "maya-core", "url": f"{url_base}/{core_zip.name}", "sha256": crypto.sha256_file(core_zip), "size": core_zip.stat().st_size}},
+                "app": {"latest": VERSION, VERSION: {"version": VERSION, "filename": app_zip.name, "url": f"{url_base}/{app_zip.name}", "sha256": crypto.sha256_file(app_zip), "size": app_zip.stat().st_size}},
+                "packs": {"cuda12": {"latest": VERSION, VERSION: {"version": VERSION, "backend_abi_major": 1, "url": f"{url_base}/p.zip", "sha256": "c" * 64, "size": 10}}},
                 "modules": {
-                    mid: {"latest": "2.0.0", "2.0.0": {"version": "2.0.0", "url": f"{url_base}/m-{mid}.zip", "sha256": "d" * 64, "size": 10}}
+                    mid: {"latest": VERSION, VERSION: {"version": VERSION, "url": f"{url_base}/m-{mid}.zip", "sha256": "d" * 64, "size": 10}}
                     for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")
                 },
                 "releases": {
-                    "2.0.0": {
-                        "core": "2.0.0",
-                        "app": "2.0.0",
+                    VERSION: {
+                        "core": VERSION,
+                        "app": VERSION,
                         "packs": ["cuda12"],
-                        "modules": {mid: "2.0.0" for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")},
+                        "modules": {mid: VERSION for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")},
                         "platform": plat,
                     }
                 },
@@ -404,7 +418,7 @@ class TestH38RetirementHygiene(unittest.TestCase):
                 "core_bin": core_stub,
                 "require_stage_release_binding": False,
             }
-            fake_ver_proc = subprocess.CompletedProcess([str(core_stub), "--version"], 0, "maya-core 2.0.0\n", "")
+            fake_ver_proc = subprocess.CompletedProcess([str(core_stub), "--version"], 0, f"maya-core {VERSION}\n", "")
 
             with mock.patch("tools.check_version_consistency.subprocess.run", return_value=fake_ver_proc):
                 # Clean baseline passes (A16 + L1 P1-05: release_mode enforces full version gate + installed_tree digest match)
@@ -466,8 +480,8 @@ class TestH38RetirementHygiene(unittest.TestCase):
                             if rel == f"maya_app/web/{REQUIRED_WEB_RESOURCES[0]}":
                                 continue
                             zf.write(pyf, rel)
-                    zf.writestr("maya_engine-2.0.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: maya-engine\nVersion: 2.0.0\n")
-                    zf.writestr("maya_engine-2.0.0.dist-info/entry_points.txt", "[console_scripts]\nmaya = maya_app.launch:main\nmaya-cli = maya_app.cli:main\n[gui_scripts]\nmaya-gui = maya_app.launch:gui_main\n")
+                    zf.writestr(f"maya_engine-{VERSION}.dist-info/METADATA", f"Metadata-Version: 2.1\nName: maya-engine\nVersion: {VERSION}\n")
+                    zf.writestr(f"maya_engine-{VERSION}.dist-info/entry_points.txt", "[console_scripts]\nmaya = maya_app.launch:main\nmaya-cli = maya_app.cli:main\n[gui_scripts]\nmaya-gui = maya_app.launch:gui_main\n")
                 f_bwhl = gate.check_hygiene(base, release_mode=True, built_package=bad_whl, **rel_kw)
                 self.assertIn("incomplete_built_package", {f["kind"] for f in f_bwhl})
 

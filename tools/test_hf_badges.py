@@ -151,6 +151,9 @@ class HfBadgesTest(unittest.TestCase):
         from maya_app.install import crypto
         from tools import check_version_consistency as VC
 
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        major, minor, _ = version.split(".", 2)
+        next_version = f"{major}.{int(minor) + 1}.0"
         surfaces = [
             "pyproject.toml",
             "maya_app/__init__.py",
@@ -189,8 +192,8 @@ class HfBadgesTest(unittest.TestCase):
                 _clone_surfaces(tdir)
                 p = tdir / rel
                 txt = p.read_text(encoding="utf-8")
-                self.assertIn("2.0.0", txt, f"expected 2.0.0 in {rel}")
-                p.write_text(txt.replace("2.0.0", "2.9.9"), encoding="utf-8")
+                self.assertIn(version, txt, f"expected {version} in {rel}")
+                p.write_text(txt.replace(version, next_version), encoding="utf-8")
                 res = VC.check_version_consistency(tdir)
                 self.assertFalse(res["passed"], f"mutating {rel} should fail version consistency")
                 self.assertTrue(
@@ -206,14 +209,14 @@ class HfBadgesTest(unittest.TestCase):
             self.assertIn("core_bin", miss_surfaces)
             self.assertIn("staged_release_dir", miss_surfaces)
 
-            # Two-version signed index where 2.0.0 exists ONLY in releases history while current selected version is 2.1.0 MUST FAIL!
+            # A matching historical entry cannot approve a different selected release.
             seed, pub = crypto.generate_ed25519_keypair(force_pure_python=True)
-            url_base = "https://github.com/mw00/MayaEngine/releases/download/v2.1.0"
+            url_base = f"https://github.com/mw00/MayaEngine/releases/download/v{next_version}"
             two_ver_raw = {
                 "schema": 2,
                 "channel": "production",
                 "dry_run": False,
-                "version": "2.1.0",
+                "version": next_version,
                 "platform": "linux-x86_64",
                 "module_abi": {"major": 1, "minor": 0},
                 "backend_abi_major": 1,
@@ -221,33 +224,33 @@ class HfBadgesTest(unittest.TestCase):
                 "repo": "mw00/MayaEngine",
                 "repo_id": 1407997858,
                 "core": {
-                    "latest": "2.1.0",
-                    "2.0.0": {"version": "2.0.0", "entrypoint": "maya-core", "url": f"{url_base}/c20.zip", "sha256": "a" * 64, "size": 10},
-                    "2.1.0": {"version": "2.1.0", "entrypoint": "maya-core", "url": f"{url_base}/c21.zip", "sha256": "b" * 64, "size": 10},
+                    "latest": next_version,
+                    version: {"version": version, "entrypoint": "maya-core", "url": f"{url_base}/c20.zip", "sha256": "a" * 64, "size": 10},
+                    next_version: {"version": next_version, "entrypoint": "maya-core", "url": f"{url_base}/c21.zip", "sha256": "b" * 64, "size": 10},
                 },
                 "app": {
-                    "latest": "2.1.0",
-                    "2.0.0": {"version": "2.0.0", "url": f"{url_base}/a20.zip", "sha256": "c" * 64, "size": 10},
-                    "2.1.0": {"version": "2.1.0", "url": f"{url_base}/a21.zip", "sha256": "d" * 64, "size": 10},
+                    "latest": next_version,
+                    version: {"version": version, "url": f"{url_base}/a20.zip", "sha256": "c" * 64, "size": 10},
+                    next_version: {"version": next_version, "url": f"{url_base}/a21.zip", "sha256": "d" * 64, "size": 10},
                 },
                 "packs": {
                     "cuda12": {
-                        "latest": "2.1.0",
-                        "2.0.0": {"version": "2.0.0", "backend_abi_major": 1, "url": f"{url_base}/p20.zip", "sha256": "e" * 64, "size": 10},
-                        "2.1.0": {"version": "2.1.0", "backend_abi_major": 1, "url": f"{url_base}/p21.zip", "sha256": "e" * 64, "size": 10},
+                        "latest": next_version,
+                        version: {"version": version, "backend_abi_major": 1, "url": f"{url_base}/p20.zip", "sha256": "e" * 64, "size": 10},
+                        next_version: {"version": next_version, "backend_abi_major": 1, "url": f"{url_base}/p21.zip", "sha256": "e" * 64, "size": 10},
                     }
                 },
                 "modules": {
                     mid: {
-                        "latest": "2.1.0",
-                        "2.0.0": {"version": "2.0.0", "url": f"{url_base}/m20-{mid}.zip", "sha256": "f" * 64, "size": 10},
-                        "2.1.0": {"version": "2.1.0", "url": f"{url_base}/m21-{mid}.zip", "sha256": "f" * 64, "size": 10},
+                        "latest": next_version,
+                        version: {"version": version, "url": f"{url_base}/m20-{mid}.zip", "sha256": "f" * 64, "size": 10},
+                        next_version: {"version": next_version, "url": f"{url_base}/m21-{mid}.zip", "sha256": "f" * 64, "size": 10},
                     }
                     for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")
                 },
                 "releases": {
-                    "2.0.0": {"core": "2.0.0", "app": "2.0.0", "packs": ["cuda12"], "modules": {mid: "2.0.0" for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")}, "platform": "linux-x86_64"},
-                    "2.1.0": {"core": "2.1.0", "app": "2.1.0", "packs": ["cuda12"], "modules": {mid: "2.1.0" for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")}, "platform": "linux-x86_64"},
+                    version: {"core": version, "app": version, "packs": ["cuda12"], "modules": {mid: version for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")}, "platform": "linux-x86_64"},
+                    next_version: {"core": next_version, "app": next_version, "packs": ["cuda12"], "modules": {mid: next_version for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")}, "platform": "linux-x86_64"},
                 },
             }
             bad_idx = crypto.sign_index(two_ver_raw, seed, key_id="maya-v2-test", force_pure_python=True)
@@ -256,32 +259,32 @@ class HfBadgesTest(unittest.TestCase):
             rg_hist = VC.check_version_consistency(
                 clean,
                 signed_index_path=bad_idx_path,
-                binary_version="2.0.0",
+                binary_version=version,
                 public_key=pub,
                 release_gate=True,
                 production_index=True,
             )
-            self.assertFalse(rg_hist["passed"], "historical 2.0.0 entry must NOT satisfy current version 2.1.0")
+            self.assertFalse(rg_hist["passed"], "a historical version must not satisfy the selected release")
             self.assertTrue(any(f["surface"] == "signed_index:version" for f in rg_hist["findings"]), rg_hist["findings"])
 
             # Caller-only binary_version without real core_bin + staged_release_dir MUST fail release_gate=True (A16 + L1 P2-01)!
             good_raw = dict(two_ver_raw)
-            good_raw["version"] = "2.0.0"
-            good_raw["core"] = {"latest": "2.0.0", "2.0.0": two_ver_raw["core"]["2.0.0"]}
-            good_raw["app"] = {"latest": "2.0.0", "2.0.0": two_ver_raw["app"]["2.0.0"]}
-            good_raw["packs"] = {"cuda12": {"latest": "2.0.0", "2.0.0": {"version": "2.0.0", "backend_abi_major": 1, "url": f"{url_base}/p20.zip", "sha256": "e" * 64, "size": 10}}}
+            good_raw["version"] = version
+            good_raw["core"] = {"latest": version, version: two_ver_raw["core"][version]}
+            good_raw["app"] = {"latest": version, version: two_ver_raw["app"][version]}
+            good_raw["packs"] = {"cuda12": {"latest": version, version: {"version": version, "backend_abi_major": 1, "url": f"{url_base}/p20.zip", "sha256": "e" * 64, "size": 10}}}
             good_raw["modules"] = {
-                mid: {"latest": "2.0.0", "2.0.0": {"version": "2.0.0", "url": f"{url_base}/m20-{mid}.zip", "sha256": "f" * 64, "size": 10}}
+                mid: {"latest": version, version: {"version": version, "url": f"{url_base}/m20-{mid}.zip", "sha256": "f" * 64, "size": 10}}
                 for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")
             }
-            good_raw["releases"] = {"2.0.0": {"core": "2.0.0", "app": "2.0.0", "packs": ["cuda12"], "modules": {mid: "2.0.0" for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")}, "platform": "linux-x86_64"}}
+            good_raw["releases"] = {version: {"core": version, "app": version, "packs": ["cuda12"], "modules": {mid: version for mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4")}, "platform": "linux-x86_64"}}
             good_idx = crypto.sign_index(good_raw, seed, key_id="maya-v2-test", force_pure_python=True)
             good_idx_path = base / "good_index.json"
             good_idx_path.write_text(json.dumps(good_idx), encoding="utf-8")
             rg_no_stage = VC.check_version_consistency(
                 clean,
                 signed_index_path=good_idx_path,
-                binary_version="2.0.0",
+                binary_version=version,
                 public_key=pub,
                 release_gate=True,
                 production_index=True,
@@ -300,14 +303,14 @@ class HfBadgesTest(unittest.TestCase):
             stage_dir = base / "staged_fixture"
             stage_dir.mkdir()
             core_exe = base / "maya-core"
-            core_bytes = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'maya-core 2.0.0'; exit 0; fi\necho 'packs: cpu cuda12'\n"
+            core_bytes = f"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'maya-core {version}'; exit 0; fi\necho 'packs: cpu cuda12'\n".encode("utf-8")
             core_exe.write_bytes(core_bytes)
             _os.chmod(core_exe, _stat.S_IRWXU)
-            core_zip = stage_dir / "maya-core-2.0.0-linux-x86_64.zip"
+            core_zip = stage_dir / f"maya-core-{version}-linux-x86_64.zip"
             with _zipfile.ZipFile(core_zip, "w") as zf:
                 zf.writestr("maya-core", core_bytes)
-                zf.writestr("core_manifest.json", json.dumps({"schema": 1, "version": "2.0.0", "entrypoint": "maya-core"}))
-            app_zip = stage_dir / "maya-app-2.0.0.zip"
+                zf.writestr("core_manifest.json", json.dumps({"schema": 1, "version": version, "entrypoint": "maya-core"}))
+            app_zip = stage_dir / f"maya-app-{version}.zip"
             ui_bytes = (ROOT / "maya_app" / "web" / "index.html").read_bytes()
             settings_bytes = (ROOT / "maya_app" / "web" / "settings.js").read_bytes()
             init_bytes = (ROOT / "maya_app" / "__init__.py").read_bytes()
@@ -317,9 +320,9 @@ class HfBadgesTest(unittest.TestCase):
                 zf.writestr("app/maya_app/web/settings.js", settings_bytes)
             staged_raw = dict(good_raw)
             staged_raw["core"] = {
-                "latest": "2.0.0",
-                "2.0.0": {
-                    "version": "2.0.0",
+                "latest": version,
+                version: {
+                    "version": version,
                     "entrypoint": "maya-core",
                     "filename": core_zip.name,
                     "url": f"{url_base}/{core_zip.name}",
@@ -328,9 +331,9 @@ class HfBadgesTest(unittest.TestCase):
                 },
             }
             staged_raw["app"] = {
-                "latest": "2.0.0",
-                "2.0.0": {
-                    "version": "2.0.0",
+                "latest": version,
+                version: {
+                    "version": version,
                     "filename": app_zip.name,
                     "url": f"{url_base}/{app_zip.name}",
                     "sha256": _hashlib.sha256(app_zip.read_bytes()).hexdigest(),
@@ -350,7 +353,7 @@ class HfBadgesTest(unittest.TestCase):
             self.assertFalse(rg_fixture["passed"], "3-file app fixture + shell script must NOT pass release_gate")
             self.assertFalse(rg_fixture["release_approved"], "fixture must NEVER gain release_approved=True")
 
-            # Real production approval requires native-magic binary + full 35-module runnable app + matching staged index
+            # Real production approval requires native-magic binary + full runnable app + matching staged index
             # (and matching embedded Linux installer payload when --linux-installer is verified).
             stage_prod = base / "staged_prod"
             stage_prod.mkdir()
@@ -358,11 +361,11 @@ class HfBadgesTest(unittest.TestCase):
             native_bytes = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56
             native_exe.write_bytes(native_bytes)
             _os.chmod(native_exe, _stat.S_IRWXU)
-            core_zip_p = stage_prod / "maya-core-2.0.0-linux-x86_64.zip"
+            core_zip_p = stage_prod / f"maya-core-{version}-linux-x86_64.zip"
             with _zipfile.ZipFile(core_zip_p, "w") as zf:
                 zf.writestr("maya-core-elf", native_bytes)
-                zf.writestr("core_manifest.json", json.dumps({"schema": 1, "version": "2.0.0", "entrypoint": "maya-core-elf"}))
-            app_zip_p = stage_prod / "maya-app-2.0.0-linux-x86_64.zip"
+                zf.writestr("core_manifest.json", json.dumps({"schema": 1, "version": version, "entrypoint": "maya-core-elf"}))
+            app_zip_p = stage_prod / f"maya-app-{version}-linux-x86_64.zip"
             src_app = ROOT / "maya_app"
             with _zipfile.ZipFile(app_zip_p, "w") as zf:
                 for p in sorted(src_app.rglob("*")):
@@ -373,18 +376,18 @@ class HfBadgesTest(unittest.TestCase):
                         continue
                     zf.writestr(f"app/maya_app/{rel}", p.read_bytes())
             # Real pack & 6-model archives so InstallManager verifies the embedded offline bundle genuinely (A16 / L1 P2-01)
-            pack_zip_p = stage_prod / "maya-pack-cuda12-2.0.0-linux-x86_64.zip"
+            pack_zip_p = stage_prod / f"maya-pack-cuda12-{version}-linux-x86_64.zip"
             with _zipfile.ZipFile(pack_zip_p, "w") as zf:
                 zf.writestr("packs/cuda12/maya-backend-cuda12.so", native_bytes)
                 zf.writestr(
                     "packs/cuda12/pack_manifest.json",
-                    json.dumps({"schema": 1, "id": "cuda12", "version": "2.0.0", "backend_abi_major": 1, "library": "maya-backend-cuda12.so"}),
+                    json.dumps({"schema": 1, "id": "cuda12", "version": version, "backend_abi_major": 1, "library": "maya-backend-cuda12.so"}),
                 )
             prod_raw = dict(good_raw)
             prod_raw["core"] = {
-                "latest": "2.0.0",
-                "2.0.0": {
-                    "version": "2.0.0",
+                "latest": version,
+                version: {
+                    "version": version,
                     "entrypoint": "maya-core-elf",
                     "filename": core_zip_p.name,
                     "url": f"{url_base}/{core_zip_p.name}",
@@ -393,9 +396,9 @@ class HfBadgesTest(unittest.TestCase):
                 },
             }
             prod_raw["app"] = {
-                "latest": "2.0.0",
-                "2.0.0": {
-                    "version": "2.0.0",
+                "latest": version,
+                version: {
+                    "version": version,
                     "filename": app_zip_p.name,
                     "url": f"{url_base}/{app_zip_p.name}",
                     "sha256": _hashlib.sha256(app_zip_p.read_bytes()).hexdigest(),
@@ -404,9 +407,9 @@ class HfBadgesTest(unittest.TestCase):
             }
             prod_raw["packs"] = {
                 "cuda12": {
-                    "latest": "2.0.0",
-                    "2.0.0": {
-                        "version": "2.0.0",
+                    "latest": version,
+                    version: {
+                        "version": version,
                         "backend_abi_major": 1,
                         "filename": pack_zip_p.name,
                         "url": f"{url_base}/{pack_zip_p.name}",
@@ -417,15 +420,15 @@ class HfBadgesTest(unittest.TestCase):
             }
             prod_mods: dict = {}
             for _mid in ("qwen4moe", "ik2", "hy4", "nemochonk", "glm53", "ds4"):
-                _mzip = stage_prod / f"maya-mod-{_mid}-2.0.0-linux-x86_64.zip"
+                _mzip = stage_prod / f"maya-mod-{_mid}-{version}-linux-x86_64.zip"
                 _mraw = (ROOT / "maya_app" / "resources" / "models" / _mid / "manifest.json").read_bytes()
                 with _zipfile.ZipFile(_mzip, "w") as zf:
                     zf.writestr("manifest.json", _mraw)
                     zf.writestr(f"maya-model-{_mid}.so", native_bytes)
                 prod_mods[_mid] = {
-                    "latest": "2.0.0",
-                    "2.0.0": {
-                        "version": "2.0.0",
+                    "latest": version,
+                    version: {
+                        "version": version,
                         "filename": _mzip.name,
                         "url": f"{url_base}/{_mzip.name}",
                         "sha256": _hashlib.sha256(_mzip.read_bytes()).hexdigest(),
@@ -448,9 +451,9 @@ class HfBadgesTest(unittest.TestCase):
                 prod_idx,
                 stage_prod,
                 public_key=pub,
-                core_versions=["2.0.0"],
-                pack_versions={"cuda12": ["2.0.0"]},
-                module_versions={_mid: ["2.0.0"] for _mid in prod_mods},
+                core_versions=[version],
+                pack_versions={"cuda12": [version]},
+                module_versions={_mid: [version] for _mid in prod_mods},
                 include_app=True,
             )
             # Build a REAL production Linux installer via build-installer.sh (A16 + L1 P2-01)!
@@ -474,7 +477,7 @@ class HfBadgesTest(unittest.TestCase):
             old_pin = next(iter(_ri_mod.PINNED_RELEASE_PUBLIC_KEYS.values()))
             ri_f.write_text(ri_f.read_text(encoding="utf-8").replace(old_pin, pub.hex()), encoding="utf-8")
 
-            inst_sh = base / "MayaEngine-2.0.0-linux-x86_64.sh"
+            inst_sh = base / f"MayaEngine-{version}-linux-x86_64.sh"
             key_file = base / "installer.seed"
             key_file.write_bytes(seed)
             key_file.chmod(0o600)
@@ -497,7 +500,7 @@ class HfBadgesTest(unittest.TestCase):
             self.assertEqual(bproc.returncode, 0, f"build-installer.sh failed: {bproc.stderr}\n{bproc.stdout}")
             self.assertTrue(Path(str(inst_sh) + ".sig").is_file())
 
-            fake_proc = _subprocess.CompletedProcess([str(native_exe), "--version"], 0, "maya-core 2.0.0\n", "")
+            fake_proc = _subprocess.CompletedProcess([str(native_exe), "--version"], 0, f"maya-core {version}\n", "")
             with _mock.patch("subprocess.run", return_value=fake_proc):
                 rg_ok = VC.check_version_consistency(
                     clean,
@@ -515,7 +518,7 @@ class HfBadgesTest(unittest.TestCase):
             # Mutating the embedded Linux installer payload index MUST revoke release_approved!
             bad_bundle_buf = _io.BytesIO()
             with _zipfile.ZipFile(bad_bundle_buf, "w") as bzf:
-                bzf.writestr("index.json", b'{"version": "2.0.0", "tampered": true}')
+                bzf.writestr("index.json", json.dumps({"version": version, "tampered": True}).encode("utf-8"))
             bad_tar_buf = _io.BytesIO()
             with _tarfile.open(fileobj=bad_tar_buf, mode="w:gz") as tf:
                 ti = _tarfile.TarInfo("release-bundle.zip")
@@ -523,10 +526,10 @@ class HfBadgesTest(unittest.TestCase):
                 ti.size = len(bdata)
                 tf.addfile(ti, _io.BytesIO(bdata))
             bad_payload = bad_tar_buf.getvalue()
-            bad_inst = base / "MayaEngine-2.0.0-bad.sh"
+            bad_inst = base / f"MayaEngine-{version}-bad.sh"
             bad_hdr = (
                 "#!/bin/sh\n"
-                'INSTALLER_VERSION="2.0.0"\n'
+                f'INSTALLER_VERSION="{version}"\n'
                 f'EXPECTED_PAYLOAD_SHA256="{_hashlib.sha256(bad_payload).hexdigest()}"\n'
                 'BUILD_ALLOW_DEV="0"\n'
                 "exit 0\n"
