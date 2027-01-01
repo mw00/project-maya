@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/mongrelkv.md
 """Clean-room Python 3.10+ serving package for Maya-Core."""
 
 from __future__ import annotations
@@ -82,6 +83,12 @@ from .models_control import (
     ModelsControlError,
     ModelsController,
 )
+from .mongrelkv import (
+    MongrelKVPageStore,
+    MongrelKVPolicy,
+    MongrelKVRequestError,
+    load_hmac_key_file,
+)
 
 __all__ = [
     "ACTION_CLOSE_THINKING",
@@ -117,6 +124,9 @@ __all__ = [
     "MayaHTTPServer",
     "MayaRequestHandler",
     "ModelsControlError",
+    "MongrelKVPageStore",
+    "MongrelKVPolicy",
+    "MongrelKVRequestError",
     "EngineSupervisor",
     "MCPCallResult",
     "MCPConfigError",
@@ -154,6 +164,7 @@ __all__ = [
     "detect_legacy_kind",
     "detect_tool_loop",
     "format_gen_line",
+    "load_hmac_key_file",
     "normalize_message_text",
     "parse_done_fields",
     "parse_info_line",

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Spec: docs/maya-core/spec/modules.md
+// Spec: docs/maya-core/spec/mongrelkv.md
 // Project Maya - Maya-Core
 //
 // The protocol loop (q4_serve.h; docs/maya-core/PROTOCOL.md). The reader thread applies the control lines and queues
@@ -12,6 +13,7 @@
 
 #include "q4_convo.h"
 #include "q4_mmproj.h"
+#include "q4_mongrelkv.h"
 #include "q4_os.h"
 #include "q4_sampler.h"
 #include "q4_vision.h"
@@ -314,6 +316,21 @@ struct gen_req {
     int32_t              slot = -1;          // slot=<N> / id_slot=<N>: -1 = auto, 0..n_par-1 = pin to slot (#1863)
     std::vector<std::vector<int32_t>> starts;  // starts= (3.2): the answer opens with one of these
     draft_params         draft;              // the start's drafting with this request's keys over it
+    // MongrelKV per-request fields (all empty/default when disabled -> zero overhead)
+    std::string          mk_path;
+    std::string          mk_b64;
+    bool                 mk_has_pos_offset = false;
+    int64_t              mk_pos_offset     = 0;
+    std::string          mk_tenant         = "default";
+    bool                 mk_has_tenant     = false;
+    bool                 mk_has_crc32      = false;
+    uint32_t             mk_crc32          = 0;
+    std::string          mk_sha256;
+    std::string          cache_salt;
+
+    bool has_mongrel_kv() const {
+        return !mk_path.empty() || !mk_b64.empty() || mk_has_pos_offset || mk_has_tenant || mk_has_crc32 || !mk_sha256.empty();
+    }
 
     void reset() {
         geni    = false;
@@ -342,8 +359,70 @@ struct gen_req {
         keep       = true;
         slot       = -1;
         starts.clear();
+        mk_path.clear();
+        mk_b64.clear();
+        mk_has_pos_offset = false;
+        mk_pos_offset     = 0;
+        mk_tenant         = "default";
+        mk_has_tenant     = false;
+        mk_has_crc32      = false;
+        mk_crc32          = 0;
+        mk_sha256.clear();
+        cache_salt.clear();
     }
 };
+
+bool percent_decode_path(const std::string & in, std::string & out) {
+    out.clear();
+    out.reserve(in.size());
+    auto hex_v = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%') {
+            if (i + 2 >= in.size()) {
+                return false;
+            }
+            const int hi = hex_v(in[i + 1]);
+            const int lo = hex_v(in[i + 2]);
+            if (hi < 0 || lo < 0) {
+                return false;
+            }
+            const unsigned char b = (unsigned char) ((hi << 4) | lo);
+            if (b == 0u) {
+                return false;  // reject encoded NUL byte
+            }
+            out.push_back((char) b);
+            i += 2;
+        } else {
+            if (in[i] == '\0') {
+                return false;
+            }
+            out.push_back(in[i]);
+        }
+    }
+    return !out.empty();
+}
+
+bool parse_hex_u32(const std::string & s, uint32_t & out) {
+    if (s.empty() || s.size() > 8) {
+        return false;
+    }
+    uint32_t v = 0;
+    for (char c : s) {
+        uint32_t d = 0;
+        if (c >= '0' && c <= '9') d = (uint32_t) (c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t) (c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t) (c - 'A' + 10);
+        else return false;
+        v = (v << 4) | d;
+    }
+    out = v;
+    return true;
+}
 
 // One of a sorted id list (the soft close's tables, 6.4).
 bool in_table(const std::vector<int32_t> & ids, int32_t id) {
@@ -613,6 +692,46 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
                 return bad("a whole number >= -1 is needed (-1: auto, 0..N-1: pin to slot)");
             }
             r.slot = (int32_t) v;
+        } else if (k == "mongrel_kv_path") {
+            if (!percent_decode_path(val, r.mk_path)) {
+                return bad("a valid non-empty percent-encoded page path without NUL bytes is needed");
+            }
+        } else if (k == "mongrel_kv_b64") {
+            if (val.empty()) {
+                return bad("a non-empty base64 payload is needed");
+            }
+            r.mk_b64 = val;
+        } else if (k == "mongrel_kv_pos_offset") {
+            if (!whole() || v < 0 || v > (int64_t) UINT32_MAX) {
+                return bad("a non-negative 32-bit integer is needed");
+            }
+            r.mk_has_pos_offset = true;
+            r.mk_pos_offset     = v;
+        } else if (k == "mongrel_kv_tenant") {
+            std::string decoded_tenant;
+            if (!percent_decode_path(val, decoded_tenant) || decoded_tenant.size() > 128u) {
+                return bad("a valid non-empty tenant id (<= 128 chars) without NUL bytes is needed");
+            }
+            r.mk_tenant     = std::move(decoded_tenant);
+            r.mk_has_tenant = true;
+        } else if (k == "mongrel_kv_crc32") {
+            uint32_t crc = 0;
+            if (!parse_hex_u32(val, crc)) {
+                return bad("an 8-digit hex IEEE CRC32 value is needed");
+            }
+            r.mk_has_crc32 = true;
+            r.mk_crc32     = crc;
+        } else if (k == "mongrel_kv_sha256") {
+            if (val.size() != 64u) {
+                return bad("a 64-digit hex SHA-256 digest is needed");
+            }
+            r.mk_sha256 = val;
+        } else if (k == "cache_salt") {
+            std::string decoded_salt;
+            if (!percent_decode_path(val, decoded_salt)) {
+                return bad("a valid non-empty percent-encoded cache_salt without NUL bytes is needed");
+            }
+            r.cache_salt = mongrelkv_escape_standard_salt(decoded_salt);
         } else {
             // the drafting's keys (q4_draft.h); any other key is a later one or another engine's (3.2): ignored
             std::string e2;
@@ -1506,6 +1625,11 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     if (opt.ablate_loaded) {
         l += strf(" ablate=1 ablate_default=%d", opt.ablate_default ? 1 : 0);
     }
+#if Q4_ENABLE_MONGRELKV
+    if (opt.mongrelkv.enabled()) {
+        l += " mongrel_kv=1 mongrel_kv_formats=mhsp_v1,mhsp_v2";
+    }
+#endif
     // the conversation state's size (7.5): kv_cap, one conversation at the full context; the watchdog (1.6)
     l += " kv_cap=" + num(kv_cap_mib(be, opt), 3) + " watchdog_s=" + strf("%g", std::max(0.0, opt.watchdog_s));
     // where the weights are read from (ik2's INFO path=, the same key with this build's one value)
@@ -1931,6 +2055,10 @@ struct serve_session::impl {
         std::shared_ptr<std::atomic<bool>> cancel_flag;  // Finding 08: live cancellation atomic for grouped verify
         uint64_t                            used = 0;       // when this slot was last used
         maya::exec::SingleTerminalEventLatch terminal_latch;  // D2: single terminal event per request owner
+        bool                 use_mk = false;
+        std::vector<uint8_t> mk_q4rs;
+        std::vector<int32_t> mk_prefix_ids;
+        std::string          mk_salt;
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
     std::vector<std::unique_ptr<mslot>> slots;
@@ -2745,6 +2873,18 @@ struct serve_session::impl {
             solo_settled = true;
             return;
         }
+        std::vector<uint8_t> mk_q4rs;
+        std::vector<int32_t> mk_prefix_ids;
+        std::string          mk_salt;
+        const bool           use_mk = r.has_mongrel_kv();
+        if (use_mk) {
+            why = prepare_mongrel_kv_req(r, mk_q4rs, mk_prefix_ids, mk_salt);
+            if (!why.empty()) {
+                refuse(why.c_str(), r.n_ids, idx);
+                solo_settled = true;
+                return;
+            }
+        }
 
         const int64_t    n = (int64_t) r.ids.size();
         backend_counters c0{};
@@ -2803,8 +2943,14 @@ struct serve_session::impl {
                 // #2215 + H41b: pass ordered image spans + digests into convo::prepare so KV trims cleanly to
                 // pic_mismatch (keeping valid earlier image/text prefix) instead of dropping all the way to 0.
                 const std::vector<convo_image_span> cv_spans = to_convo_spans(plan.spans);
-                if (r.keep && cv.live().empty()) last_picture_spans.clear();
-                reused = cv.prepare(r.ids, r.marks, ao.snap_at, opt.no_reuse || r.cold, cv_spans, r.keep);
+                if (use_mk) {
+                    cv.inject_mongrel_kv(mk_prefix_ids, mk_q4rs, mk_salt);
+                    reused = cv.prepare_mongrel_continuation(r.ids, r.marks, ao.snap_at);
+                    mk_q4rs.clear();
+                } else {
+                    if (r.keep && cv.live().empty()) last_picture_spans.clear();
+                    reused = cv.prepare(r.ids, r.marks, ao.snap_at, opt.no_reuse || r.cold, cv_spans, r.keep, r.cache_salt);
+                }
                 if (!r.keep) ao.snap_at.clear();
                 encode_prompt_pictures(plan, reused, req_cancel.get());
                 const std::vector<int64_t> snaps = ao.snap_at;  // the prompt's points, in id indices
@@ -2815,7 +2961,8 @@ struct serve_session::impl {
                 ao.logits              = logits_mode::last;
                 ao.logits_out          = &logits;
                 ao.chunk               = opt.prefill_chunk;
-                ao.allow_prefix_attach = !(opt.no_reuse || r.cold);
+                ao.allow_prefix_attach = !(opt.no_reuse || r.cold || use_mk || !r.cache_salt.empty());
+                ao.allow_prefix_seal   = !(use_mk || !r.cache_salt.empty());
                 logits.clear();
                 int64_t done_before = 0;  // the inputs of the pieces before this one (from `reused` on)
                 bool    quiet       = stopped_by != halt::none || out_broken;
@@ -3191,10 +3338,110 @@ struct serve_session::impl {
         return nullptr;
     }
 
+    // Validate & stage a MongrelKV request BEFORE mutating any sequence state (two-phase atomic).
+    // Returns "" on success, or an error string prefixed with `mongrel_kv:<status_code>: `.
+    std::string prepare_mongrel_kv_req(const gen_req & r, std::vector<uint8_t> & out_q4rs,
+                                       std::vector<int32_t> & out_prefix_ids, std::string & out_salt) const {
+        out_q4rs.clear();
+        out_prefix_ids.clear();
+        out_salt.clear();
+
+        auto fail = [](mongrelkv_status st, const std::string & msg) {
+            return std::string("mongrel_kv:") + mongrelkv_status_code(st) + ": " + msg;
+        };
+#if !Q4_ENABLE_MONGRELKV
+        (void) r;
+        return fail(mongrelkv_status::unsupported_architecture,
+                    "MongrelKV support is disabled in this build (-DQ4_ENABLE_MONGRELKV=OFF)");
+#else
+        if (!opt.mongrelkv.enabled()) {
+            return fail(mongrelkv_status::security_violation,
+                        "MongrelKV is disabled; start engine with --enable-mongrel-kv-dir");
+        }
+        if (r.geni) {
+            return fail(mongrelkv_status::invalid_request,
+                        "MongrelKV injection cannot be combined with GENI image prompts");
+        }
+        if (!r.mk_path.empty() && !r.mk_b64.empty()) {
+            return fail(mongrelkv_status::invalid_request,
+                        "cannot specify both mongrel_kv_path and mongrel_kv_b64");
+        }
+        if (r.mk_path.empty() && r.mk_b64.empty()) {
+            return fail(mongrelkv_status::invalid_request,
+                        "MongrelKV metadata keys require mongrel_kv_path or mongrel_kv_b64");
+        }
+        const hparams * hp = be.model_hparams() ? be.model_hparams() : opt.model_hp;
+        if (hp == nullptr || !be.state_io()) {
+            return fail(mongrelkv_status::unsupported_architecture,
+                        "active backend does not expose model geometry or state_io() for MongrelKV hydration");
+        }
+
+        mongrelkv_load_request lreq;
+        lreq.tenant_id = r.mk_tenant;
+        lreq.pos_offset = r.mk_pos_offset;
+        lreq.check_crc32 = r.mk_has_crc32;
+        lreq.expected_crc32 = r.mk_crc32;
+        lreq.expected_sha256 = r.mk_sha256;
+        if (!r.mk_b64.empty()) {
+            lreq.is_inline = true;
+            std::string b64_err;
+            const size_t cap = std::min<size_t>(opt.mongrelkv.max_inline_bytes, 256u * 1024u * 1024u);
+            if (!opt.mongrelkv.allow_inline_pages) {
+                return fail(mongrelkv_status::security_violation,
+                            "inline MongrelKV payloads are disabled by policy");
+            }
+            if (!mongrelkv_base64_decode(r.mk_b64, cap, lreq.inline_bytes, b64_err)) {
+                return fail(mongrelkv_status::invalid_request, "mongrel_kv_b64: " + b64_err);
+            }
+        } else {
+            lreq.is_inline = false;
+            lreq.page_path = r.mk_path;
+        }
+
+        mongrelkv_loaded_page loaded;
+        std::string merr;
+        const mongrelkv_status lst = mongrelkv_load_and_verify(opt.mongrelkv, lreq, loaded, merr);
+        if (lst != mongrelkv_status::ok) {
+            return fail(lst, merr);
+        }
+        if (loaded.format == mongrelkv_page_format::chsp) {
+            const mongrelkv_status cst = mongrelkv_validate_chsp_fail_closed(
+                loaded.wire_bytes.data(), loaded.wire_bytes.size(), opt.mongrelkv, merr);
+            return fail(cst, merr);
+        }
+        if (loaded.format == mongrelkv_page_format::mkkv) {
+            const mongrelkv_status mst = mongrelkv_validate_mkkv_fail_closed(
+                loaded.wire_bytes.data(), loaded.wire_bytes.size(), merr);
+            return fail(mst, merr);
+        }
+        if (loaded.format != mongrelkv_page_format::mhsp) {
+            return fail(mongrelkv_status::invalid_request, "unsupported MongrelKV page format");
+        }
+
+        uint32_t n_layers = 0;
+        const backend_info & bi = be.info();
+        const mongrelkv_status mst = mongrelkv_mhsp_to_q4rs(
+            loaded.wire_bytes.data(), loaded.wire_bytes.size(),
+            *hp, bi.kv_type, bi.mtp, n_ctx, lreq.pos_offset, opt.mongrelkv,
+            out_q4rs, out_prefix_ids, n_layers, merr);
+        if (mst != mongrelkv_status::ok) {
+            return fail(mst, merr);
+        }
+        if (r.ids.size() <= out_prefix_ids.size() ||
+            !std::equal(out_prefix_ids.begin(), out_prefix_ids.end(), r.ids.begin())) {
+            return fail(mongrelkv_status::invalid_request,
+                        "prompt token ids must extend the MHSP prefix tok_hist by at least one continuation token");
+        }
+        out_salt = loaded.isolation_salt;
+        return "";
+#endif
+    }
+
     // The conversation to take a request: when pinned_slot >= 0 (#1863), pin strictly to that slot (reporting
     // out-of-range or busy in slot_err); otherwise pick a free one whose state its prompt goes on from furthest,
     // else the least recently used.
-    mslot * slot_for(const std::vector<int32_t> & ids, int32_t pinned_slot, std::string & slot_err) {
+    mslot * slot_for(const std::vector<int32_t> & ids, int32_t pinned_slot, std::string & slot_err,
+                     bool is_mongrel_kv = false, const std::string & req_cache_salt = {}) {
         slot_err.clear();
         if (pinned_slot >= 0) {
             if (pinned_slot >= (int32_t) slots.size()) {
@@ -3215,10 +3462,24 @@ struct serve_session::impl {
             if (s.rid >= 0) {
                 continue;
             }
-            const std::vector<int32_t> & live = s.cv->live();
-            size_t                       pre  = 0;
-            while (pre < live.size() && pre < ids.size() && live[pre] == ids[pre]) {
-                ++pre;
+            if (is_mongrel_kv) {
+                // MongrelKV requests always replace slot state: prefer an empty or already-isolated LRU slot
+                // over evicting a warm standard-cached conversation slot.
+                const bool s_warm_std = s.cv->isolation_salt().empty() && !s.cv->live().empty();
+                const bool b_warm_std = best != nullptr && best->cv->isolation_salt().empty() && !best->cv->live().empty();
+                if (best == nullptr || (!s_warm_std && b_warm_std) ||
+                    (s_warm_std == b_warm_std && s.used < best->used)) {
+                    best = &s;
+                }
+                continue;
+            }
+            size_t pre = 0;
+            // Never prefix-match standard requests against a MongrelKV-isolated slot or a different cache_salt partition.
+            if (s.cv->isolation_salt().empty() && s.cv->cache_salt() == req_cache_salt) {
+                const std::vector<int32_t> & live = s.cv->live();
+                while (pre < live.size() && pre < ids.size() && live[pre] == ids[pre]) {
+                    ++pre;
+                }
             }
             if (best == nullptr || pre > best_pre || (pre == best_pre && s.used < best->used)) {
                 best     = &s;
@@ -3548,13 +3809,20 @@ struct serve_session::impl {
                                        s.r.keep);
             // #2215 + H41b: pass ordered image spans + digests into convo::prepare so KV trims cleanly to pic_mismatch.
             const std::vector<convo_image_span> cv_spans = to_convo_spans(s.plan.spans);
-            if (s.r.keep && s.cv->live().empty()) s.picture_spans.clear();
-            s.reused = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold, cv_spans, s.r.keep);
+            if (s.use_mk) {
+                s.cv->inject_mongrel_kv(s.mk_prefix_ids, s.mk_q4rs, s.mk_salt);
+                s.reused = s.cv->prepare_mongrel_continuation(s.r.ids, s.r.marks, s.snap_at);
+                s.mk_q4rs.clear();
+            } else {
+                if (s.r.keep && s.cv->live().empty()) s.picture_spans.clear();
+                s.reused = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold, cv_spans, s.r.keep, s.r.cache_salt);
+            }
             // Cross-slot immutable PrefixBlockPool + Q4RF checkpoint attachment (Unified Cache Phase 3):
             // when this slot starts empty, attach any shared prefix sealed by an active or completed sibling slot
             // so prefill runs strictly on divergent suffix tokens [reused .. len).
-            if (opt.prefix_sharing && !opt.no_reuse && !s.r.cold && !s.plan.has_pictures() && s.reused == 0 &&
-                be.prefix_sharing_enabled() && s.r.ids.size() > 1u) {
+            // Never attach shared prefixes for MongrelKV or salted requests (tenant/cache_salt isolation).
+            if (opt.prefix_sharing && !opt.no_reuse && !s.r.cold && !s.use_mk && s.r.cache_salt.empty() &&
+                !s.plan.has_pictures() && s.reused == 0 && be.prefix_sharing_enabled() && s.r.ids.size() > 1u) {
                 const int64_t attached = be.seq_attach_shared_prefix(
                     s.cv->seq(), s.r.ids.data(), (int64_t) s.r.ids.size(), s.cvec_on, s.ablate_on);
                 if (attached > 0 && attached < (int64_t) s.r.ids.size()) {
@@ -3592,7 +3860,8 @@ struct serve_session::impl {
         ao.chunk      = chunk;
         ao.cvec                = s.cvec_on;
         ao.ablate              = s.ablate_on;
-        ao.allow_prefix_attach = !(opt.no_reuse || s.r.cold);
+        ao.allow_prefix_attach = !(opt.no_reuse || s.r.cold || s.use_mk || !s.r.cache_salt.empty());
+        ao.allow_prefix_seal   = !(s.use_mk || !s.r.cache_salt.empty());
         ao.cancel              = slot_cancel.get();
         const int64_t skip = off - pc->at;
         seq_input     pin;
@@ -4341,7 +4610,7 @@ struct serve_session::impl {
             return;
         }
         std::string slot_err;
-        mslot * sp = slot_for(tmp.ids, tmp.slot, slot_err);
+        mslot * sp = slot_for(tmp.ids, tmp.slot, slot_err, tmp.has_mongrel_kv(), tmp.cache_salt);
         if (sp == nullptr) {
             // Finding 12: Keep admit_guard armed across strf allocation; refuse_rid(const char*) is noexcept.
             if (slot_err.empty()) {
@@ -4394,6 +4663,18 @@ struct serve_session::impl {
             rid_settled = true;
             return;
         }
+        const bool tmp_use_mk = tmp.has_mongrel_kv();
+        std::vector<uint8_t> tmp_mk_q4rs;
+        std::vector<int32_t> tmp_mk_prefix_ids;
+        std::string          tmp_mk_salt;
+        if (tmp_use_mk) {
+            why = prepare_mongrel_kv_req(tmp, tmp_mk_q4rs, tmp_mk_prefix_ids, tmp_mk_salt);
+            if (!why.empty()) {
+                refuse_rid(rid, why.c_str(), tmp.n_ids);
+                rid_settled = true;
+                return;
+            }
+        }
         s.rid = rid;
         s.terminal_latch.reset();
         s.has_err = false;
@@ -4401,6 +4682,10 @@ struct serve_session::impl {
         s.finish = "cancel";
         s.r      = std::move(tmp);
         s.plan   = std::move(tmp_plan);
+        s.use_mk        = tmp_use_mk;
+        s.mk_q4rs       = std::move(tmp_mk_q4rs);
+        s.mk_prefix_ids = std::move(tmp_mk_prefix_ids);
+        s.mk_salt       = std::move(tmp_mk_salt);
         // From this point on, `slot_error` / `slot_end` owns `rid`'s terminal event and retirement.
         rid_settled = true;
         // the watchdog (1.6) watches this request from now, as the single path's `watch` does

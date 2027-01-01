@@ -1,3 +1,5 @@
+// Spec: docs/maya-core/spec/mongrelkv.md
+// SPDX-License-Identifier: Apache-2.0
 // Project Maya - Maya-Core
 //
 // The compute backend: what the engine process (q4_serve, q4_main) asks of whatever holds the model and runs its
@@ -59,6 +61,7 @@ class q4_dev_ops;
 namespace q4 {
 
 class model;
+struct hparams;
 struct rgb_image;
 struct vision_output;
 
@@ -216,7 +219,8 @@ struct append_options {
     bool                 cvec          = false; // this call's inputs run with the loaded control vector
     bool                 ablate              = false; // ... with the refusal direction projected out of the writes
     bool                 verify_window       = false; // keep intermediate device state for window_keep()
-    bool                 allow_prefix_attach = true;  // false for cold=1 / no_reuse requests (P2.4)
+    bool                 allow_prefix_attach = true;  // false for cold=1 / no_reuse / MongrelKV / salted requests
+    bool                 allow_prefix_seal   = true;  // false for MongrelKV / salted requests (never publish to shared pool)
     // Sequence lengths at which a restore point is wanted, ascending, each above the sequence's length when the call
     // starts and at most its length after it. Steps end at each of them; a point that is not reached (a stop) is
     // not taken.
@@ -577,6 +581,7 @@ class backend {
         }
     }
     virtual bool vision_last_encode_used_gpu() const { return false; }
+    virtual const hparams * model_hparams() const { return nullptr; }
 };
 
 // --- the backends ----------------------------------------------------------------------------------------------

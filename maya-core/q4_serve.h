@@ -1,3 +1,5 @@
+// Spec: docs/maya-core/spec/mongrelkv.md
+// SPDX-License-Identifier: Apache-2.0
 // Project Maya - Maya-Core
 //
 // The engine's side of Maya's stdio protocol, as docs/maya-core/PROTOCOL.md describes it (written from that document;
@@ -72,6 +74,7 @@
 
 #include "q4_backend.h"
 #include "q4_draft.h"
+#include "q4_mongrelkv.h"
 
 #include <cstdint>
 #include <functional>
@@ -178,6 +181,10 @@ struct serve_options {
     std::string vision_off;         // why a --mmproj this start was given leaves pictures off ("" : none was given)
     int                       vision_threads = 0;  // the tower's threads (0: the backend's)
     uint64_t                  vision_cache_bytes = UINT64_MAX;  // UINT64_MAX: auto from host RAM / MAYA_VISION_CACHE_MIB; 0: off
+
+    // --- MongrelKV (opt-in; zero overhead when mongrelkv.enabled() is false) ------------------------------------
+    mongrelkv_policy          mongrelkv;
+    const hparams *           model_hp = nullptr;  // optional fallback when backend::model_hparams() is null
 };
 
 // Returns true when a picture covering prompt inputs [start, start + span_len) extends past the reused KV prefix

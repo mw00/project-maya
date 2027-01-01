@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Spec: docs/maya-core/spec/web-ui.md
+# Spec: docs/maya-core/spec/mongrelkv.md
 """Clean-room HTTP/1.1 chunked keep-alive server for Maya-Core.
 
 Exposes:
@@ -17,6 +18,7 @@ across mixed streaming and non-streaming requests.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -110,6 +112,7 @@ from .models_control import (
     ModelsControlError,
     ModelsController,
 )
+from . import mongrelkv as mongrelkv_srv
 
 MAYA_MAX_BODY_MIB_ENV = "MAYA_MAX_BODY_MIB"
 DEFAULT_MAX_BODY_MIB = 64.0
@@ -181,6 +184,8 @@ class _RuntimeSnapshot(tuple):
     generation: int
     was_running: bool
     engine_info: dict[str, Any]
+    active_spec: Any
+    active_config_file: str
 
     def __new__(
         cls,
@@ -189,11 +194,15 @@ class _RuntimeSnapshot(tuple):
         generation: int = 0,
         was_running: bool = True,
         engine_info: Mapping[str, Any] | None = None,
+        active_spec: Any = None,
+        active_config_file: str = "",
     ) -> _RuntimeSnapshot:
         inst = super().__new__(cls, items)
         inst.generation = int(generation)
         inst.was_running = bool(was_running)
         inst.engine_info = dict(engine_info) if isinstance(engine_info, Mapping) else _capture_engine_info(items[0])
+        inst.active_spec = active_spec
+        inst.active_config_file = str(active_config_file or "")
         return inst
 
 
@@ -1423,6 +1432,7 @@ class ServeConfig:
     session_ttl_s: float = 3600.0
     slot_timeout: float = 120.0
     first_progress_timeout: float = 600.0
+    mongrelkv_policy: Any = None
 
     def __post_init__(self) -> None:
         if not str(self.maya_version or "").strip():
@@ -2346,7 +2356,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         local_host_ok = self._is_valid_host_header()
         network_host_ok = False
         if not local_host_ok:
-            if path in ("/health", "/v1/models", "/v1/maya/stream") and self._is_network_service_request():
+            if path in ("/health", "/v1/models", "/v1/maya/stream", "/v1/mongrelkv/pages") and self._is_network_service_request():
                 network_host_ok = True
             else:
                 self._send_openai_error(403, "invalid Host header", "forbidden")
@@ -2385,6 +2395,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             api_get_handlers = {
                 "/v1/models": self._handle_models,
                 "/v1/maya/stream": self._handle_maya_stream_get,
+                "/v1/mongrelkv/pages": self._handle_mongrelkv_pages_get,
                 "/settings": self._handle_settings_get,
                 "/api/models": self._handle_api_models_get,
                 "/api/models/leftovers": self._handle_api_models_leftovers_get,
@@ -2583,6 +2594,221 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             except ValueError:
                 self.close_connection = True
             self._send_openai_error(404, f"unknown endpoint: {path}", "not_found")
+
+    def _check_mongrelkv_resource_auth(self, path: str, *, consume_body: bool = False) -> bool:
+        """Apply identical Host/origin/API-key/session gating as inference endpoints for /v1/mongrelkv/pages."""
+        local_host_ok = self._is_valid_host_header()
+        network_host_ok = False
+        if not local_host_ok:
+            if self._is_network_service_request():
+                network_host_ok = True
+            else:
+                self._send_openai_error(403, "invalid Host header", "forbidden")
+                return False
+        if network_host_ok:
+            has_key_gate = bool(self.server.config.api_key or self.server.config.control_api_key)
+            if not has_key_gate:
+                if consume_body:
+                    try:
+                        self._read_request_body()
+                    except RequestBodyTooLargeError:
+                        self.close_connection = True
+                    except ValueError:
+                        pass
+                self._send_openai_error(
+                    403,
+                    "network inference on wildcard bind requires a configured API key",
+                    "forbidden",
+                )
+                return False
+            ok_auth = self._is_authorized()
+        else:
+            is_browser, same_origin = self._is_same_origin_browser_request()
+            if is_browser and not same_origin:
+                ok_auth = False
+            else:
+                ok_auth = self._is_authorized() or (self._request_session_owner() is not None)
+        if not ok_auth:
+            if consume_body:
+                try:
+                    self._read_request_body()
+                except RequestBodyTooLargeError:
+                    self.close_connection = True
+                except ValueError:
+                    pass
+            has_key_gate = bool(self.server.config.api_key or self.server.config.control_api_key)
+            status = 401 if has_key_gate else 403
+            msg = "unauthorized" if status == 401 else f"endpoint {path} requires loopback or API key"
+            self._send_openai_error(status, msg, "authentication_error")
+            return False
+        return True
+
+    def _handle_mongrelkv_pages_get(self) -> None:
+        if not self.server.mongrelkv_policy.enabled:
+            self._send_openai_error(
+                400,
+                "MongrelKV is disabled; start server with --enable-mongrel-kv-dir",
+                "invalid_request_error",
+                "security_violation",
+            )
+            return
+        qs = parse_qs(urlsplit(self.path).query)
+        tenant = (qs.get("tenant_id") or qs.get("tenant") or [self.headers.get("X-MongrelKV-Tenant") or "default"])[0]
+        self._send_json(200, {"tenant_id": tenant, "pages": self.server.mongrelkv_store.list_for_tenant(tenant)})
+
+    def do_PUT(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path.rstrip("/")
+        if path != "/v1/mongrelkv/pages":
+            if self._check_mongrelkv_resource_auth(path, consume_body=True):
+                try:
+                    self._read_request_body()
+                except ValueError:
+                    self.close_connection = True
+                self._send_openai_error(404, f"unknown endpoint: {path}", "not_found")
+            return
+        if not self._check_mongrelkv_resource_auth(path, consume_body=True):
+            return
+        pol = self.server.mongrelkv_policy
+        if not pol.enabled or not pol.allow_inline_pages:
+            try:
+                self._read_request_body()
+            except ValueError:
+                self.close_connection = True
+            self._send_openai_error(
+                400,
+                "MongrelKV page uploads are disabled; start server with --enable-mongrel-kv-dir and --mongrel-kv-allow-inline",
+                "invalid_request_error",
+                "security_violation",
+            )
+            return
+        if pol.manifest_required:
+            try:
+                self._read_request_body()
+            except ValueError:
+                self.close_connection = True
+            self._send_openai_error(
+                400,
+                "MongrelKV page uploads lack verified sidecar manifest provenance required by security policy",
+                "invalid_request_error",
+                "security_violation",
+            )
+            return
+        try:
+            cap = min(pol.max_inline_bytes, mongrelkv_srv.MAX_PAGE_BYTES)
+            raw_ = self._read_request_body()
+            qs = parse_qs(urlsplit(self.path).query)
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            if "application/json" in ctype:
+                payload = strict_json_loads(raw_ or b"{}")
+                if not isinstance(payload, dict):
+                    raise mongrelkv_srv.MongrelKVRequestError("JSON body must be an object")
+                tenant = payload.get("tenant_id", "default")
+                handle = payload.get("handle", "")
+                b64_s = payload.get("blob_b64") or payload.get("page_b64") or ""
+                if not isinstance(b64_s, str) or not b64_s:
+                    raise mongrelkv_srv.MongrelKVRequestError("blob_b64 must be a non-empty base64 string")
+                if (len(b64_s) // 4) * 3 > cap + 3:
+                    raise mongrelkv_srv.MongrelKVRequestError(
+                        "blob_b64 exceeds maximum inline byte limit",
+                        code="capacity_exceeded",
+                    )
+                try:
+                    blob = base64.b64decode(b64_s, validate=True)
+                except Exception:
+                    raise mongrelkv_srv.MongrelKVRequestError("invalid base64 in blob_b64") from None
+                exp_crc = payload.get("crc32")
+                exp_sha = payload.get("sha256")
+            else:
+                tenant = (qs.get("tenant_id") or qs.get("tenant") or [self.headers.get("X-MongrelKV-Tenant") or "default"])[0]
+                handle = (qs.get("handle") or [self.headers.get("X-MongrelKV-Handle") or ""])[0]
+                exp_crc = (qs.get("crc32") or [None])[0]
+                exp_sha = (qs.get("sha256") or [None])[0]
+                blob = raw_
+            if not blob or len(blob) > cap:
+                raise mongrelkv_srv.MongrelKVRequestError(
+                    f"page blob empty or exceeds maximum inline byte limit ({cap} bytes)",
+                    code="capacity_exceeded",
+                )
+            status_code, stored = self.server.mongrelkv_store.put(
+                tenant_id=tenant,
+                handle=handle,
+                blob=blob,
+                expected_crc32=exp_crc,
+                expected_sha256=exp_sha,
+                max_page_bytes=cap,
+            )
+            self._send_json(
+                status_code,
+                {
+                    "handle": stored.handle,
+                    "tenant_id": stored.tenant_id,
+                    "format": stored.page_format,
+                    "sha256": stored.sha256,
+                    "crc32": f"{stored.crc32:08x}",
+                    "bytes": len(stored.blob),
+                    "n_tokens": stored.n_tokens,
+                    "n_layers": stored.n_layers,
+                },
+            )
+        except RequestBodyTooLargeError as exc:
+            self._send_openai_error(413, str(exc), "request_too_large")
+        except mongrelkv_srv.MongrelKVRequestError as exc:
+            self._send_openai_error(exc.status, str(exc), "invalid_request_error", exc.code)
+        except ValueError as exc:
+            self._send_openai_error(400, str(exc))
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path.rstrip("/")
+        if not path.startswith("/v1/mongrelkv/pages/"):
+            if self._check_mongrelkv_resource_auth(path):
+                self._send_openai_error(404, f"unknown endpoint: {path}", "not_found")
+            return
+        if not self._check_mongrelkv_resource_auth(path):
+            return
+        if not self.server.mongrelkv_policy.enabled:
+            self._send_openai_error(
+                400,
+                "MongrelKV is disabled; start server with --enable-mongrel-kv-dir",
+                "invalid_request_error",
+                "security_violation",
+            )
+            return
+        qs = parse_qs(urlsplit(self.path).query)
+        tenant = (qs.get("tenant_id") or qs.get("tenant") or [self.headers.get("X-MongrelKV-Tenant") or "default"])[0]
+        handle = unquote(path.removeprefix("/v1/mongrelkv/pages/"))
+        if self.server.mongrelkv_store.erase(tenant, handle):
+            self._send_json(200, {"deleted": True, "handle": handle})
+        else:
+            self._send_openai_error(404, "page handle not found", "not_found")
+
+    def _prepare_mongrelkv_extra_params(
+        self,
+        body: dict[str, Any],
+        *,
+        endpoint: str,
+        snapshot: _RuntimeSnapshot,
+    ) -> tuple[dict[str, str | int | float], dict[str, str | int | float], bool]:
+        """Validate MongrelKV request fields and compute engine GEN extra_params (zero overhead when absent)."""
+        snap_info = getattr(snapshot, "engine_info", None)
+        engine_info = snap_info if isinstance(snap_info, Mapping) else _capture_engine_info(snapshot[0])
+        mk_meta = mongrelkv_srv.validate_and_prepare_request(
+            body,
+            policy=self.server.mongrelkv_policy,
+            store=self.server.mongrelkv_store,
+            engine_info=engine_info,
+            endpoint=endpoint,
+        )
+        raw_cs = body.get("cache_salt")
+        extra = mongrelkv_srv.engine_gen_extra_params(
+            mk_meta=mk_meta,
+            cache_salt=raw_cs if isinstance(raw_cs, str) else None,
+        )
+        followup_extra: dict[str, str | int | float] = {}
+        if "cache_salt" in extra:
+            followup_extra["cache_salt"] = extra["cache_salt"]
+        elif mk_meta is not None and mk_meta.get("isolation_salt"):
+            followup_extra["cache_salt"] = str(mk_meta["isolation_salt"])
+        return extra, followup_extra, (mk_meta is not None)
 
     # -- Web UI static asset serving (installed asset inventory + verified open, P1-S4) --
 
@@ -5859,6 +6085,16 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            mk_extra, mk_followup, _has_mk = self._prepare_mongrelkv_extra_params(
+                body,
+                endpoint="responses",
+                snapshot=snapshot,
+            )
+        except mongrelkv_srv.MongrelKVRequestError as exc:
+            self._send_openai_error(exc.status, str(exc), "invalid_request_error", exc.code)
+            return
+
+        try:
             max_new = _parse_int_field(body, "max_output_tokens", default=cfg.default_max_tokens, min_val=1)
             assert max_new is not None
             temperature = _parse_float_field(body, "temperature", default=0.0, min_val=0.0)
@@ -5880,7 +6116,16 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         item_id = f"msg_{uuid.uuid4().hex[:12]}"
         created = int(time.time())
 
+        mk_injected_once = False
+
         def _run_resp_gen(**kw: Any) -> GenerationOutcome:
+            nonlocal mk_injected_once
+            if mk_extra or mk_followup:
+                if not mk_injected_once:
+                    mk_injected_once = True
+                    kw.setdefault("extra_params", mk_extra)
+                elif mk_followup:
+                    kw.setdefault("extra_params", mk_followup)
             if resp_pics:
                 with stage_mmi1_temp_file(resp_pics) as staged:
                     return self._run_generation(prompt_ids=prompt_ids, pictures_path=staged.wire_path, snapshot=snapshot, **kw)
@@ -6033,7 +6278,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
     # -- Endpoint implementations -------------------------------------------
 
     def _handle_health(self) -> None:
-        raw_snap = self.server.engine.health()
+        rt_snap = self.server.snapshot_current_runtime()
+        raw_snap = rt_snap[0].health()
         sup = self.server.supervisor.status()
         running = bool(raw_snap.get("running"))
         model_loaded = bool(sup.loaded and running)
@@ -6053,6 +6299,12 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         }
         if self._request_session_owner() is not None or (self.server.config.api_key and self._is_authorized()):
             snap["ablate"] = ablation_status(raw_snap)
+        if self.server.mongrelkv_policy.enabled and mongrelkv_srv.engine_supports_mongrelkv(rt_snap.engine_info):
+            snap["supports_mongrel_kv_v2"] = True
+            snap["supports_mongrel_kv_page_cache"] = bool(
+                self.server.mongrelkv_policy.allow_inline_pages
+                and not self.server.mongrelkv_policy.manifest_required
+            )
         expected_inst_tok = self.server.config.instance_token
         extra_rel: str | None = None
         if expected_inst_tok and self._is_loopback_client() and self._is_valid_host_header():
@@ -6062,15 +6314,15 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 rel_key_val = str(self.server.config.release_key or "")
                 snap["instance_pid"] = os.getpid()
                 snap["release_key"] = rel_key_val
-                snap["model_id"] = str(self.server.config.model_id or "")
-                snap["active_config_file"] = str(self.server.models_controller.active_file or "")
-                active_spec_cur = self.server.supervisor.active_spec
+                snap["model_id"] = str(rt_snap[4] or "")
+                snap["active_config_file"] = str(rt_snap.active_config_file or "")
+                active_spec_cur = rt_snap.active_spec if rt_snap.active_spec is not None else self.server.supervisor.active_spec
                 snap["model_path"] = str(active_spec_cur.model_path or "")
                 active_cfg_cur = active_spec_cur.config if isinstance(active_spec_cur.config, Mapping) else {}
                 snap["quant"] = str(active_cfg_cur.get("quant") or "")
                 cmd_toks = tuple(str(x) for x in (active_spec_cur.command or ()))
                 if not cmd_toks:
-                    cmd_toks = EngineSupervisor._extract_engine_command(self.server.engine)
+                    cmd_toks = EngineSupervisor._extract_engine_command(rt_snap[0])
                 active_backend_cmd = EngineSupervisor._extract_effective_backend(cmd_toks, None)
                 active_backend_spec = str(getattr(active_spec_cur, "effective_backend", "") or "").strip().lower()
                 active_backend_cfg = str(active_cfg_cur.get("backend") or "").strip().lower()
@@ -6103,18 +6355,24 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_models(self) -> None:
         cfg = self.server.config
+        rt_snap = self.server.snapshot_current_runtime()
+        model_entry: dict[str, Any] = {
+            "id": rt_snap[4],
+            "object": "model",
+            "created": cfg.created_ts,
+            "owned_by": "maya-core",
+        }
+        if self.server.mongrelkv_policy.enabled and mongrelkv_srv.engine_supports_mongrelkv(rt_snap.engine_info):
+            model_entry["supports_mongrel_kv_v2"] = True
+            model_entry["supports_mongrel_kv_page_cache"] = bool(
+                self.server.mongrelkv_policy.allow_inline_pages
+                and not self.server.mongrelkv_policy.manifest_required
+            )
         self._send_json(
             200,
             {
                 "object": "list",
-                "data": [
-                    {
-                        "id": cfg.model_id,
-                        "object": "model",
-                        "created": cfg.created_ts,
-                        "owned_by": "maya-core",
-                    }
-                ],
+                "data": [model_entry],
             },
         )
 
@@ -6194,6 +6452,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         logprobs: int | None = None,
         pictures_path: str | None = None,
         keep: bool | None = None,
+        extra_params: Mapping[str, str | int | float] | None = None,
         on_delta: Callable[[str, bool], None] | None = None,
         on_tool_call: Callable[[ToolCall], None] | None = None,
         on_logprob: Callable[[dict[str, Any]], None] | None = None,
@@ -6378,9 +6637,18 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     finish_reason = "length"
                     break
 
+                is_first_segment = current_prompt == list(prompt_ids)
+                seg_extra: dict[str, str | int | float] = {}
+                if extra_params:
+                    if is_first_segment:
+                        seg_extra = dict(extra_params)
+                    elif "cache_salt" in extra_params:
+                        seg_extra = {"cache_salt": extra_params["cache_salt"]}
+                if ablate is not None:
+                    seg_extra["ablate"] = int(ablate)
+
                 req = GenerationRequest(
                     prompt_ids=current_prompt,
-                    extra_params={"ablate": int(ablate)} if ablate is not None else {},
                     max_new=remaining_new,
                     temperature=temperature,
                     top_p=top_p,
@@ -6394,9 +6662,10 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     think_budget=think_budget if currently_thinking else None,
                     think_end=think_end_id if currently_thinking else None,
                     logprobs=logprobs,
-                    pictures_path=pictures_path if current_prompt == list(prompt_ids) else None,
+                    pictures_path=pictures_path if is_first_segment else None,
                     id_slot=id_slot,
                     keep=keep,
+                    extra_params=seg_extra,
                 )
                 try:
                     handle: SlotHandle = engine.generate(req, slot_timeout=self.server.config.slot_timeout)
@@ -6708,6 +6977,16 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             self._send_openai_error(400, str(exc))
             return
 
+        try:
+            mk_extra, mk_followup_extra, has_mk = self._prepare_mongrelkv_extra_params(
+                body,
+                endpoint="chat",
+                snapshot=snapshot,
+            )
+        except mongrelkv_srv.MongrelKVRequestError as exc:
+            self._send_openai_error(exc.status, str(exc), "invalid_request_error", exc.code)
+            return
+
         cfg = self.server.config
         model = snapshot[4]
         stream = bool(body.get("stream", False))
@@ -6772,6 +7051,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 answer_reserve=answer_reserve,
                 max_new=max_new,
             )
+            if has_mk:
+                in_thinking = False
+                think_budget = None
         except BadRequestError as exc:
             self._send_openai_error(400, str(exc))
             return
@@ -6795,6 +7077,10 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 self._send_openai_error(400, "'keep' must be boolean or 0/1")
                 return
 
+        if has_mk:
+            in_thinking = False
+            think_budget = None
+            reasoning_effort_val = None
         if think_budget is None and self.server._thinking_budget_default is not None and in_thinking:
             think_budget = self.server._thinking_budget_default
 
@@ -6949,14 +7235,21 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return pids, mmi_pics
 
         monitor_id = None
+        mk_injected_once = False
 
         def _run_with_vision(
             pids: Sequence[int],
             pics: Sequence[tuple[int, int, int, bytes]],
             **kwargs: Any,
         ) -> GenerationOutcome:
-            nonlocal monitor_id
+            nonlocal monitor_id, mk_injected_once
             kwargs["ablate"] = ablate
+            if mk_extra or mk_followup_extra:
+                if not mk_injected_once:
+                    mk_injected_once = True
+                    kwargs.setdefault("extra_params", mk_extra)
+                elif mk_followup_extra:
+                    kwargs.setdefault("extra_params", mk_followup_extra)
             if stream and maya_resume:
                 # Each generation (including a tool follow-up) has its own
                 # monitor row. Keep the same ID in live and replayed chunks.
@@ -7792,6 +8085,23 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             self._send_anthropic_error(400, str(exc))
             return
 
+        try:
+            mk_extra, mk_followup, has_mk = self._prepare_mongrelkv_extra_params(
+                body,
+                endpoint="anthropic",
+                snapshot=snapshot,
+            )
+        except mongrelkv_srv.MongrelKVRequestError as exc:
+            anth_type = (
+                "permission_error" if exc.status == 403
+                else "not_found_error" if exc.status == 404
+                else "request_too_large" if exc.status == 413
+                else "api_error" if exc.status >= 500
+                else "invalid_request_error"
+            )
+            self._send_anthropic_error(exc.status, str(exc), anth_type, code=exc.code)
+            return
+
         cfg = self.server.config
         model = snapshot[4]
         stream = bool(body.get("stream", False))
@@ -7830,6 +8140,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 answer_reserve=answer_reserve,
                 max_new=max_new,
             )
+            if has_mk:
+                in_thinking = False
+                think_budget = None
         except BadRequestError as exc:
             self._send_anthropic_error(400, str(exc))
             return
@@ -7894,7 +8207,16 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 return "max_tokens"
             return "end_turn"
 
+        mk_injected_once = False
+
         def _run_anth_gen(**kw: Any) -> GenerationOutcome:
+            nonlocal mk_injected_once
+            if mk_extra or mk_followup:
+                if not mk_injected_once:
+                    mk_injected_once = True
+                    kw.setdefault("extra_params", mk_extra)
+                elif mk_followup:
+                    kw.setdefault("extra_params", mk_followup)
             if anth_pics:
                 with stage_mmi1_temp_file(anth_pics) as staged:
                     return self._run_generation(prompt_ids=prompt_ids, pictures_path=staged.wire_path, snapshot=snapshot, **kw)
@@ -8281,6 +8603,12 @@ class MayaHTTPServer(ThreadingHTTPServer):
                                         configs_dir=self.config.configs_dir)
         self.session_manager = _LocalSessionManager(ttl_s=self.config.session_ttl_s)
         self.stream_jobs = _ResumableStreamRegistry()
+        self.mongrelkv_policy = (
+            self.config.mongrelkv_policy
+            if isinstance(self.config.mongrelkv_policy, mongrelkv_srv.MongrelKVPolicy)
+            else mongrelkv_srv.MongrelKVPolicy()
+        )
+        self.mongrelkv_store = mongrelkv_srv.MongrelKVPageStore()
         self._leftover_lock = threading.Lock()
         self._leftover_registry: dict[str, tuple[str, tuple[str, int, int, int, int]]] = {}
         self._context_override: int | None = None
@@ -8311,6 +8639,8 @@ class MayaHTTPServer(ThreadingHTTPServer):
             with self._runtime_lock:
                 self.engine = new_engine
                 self.config.model_id = spec.model_id
+                self._runtime_spec = spec
+                self._runtime_config_file = str(spec.config_file or "")
                 if new_tok is not None:
                     self.tokenizer = new_tok
                 if new_dialect is not None:
@@ -8358,6 +8688,9 @@ class MayaHTTPServer(ThreadingHTTPServer):
                 effective_backend=EngineSupervisor._extract_effective_backend(raw_cmd, None),
             )
 
+        self._runtime_spec: ModelRuntimeSpec = eff_initial_spec
+        self._runtime_config_file: str = str(eff_initial_spec.config_file or self.config.active_config_file or "")
+
         self.supervisor = EngineSupervisor(
             self.engine,
             initial_spec=eff_initial_spec,
@@ -8371,12 +8704,6 @@ class MayaHTTPServer(ThreadingHTTPServer):
         def _switch_via_supervisor(cfg_path: Path, cfg_data: Mapping[str, Any]) -> Any:
             target_id = str(cfg_data.get("model_id") or self.config.model_id)
             target_model_path = str(cfg_data.get("model_path") or "")
-            if not self.supervisor.has_engine_factory:
-                if self.config.require_control_session:
-                    return False
-                with self._runtime_lock:
-                    self.config.model_id = target_id
-                return {"ok": True, "restarts": False}
             eff_cfg = dict(cfg_data)
             eff_ctx_val = self.effective_context_override()
             if eff_ctx_val is not None:
@@ -8391,6 +8718,15 @@ class MayaHTTPServer(ThreadingHTTPServer):
                 max_context=int(eff_ctx_val or 0),
                 config=eff_cfg,
             )
+            if not self.supervisor.has_engine_factory:
+                if self.config.require_control_session:
+                    return False
+                with self._runtime_lock:
+                    self.config.model_id = target_id
+                    self._runtime_spec = target_spec
+                    self._runtime_config_file = str(cfg_path.name)
+                    self._runtime_generation += 1
+                return {"ok": True, "restarts": False}
             res = self.supervisor.switch(target_spec)
             return bool(res.get("switched", True))
 
@@ -8706,6 +9042,8 @@ class MayaHTTPServer(ThreadingHTTPServer):
                 generation=self._runtime_generation,
                 was_running=bool(self.engine.is_running),
                 engine_info=_capture_engine_info(self.engine),
+                active_spec=self._runtime_spec,
+                active_config_file=self._runtime_config_file,
             )
 
     def acquire_runtime_snapshot(
@@ -8731,6 +9069,8 @@ class MayaHTTPServer(ThreadingHTTPServer):
                 generation=self._runtime_generation,
                 was_running=bool(self.engine.is_running),
                 engine_info=_capture_engine_info(self.engine),
+                active_spec=self._runtime_spec,
+                active_config_file=self._runtime_config_file,
             )
         if requested_model is not None and str(requested_model).strip():
             req_m = str(requested_model).strip()
@@ -8851,6 +9191,7 @@ def create_server(
     active_config_file: str | None = None,
     require_control_session: bool = True,
     initial_spec: ModelRuntimeSpec | None = None,
+    mongrelkv_policy: Any = None,
 ) -> MayaHTTPServer:
     """Convenience factory creating a ``MayaHTTPServer``."""
     if maya_version is None or not str(maya_version).strip():
@@ -8887,6 +9228,7 @@ def create_server(
         maya_version=eff_maya_version,
         active_config_file=active_config_file,
         require_control_session=require_control_session,
+        mongrelkv_policy=mongrelkv_policy,
     )
     return MayaHTTPServer(
         engine,

@@ -171,3 +171,25 @@ This is a source inventory. Hardware validation is recorded separately.
 
 - [tests/maya-core/test_h41e_cli_forwarding.py](../../tests/maya-core/test_h41e_cli_forwarding.py)
 - [tests/maya-core/test_h30_maya_app_e2e.py](../../tests/maya-core/test_h30_maya_app_e2e.py)
+
+## MongrelKV external memory page hydration
+
+**Command line**
+`--enable-mongrel-kv-dir`, `--mongrel-kv-allow-inline`, `--mongrel-kv-base-fingerprint`, `--mongrel-kv-expected-oscar-rv-folded`, `--mongrel-kv-hmac-key-file`, `--mongrel-kv-max-inline-bytes`, `--mongrel-kv-require-base-fingerprint`, `--mongrel-kv-require-system-prompt-sha256`, `--mongrel-kv-system-prompt-sha256`
+
+**INFO and STAT**
+`mongrel_kv`, `mongrel_kv_formats`
+
+**GEN**
+`cache_salt`, `mongrel_kv_b64`, `mongrel_kv_crc32`, `mongrel_kv_path`, `mongrel_kv_pos_offset`, `mongrel_kv_sha256`, `mongrel_kv_tenant`
+
+**Implementation**
+
+- [maya-core/q4_mongrelkv.cpp](../../maya-core/q4_mongrelkv.cpp)
+- [maya-core/q4_serve.cpp](../../maya-core/q4_serve.cpp)
+- [maya_app/serve/mongrelkv.py](../../maya_app/serve/mongrelkv.py)
+
+**Tests**
+
+- [tests/maya-core/test_mongrelkv.cpp](../../tests/maya-core/test_mongrelkv.cpp)
+- [tests/maya-core/test_mongrelkv.py](../../tests/maya-core/test_mongrelkv.py)

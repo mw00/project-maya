@@ -2307,8 +2307,8 @@ public:
                     }
                     device_mutated = true;
                     std::vector<float> row =
-                        gpu_ ? gpu_->forward(ubuf.data(), static_cast<uint32_t>(take), opt.allow_prefix_attach)
-                             : cpu_->forward(ubuf.data(), static_cast<uint32_t>(take), opt.allow_prefix_attach);
+                        gpu_ ? gpu_->forward(ubuf.data(), static_cast<uint32_t>(take), opt.allow_prefix_attach, opt.allow_prefix_seal)
+                             : cpu_->forward(ubuf.data(), static_cast<uint32_t>(take), opt.allow_prefix_attach, opt.allow_prefix_seal);
                     if (want_all && opt.logits_out) {
                         opt.logits_out->insert(opt.logits_out->end(), row.begin(), row.end());
                         if (opt.argmax_out) {

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Spec: docs/maya-core/spec/packs.md
+# Spec: docs/maya-core/spec/packs.md, docs/maya-core/spec/mongrelkv.md
 # Project Maya - qwen4moe
 #
 # Build of maya-core, the Qwen4 MoE engine (maya-core). Included by the top-level CMakeLists.txt, or by
@@ -99,14 +99,27 @@ if(MAYA_QWEN4MOE)
     endif()
   endif()
 
+  option(Q4_ENABLE_MONGRELKV "Enable opt-in MongrelKV v1/v2 and MHSP hybrid-state hydration" ON)
+
   # engine core: every .cpp directly in maya-core except the program's entry point
   file(GLOB _q4_core_sources CONFIGURE_DEPENDS "${_q4_src}/*.cpp" "${_q4_src}/src/exec/blocks/*.cpp")
   list(REMOVE_ITEM _q4_core_sources "${_q4_src}/q4_main.cpp")
+  if(NOT Q4_ENABLE_MONGRELKV)
+    list(REMOVE_ITEM _q4_core_sources "${_q4_src}/q4_mongrelkv.cpp")
+  endif()
   add_library(q4_core STATIC ${_q4_core_sources} "${_q4_src}/src/backend/client.cpp")
   if(_q4_linux_glibc_compat)
     target_link_libraries(q4_core PUBLIC q4_glibc_compat)
   endif()
   target_include_directories(q4_core PUBLIC "${_q4_src}")
+  if(Q4_ENABLE_MONGRELKV)
+    target_compile_definitions(q4_core PUBLIC Q4_ENABLE_MONGRELKV=1)
+    if(NOT MSVC)
+      set_source_files_properties("${_q4_src}/q4_mongrelkv.cpp" PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
+    endif()
+  else()
+    target_compile_definitions(q4_core PUBLIC Q4_ENABLE_MONGRELKV=0)
+  endif()
   option(Q4_KVARN_K_GE_V "Build all Qwen4 KVarN pairs with key bits >= value bits" OFF)
   option(Q4_KVARN_ALL_PAIRS "Build all 49 ordered Qwen4 KVarN pairs (overrides Q4_KVARN_K_GE_V)" OFF)
   if(Q4_KVARN_ALL_PAIRS)
@@ -152,6 +165,9 @@ if(MAYA_QWEN4MOE)
   # C++17-only toolchain); the tests below may build as C++20
   set_target_properties(q4_core PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   target_link_libraries(q4_core PUBLIC Threads::Threads)
+  if(Q4_ENABLE_MONGRELKV AND NOT MSVC AND UNIX)
+    target_link_libraries(q4_core PUBLIC m)
+  endif()
   target_compile_options(q4_core PUBLIC ${_q4_fp_host})
   if(MSVC)
     target_compile_options(q4_core PRIVATE /W4 /permissive- /utf-8 /bigobj)

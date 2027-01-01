@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Spec: docs/maya-core/spec/web-ui.md
+# Spec: docs/maya-core/spec/mongrelkv.md
 """Clean-room engine process manager and stdio line-protocol client.
 
 Manages ``maya-core --serve`` and legacy ``maya-*`` engine subprocesses over
@@ -1132,7 +1133,11 @@ class EngineProcess:
             len(req.prompt_ids), timeout=slot_timeout, pinned_slot=pinned_slot
         )
         use_rid = rid if self.parallel > 1 else None
-        line = self._format_request_line(req, rid=use_rid, slot_id=slot_id)
+        try:
+            line = self._format_request_line(req, rid=use_rid, slot_id=slot_id)
+        except BaseException:
+            self._release_slot(rid, generation=handle.generation)
+            raise
         try:
             self._write_line(line)
         except OSError as exc:
@@ -1797,6 +1802,28 @@ class LegacyEngineAdapter(EngineProcess):
             allowed.add("ablate")
         if self.info.get("think_soft"):
             allowed.update({"think_soft", "think_stop", "think_weak", "think_dig"})
+        mk_keys = (
+            "mongrel_kv_path",
+            "mongrel_kv_b64",
+            "mongrel_kv_pos_offset",
+            "mongrel_kv_tenant",
+            "mongrel_kv_crc32",
+            "mongrel_kv_sha256",
+        )
+        mk_raw = self.info.get("mongrel_kv")
+        mk_supported = (
+            (not isinstance(mk_raw, bool) and isinstance(mk_raw, int) and mk_raw == 1)
+            or (isinstance(mk_raw, str) and mk_raw.strip() == "1")
+        )
+        if mk_supported:
+            allowed.update({"cold", "cache_salt", *mk_keys})
+        elif any(k in req.extra_params for k in mk_keys) or str(
+            req.extra_params.get("cache_salt") or ""
+        ).startswith("mongrelkv:"):
+            raise EngineRefusalError(
+                "engine does not advertise INFO mongrel_kv=1; refusing to drop MongrelKV hydration parameters",
+                reason_code="engine_refusal",
+            )
 
         filtered = GenerationRequest(
             prompt_ids=req.prompt_ids,

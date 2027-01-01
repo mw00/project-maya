@@ -120,7 +120,8 @@ if(Q4_BUILD_CPU_TESTS OR (UNIX AND Q4_BUILD_EMU_TESTS))
          OR stem STREQUAL "test_h32_longctx_soak" OR stem STREQUAL "test_h27_vision_live"
          OR stem STREQUAL "test_h26_ik2_coldkv_live"
          OR stem STREQUAL "test_p5b_state_tx_parallel"
-         OR stem STREQUAL "test_v202_dspark_xs2_kv_plan")
+         OR stem STREQUAL "test_v202_dspark_xs2_kv_plan"
+         OR (stem STREQUAL "test_mongrelkv" AND NOT Q4_ENABLE_MONGRELKV))
         continue()
       endif()
       add_entry(q4_${stem} "${stem}.cpp")
@@ -128,6 +129,10 @@ if(Q4_BUILD_CPU_TESTS OR (UNIX AND Q4_BUILD_EMU_TESTS))
       if(stem STREQUAL "test_oracle")
         set_property(SOURCE "${wrapper}" APPEND PROPERTY COMPILE_DEFINITIONS
           Q4_ORACLE_DIR="${_tests}/oracle" Q4_MODEL_DIR="${_q4_root}/bench/qwen4moe")
+      elseif(stem STREQUAL "test_mongrelkv")
+        if(NOT MSVC)
+          set_property(SOURCE "${wrapper}" APPEND PROPERTY COMPILE_OPTIONS -Wall -Wextra -Werror)
+        endif()
       endif()
     endforeach()
     set_tests_properties(q4_test_dev_step PROPERTIES RUN_SERIAL TRUE)
