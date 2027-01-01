@@ -2032,7 +2032,10 @@ struct serve_session::impl {
             say(strf("maya-core: %d conversations at once (--parallel): a GEN carries rid=<id>, its lines are tagged "
                      "with it; STOP <rid> / PAUSE <rid> end that one, a bare STOP / WRAP every one",
                      n_par));
-            if (!opt.keep_file.empty()) {
+            if (!opt.keep_dir.empty()) {
+                say(strf("maya-core: kept conversations are written to shared cache directory %s from the first "
+                         "conversation's state; the others keep theirs in RAM", opt.keep_dir.c_str()));
+            } else if (!opt.keep_file.empty()) {
                 say(strf("maya-core: kept conversations are written to %s from the first conversation's state; the "
                          "others keep theirs in RAM", opt.keep_file.c_str()));
             }
@@ -2050,10 +2053,13 @@ struct serve_session::impl {
         c.keep_bytes    = o.keep_bytes;
         c.keep_min      = o.keep_min;
         c.file          = keep_file ? o.keep_file : std::string();
+        c.dir           = keep_file ? o.keep_dir : std::string();
         c.key           = keep_file ? o.keep_key : std::string();
         c.projector_key = o.keep_projector_key.empty() ? std::string("none") : o.keep_projector_key;
         c.n_vocab       = o.keep_n_vocab;
         c.file_bytes    = o.keep_file_bytes;
+        c.dir_bytes     = o.keep_dir_bytes;
+        c.dir_entries   = o.keep_dir_entries;
         return c;
     }
 

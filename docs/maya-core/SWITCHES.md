@@ -1,4 +1,5 @@
 <!-- Project Maya - qwen4moe -->
+<!-- Spec: docs/maya-core/spec/modules.md -->
 
 # qwen4moe: every switch and its default
 
@@ -79,7 +80,10 @@ Described with the protocol they belong to: [PROTOCOL.md](PROTOCOL.md), 1.2 and 
 | `MAYA_Q4_SLOT_MIN` | `1024` | The shortest kept, in tokens |
 | `MAYA_Q4_SLOT_MIB` | `0` (no limit) | The RAM they hold |
 | `MAYA_Q4_SLOT_FILE` | `<model file>.q4slots` | Where they are kept at the end |
-| `MAYA_Q4_SLOT_FILE_MIB` | `16384` | That file's cap |
+| `MAYA_Q4_SLOT_FILE_MIB` | `16384` | That file's cap (or one directory entry's cap with `SLOT_DIR`) |
+| `MAYA_Q4_SLOT_DIR` | unset | Shared cache directory: one `Q4CE` file per conversation, namespaced by model/engine identity. Non-empty selects this backend over `SLOT_FILE` (both local and shared filesystems; `SLOT_FILE_MIB` caps one entry) |
+| `MAYA_Q4_SLOT_DIR_MIB` | `16384` | Directory-wide cap across all models (directory mode); oldest entries are evicted first at save |
+| `MAYA_Q4_SLOT_DIR_ENTRIES` | `256` | Directory-wide entry cap (`0`: no limit, directory mode) |
 | `MAYA_Q4_WATCHDOG_S` | `1800` | Seconds a request may write nothing; `0`: off |
 | `MAYA_Q4_DRAFT_IDS` | written by the server | The requests `--drafting auto` measures on |
 | `MAYA_Q4_NO_REUSE` | `0` | `1`: every prompt is read from the start (cold measurements) |

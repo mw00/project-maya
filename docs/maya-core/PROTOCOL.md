@@ -1,4 +1,5 @@
 # Project Maya - qwen4moe
+<!-- Spec: docs/maya-core/spec/modules.md -->
 
 **PROTOCOL.md - the stdio protocol between Maya's server and an engine process, as the server sees it.** What
 `maya-core --serve` must speak so that `serve/server.py` can run it like its other engines.
@@ -85,8 +86,11 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   and the prompt's other points, never its root, `len - 1` or last-turn point);
   the kept conversations' (7.3): `MAYA_Q4_SLOT_KEEP` (1: on; default 0), `MAYA_Q4_SLOT_CAP` (kept besides the live
   one, 0..64, default 4), `MAYA_Q4_SLOT_MIN` (the shortest kept, tokens, default 1024), `MAYA_Q4_SLOT_MIB` (the RAM
-  they hold, default 0: no limit), `MAYA_Q4_SLOT_FILE` (default `<model file>.q4slots`) and `MAYA_Q4_SLOT_FILE_MIB`
-  (its cap, default 16384); the watchdog's `MAYA_Q4_WATCHDOG_S` (seconds, default 1800, 0: off; 1.6); the
+  they hold, default 0: no limit), `MAYA_Q4_SLOT_FILE` (default `<model file>.q4slots`), `MAYA_Q4_SLOT_FILE_MIB`
+  (its cap, default 16384), and the optional shared directory store: `MAYA_Q4_SLOT_DIR` (non-empty selects one entry
+  file per conversation across models; overrides `SLOT_FILE`), `MAYA_Q4_SLOT_DIR_MIB` (directory-wide byte cap,
+  default 16384) and `MAYA_Q4_SLOT_DIR_ENTRIES` (directory-wide entry cap, default 256; 0: no limit); the watchdog's
+  `MAYA_Q4_WATCHDOG_S` (seconds, default 1800, 0: off; 1.6); the
   drafting's `MAYA_Q4_DRAFT_IDS` (the requests `--drafting auto` measures on, 8: a file of a line of comma-separated
   ids each; the server writes it for `auto`, in the model's own tokenizer and chat template with thinking off, once
   into `data/qwen4-draft-ids-<tag>.txt`, and a value the user set wins); and
@@ -777,6 +781,14 @@ Conversations with pictures are kept: their state is read again with the same pi
 rows are kept by the picture's pixels and its position, so the tower does not run again), and a prompt whose pictures
 are not the ones its state was read with - other pixels, or the same picture somewhere else - reads the state from 0.
 A GENI to an engine started without `--mmproj` is refused (ERR naming the flag).
+
+When `MAYA_Q4_SLOT_DIR` is set, the same kept-conversation rules use the shared directory store (STATE.md section 4.1):
+each conversation is one atomic `Q4CE` file under a model/engine identity namespace; startup reads the most recent
+matching entries up to `MAYA_Q4_SLOT_CAP` (+2), and saves write the live and kept entries and evict the oldest
+entries across all models/identities when `MAYA_Q4_SLOT_DIR_MIB` or `MAYA_Q4_SLOT_DIR_ENTRIES` is exceeded. The
+directory can be shared between hosts with the same model and compatible settings; records remain CRC-checked and
+backend-checked and a foreign or damaged entry is skipped. The single-file `.q4slots` format stays the default when
+`MAYA_Q4_SLOT_DIR` is unset.
 
 ### 7.4 Restore points from the server (`marks=`, `tail=`, `shared=`)
 

@@ -521,6 +521,9 @@ const char * const USAGE =
     "MAYA_NC_SLOT_MIN (the shortest kept, tokens, default 1024), MAYA_Q4_SLOT_MIB / MAYA_NC_SLOT_MIB (their RAM,\n"
     "default 0: no limit), MAYA_Q4_SLOT_FILE / MAYA_NC_SLOT_FILE (written at QUIT, read at the start; default\n"
     "<model>.q4slots or <model>.ncslots), MAYA_Q4_SLOT_FILE_MIB / MAYA_NC_SLOT_FILE_MIB (its cap, default 16384);\n"
+    "MAYA_Q4_SLOT_DIR / MAYA_NC_SLOT_DIR (shared directory cache: one file per conversation across models; overrides\n"
+    "FILE), MAYA_Q4_SLOT_DIR_MIB / MAYA_NC_SLOT_DIR_MIB (its byte cap, default 16384), MAYA_Q4_SLOT_DIR_ENTRIES /\n"
+    "MAYA_NC_SLOT_DIR_ENTRIES (its entry cap, default 256; 0: no limit);\n"
     "MAYA_Q4_WATCHDOG_S (a request that\n"
     "writes no line for that long ends the engine, issue #29, exit code 4; default 1800, 0: off)\n";
 
@@ -3551,7 +3554,10 @@ int run(int argc, char ** argv) {
             const int64_t     keep_min  = slot_env.keep_min;
             const int64_t     keep_mib  = slot_env.keep_mib;
             const int64_t     file_mib  = slot_env.file_mib;
+            const int64_t     dir_mib   = slot_env.dir_mib;
+            const int64_t     dir_entries = slot_env.dir_entries;
             const std::string keep_file = slot_env.file;
+            const std::string keep_dir  = slot_env.dir;
             const q4::backend_memory bm = be->memory();
             const uint64_t one_seq = bm.state_per_seq + (uint64_t) std::max<int64_t>(1, bi.n_ctx) * bm.kv_per_input;
             const int64_t  mib     = mib_given ? mib_env
@@ -3600,13 +3606,17 @@ int run(int argc, char ** argv) {
                 // and full SHA-256 digests (ZERO pathname re-reads on disk!).
                 uint64_t verified_bytes = 0u;
                 const std::string vfp =
-                    verified_shards ? maya::exec::compute_verified_saved_state_identity(*verified_shards, bi.mtp, &verified_bytes)
+                    verified_shards ? maya::exec::compute_verified_saved_state_identity(
+                                          *verified_shards, bi.mtp, &verified_bytes, !keep_dir.empty())
                                     : std::string("0");
                 so.keep_max        = keep_cap;
                 so.keep_min        = keep_min;
                 so.keep_bytes      = keep_mib > 0 ? (uint64_t) keep_mib << 20 : UINT64_MAX;
                 so.keep_file       = keep_file;
+                so.keep_dir        = keep_dir;
                 so.keep_file_bytes = (uint64_t) file_mib << 20;
+                so.keep_dir_bytes  = (uint64_t) dir_mib << 20;
+                so.keep_dir_entries = (uint64_t) dir_entries;
                 so.keep_key        = strf("maya-%s %s|%s|%llu|%s|%s|kv %s|mtp %d", mod_info.module_id.c_str(),
                                           q4::engine_version(),
                                           std::filesystem::u8path(a.model).filename().u8string().c_str(),
@@ -3615,7 +3625,7 @@ int run(int argc, char ** argv) {
                                           mod_info.architecture.c_str(), bi.kv_type.c_str(), bi.mtp ? 1 : 0);
                 so.keep_n_vocab    = bi.n_vocab;
                 so.keep_projector_key =
-                    verified_shards ? maya::exec::compute_verified_projector_identity(*verified_shards)
+                    verified_shards ? maya::exec::compute_verified_projector_identity(*verified_shards, !keep_dir.empty())
                                     : std::string("none");
             }
             so.info_extra.push_back("module=" + mod_info.module_id);
@@ -3794,7 +3804,10 @@ int run(int argc, char ** argv) {
     const int64_t             keep_min  = slot_env.keep_min;
     const int64_t             keep_mib  = slot_env.keep_mib;
     const int64_t             file_mib  = slot_env.file_mib;
+    const int64_t             dir_mib   = slot_env.dir_mib;
+    const int64_t             dir_entries = slot_env.dir_entries;
     const std::string         keep_file = slot_env.file;
+    const std::string         keep_dir  = slot_env.dir;
     bool          every_given = false;
     const int     every_env = (int) env_i64("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, 4096, &every_given, "the default");
     const int64_t watchdog  = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
@@ -4318,10 +4331,18 @@ int run(int argc, char ** argv) {
                         "conversations are still kept"
                       : "reuse on"));
     if (keep_on) {
-        say(strf("maya-core: env MAYA_Q4_SLOT_KEEP=1 MAYA_Q4_SLOT_CAP=%d MAYA_Q4_SLOT_MIN=%lld MAYA_Q4_SLOT_MIB=%lld "
-                 "MAYA_Q4_SLOT_FILE_MIB=%lld (kept conversations: at most %d besides the live one, from %lld tokens; "
-                 "written at QUIT to ", keep_cap, (long long) keep_min, (long long) keep_mib, (long long) file_mib,
-                 keep_cap, (long long) keep_min) + keep_file + ")");
+        if (!keep_dir.empty()) {
+            say(strf("maya-core: env MAYA_Q4_SLOT_KEEP=1 MAYA_Q4_SLOT_CAP=%d MAYA_Q4_SLOT_MIN=%lld MAYA_Q4_SLOT_MIB=%lld "
+                     "MAYA_Q4_SLOT_DIR_MIB=%lld MAYA_Q4_SLOT_DIR_ENTRIES=%lld (kept conversations: at most %d besides "
+                     "the live one, from %lld tokens; shared directory ",
+                     keep_cap, (long long) keep_min, (long long) keep_mib, (long long) dir_mib,
+                     (long long) dir_entries, keep_cap, (long long) keep_min) + keep_dir + ")");
+        } else {
+            say(strf("maya-core: env MAYA_Q4_SLOT_KEEP=1 MAYA_Q4_SLOT_CAP=%d MAYA_Q4_SLOT_MIN=%lld MAYA_Q4_SLOT_MIB=%lld "
+                     "MAYA_Q4_SLOT_FILE_MIB=%lld (kept conversations: at most %d besides the live one, from %lld tokens; "
+                     "written at QUIT to ", keep_cap, (long long) keep_min, (long long) keep_mib, (long long) file_mib,
+                     keep_cap, (long long) keep_min) + keep_file + ")");
+        }
     } else {
         say("maya-core: env MAYA_Q4_SLOT_KEEP=0 (no kept conversations but a PAUSE keep's; 1 keeps them, also "
             "across starts)");
@@ -4377,13 +4398,17 @@ int run(int argc, char ** argv) {
         // and full SHA-256 digests (covering ALL shards, PLE, and auto-paired MTP; ZERO disk re-reads!).
         uint64_t verified_bytes = 0u;
         const std::string vfp =
-            verified_shards ? maya::exec::compute_verified_saved_state_identity(*verified_shards, bi.mtp, &verified_bytes)
+            verified_shards ? maya::exec::compute_verified_saved_state_identity(
+                                  *verified_shards, bi.mtp, &verified_bytes, !keep_dir.empty())
                             : std::string("0");
         so.keep_max        = keep_cap;
         so.keep_min        = keep_min;
         so.keep_bytes      = keep_mib > 0 ? (uint64_t) keep_mib << 20 : UINT64_MAX;
         so.keep_file       = keep_file;
+        so.keep_dir        = keep_dir;
         so.keep_file_bytes = (uint64_t) file_mib << 20;
+        so.keep_dir_bytes  = (uint64_t) dir_mib << 20;
+        so.keep_dir_entries = (uint64_t) dir_entries;
         so.keep_key = strf("maya-%s %s|%s|%llu|%s|%s|kv %s|mtp %d", q4::legacy_module_id(), q4::engine_version(),
                            std::filesystem::u8path(a.model).filename().u8string().c_str(),
                            (unsigned long long) verified_bytes,
@@ -4439,7 +4464,7 @@ int run(int argc, char ** argv) {
         }
         if (so.vision_proj) {
             so.keep_projector_key =
-                verified_shards ? maya::exec::compute_verified_projector_identity(*verified_shards)
+                verified_shards ? maya::exec::compute_verified_projector_identity(*verified_shards, !keep_dir.empty())
                                 : std::string("none");
             so.keep_n_vocab = bi.n_vocab;
             const q4::mmproj_hparams & mh = so.vision_proj->hp();

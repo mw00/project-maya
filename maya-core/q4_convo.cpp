@@ -1,4 +1,6 @@
 // Project Maya - Maya-Core
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/modules.md
 //
 // The conversation state of the protocol loop: see q4_convo.h. The file layout is docs/maya-core/STATE.md section 4.
 
@@ -6,7 +8,9 @@
 #include "src/exec/state_tx_guards.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cstdarg>
 #include <cstdio>
@@ -15,6 +19,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <system_error>
 #include <utility>
 
@@ -38,6 +43,9 @@ double mib(uint64_t b) {
 const char     FILE_MAGIC[4]   = {'Q', '4', 'C', 'V'};
 const uint32_t FILE_VERSION_V1 = 1;
 const uint32_t FILE_VERSION    = 2;
+const char     ENTRY_MAGIC[4]  = {'Q', '4', 'C', 'E'};
+const uint32_t ENTRY_VERSION   = 1;
+const uint32_t ENTRY_HEADER_MAX = 1u << 20;
 
 int64_t spans_mismatch_pos(const std::vector<convo_image_span> & prev,
                            const std::vector<convo_image_span> & cur) noexcept {
@@ -194,6 +202,296 @@ struct reader {
     }
 };
 
+void put_str(std::vector<uint8_t> & o, const std::string & s) {
+    put_u32(o, (uint32_t) s.size());
+    o.insert(o.end(), s.begin(), s.end());
+}
+
+std::string reader_str(reader & r) {
+    const uint32_t  n = r.u32();
+    const uint8_t * p = r.take(n);
+    return std::string((const char *) p, n);
+}
+
+uint32_t rd_u32(const uint8_t * p) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) {
+        v |= (uint32_t) p[i] << (8 * i);
+    }
+    return v;
+}
+
+uint64_t now_ms() {
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    return ms > 0 ? (uint64_t) ms : 0;
+}
+
+struct hash_state {
+    uint64_t a = FNV1A_OFFSET;
+    uint64_t b = FNV1A_OFFSET ^ 0x9e3779b97f4a7c15ull;
+};
+
+void h_byte(hash_state & h, uint8_t v) {
+    h.a = fnv1a_byte(h.a, v);
+    h.b = fnv1a_byte(h.b, (uint8_t) (v ^ 0xa5u));
+}
+
+void h_u32(hash_state & h, uint32_t v) {
+    for (int i = 0; i < 4; ++i) h_byte(h, (uint8_t) (v >> (8 * i)));
+}
+
+void h_u64(hash_state & h, uint64_t v) {
+    for (int i = 0; i < 8; ++i) h_byte(h, (uint8_t) (v >> (8 * i)));
+}
+
+void h_str(hash_state & h, const std::string & s) {
+    h_u64(h, (uint64_t) s.size());
+    for (unsigned char c : s) h_byte(h, c);
+}
+
+std::string hash_hex(const hash_state & h) {
+    char b[33];
+    std::snprintf(b, sizeof b, "%016llx%016llx", (unsigned long long) h.a, (unsigned long long) h.b);
+    return std::string(b, 32);
+}
+
+std::string identity_scope_name(const std::string & key, const std::string & projector, uint32_t n_vocab) {
+    hash_state h;
+    h_u32(h, 0x53434f50u);  // "SCOP"
+    h_str(h, key);
+    h_str(h, projector);
+    h_u32(h, n_vocab);
+    return hash_hex(h);
+}
+
+std::string entry_file_stem(const std::string & key, const steering_binding & steer,
+                            const std::vector<int32_t> & hist) {
+    hash_state h;
+    h_u32(h, 0x454e5452u);  // "ENTR"
+    h_str(h, key);
+    h_u64(h, steer.steering_hash);
+    h_u32(h, steering_binding::canonical_scale_bits(steer.steering_scale));
+    h_u32(h, steer.steering_flags);
+    h_u64(h, (uint64_t) hist.size());
+    for (int32_t t : hist) h_u32(h, (uint32_t) t);
+    return hash_hex(h);
+}
+
+struct entry_meta {
+    std::string      identity;
+    std::string      projector;
+    uint32_t         n_vocab       = 0;
+    steering_binding steer;
+    uint64_t         tokens        = 0;
+    bool             pinned        = false;
+    uint64_t         last_used_ms  = 0;
+    uint64_t         payload_len   = 0;
+    uint32_t         payload_crc   = 0;
+};
+
+std::vector<uint8_t> build_entry_header(const entry_meta & m) {
+    std::vector<uint8_t> fields;
+    put_str(fields, m.identity);
+    put_str(fields, m.projector);
+    put_u32(fields, m.n_vocab);
+    put_u64(fields, m.steer.steering_hash);
+    put_u32(fields, steering_binding::canonical_scale_bits(m.steer.steering_scale));
+    put_u32(fields, m.steer.steering_flags);
+    put_u64(fields, m.tokens);
+    put_u8(fields, m.pinned ? 1 : 0);
+    put_u64(fields, m.last_used_ms);
+    put_u64(fields, m.payload_len);
+    put_u32(fields, m.payload_crc);
+
+    std::vector<uint8_t> head;
+    head.insert(head.end(), ENTRY_MAGIC, ENTRY_MAGIC + 4);
+    put_u32(head, ENTRY_VERSION);
+    put_u32(head, (uint32_t) (fields.size() + 4));
+    head.insert(head.end(), fields.begin(), fields.end());
+    put_u32(head, crc32_of(head.data(), head.size()));
+    return head;
+}
+
+bool parse_entry_header(const uint8_t * data, size_t len, uint64_t file_size, entry_meta & m,
+                        size_t & header_bytes, std::string & err) {
+    if (len < 16 || std::memcmp(data, ENTRY_MAGIC, 4) != 0) {
+        err = "not a cache entry";
+        return false;
+    }
+    if (rd_u32(data + 4) != ENTRY_VERSION) {
+        err = "another entry layout version";
+        return false;
+    }
+    const uint32_t hlen = rd_u32(data + 8);
+    if (hlen < 4 || hlen > ENTRY_HEADER_MAX || (uint64_t) 12 + hlen > len ||
+        (uint64_t) 12 + hlen > file_size) {
+        err = "bad entry header length";
+        return false;
+    }
+    const uint32_t stored = rd_u32(data + 12 + hlen - 4);
+    if (stored != crc32_of(data, 12 + hlen - 4)) {
+        err = "damaged entry header (CRC-32)";
+        return false;
+    }
+    try {
+        reader r{data + 12, hlen - 4};
+        m.identity = reader_str(r);
+        m.projector = reader_str(r);
+        m.n_vocab = r.u32();
+        m.steer.steering_hash = r.u64();
+        m.steer.steering_scale = f32_from_bits(r.u32());
+        m.steer.steering_flags = r.u32();
+        m.tokens = r.u64();
+        m.pinned = r.u8() != 0;
+        m.last_used_ms = r.u64();
+        m.payload_len = r.u64();
+        m.payload_crc = r.u32();
+        if (r.left != 0) {
+            throw error("bytes past the entry header fields");
+        }
+    } catch (const std::exception & e) {
+        err = e.what();
+        return false;
+    }
+    header_bytes = 12 + hlen;
+    if (m.tokens == 0 || m.payload_len != file_size - header_bytes) {
+        err = "entry size does not match its header";
+        return false;
+    }
+    return true;
+}
+
+bool read_entry_meta(const std::filesystem::path & p, entry_meta & m, uint64_t & file_size, std::string & err) {
+    std::error_code ec;
+    file_size = (uint64_t) std::filesystem::file_size(p, ec);
+    if (ec || file_size < 16 || file_size > (uint64_t) SIZE_MAX - 1) {
+        err = ec ? ec.message() : std::string("bad entry size");
+        return false;
+    }
+    std::ifstream f(p, std::ios::binary);
+    if (!f) {
+        err = "could not open";
+        return false;
+    }
+    std::vector<uint8_t> buf(12);
+    f.read((char *) buf.data(), (std::streamsize) buf.size());
+    if (!f) {
+        err = "could not read";
+        return false;
+    }
+    if (std::memcmp(buf.data(), ENTRY_MAGIC, 4) != 0 || rd_u32(buf.data() + 4) != ENTRY_VERSION) {
+        err = "not a cache entry";
+        return false;
+    }
+    const uint32_t hlen = rd_u32(buf.data() + 8);
+    if (hlen < 4 || hlen > ENTRY_HEADER_MAX || (uint64_t) 12 + hlen > file_size ||
+        (uint64_t) 12 + hlen > (uint64_t) SIZE_MAX - 1) {
+        err = "bad entry header length";
+        return false;
+    }
+    const size_t full = (size_t) 12 + hlen;
+    buf.resize(full);
+    f.read((char *) buf.data() + 12, (std::streamsize) hlen);
+    if (!f) {
+        err = "could not read header";
+        return false;
+    }
+    size_t hb = 0;
+    return parse_entry_header(buf.data(), buf.size(), file_size, m, hb, err);
+}
+
+bool read_entry_file(const std::filesystem::path & p, uint64_t max_bytes, entry_meta & m,
+                     std::vector<uint8_t> & payload, std::string & err) {
+    std::error_code ec;
+    const uint64_t fsz = (uint64_t) std::filesystem::file_size(p, ec);
+    if (ec) {
+        err = ec.message();
+        return false;
+    }
+    if (fsz > max_bytes) {
+        err = "entry is over its cap";
+        return false;
+    }
+    if (fsz < 16 || fsz > (uint64_t) SIZE_MAX - 1) {
+        err = "bad entry size";
+        return false;
+    }
+    std::vector<uint8_t> buf((size_t) fsz);
+    {
+        std::ifstream f(p, std::ios::binary);
+        if (!f) {
+            err = "could not open";
+            return false;
+        }
+        f.read((char *) buf.data(), (std::streamsize) buf.size());
+        if (!f) {
+            err = "could not read";
+            return false;
+        }
+    }
+    size_t hb = 0;
+    if (!parse_entry_header(buf.data(), buf.size(), fsz, m, hb, err)) {
+        return false;
+    }
+    payload.assign(buf.begin() + (ptrdiff_t) hb, buf.end());
+    if (crc32_of(payload.data(), payload.size()) != m.payload_crc) {
+        err = "damaged entry payload (CRC-32)";
+        return false;
+    }
+    return true;
+}
+
+std::string unique_temp_suffix() {
+    static std::atomic<uint64_t> seq{0};
+    uint64_t                     r = 0;
+    try {
+        std::random_device rd;
+        r = ((uint64_t) rd() << 32) ^ (uint64_t) rd();
+    } catch (...) {
+        r = 0;
+    }
+    const uint64_t t = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+    const uint64_t n = ++seq;
+    hash_state     h;
+    h_u64(h, r);
+    h_u64(h, t);
+    h_u64(h, n);
+    return hash_hex(h).substr(0, 24);
+}
+
+bool write_entry_atomic(const std::filesystem::path & final_path, const std::vector<uint8_t> & header,
+                        const std::vector<uint8_t> & payload, std::string & err) {
+    std::filesystem::path tmp = final_path;
+    tmp += ".tmp-" + unique_temp_suffix();
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            err = "could not open temporary entry";
+            return false;
+        }
+        f.write((const char *) header.data(), (std::streamsize) header.size());
+        f.write((const char *) payload.data(), (std::streamsize) payload.size());
+        f.flush();
+        if (!f) {
+            f.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            err = "could not write temporary entry";
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, final_path, ec);
+    if (ec) {
+        std::error_code ec2;
+        std::filesystem::remove(tmp, ec2);
+        err = "could not rename entry into place: " + ec.message();
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 uint32_t crc32_of(const uint8_t * data, size_t n, uint32_t crc) {
@@ -340,6 +638,13 @@ slot_env_config resolve_slot_env(const std::string & default_file,
         cfg.file          = default_file;
         cfg.file_from_env = false;
     }
+    const char * d = alias_str("MAYA_NC_SLOT_DIR", "MAYA_Q4_SLOT_DIR");
+    if (d != nullptr) {
+        cfg.dir          = d;
+        cfg.dir_from_env = true;
+    }
+    cfg.dir_mib     = alias_i64("MAYA_NC_SLOT_DIR_MIB", "MAYA_Q4_SLOT_DIR_MIB", 1, INT64_C(1) << 40, 16384);
+    cfg.dir_entries = alias_i64("MAYA_NC_SLOT_DIR_ENTRIES", "MAYA_Q4_SLOT_DIR_ENTRIES", 0, 1000000, 256);
     return cfg;
 }
 
@@ -1674,36 +1979,104 @@ struct convo::impl {
     // --- the file ----------------------------------------------------------------------------------------------
     std::filesystem::path path() const { return std::filesystem::u8path(o.file); }
 
-    static void put_conv(std::vector<uint8_t> & body, const kept_conv & c) {
-        put_u64(body, c.used);
-        put_u8(body, c.pinned ? 1 : 0);
-        put_u64(body, c.steer.steering_hash);
-        put_u32(body, steering_binding::canonical_scale_bits(c.steer.steering_scale));
-        put_u32(body, c.steer.steering_flags);
-        put_u64(body, (uint64_t) c.hist.size());
-        for (int32_t t : c.hist) {
-            put_u32(body, (uint32_t) t);
+    std::string projector_key() const { return o.projector_key.empty() ? std::string("none") : o.projector_key; }
+
+    std::filesystem::path dir_root() const { return std::filesystem::u8path(o.dir); }
+
+    std::filesystem::path dir_namespace() const {
+        return dir_root() / identity_scope_name(o.key, projector_key(), o.n_vocab);
+    }
+
+    // Parses and backend-validates one Q4CV conversation body (the bytes after its length/CRC).
+    void parse_conv_body(const uint8_t * b, size_t len, uint32_t file_ver, kept_conv & c) {
+        reader q{b, len};
+        q.u64();
+        q.u8();
+        if (file_ver == FILE_VERSION) {
+            c.steer.steering_hash  = q.u64();
+            c.steer.steering_scale = f32_from_bits(q.u32());
+            c.steer.steering_flags = q.u32();
+        } else {
+            c.steer = steering_binding{};
         }
-        put_bytes(body, c.state);
-        put_u32(body, (uint32_t) c.pts.size());
+        const uint64_t nh = q.u64();
+        if (nh == 0 || nh > (uint64_t) q.left / 4) {
+            throw error("a history of a wrong length");
+        }
+        c.hist.resize((size_t) nh);
+        for (auto & t : c.hist) {
+            t = (int32_t) q.u32();
+            if (o.n_vocab > 0 && (t < 0 || static_cast<uint32_t>(t) >= o.n_vocab)) {
+                throw error("a token id outside vocabulary range");
+            }
+        }
+        const uint64_t sl = q.u64();
+        const uint8_t * s = q.take(sl);
+        c.state.assign(s, s + sl);
+        const uint32_t np = q.u32();
+        if (np > (uint32_t) std::max(0, o.points_max) + 64u) {
+            throw error("too many restore points");
+        }
+        for (uint32_t k = 0; k < np; ++k) {
+            kept_point kp;
+            kp.pos  = (int64_t) q.u64();
+            kp.root = q.u8() != 0;
+            const uint64_t bl = q.u64();
+            const uint8_t * bb = q.take(bl);
+            kp.bytes.assign(bb, bb + bl);
+            if (kp.pos <= 0 || kp.pos > (int64_t) nh) {
+                throw error("a restore point past its conversation");
+            }
+            c.pts.push_back(std::move(kp));
+        }
+        if (file_ver == FILE_VERSION) {
+            const uint32_t nsp = q.u32();
+            if (nsp > 1024u) {
+                throw error("too many image spans");
+            }
+            int64_t prev_end = 0;
+            c.spans.reserve(nsp);
+            for (uint32_t k = 0; k < nsp; ++k) {
+                convo_image_span sp{};
+                sp.start  = (int64_t) q.u64();
+                sp.length = (int64_t) q.u64();
+                sp.p0     = (int32_t) q.u32();
+                sp.digest = q.u64();
+                if (sp.start < prev_end || sp.length <= 0 || sp.start > (int64_t) nh - sp.length) {
+                    throw error("invalid or overlapping image span");
+                }
+                prev_end = sp.start + sp.length;
+                c.spans.push_back(sp);
+            }
+        }
+        if (q.left != 0) {
+            throw error("bytes past its end");
+        }
+        // what the backend says of the bytes (it checks the model, the geometry and every length)
+        // Finding 29: Mark validation handle dirty BEFORE seq_read and clear the flag ONLY
+        // after seq_clear succeeds so a failed clear on the final record never leaves a
+        // populated handle reusable as empty!
+        const int32_t load_seq = get_seq();
+        live_seq_needs_cleanup = true;
+        be.seq_read(load_seq, c.state.data(), c.state.size());
+        const int64_t got = be.seq_len(load_seq);
+        be.seq_clear(load_seq);
+        live_seq_needs_cleanup = false;
+        if (got != (int64_t) nh) {
+            throw error("its state and its history differ in length");
+        }
         for (const kept_point & k : c.pts) {
-            put_u64(body, (uint64_t) k.pos);
-            put_u8(body, k.root ? 1 : 0);
-            put_bytes(body, k.bytes);
-        }
-        put_u32(body, (uint32_t) c.spans.size());
-        for (const convo_image_span & sp : c.spans) {
-            put_u64(body, (uint64_t) sp.start);
-            put_u64(body, (uint64_t) sp.length);
-            put_u32(body, (uint32_t) sp.p0);
-            put_u64(body, sp.digest);
+            const restore_point rp = be.rp_read(k.bytes.data(), k.bytes.size());
+            be.rp_free(rp.id);
+            if (rp.pos != k.pos) {
+                throw error("a restore point at another position");
+            }
         }
     }
 
-    void save() {
-        if (o.file.empty() || !io) {
-            return;
-        }
+    // Collects what save() writes: the live conversation (or an ephemeral-suspended live one) first, then the
+    // kept ones in most-recently-used order. Returns the live/pinned group and fills `order` with kept indexes.
+    std::vector<kept_conv> save_gather(std::vector<size_t> & order) {
         std::vector<kept_conv> all;
         if (eph_suspended_live && !eph_suspended_live->hist.empty()) {
             // Preserve the real suspended live owner (including after a failed restoration attempt)
@@ -1737,18 +2110,61 @@ struct convo::impl {
                     c.pts.push_back(std::move(k));
                 }
                 c.used   = eph_active ? (tick + 1) : ++tick;
-                c.pinned = pinned;  // (PAUSE keep's pin, as the record says; a reader ignores it)
+                c.pinned = pinned;  // (PAUSE keep's pin, as the record says; a reader ignores it on load)
                 c.steer  = live_steer;
                 all.push_back(std::move(c));
             } catch (const std::exception & e) {
                 say(std::string("maya-core: slots: the live conversation could not be written: ") + e.what());
             }
         }
-        std::vector<size_t> order;
+        order.clear();
+        order.reserve(kept.size());
         for (size_t i = 0; i < kept.size(); ++i) {
             order.push_back(i);
         }
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return kept[a].used > kept[b].used; });
+        return all;
+    }
+
+    static void put_conv(std::vector<uint8_t> & body, const kept_conv & c) {
+        put_u64(body, c.used);
+        put_u8(body, c.pinned ? 1 : 0);
+        put_u64(body, c.steer.steering_hash);
+        put_u32(body, steering_binding::canonical_scale_bits(c.steer.steering_scale));
+        put_u32(body, c.steer.steering_flags);
+        put_u64(body, (uint64_t) c.hist.size());
+        for (int32_t t : c.hist) {
+            put_u32(body, (uint32_t) t);
+        }
+        put_bytes(body, c.state);
+        put_u32(body, (uint32_t) c.pts.size());
+        for (const kept_point & k : c.pts) {
+            put_u64(body, (uint64_t) k.pos);
+            put_u8(body, k.root ? 1 : 0);
+            put_bytes(body, k.bytes);
+        }
+        put_u32(body, (uint32_t) c.spans.size());
+        for (const convo_image_span & sp : c.spans) {
+            put_u64(body, (uint64_t) sp.start);
+            put_u64(body, (uint64_t) sp.length);
+            put_u32(body, (uint32_t) sp.p0);
+            put_u64(body, sp.digest);
+        }
+    }
+
+    void save() {
+        if (!io) {
+            return;
+        }
+        if (!o.dir.empty()) {
+            save_dir();
+            return;
+        }
+        if (o.file.empty()) {
+            return;
+        }
+        std::vector<size_t> order;
+        std::vector<kept_conv> all = save_gather(order);
 
         const std::string proj_key = o.projector_key.empty() ? std::string("none") : o.projector_key;
         std::vector<uint8_t> head;
@@ -1823,11 +2239,215 @@ struct convo::impl {
             o.file);
     }
 
+    void prune_dir(const std::filesystem::path & root, uint64_t cap_bytes, uint64_t max_entries) {
+        struct item {
+            std::filesystem::path path;
+            uint64_t              bytes = 0;
+            uint64_t              stamp = 0;
+        };
+        std::vector<item> items;
+        uint64_t          total = 0;
+        std::error_code   ec;
+        std::filesystem::recursive_directory_iterator it(
+            root, std::filesystem::directory_options::skip_permission_denied, ec);
+        const std::filesystem::recursive_directory_iterator end;
+        while (!ec && it != end) {
+            if (it->is_regular_file(ec) && it->path().extension() == ".q4ce") {
+                const std::filesystem::path p = it->path();
+                std::error_code             e2;
+                const uint64_t              sz = (uint64_t) std::filesystem::file_size(p, e2);
+                if (!e2) {
+                    entry_meta    m;
+                    std::string   err;
+                    uint64_t      meta_size = 0;
+                    uint64_t      stamp     = 0;
+                    if (read_entry_meta(p, m, meta_size, err)) {
+                        stamp = m.last_used_ms;
+                    }
+                    total += sz;
+                    items.push_back(item{p, sz, stamp});
+                }
+            }
+            it.increment(ec);
+        }
+        std::sort(items.begin(), items.end(), [](const item & a, const item & b) {
+            if (a.stamp != b.stamp) return a.stamp < b.stamp;
+            return a.path.u8string() < b.path.u8string();
+        });
+        size_t   removed = 0;
+        uint64_t freed   = 0;
+        uint64_t count   = items.size();
+        for (const item & x : items) {
+            if (total <= cap_bytes && (max_entries == 0 || count <= max_entries)) {
+                break;
+            }
+            std::error_code e2;
+            std::filesystem::remove(x.path, e2);
+            if (!e2) {
+                total -= std::min<uint64_t>(total, x.bytes);
+                if (count > 0) --count;
+                ++removed;
+                freed += x.bytes;
+            }
+        }
+        if (removed > 0) {
+            say(fmt("maya-core: slots: evicted %zu cache entr%s (%.1f MiB); cache directory %s now holds %zu "
+                    "entries (%.1f MiB)",
+                    removed, removed == 1 ? "y" : "ies", mib(freed), o.dir.c_str(), (size_t) count, mib(total)));
+        }
+    }
+
+    void save_dir() {
+        std::vector<size_t>    order;
+        std::vector<kept_conv> all = save_gather(order);
+        std::vector<const kept_conv *> recs;
+        recs.reserve(all.size() + order.size());
+        for (const kept_conv & c : all) recs.push_back(&c);
+        for (size_t i : order) recs.push_back(&kept[i]);
+
+        const std::filesystem::path root = dir_root();
+        const std::filesystem::path ns   = dir_namespace();
+        std::error_code             ec;
+        std::filesystem::create_directories(ns, ec);
+        if (ec) {
+            say("maya-core: slots: could not create cache directory " + ns.u8string() + ": " + ec.message());
+            return;
+        }
+        const uint64_t base = now_ms();
+        size_t         written = 0;
+        uint64_t       n_tok = 0, bytes = 0;
+        for (size_t idx = 0; idx < recs.size(); ++idx) {
+            const kept_conv & c = *recs[idx];
+            std::vector<uint8_t> payload;
+            put_conv(payload, c);
+            entry_meta m;
+            m.identity     = o.key;
+            m.projector    = projector_key();
+            m.n_vocab      = o.n_vocab;
+            m.steer        = c.steer;
+            m.tokens       = (uint64_t) c.hist.size();
+            m.pinned       = c.pinned;
+            m.last_used_ms = base > idx ? base - (uint64_t) idx : 0;
+            m.payload_len  = (uint64_t) payload.size();
+            m.payload_crc  = crc32_of(payload.data(), payload.size());
+            const std::vector<uint8_t> header = build_entry_header(m);
+            const uint64_t total = (uint64_t) header.size() + (uint64_t) payload.size();
+            if (total > o.file_bytes || total > o.dir_bytes) {
+                say(fmt("maya-core: slots: a conversation of %zu tokens (%.1f MiB) is not written: the cache "
+                        "cap would be exceeded",
+                        c.hist.size(), mib(total)));
+                continue;
+            }
+            const std::filesystem::path final_path = ns / (entry_file_stem(o.key, c.steer, c.hist) + ".q4ce");
+            std::string err;
+            if (!write_entry_atomic(final_path, header, payload, err)) {
+                say("maya-core: slots: could not write " + final_path.u8string() + ": " + err);
+                continue;
+            }
+            ++written;
+            n_tok += c.hist.size();
+            bytes += total;
+        }
+        say(fmt("maya-core: slots: wrote %zu conversation%s (%zu tokens, %.1f MiB) to ", written,
+                written == 1 ? "" : "s", n_tok, mib(bytes)) + o.dir);
+        prune_dir(root, o.dir_bytes, o.dir_entries);
+    }
+
+    void load_dir() {
+        const std::filesystem::path ns = dir_namespace();
+        std::error_code             ec;
+        if (!std::filesystem::is_directory(ns, ec)) {
+            return;
+        }
+        struct candidate {
+            std::filesystem::path path;
+            entry_meta            meta;
+        };
+        std::vector<candidate> cs;
+        const std::string      want_proj = projector_key();
+        std::filesystem::directory_iterator it(ns, ec);
+        const std::filesystem::directory_iterator end;
+        size_t refused = 0;
+        while (!ec && it != end) {
+            if (it->is_regular_file(ec) && it->path().extension() == ".q4ce") {
+                entry_meta   m;
+                uint64_t     sz = 0;
+                std::string  err;
+                const auto   p = it->path();
+                if (!read_entry_meta(p, m, sz, err)) {
+                    ++refused;
+                    say("maya-core: slots: " + p.u8string() + " is not read: " + err);
+                } else if (m.identity != o.key || m.projector != want_proj ||
+                           (o.n_vocab > 0 && m.n_vocab != o.n_vocab)) {
+                    ++refused;
+                    say("maya-core: slots: " + p.u8string() + " is not read: another model's, engine's or settings'");
+                } else {
+                    cs.push_back(candidate{p, std::move(m)});
+                }
+            }
+            it.increment(ec);
+        }
+        std::sort(cs.begin(), cs.end(), [](const candidate & a, const candidate & b) {
+            if (a.meta.last_used_ms != b.meta.last_used_ms) return a.meta.last_used_ms > b.meta.last_used_ms;
+            return a.path.u8string() < b.path.u8string();
+        });
+        const size_t max_load = (size_t) std::max(0, o.keep_max) + 2;
+        size_t       loaded = 0;
+        for (size_t idx = 0; idx < cs.size() && loaded < max_load; ++idx) {
+            entry_meta          m;
+            std::vector<uint8_t> payload;
+            std::string         err;
+            if (!read_entry_file(cs[idx].path, o.file_bytes, m, payload, err)) {
+                ++refused;
+                say("maya-core: slots: " + cs[idx].path.u8string() + " is not read: " + err);
+                continue;
+            }
+            if (m.identity != o.key || m.projector != want_proj || (o.n_vocab > 0 && m.n_vocab != o.n_vocab)) {
+                ++refused;
+                say("maya-core: slots: " + cs[idx].path.u8string() + " is not read: another model's, engine's or settings'");
+                continue;
+            }
+            kept_conv c;
+            try {
+                parse_conv_body(payload.data(), payload.size(), FILE_VERSION, c);
+                if (c.steer != m.steer) {
+                    throw error("steering binding differs from its metadata");
+                }
+                if ((uint64_t) c.hist.size() != m.tokens) {
+                    throw error("token count differs from its metadata");
+                }
+            } catch (const std::exception & e) {
+                ++refused;
+                say(std::string("maya-core: slots: a cache entry is not read: ") + e.what());
+                continue;
+            }
+            c.used   = (uint64_t) (cs.size() - idx);
+            c.pinned = false;
+            kept_b += c.bytes();
+            kept.push_back(std::move(c));
+            ++loaded;
+        }
+        tick = std::max<uint64_t>(tick, (uint64_t) cs.size());
+        kept_limit(SIZE_MAX, 2);
+        live.clear();
+        if (loaded > 0 || refused > 0) {
+            say(fmt("maya-core: slots: read %zu conversation%s from ", loaded, loaded == 1 ? "" : "s") + o.dir +
+                (refused ? fmt(" (%zu refused)", refused) : std::string()));
+        }
+    }
+
     void load() {
         if (eph_active) {
             end_ephemeral();
         }
-        if (o.file.empty() || !io) {
+        if (!io) {
+            return;
+        }
+        if (!o.dir.empty()) {
+            load_dir();
+            return;
+        }
+        if (o.file.empty()) {
             return;
         }
         const std::filesystem::path p = path();
@@ -1923,89 +2543,7 @@ struct convo::impl {
                 if (crc32_of(b, (size_t) len) != crc) {
                     throw error("damaged (CRC-32)");
                 }
-                reader q{b, (size_t) len};
-                q.u64();
-                q.u8();
-                if (file_ver == FILE_VERSION) {
-                    c.steer.steering_hash  = q.u64();
-                    c.steer.steering_scale = f32_from_bits(q.u32());
-                    c.steer.steering_flags = q.u32();
-                } else {
-                    c.steer = steering_binding{};
-                }
-                const uint64_t nh = q.u64();
-                if (nh == 0 || nh > (uint64_t) q.left / 4) {
-                    throw error("a history of a wrong length");
-                }
-                c.hist.resize((size_t) nh);
-                for (auto & t : c.hist) {
-                    t = (int32_t) q.u32();
-                    if (o.n_vocab > 0 && (t < 0 || static_cast<uint32_t>(t) >= o.n_vocab)) {
-                        throw error("a token id outside vocabulary range");
-                    }
-                }
-                const uint64_t sl = q.u64();
-                const uint8_t * s = q.take(sl);
-                c.state.assign(s, s + sl);
-                const uint32_t np = q.u32();
-                if (np > (uint32_t) std::max(0, o.points_max) + 64u) {
-                    throw error("too many restore points");
-                }
-                for (uint32_t k = 0; k < np; ++k) {
-                    kept_point kp;
-                    kp.pos = (int64_t) q.u64();
-                    kp.root = q.u8() != 0;
-                    const uint64_t bl = q.u64();
-                    const uint8_t * bb = q.take(bl);
-                    kp.bytes.assign(bb, bb + bl);
-                    if (kp.pos <= 0 || kp.pos > (int64_t) nh) {
-                        throw error("a restore point past its conversation");
-                    }
-                    c.pts.push_back(std::move(kp));
-                }
-                if (file_ver == FILE_VERSION) {
-                    const uint32_t nsp = q.u32();
-                    if (nsp > 1024u) {
-                        throw error("too many image spans");
-                    }
-                    int64_t prev_end = 0;
-                    c.spans.reserve(nsp);
-                    for (uint32_t k = 0; k < nsp; ++k) {
-                        convo_image_span sp{};
-                        sp.start  = (int64_t) q.u64();
-                        sp.length = (int64_t) q.u64();
-                        sp.p0     = (int32_t) q.u32();
-                        sp.digest = q.u64();
-                        if (sp.start < prev_end || sp.length <= 0 || sp.start > (int64_t) nh - sp.length) {
-                            throw error("invalid or overlapping image span");
-                        }
-                        prev_end = sp.start + sp.length;
-                        c.spans.push_back(sp);
-                    }
-                }
-                if (q.left != 0) {
-                    throw error("bytes past its end");
-                }
-                // what the backend says of the bytes (it checks the model, the geometry and every length)
-                // Finding 29: Mark validation handle dirty BEFORE seq_read and clear the flag ONLY
-                // after seq_clear succeeds so a failed clear on the final record never leaves a
-                // populated handle reusable as empty!
-                const int32_t load_seq = get_seq();
-                live_seq_needs_cleanup = true;
-                be.seq_read(load_seq, c.state.data(), c.state.size());
-                const int64_t got = be.seq_len(load_seq);
-                be.seq_clear(load_seq);
-                live_seq_needs_cleanup = false;
-                if (got != (int64_t) nh) {
-                    throw error("its state and its history differ in length");
-                }
-                for (const kept_point & k : c.pts) {
-                    const restore_point rp = be.rp_read(k.bytes.data(), k.bytes.size());
-                    be.rp_free(rp.id);
-                    if (rp.pos != k.pos) {
-                        throw error("a restore point at another position");
-                    }
-                }
+                parse_conv_body(b, (size_t) len, file_ver, c);
             } catch (const std::exception & e) {
                 ++refused;
                 say(fmt("maya-core: slots: conversation %u of ", i + 1) + o.file + " is not read: " + e.what());

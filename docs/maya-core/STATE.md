@@ -1,4 +1,5 @@
 # Project Maya - qwen4moe
+<!-- Spec: docs/maya-core/spec/modules.md -->
 
 **STATE.md - one sequence's state as bytes.** What `backend::seq_write` / `seq_read` and `rp_write` / `rp_read`
 (maya-core/q4_backend.h) write and read, so that every backend writes the same bytes for the same K/V type and a
@@ -130,3 +131,47 @@ version, header CRC or key refuses the whole file; a record whose length runs pa
 ones before it are kept); a record whose CRC, layout, history length or point positions fail, or whose state or
 points the backend refuses (`seq_read`, `rp_read`), is skipped alone. Nothing of a refused record is used: the
 prompt that would have continued it reads from 0.
+
+## 4.1 The shared cache directory (`MAYA_Q4_SLOT_DIR`)
+
+`MAYA_Q4_SLOT_DIR` selects a directory store instead of the single `.q4slots` file. It keeps one conversation per
+file and can be shared by processes and hosts with the same model identity/configuration. Layout:
+
+```
+<root>/<identity-scope>/<entry-key>.q4ce
+```
+
+`identity-scope` hashes `key` (the engine/model/settings identity string), `projector_key` and `n_vocab`;
+`entry-key` hashes `key`, the conversation's `steering_binding` and its token history. The exact key/projector/vocab
+are also stored in every entry and validated on read. In directory mode the saved-state and projector identities use
+the full SHA-256 of approved members, and for otherwise unapproved local files a host-independent content sample
+hash (small files whole; larger files 16 evenly spaced 64 KiB windows plus size), so the same model file copied to
+another host shares the same namespace. Single-file `.q4slots` keeps its existing metadata-identity key.
+
+Each `Q4CE` file (all integers little-endian):
+
+| Field | Type | Value |
+|---|---|---|
+| magic | 4 bytes | `Q4CE` |
+| version | `u32` | 1 |
+| header length | `u32` | bytes after this field in the header, including the CRC |
+| identity | `u32` len + UTF-8 | the same identity `key` as the `.q4slots` header |
+| projector | `u32` len + UTF-8 | `projector_key` (`none` when text-only) |
+| n_vocab | `u32` | vocabulary bound |
+| steering | `u64` hash, `u32` scale bits, `u32` flags | per-conversation steering binding |
+| tokens | `u64` | history length |
+| pinned | `u8` | 1: PAUSE keep's pin (ignored on read) |
+| last used | `u64` | Unix ms; directory-wide LRU key |
+| payload length | `u64` | bytes of the payload that follow the header |
+| payload CRC | `u32` | CRC-32 of the payload |
+| header CRC | `u32` | CRC-32 of the header bytes before it |
+| payload | `payload length` bytes | the same conversation body as a `.q4slots` v2 record (steering, history, state, points, image spans) |
+
+Writes go to a unique temporary file in the same directory and are renamed into place, so readers never see a
+partial entry and concurrent writers cannot collide. On load, metadata headers are scanned and entries matching the
+current identity are read newest-first up to `MAYA_Q4_SLOT_CAP + 2`; a bad header, CRC, mismatched metadata/body,
+or backend refusal skips that entry alone. At save, the live and kept conversations are written as entries, then the
+oldest entries across the whole directory are evicted to satisfy `MAYA_Q4_SLOT_DIR_MIB` and
+`MAYA_Q4_SLOT_DIR_ENTRIES` (best effort across hosts; no lock is required for correctness). Directory files contain
+raw prompt history/state: use an opt-in directory writable only by the service user, and treat a shared mount as
+trusted storage only.

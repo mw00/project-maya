@@ -679,9 +679,11 @@ void test_g39_nc_slot_aliases() {
         require(cfg.keep_mib == 0, "G39: default keep_mib must be 0");
         require(cfg.file_mib == 16384, "G39: default file_mib must be 16384");
         require(cfg.file == "model.ncslots" && !cfg.file_from_env, "G39: default file mismatch");
+        require(cfg.dir.empty() && !cfg.dir_from_env && cfg.dir_mib == 16384 && cfg.dir_entries == 256,
+                "G39: default directory mode mismatch");
     }
 
-    // 2. All 6 MAYA_NC_SLOT_* alone.
+    // 2. All 9 MAYA_NC_SLOT_* alone.
     {
         std::map<std::string, std::string> env = {
             {"MAYA_NC_SLOT_KEEP", "1"},
@@ -690,6 +692,9 @@ void test_g39_nc_slot_aliases() {
             {"MAYA_NC_SLOT_MIB", "4096"},
             {"MAYA_NC_SLOT_FILE", "custom_nc.slots"},
             {"MAYA_NC_SLOT_FILE_MIB", "8192"},
+            {"MAYA_NC_SLOT_DIR", "shared-nc"},
+            {"MAYA_NC_SLOT_DIR_MIB", "32768"},
+            {"MAYA_NC_SLOT_DIR_ENTRIES", "512"},
         };
         std::vector<std::string> w;
         const auto               cfg = run_env(env, "default.q4slots", &w);
@@ -700,6 +705,9 @@ void test_g39_nc_slot_aliases() {
         require(cfg.keep_mib == 4096, "G39: MAYA_NC_SLOT_MIB=4096");
         require(cfg.file == "custom_nc.slots" && cfg.file_from_env, "G39: MAYA_NC_SLOT_FILE");
         require(cfg.file_mib == 8192, "G39: MAYA_NC_SLOT_FILE_MIB=8192");
+        require(cfg.dir == "shared-nc" && cfg.dir_from_env, "G39: MAYA_NC_SLOT_DIR");
+        require(cfg.dir_mib == 32768, "G39: MAYA_NC_SLOT_DIR_MIB=32768");
+        require(cfg.dir_entries == 512, "G39: MAYA_NC_SLOT_DIR_ENTRIES=512");
     }
 
     // 3. Fallback to MAYA_Q4_SLOT_* when MAYA_NC_SLOT_* is unset or empty.

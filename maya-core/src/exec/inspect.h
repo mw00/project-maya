@@ -411,8 +411,10 @@ std::string compute_verified_set_model_digest(const q4::h3::verified_shard_set &
 // roles, sizes, and SHA-256 digests (zero pathname re-reads on disk!).
 std::string compute_verified_saved_state_identity(const q4::h3::verified_shard_set &verified,
                                                   bool include_mtp,
-                                                  uint64_t *total_bytes_out = nullptr);
-std::string compute_verified_projector_identity(const q4::h3::verified_shard_set &verified);
+                                                  uint64_t *total_bytes_out = nullptr,
+                                                  bool portable_fallback = false);
+std::string compute_verified_projector_identity(const q4::h3::verified_shard_set &verified,
+                                                bool portable_fallback = false);
 
 // Populates host_gpu and host_driver strings for q4::drafting_request.
 // Sets *uncertain_out = true and injects a per-call unique nonce whenever GPU/driver/runtime
