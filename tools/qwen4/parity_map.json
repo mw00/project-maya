@@ -1,4 +1,5 @@
 {
+  "spec": "docs/maya-core/spec/grammar.md",
   "rows": [
     {
       "id": "vision",
@@ -386,6 +387,36 @@
       "sycl": "shared interface",
       "os": "portable",
       "tested_on": "source inventory"
+    },
+    {
+      "id": "ds4-native-grammar",
+      "feature": "Opt-in DS4 native GBNF and explicit legacy grammar transport rejection",
+      "covers": [
+        "flag:--grammar-check",
+        "key:grammar",
+        "key:grammar_replay",
+        "gen:grammar",
+        "gen:grammar_after",
+        "gen:grammar_hex",
+        "gen:grammar_prefix",
+        "gen:grammar_replay"
+      ],
+      "status": "done",
+      "qwen4moe": [
+        "file:maya-core/q4_grammar.h",
+        "file:maya-core/q4_sampler.cpp",
+        "file:maya-core/q4_serve.cpp",
+        "file:maya_app/serve/grammar.py"
+      ],
+      "test": [
+        "tests/maya-core/test_grammar.cpp",
+        "tests/maya-core/test_native_grammar.py"
+      ],
+      "cuda": "shared host sampler; hardware unverified",
+      "hip": "shared host sampler; hardware unverified",
+      "sycl": "shared host sampler; hardware unverified",
+      "os": "portable host implementation",
+      "tested_on": "Linux CPU and HTTP regression tests"
     }
   ]
 }

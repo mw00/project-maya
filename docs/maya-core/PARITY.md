@@ -171,3 +171,26 @@ This is a source inventory. Hardware validation is recorded separately.
 
 - [tests/maya-core/test_h41e_cli_forwarding.py](../../tests/maya-core/test_h41e_cli_forwarding.py)
 - [tests/maya-core/test_h30_maya_app_e2e.py](../../tests/maya-core/test_h30_maya_app_e2e.py)
+
+## Opt-in DS4 native GBNF and explicit legacy grammar transport rejection
+
+**Command line**
+`--grammar-check`
+
+**INFO and STAT**
+`grammar`, `grammar_replay`
+
+**GEN**
+`grammar`, `grammar_after`, `grammar_hex`, `grammar_prefix`, `grammar_replay`
+
+**Implementation**
+
+- [maya-core/q4_grammar.h](../../maya-core/q4_grammar.h)
+- [maya-core/q4_sampler.cpp](../../maya-core/q4_sampler.cpp)
+- [maya-core/q4_serve.cpp](../../maya-core/q4_serve.cpp)
+- [maya_app/serve/grammar.py](../../maya_app/serve/grammar.py)
+
+**Tests**
+
+- [tests/maya-core/test_grammar.cpp](../../tests/maya-core/test_grammar.cpp)
+- [tests/maya-core/test_native_grammar.py](../../tests/maya-core/test_native_grammar.py)

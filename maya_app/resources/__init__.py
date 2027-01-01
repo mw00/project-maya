@@ -1,3 +1,4 @@
+# Spec: docs/maya-core/spec/grammar.md
 # SPDX-License-Identifier: MIT
 """Installed package resource resolution and verification for MayaEngine (P1-D3)."""
 from __future__ import annotations
@@ -51,6 +52,7 @@ REQUIRED_APP_PYTHON_MODULES: Tuple[str, ...] = (
     "resources/__init__.py",
     "serve/__init__.py",
     "serve/engine_process.py",
+    "serve/grammar.py",
     "serve/http_server.py",
     "serve/loop_guard.py",
     "serve/mcp.py",
@@ -336,7 +338,7 @@ def validate_wheel_zip(
       ``entry_points.txt`` (``maya`` + ``maya-gui``).
     - Required parseable ``maya_app/__init__.py`` ``__version__`` AND ``maya_app/web/settings.js`` UI version
       equality (and match against ``expected_version`` / ``METADATA`` Version).
-    - Complete runnable inventory: all 35 ``REQUIRED_APP_PYTHON_MODULES``, all 6 ``REQUIRED_MODEL_MANIFESTS``,
+    - Complete runnable inventory: all ``REQUIRED_APP_PYTHON_MODULES``, all 6 ``REQUIRED_MODEL_MANIFESTS``,
       and all ``REQUIRED_WEB_RESOURCES``.
     """
     errors: List[str] = []

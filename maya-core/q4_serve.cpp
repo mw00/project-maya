@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/grammar.md
 // Project Maya - Maya-Core
 //
 // The protocol loop (q4_serve.h; docs/maya-core/PROTOCOL.md). The reader thread applies the control lines and queues
@@ -291,6 +293,10 @@ struct gen_req {
     std::vector<int32_t> ids;
     int64_t              n_ids = 0;  // the DONE's prompt_tokens for a refusal: 0 while the ids are not counted
     sampling_params      sp;
+    std::string grammar_source;
+    int64_t grammar_replay = 0;
+    int32_t grammar_after = -1;
+    std::optional<grammar> grammar_state;
     bool                 has_seed     = false;
     uint64_t             seed         = 0;
     int64_t              think_budget = -1;  // -1: none
@@ -320,6 +326,7 @@ struct gen_req {
         ids.clear();
         n_ids = 0;
         sp    = sampling_params();
+        grammar_source.clear(); grammar_replay = 0; grammar_after = -1; grammar_state.reset();
         has_seed     = false;
         seed         = 0;
         think_budget = -1;
@@ -342,6 +349,24 @@ struct gen_req {
         starts.clear();
     }
 };
+
+std::string prepare_grammar(gen_req &r, const serve_options &opt) {
+    if (r.grammar_source.empty()) return r.grammar_replay || r.grammar_after >= 0 ? "grammar_replay/after requires grammar_hex" : "";
+    if (!opt.grammar_pieces) return "native grammar unavailable: enable MAYA_DS4_GRAMMAR=1 with a supported DS4 vocabulary";
+    if (!r.starts.empty() || !r.stop_ids.empty()) return "native grammar does not support starts or request stop_ids";
+    if (r.think_also >= 0) return "native grammar does not support alternate reasoning-close tokens";
+    if (r.grammar_after >= 0 && r.grammar_replay) return "grammar replay cannot precede a pending activation";
+    if (r.think_end >= 0 && r.grammar_after != r.think_end) return "reasoning requires a matching grammar_after trigger";
+    try {
+        r.grammar_state.emplace(r.grammar_source);
+        for (size_t i = r.ids.size() - size_t(r.grammar_replay); i < r.ids.size(); ++i) {
+            const int32_t id = r.ids[i];
+            if (id < 0 || size_t(id) >= opt.grammar_pieces->size() || (*opt.grammar_pieces)[size_t(id)].empty() ||
+                !r.grammar_state->feed((*opt.grammar_pieces)[size_t(id)])) return "grammar replay violates grammar";
+        }
+    } catch (const std::exception &e) { return e.what(); }
+    return "";
+}
 
 // One of a sorted id list (the soft close's tables, 6.4).
 bool in_table(const std::vector<int32_t> & ids, int32_t id) {
@@ -406,7 +431,24 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
         auto    i32   = [&]() { return (int32_t) std::max<int64_t>(INT32_MIN, std::min<int64_t>(INT32_MAX, v)); };
         const char * const FINITE = "a finite number is needed (nan, inf and values past float's range are refused)";
 
-        if (k == "temperature") {  // <= 0: greedy
+        if (k == "grammar" || k == "grammar_prefix") {
+            return bad("legacy file/prefix grammar transport is unsupported; use grammar_hex source and grammar_replay count");
+        } else if (k == "grammar_hex") {
+            if (val.empty() || val.size() > 131072 || val.size() % 2) return bad("expected 1..65536 hex-encoded grammar bytes");
+            if (!r.grammar_source.empty()) return bad("duplicate grammar");
+            auto nibble = [](char c) { return c >= '0' && c <= '9' ? c-'0' : c >= 'a' && c <= 'f' ? c-'a'+10 : -1; };
+            for (size_t j = 0; j < val.size(); j += 2) {
+                int a = nibble(val[j]), b = nibble(val[j+1]);
+                if (a < 0 || b < 0) return bad("invalid hex grammar");
+                r.grammar_source.push_back(char(a * 16 + b));
+            }
+        } else if (k == "grammar_after") {
+            if (!whole() || v < 0 || v >= int64_t(n_vocab)) return bad("invalid grammar activation token");
+            r.grammar_after = int32_t(v);
+        } else if (k == "grammar_replay") {
+            if (!whole() || v < 0 || v > int64_t(r.ids.size())) return bad("invalid grammar replay count");
+            r.grammar_replay = v;
+        } else if (k == "temperature") {  // <= 0: greedy
             if (!real()) {
                 return bad(FINITE);
             }
@@ -1432,6 +1474,7 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                        token_safe(engine_version()).c_str(), token_safe(ek).c_str(), token_safe(opt.arch).c_str(),
                        (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads),
                        token_safe(bi.name).c_str()));
+    out.push_back(strf("INFO grammar=%d grammar_replay=%d", opt.grammar_pieces ? 1 : 0, opt.grammar_pieces ? 1 : 0));
     for (const auto &line : be.device_info()) out.push_back(line);
     const bool mtp_on     = opt.parallel > 1 ? opt.draft.mtp && bi.mtp : opt.mtp;
     const bool lookup_on  = opt.draft.lookup;
@@ -1987,6 +2030,7 @@ struct serve_session::impl {
             }
             end_mask[(size_t) id] = 1;
         }
+        if (opt.grammar_pieces && opt.grammar_pieces->size() != n_vocab) opt.grammar_pieces.reset();
         logits.reserve(n_vocab);
         par_lookup_.init(opt.engine_kind, opt.arch, opt.has_ds4_par_lookup, opt.ds4_par_lookup, opt.nc_lookup_json);
         {
@@ -2718,6 +2762,8 @@ struct serve_session::impl {
         }
         if (why.empty()) {
             try {
+                if (why.empty()) why = prepare_grammar(r, opt);
+                if (!why.empty()) throw error(why);
                 smp.reset(r.sp, r.has_seed ? r.seed : sampler::entropy_seed());
             } catch (const std::exception & e) {
                 why = e.what();
@@ -2883,6 +2929,8 @@ struct serve_session::impl {
                                          "conversation's state was dropped", (long long) n) + extra);
                     }
                     smp.accept(r.ids.data(), r.ids.size());
+                    if (r.grammar_state) smp.constrain(*r.grammar_state, opt.grammar_pieces,
+                        std::make_shared<const std::vector<uint8_t>>(end_mask), r.grammar_after);
 
                     // the answer: rounds of the decode loop, each one append (the pending token and its drafts)
                     std::vector<int32_t> live = cv.live();  // what the sequence holds; the decoder keeps it true
@@ -3038,7 +3086,7 @@ struct serve_session::impl {
                 cleanup_request_convo(cv, r.keep);
             } catch (...) {
             }
-            finish = "cancel";
+            finish = dynamic_cast<const grammar_error *>(&e) ? "grammar" : "cancel";
         } catch (...) {
             has_err = true;
             err.clear();
@@ -3480,7 +3528,7 @@ struct serve_session::impl {
 
     // A conversation failed: bind cleanup strictly to request ownership (Finding 11) and avoid
     // throwing allocations on the error path (Finding 12).
-    void slot_error(mslot & s, const char * what) noexcept {
+    void slot_error(mslot & s, const char * what, bool grammar_failure = false) noexcept {
         if (s.rid < 0 || s.terminal_latch.emitted()) {
             return;
         }
@@ -3508,7 +3556,7 @@ struct serve_session::impl {
             s.err.clear();
         }
         try {
-            s.finish = "cancel";
+            s.finish = grammar_failure ? "grammar" : "cancel";
         } catch (...) {
         }
         slot_end(s);
@@ -3524,7 +3572,7 @@ struct serve_session::impl {
         try {
             fn();
         } catch (const std::exception & e) {
-            slot_error(s, e.what());
+            slot_error(s, e.what(), dynamic_cast<const grammar_error *>(&e) != nullptr);
         } catch (...) {
             slot_error(s, "the request failed");
         }
@@ -3647,6 +3695,8 @@ struct serve_session::impl {
                              "conversation's state was dropped", (long long) n) + extra);
         }
         s.smp->accept(s.r.ids.data(), s.r.ids.size());
+        if (s.r.grammar_state) s.smp->constrain(*s.r.grammar_state, opt.grammar_pieces,
+            std::make_shared<const std::vector<uint8_t>>(end_mask), s.r.grammar_after);
         s.ph    = mslot::ph::decode;
         s.fresh = true;
     }
@@ -3808,6 +3858,7 @@ struct serve_session::impl {
             }
             tok = s.smp->sample(s.logits.data(), s.want_lp ? &s.lp : nullptr);
             if (tok < 0) {
+                if (s.smp->constrained()) throw grammar_error("grammar: no finite permitted token");
                 throw error("every token is banned (logit_bias): nothing can be written");
             }
         }
@@ -3881,7 +3932,7 @@ struct serve_session::impl {
         } catch (const std::exception & e) {
             for (auto & sp : slots) {
                 if (sp->rid >= 0 && sp->ph == mslot::ph::decode && sp->pending >= 0) {
-                    slot_error(*sp, e.what());
+                    slot_error(*sp, e.what(), dynamic_cast<const grammar_error *>(&e) != nullptr);
                 }
             }
         } catch (...) {
@@ -3904,7 +3955,7 @@ struct serve_session::impl {
                     items.push_back(si);
                     owners.push_back(&s);
                 } catch (const std::exception & e) {
-                    slot_error(s, e.what());
+                    slot_error(s, e.what(), dynamic_cast<const grammar_error *>(&e) != nullptr);
                 } catch (...) {
                     slot_error(s, "failed to prepare sequence for batched step");
                 }
@@ -3967,7 +4018,7 @@ struct serve_session::impl {
                     try {
                         s.cv->written(s.pending);  // the token is in the sequence now
                     } catch (const std::exception & e) {
-                        slot_error(s, e.what());
+                        slot_error(s, e.what(), dynamic_cast<const grammar_error *>(&e) != nullptr);
                         continue;
                     } catch (...) {
                         slot_error(s, "failed to record written token");
@@ -3994,7 +4045,7 @@ struct serve_session::impl {
         } catch (const std::exception & e) {
             for (auto & sp : slots) {
                 if (sp->rid >= 0 && sp->ph == mslot::ph::decode) {
-                    slot_error(*sp, e.what());
+                    slot_error(*sp, e.what(), dynamic_cast<const grammar_error *>(&e) != nullptr);
                 }
             }
             group = false;
@@ -4359,6 +4410,8 @@ struct serve_session::impl {
         }
         if (why.empty()) {
             try {
+                if (why.empty()) why = prepare_grammar(tmp, opt);
+                if (!why.empty()) throw error(why);
                 s.smp->reset(tmp.sp, tmp.has_seed ? tmp.seed : sampler::entropy_seed());
             } catch (const std::exception & e) {
                 why = e.what();
@@ -4447,7 +4500,7 @@ struct serve_session::impl {
             s.c0      = be.counters();
             s.c0_dec  = s.c0;
         } catch (const std::exception & e) {
-            slot_error(s, e.what());
+            slot_error(s, e.what(), dynamic_cast<const grammar_error *>(&e) != nullptr);
         } catch (...) {
             slot_error(s, "the request failed");
         }

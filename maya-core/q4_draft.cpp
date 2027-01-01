@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/grammar.md
 // Project Maya - Maya-Core
 //
 // The decode loop with speculative drafts, the draft sources and the sampler check (q4_draft.h).
@@ -573,6 +575,7 @@ bool spec_decoder::consume(const float * row, int64_t at) {
     const float * r   = s_.shape ? s_.shape(row) : row;
     const int32_t tok = s_.smp->sample(r, s_.want_lp ? &lp_ : nullptr);
     if (tok < 0) {
+        if (s_.smp->constrained()) throw grammar_error("grammar: no finite permitted token");
         throw error("every token is banned (logit_bias): nothing can be written");
     }
     return write_token(row, at, tok, /*lp_done=*/s_.want_lp);
@@ -948,6 +951,7 @@ void spec_decoder::finish(const std::vector<float> & rows) {
             // so the LP line of the accepted draft and of the residual's token comes from it too
             const float * sr = s_.shape ? s_.shape(row) : row;
             s_.smp->distribution(sr, pdist_);
+            if (pdist_.empty() && s_.smp->constrained()) throw grammar_error("grammar: no finite permitted token");
             double pd = 0.0;
             for (const auto & x : pdist_) {
                 if (x.first == d) {

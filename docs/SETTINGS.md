@@ -36,3 +36,17 @@ and [commands](FLAGS.md).
 For existing installs, see [migration and recovery](LEGACY_MODELS.md). The
 [v1.2.48 settings reference](https://github.com/mw00/MayaEngine/blob/v1.2.48/docs/SETTINGS.md)
 documents the old engine-specific variables.
+
+## DeepSeek native grammar
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `MAYA_DS4_GRAMMAR` | unset (off) | `1`: advertise native GBNF on supported DS4 byte-BPE GGUF starts |
+
+Supply `grammar`, `guided_grammar` or `structured_outputs.grammar` explicitly to
+chat completions or Anthropic messages. Existing JSON response-format settings
+retain their handling. Native grammar supports delayed activation after reasoning
+and request-local replay, including speculative verification. Active tools and
+Responses grammar are currently rejected explicitly. `tool_choice: "none"` can
+be used with an otherwise tool-capable client.
+See [grammar syntax, bounds and protocol](maya-core/spec/grammar.md).

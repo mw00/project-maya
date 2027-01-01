@@ -1,10 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/grammar.md
 // Project Maya - Maya-Core
 //
 // The engine's token sampler. It runs on the host over one row of FP32 logits (n_vocab values) and picks the next
 // token: temperature, top_k, top_p, min_p, the repetition / frequency / presence penalties over a window of the
 // token history, a logit bias and a seed; it also gives the row's log-probabilities for the LP lines.
-// Grammar / JSON-schema output is not its job (the server handles it), nor are stop tokens (the caller's). It never
-// sees text: ids in, ids out.
+// An explicit native grammar optionally masks decoded token pieces before filtering; otherwise the sampler
+// sees token ids only. Stop tokens remain the caller's responsibility.
 //
 // Specification: llama.cpp at commit c1ba741d (MIT), read for its semantics; the code here is written for this
 // engine. The places read:
@@ -79,11 +81,15 @@
 //   loop: id = s.sample(logits, want_lp ? &lp : nullptr); s.accept(id);
 // sample() does not add its token to the history: accept() every token the sequence gets (sampled, forced or a
 // verified draft). A forced token's LP figures come from logprobs(logits, id, out).
-// After the first sample() of a request no call allocates (the buffers live in the sampler; out-vectors keep their
+// Without an explicit grammar, after the first sample() of a request no call allocates (the buffers live in the sampler; out-vectors keep their
 // capacity), except the penalty window's first growth to its size beyond 4096 tokens.
 
 #pragma once
 
+#include "q4_grammar.h"
+#include <optional>
+#include <memory>
+#include <string>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -147,6 +153,10 @@ class sampler {
 
     // Adds a token to the history the penalties count. Ids outside [0, n_vocab) (a picture's slots) are skipped.
     void accept(int32_t id);
+    // Attach after penalty prompt history; prompt/cache tokens never enter the grammar.
+    void constrain(const grammar &state, std::shared_ptr<const std::vector<std::string>> pieces,
+                   std::shared_ptr<const std::vector<uint8_t>> ends, int32_t after = -1);
+    bool constrained() const { return grammar_.has_value(); }
     void accept(const int32_t * ids, size_t n);  // the same as n accept(id), but reads only the window's tail
 
     // Picks the next token from logits[0 .. n_vocab). With lp, also fills its LP row. Returns -1 only when every
@@ -224,6 +234,10 @@ class sampler {
     void          uncount(int32_t id);
     void          clear_history();
 
+    int32_t grammar_after_ = -1;
+    std::optional<grammar> grammar_;
+    std::shared_ptr<const std::vector<std::string>> pieces_;
+    std::shared_ptr<const std::vector<uint8_t>> ends_;
     int32_t         n_vocab_;
     sampling_params p_;
     uint64_t        seed_   = 0;

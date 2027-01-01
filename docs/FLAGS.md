@@ -21,3 +21,8 @@ status keys and generation fields by feature. The [protocol](maya-core/PROTOCOL.
 explains which fields belong on the process connection.
 
 The old engine selector does not start a second binary. See [rollback](LEGACY_MODELS.md).
+
+`maya-core --grammar-check` reads a bounded UTF-8 GBNF source from stdin and
+validates it without loading weights or acquiring a GPU. It returns zero on valid
+syntax, nonzero on invalid/unsupported grammar. This checks syntax and initial
+parser bounds; model vocabulary feasibility is checked during native sampling.
