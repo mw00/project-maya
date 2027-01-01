@@ -44,6 +44,47 @@ The six model families are `glm53`, `ds4`, `hy4`, `ik2`, `qwen4moe` and `nemocho
 For a local port override, use `./maya.sh launch --port 8081`. Keep the default loopback
 address unless you have configured access controls and authentication.
 
+## Web authentication
+
+The web UI can be deployed with any combination of the following methods. Machine clients can
+continue to use the static `server.api_key` / `server.control_api_key` bearer keys; browsers use
+`POST /api/session` and a signed HttpOnly remembered-session cookie.
+
+- **Static API key** — set `server.api_key` (inference) and optionally `server.control_api_key`
+  (control/UI). The Connect dialog accepts the key for a browser session.
+- **OIDC / SSO** — configure an Authorization Code + PKCE provider under `server.auth.oidc`:
+  ```json
+  "server": {
+    "auth": {
+      "trusted_networks": [],
+      "oidc": {
+        "issuer": "https://idp.example.com",
+        "client_id": "mayaengine",
+        "client_secret": "",
+        "provider_name": "Company SSO",
+        "scopes": ["openid", "profile", "email"],
+        "control_claim": "groups",
+        "control_values": ["maya-admins"],
+        "token_endpoint_auth_method": "none"
+      }
+    }
+  }
+  ```
+  Public clients use PKCE (`none`); confidential clients may set `client_secret` with
+  `client_secret_post` or `client_secret_basic`. The callback path is `/auth/oidc/callback` on the
+  bound authority (override with `oidc.redirect_uri` when a reverse proxy/public URL differs).
+  `control_values` matching the claim (string or list, case-insensitive) grant control scope; other
+  authenticated users receive inference scope. If `control_claim`/`control_values` are omitted, any
+  authenticated IdP user receives control scope.
+- **Trusted source networks** — list CIDRs in `server.auth.trusted_networks` (for example
+  `["192.168.1.0/24"]`) to admit clients from those addresses without a key or sign-in, equivalent to
+  the loopback auto-session. Only enable this on networks you control.
+
+Equivalent environment overrides are available as `MAYA_OIDC_ISSUER`, `MAYA_OIDC_CLIENT_ID`,
+`MAYA_OIDC_CLIENT_SECRET`, `MAYA_OIDC_PROVIDER_NAME`, `MAYA_OIDC_SCOPES`,
+`MAYA_OIDC_CONTROL_CLAIM`, `MAYA_OIDC_CONTROL_VALUES`, `MAYA_OIDC_REDIRECT_URI`,
+`MAYA_OIDC_TOKEN_AUTH_METHOD`, and `MAYA_TRUSTED_NETWORKS` (space/comma-separated CIDRs).
+
 ## If the build fails
 
 For a source build, check that CMake 3.24 or newer and a C++20 compiler are available.

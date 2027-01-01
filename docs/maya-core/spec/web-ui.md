@@ -65,7 +65,9 @@ The frontend is a build-free browser ES module application rendered with local P
 
 ## 4. HTTP and SSE API Contract
 
-All relative requests target the serving origin of the web UI. When an API key is configured in `maya.api_key`, requests send `Authorization: Bearer <key>`.
+All relative requests target the serving origin of the web UI. Machine clients send `Authorization: Bearer <key>` (or `X-API-Key`); browsers use the session flow below.
+Browser sessions are exchanged through `POST /api/session` for a short-lived in-memory token and CSRF pair; a successful key or OIDC login also sets a signed HttpOnly `maya_session` cookie (30-day sliding expiry, `SameSite=Strict`) so page reloads and service restarts renew the session without re-entering credentials. Concurrent renewals share one exchange. `POST /api/session/logout` clears it.
+`GET /api/auth/config` reports the enabled sign-in methods (`static_key`, `oidc`, `trusted_network`). With OIDC configured, `GET /auth/oidc/login` starts Authorization Code + PKCE and binds the login state to an HttpOnly `maya_oidc_state` cookie (`SameSite=Lax`, 10 minutes); `GET /auth/oidc/callback` verifies that cookie and the ID token/JWKS, maps claims to session scope, clears the state cookie, and sets the remembered-session cookie. OIDC sessions renew even when no static API keys are configured. `server.auth.trusted_networks` admits configured source CIDR clients without a key, equivalent to loopback trust.
 
 ### 4.1 Health and Telemetry
 

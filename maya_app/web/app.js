@@ -5,13 +5,13 @@
 // in chats.js.
 import {html, render, useEffect, useRef, useState} from "./preact.js";
 import {initLocale, onLocaleChange, t} from "./i18n.js";
-import {refreshUpgradeNotice, dismissUpgradeNotice} from "./server.js";
+import {refreshUpgradeNotice, dismissUpgradeNotice, refreshAuthConfig} from "./server.js";
 import {Modal} from "./ui.js";
 import {toast as pushToast} from "./state.js";
-import {getSessionToken, isPhone} from "./lib.js";
+import {establishSession, getSessionToken, isPhone} from "./lib.js";
 import {S, applyScheme, applyTheme, closeDialog, emit, useStore} from "./state.js";
 import {loadHealth, loadMcp, loadUpdate, poll, whenHealth} from "./server.js";
-import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, send, stopAnswer,
+import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, resumePendingStreams, send, stopAnswer,
         updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
 import {SavedSheet, SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
@@ -213,9 +213,127 @@ function UpgradeNoticeModal() {
   `;
 }
 
+function AuthModal() {
+  const s = useStore();
+  const [apiKey, setApiKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  if (!s.authRequired) return null;
+  const cfg = s.authConfig || {};
+  const oidc = cfg.oidc || null;
+  const useStaticKey = cfg.static_key !== false;
+  const startOidc = () => {
+    const ret = window.location.pathname + window.location.search;
+    window.location.href = "auth/oidc/login?return=" + encodeURIComponent(ret || "/");
+  };
+  const connect = async () => {
+    const key = apiKey.trim();
+    if (busy || !key) return;
+    setBusy(true);
+    setError("");
+    try {
+      await establishSession(key, { explicit: true });
+      setApiKey("");
+      S.authRequired = false;
+      S.authError = "";
+      emit();
+      loadHealth();
+      loadMcp();
+      refreshUpgradeNotice({ retryOnError: false });
+      resumePendingStreams();
+    } catch (err) {
+      setError((err && err.message) || t("connection.failed"));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const shownError = error || s.authError || "";
+  return html`<${Modal} open=${true} title=${t("connection.title")} onClose=${() => {}}>
+    ${shownError ? html`<div role="alert" class="me-upgrade-error">${t("connection.failed")}: ${shownError}</div>` : null}
+    ${oidc ? html`
+      <div class="field">
+        <button type="button" class="btn btn--primary" onClick=${startOidc}>
+          ${t("connection.sso", { provider: oidc.provider || "SSO" })}
+        </button>
+      </div>
+    ` : null}
+    ${oidc && useStaticKey ? html`<div class="field__note">${t("connection.orKey")}</div>` : null}
+    ${useStaticKey ? html`
+      <div class="field">
+        <label class="field__label" for="auth-api-key">${t("connection.key")}</label>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="auth-api-key"
+            class="input"
+            type="password"
+            autocomplete="current-password"
+            placeholder=${t("connection.bearer")}
+            value=${apiKey}
+            onInput=${(ev) => setApiKey(ev.target.value)}
+            onKeyDown=${(ev) => { if (ev.key === "Enter") connect(); }}
+          />
+          <button type="button" class=${oidc ? "btn" : "btn btn--primary"} disabled=${busy || !apiKey.trim()} onClick=${connect}>
+            ${t("connection.connect")}
+          </button>
+        </div>
+        <div class="field__note">${t("connection.hint")}</div>
+      </div>
+    ` : null}
+    ${!oidc && !useStaticKey ? html`
+      <div class="field__note">${cfg.trusted_network ? t("connection.trustedHint") : t("connection.noMethods")}</div>
+    ` : null}
+  </${Modal}>`;
+}
+
 function App() {
   useStore();
   const phone = isPhone();
+  useEffect(() => {
+    let cancelled = false;
+    try {
+      const url = new URL(window.location.href);
+      const authError = url.searchParams.get("auth_error");
+      if (authError) {
+        S.authError = authError;
+        url.searchParams.delete("auth_error");
+        history.replaceState({}, "", url.pathname + (url.search || "") + url.hash);
+      }
+    } catch (_err) {
+      // Ignore URL parsing failures.
+    }
+    (async () => {
+      if (!getSessionToken()) {
+        try {
+          await establishSession("");
+          if (cancelled) return;
+          if (S.authRequired || S.authError) {
+            S.authRequired = false;
+            S.authError = "";
+            emit();
+          }
+          refreshAuthConfig();
+          loadHealth();
+          loadMcp();
+          refreshUpgradeNotice({ retryOnError: false });
+          resumePendingStreams();
+        } catch (err) {
+          if (cancelled || (err && err.cancelled)) return;
+          try {
+            await refreshAuthConfig();
+          } catch (_cfgErr) {
+            // The modal falls back to the static-key form.
+          }
+          if (cancelled) return;
+          S.authRequired = true;
+          emit();
+        }
+      } else {
+        refreshAuthConfig();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   useEffect(() => {
     // the address follows the view: #monitor, #models, #settings (an old #about opens Settings' About)
     const want = S.view === "monitor" ? "#monitor" : S.view === "models" ? "#models" : S.settings ? "#settings" : "";
@@ -228,6 +346,7 @@ function App() {
     ${S.settings ? html`<${SettingsDialog}/>` : null}
     ${S.search ? html`<${SearchDialog}/>` : null}
     ${S.savedSheet && phone ? html`<${SavedSheet}/>` : null}
+    <${AuthModal}/>
     <${UpgradeNoticeModal}/>
     <${DialogHost}/>
     <${Toasts}/>

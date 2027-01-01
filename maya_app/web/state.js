@@ -10,6 +10,9 @@ export { S as store };
 export const S = {
   // what the server says
   health: {model: "maya", images: false, max_context: 0, version: null, api_key: false, mcp_tools: false},
+  authRequired: false,
+  authConfig: null,
+  authError: "",
   metrics: null,            // GET /metrics, every second
   conn: "connecting",       // "ok", "connecting", "down" (three failed polls), "key" (an API key is needed)
   mcp: {servers: [], tools: 0},

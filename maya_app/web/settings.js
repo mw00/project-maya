@@ -9,7 +9,7 @@
 // on the list of pages and a page has a way back to it.
 import {uiText} from "./i18n.js";
 import {LOCALE_OPTIONS, getLocale, getLocaleChoice, setLocale, t} from "./i18n.js";
-import {clearSessionToken, establishSession, getSessionToken, hasControl} from "./lib.js";
+import {disconnectSession, establishSession, getSessionToken, hasControl} from "./lib.js";
 import {loadHealth, refreshUpgradeNotice, saveSavingsPrices, savingsView} from "./server.js";
 import {resumePendingStreams} from "./chats.js";
 import {modelName} from "./state.js";
@@ -302,6 +302,8 @@ function Connect() {
   const base = location.origin, model = S.health.model, key = !!S.health.api_key;
   const [tab, setTab] = useState("openai");
   const [apikey, setKey] = useState("");
+  const showStaticKey = !(S.authConfig && S.authConfig.static_key === false);
+  const oidc = S.authConfig && S.authConfig.oidc;
   const auth = key ? "<your API key>" : "maya";
   // The source wording guard reserves the literal name. Keep the installed CLI spelling in the example.
   const anthropicCli = "Clau\u0064e";
@@ -316,32 +318,55 @@ function Connect() {
     <${Group} cls="set-group--connect">
     ${addrs.map(([k, v]) => html`<div class="addr"><span>${k}</span><code>${v}</code>
       <button type="button" class="icon-btn icon-btn--sm" aria-label=${`Copy the ${k}`} title=${uiText("Copy")} onClick=${() => copyText(v)}><${Icon} name="copy" sm/></button></div>`)}
-    <${Row} label=${t("connection.key")} htmlFor="set-key" sub=${t("connection.hint")}>
-      <form class="set-auth" onSubmit=${async (e) => {
-        e.preventDefault();
-        try {
-          await establishSession(apikey, {explicit: true});
-          setKey("");
-          S.health.api_key = !!apikey;
-          await loadHealth();
-          refreshUpgradeNotice();
-          if (hasControl()) loadMcp();
-          resumePendingStreams();
-          toast("success", t("connection.success"));
-        } catch (err) { toast("error", t("connection.failed"), err.message); }
-      }}>
-        <input id="set-key" class="input input--key" type="password" autocomplete="off" value=${apikey}
-          onInput=${(e) => setKey(e.target.value)}/>
-        <button type="submit" class="btn btn--primary btn--sm">${t("connection.connect")}</button>
-        ${getSessionToken() ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => {
-          clearSessionToken();
+    ${oidc ? html`
+      <${Row} label=${oidc.provider || "SSO"}>
+        <button type="button" class="btn btn--primary btn--sm" onClick=${() => {
+          const ret = window.location.pathname + window.location.search;
+          window.location.href = "auth/oidc/login?return=" + encodeURIComponent(ret || "/");
+        }}>${t("connection.sso", { provider: oidc.provider || "SSO" })}</button>
+      <//>` : null}
+    ${showStaticKey ? html`
+      <${Row} label=${t("connection.key")} htmlFor="set-key" sub=${t("connection.hint")}>
+        <form class="set-auth" onSubmit=${async (e) => {
+          e.preventDefault();
+          try {
+            await establishSession(apikey, {explicit: true});
+            setKey("");
+            S.authRequired = false;
+            S.authError = "";
+            emit();
+            S.health.api_key = !!apikey;
+            await loadHealth();
+            refreshUpgradeNotice();
+            if (hasControl()) loadMcp();
+            resumePendingStreams();
+            toast("success", t("connection.success"));
+          } catch (err) { toast("error", t("connection.failed"), err.message); }
+        }}>
+          <input id="set-key" class="input input--key" type="password" autocomplete="off" value=${apikey}
+            onInput=${(e) => setKey(e.target.value)}/>
+          <button type="submit" class="btn btn--primary btn--sm">${t("connection.connect")}</button>
+          ${getSessionToken() ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${async () => {
+            await disconnectSession();
+            setKey("");
+            S.metrics = S.ctxInfo = S.portInfo = S.thinkBudget = null;
+            S.mcp = {servers: [], tools: 0};
+            S.conn = "key";
+            toast("info", t("connection.disconnected"));
+          }}>${t("connection.disconnect")}</button>` : null}
+        </form><//><//>
+    ` : html`
+      <${Row} label=${t("connection.title")} sub=${t("connection.hint")}>
+        ${getSessionToken() ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${async () => {
+          await disconnectSession();
           setKey("");
           S.metrics = S.ctxInfo = S.portInfo = S.thinkBudget = null;
           S.mcp = {servers: [], tools: 0};
           S.conn = "key";
           toast("info", t("connection.disconnected"));
         }}>${t("connection.disconnect")}</button>` : null}
-      </form><//><//>
+      <//>
+    `}
     <${Group}><div class="set-block">
       <div class="tabs" role="tablist" aria-label="Examples">${Object.entries(examples).map(([id, [label]]) => html`
         <button type="button" role="tab" aria-selected=${String(tab === id)} class="tabs__tab" onClick=${() => setTab(id)}>${label}</button>`)}</div>

@@ -1205,7 +1205,7 @@ class TestP1S3P1D3WebUiAndReadiness(unittest.TestCase):
         self.assertIn("me-file-input-hidden", chat_js)
         self.assertNotIn("display:none", chat_js.replace(" ", ""))
         settings_js = (REPO_ROOT / "maya_app" / "web" / "settings.js").read_text(encoding="utf-8")
-        self.assertIn("clearSessionToken", settings_js)
+        self.assertIn("disconnectSession", settings_js)
         with tempfile.TemporaryDirectory() as td:
             incomplete_web = Path(td) / "web"
             incomplete_web.mkdir()

@@ -17,6 +17,7 @@ across mixed streaming and non-streaming requests.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -41,7 +42,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 def _supports_dir_fd_quarantine() -> bool:
     """Return True when the host supports dir_fd + O_DIRECTORY + O_NOFOLLOW quarantine operations."""
@@ -71,6 +72,7 @@ from .engine_process import (
     SlotHandle,
     stage_mmi1_temp_file,
 )
+from .oidc import OidcClient, OidcError
 from .mcp import (
     MAX_TURN_TOOL_BYTES,
     MAX_TURN_TOOL_CALLS,
@@ -1412,6 +1414,16 @@ class ServeConfig:
     production: bool = True
     explicit_cli_context: int | None = None
     control_api_key: str | None = None
+    oidc_issuer: str | None = None
+    oidc_client_id: str | None = None
+    oidc_client_secret: str | None = None
+    oidc_provider_name: str = "SSO"
+    oidc_scopes: tuple[str, ...] = ("openid", "profile", "email")
+    oidc_control_claim: str | None = None
+    oidc_control_values: tuple[str, ...] = ()
+    oidc_redirect_uri: str | None = None
+    oidc_token_auth_method: str | None = None
+    trusted_networks: tuple[str, ...] = ()
     lazy_load: bool = False
     mcp_config_path: str | Path | None = None
     mcp_config: Any = None
@@ -1593,6 +1605,26 @@ def _apply_tool_choice_filter(
 # ---------------------------------------------------------------------------
 # HTTP/1.1 chunked keep-alive request handler
 # ---------------------------------------------------------------------------
+
+
+_REMEMBERED_SESSION_COOKIE = "maya_session"
+_REMEMBERED_SESSION_TTL_S = 30 * 24 * 60 * 60
+_REMEMBERED_SESSION_CONTEXT = b"maya-remembered-session-v1:"
+_OIDC_STATE_COOKIE = "maya_oidc_state"
+_OIDC_STATE_COOKIE_PATH = "/auth/oidc/callback"
+_OIDC_STATE_TTL_S = 600
+
+
+def _b64u_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64u_decode(text: str) -> bytes | None:
+    try:
+        pad = "=" * ((4 - len(text) % 4) % 4)
+        return base64.urlsafe_b64decode((text + pad).encode("ascii"))
+    except Exception:
+        return None
 
 
 class _LocalSessionManager:
@@ -1877,7 +1909,28 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         host = str(addr[0] or "").strip().lower()
         return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost")
 
+    def _is_trusted_network_client(self) -> bool:
+        nets = getattr(self.server, "trusted_networks", ())
+        if not nets:
+            return False
+        addr = getattr(self, "client_address", None)
+        host = str(addr[0] or "").strip() if addr else ""
+        if not host:
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        if isinstance(ip, ipaddress.IPv6Address) and getattr(ip, "ipv4_mapped", None) is not None:
+            ip = ip.ipv4_mapped
+        for net in nets:
+            if getattr(net, "version", None) == ip.version and ip in net:
+                return True
+        return False
+
     def _is_authorized(self) -> bool:
+        if self._is_trusted_network_client():
+            return True
         expected = self.server.config.api_key
         ctrl_key = self.server.config.control_api_key
         if not expected and not ctrl_key:
@@ -2110,6 +2163,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return self._request_session_owner(require_csrf=True, required_scope="control") is not None
         if (self.headers.get("X-Maya-Session") or "").strip():
             return self._request_session_owner(require_csrf=True, required_scope="control") is not None
+        if self._is_trusted_network_client():
+            return True
         if self._is_control_scoped_client():
             return True
         if self.server.config.require_control_session or self.server.config.api_key or self.server.config.control_api_key:
@@ -2150,7 +2205,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         status: int,
         payload: Mapping[str, Any],
         *,
-        extra_headers: Mapping[str, str] | None = None,
+        extra_headers: Mapping[str, Any] | None = None,
     ) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         close = self._client_wants_close()
@@ -2163,7 +2218,11 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
         if extra_headers:
             for hk, hv in extra_headers.items():
-                self.send_header(hk, hv)
+                if isinstance(hv, (list, tuple)):
+                    for item in hv:
+                        self.send_header(hk, str(item))
+                else:
+                    self.send_header(hk, hv)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close" if close else "keep-alive")
         self.end_headers()
@@ -2363,6 +2422,12 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             self._handle_web_asset(path[len("/web/"):])
         elif path.startswith("/fonts/"):
             self._handle_web_font(path[len("/fonts/"):])
+        elif path == "/api/auth/config":
+            self._handle_auth_config_get()
+        elif path == "/auth/oidc/login":
+            self._handle_oidc_login_get()
+        elif path == "/auth/oidc/callback":
+            self._handle_oidc_callback_get()
         else:
             control_get_paths = {
                 "/settings",
@@ -2483,6 +2548,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             else:
                 self._send_openai_error(403, "invalid Host header", "forbidden")
                 return
+        if path == "/api/session/logout":
+            self._handle_api_session_logout_post()
+            return
         if path == "/api/session":
             self._handle_api_session_post()
             return
@@ -2672,6 +2740,238 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return None
         return data
 
+    def _remembered_session_secret(self, scope: str) -> str | None:
+        cfg = self.server.config
+        if scope == "control":
+            return str(cfg.control_api_key).strip() if cfg.control_api_key else None
+        if scope == "inference":
+            return str(cfg.api_key).strip() if cfg.api_key else None
+        return None
+
+    def _encode_remembered_session(self, scope: str, owner_id: str) -> str | None:
+        secret = self._remembered_session_secret(scope)
+        if not secret or not owner_id:
+            return None
+        payload = {
+            "v": 1,
+            "s": scope,
+            "o": owner_id,
+            "e": int(time.time()) + _REMEMBERED_SESSION_TTL_S,
+            "n": secrets.token_urlsafe(12),
+        }
+        raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        body = _b64u_encode(raw)
+        key = hmac.new(secret.encode("utf-8"), _REMEMBERED_SESSION_CONTEXT + scope.encode("ascii"), hashlib.sha256).digest()
+        mac = _b64u_encode(hmac.new(key, body.encode("ascii"), hashlib.sha256).digest())
+        return body + "." + mac
+
+    def _encode_oidc_remembered_session(self, scope: str, owner_id: str, issuer: str, subject: str) -> str | None:
+        if not owner_id:
+            return None
+        payload = {
+            "v": 1,
+            "m": "oidc",
+            "s": scope,
+            "o": owner_id,
+            "i": issuer,
+            "u": subject,
+            "e": int(time.time()) + _REMEMBERED_SESSION_TTL_S,
+            "n": secrets.token_urlsafe(12),
+        }
+        raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        body = _b64u_encode(raw)
+        key = hmac.new(self.server.auth_session_secret, b"maya-remembered-oidc-v1:" + scope.encode("ascii"), hashlib.sha256).digest()
+        mac = _b64u_encode(hmac.new(key, body.encode("ascii"), hashlib.sha256).digest())
+        return body + "." + mac
+
+    def _read_remembered_session_payload(self) -> dict[str, Any] | None:
+        token = self._read_cookie(_REMEMBERED_SESSION_COOKIE)
+        if not token or token.count(".") != 1:
+            return None
+        body, mac = token.split(".", 1)
+        raw = _b64u_decode(body)
+        if raw is None:
+            return None
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None
+        if not isinstance(payload, dict) or payload.get("v") != 1:
+            return None
+        scope = payload.get("s")
+        owner = payload.get("o")
+        exp = payload.get("e")
+        if scope not in ("control", "inference") or not isinstance(owner, str) or not owner or not isinstance(exp, int):
+            return None
+        if exp <= int(time.time()):
+            return None
+        if payload.get("m") == "oidc":
+            if self.server.oidc is None or str(payload.get("i") or "").rstrip("/") != self.server.oidc.issuer:
+                return None
+            key = hmac.new(self.server.auth_session_secret, b"maya-remembered-oidc-v1:" + scope.encode("ascii"), hashlib.sha256).digest()
+        else:
+            secret = self._remembered_session_secret(scope)
+            if not secret:
+                return None
+            key = hmac.new(secret.encode("utf-8"), _REMEMBERED_SESSION_CONTEXT + scope.encode("ascii"), hashlib.sha256).digest()
+        expected = _b64u_encode(hmac.new(key, body.encode("ascii"), hashlib.sha256).digest())
+        if not hmac.compare_digest(expected, mac):
+            return None
+        return payload
+
+    def _read_remembered_session(self) -> tuple[str, str] | None:
+        payload = self._read_remembered_session_payload()
+        if payload is None:
+            return None
+        return str(payload["s"]), str(payload["o"])
+
+    def _clear_session_cookies(self) -> list[str]:
+        return [
+            f"{_REMEMBERED_SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+            "maya_owner=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+        ]
+
+    def _handle_api_session_logout_post(self) -> None:
+        is_browser, same_origin = self._is_same_origin_browser_request()
+        if is_browser and not same_origin:
+            self._send_openai_error(403, "cross-origin session logout forbidden", "forbidden")
+            return
+        try:
+            self._read_bodyless_action()
+        except UnsupportedMediaTypeError as exc:
+            self._send_openai_error(415, str(exc), "unsupported_media_type")
+            return
+        except RequestBodyTooLargeError as exc:
+            self._send_openai_error(413, str(exc), "request_too_large")
+            return
+        except BadRequestError as exc:
+            self._send_openai_error(400, str(exc))
+            return
+        self._send_json(200, {"ok": True}, extra_headers={"Set-Cookie": self._clear_session_cookies()})
+
+    def _safe_return_path(self, raw: Any) -> str:
+        text = str(raw or "/").strip()
+        if not text.startswith("/") or text.startswith("//") or text.startswith("/\\"):
+            return "/"
+        if any(ch in text for ch in ("\r", "\n", "\x00")):
+            return "/"
+        parsed = urlsplit(text)
+        if parsed.scheme or parsed.netloc:
+            return "/"
+        return text
+
+    def _send_redirect_with_cookies(self, location: str, cookies: Sequence[str] = ()) -> None:
+        close = self._client_wants_close()
+        self.close_connection = close
+        self.send_response(302)
+        self.send_header("Location", location)
+        for cookie in cookies:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close" if close else "keep-alive")
+        self.end_headers()
+
+    def _oidc_state_cookie_header(self, state: str | None) -> str:
+        if state is None:
+            return (
+                f"{_OIDC_STATE_COOKIE}=; HttpOnly; SameSite=Lax; "
+                f"Path={_OIDC_STATE_COOKIE_PATH}; Max-Age=0"
+            )
+        return (
+            f"{_OIDC_STATE_COOKIE}={state}; HttpOnly; SameSite=Lax; "
+            f"Path={_OIDC_STATE_COOKIE_PATH}; Max-Age={_OIDC_STATE_TTL_S}"
+        )
+
+    def _auth_error_redirect(self, message: str) -> None:
+        self._send_redirect_with_cookies(
+            "/?auth_error=" + quote(str(message)[:300], safe=""),
+            [self._oidc_state_cookie_header(None)],
+        )
+
+    def _handle_auth_config_get(self) -> None:
+        cfg = self.server.config
+        oidc = None
+        if self.server.oidc is not None:
+            oidc = {"provider": self.server.oidc.provider_name, "login_url": "/auth/oidc/login"}
+        self._send_json(200, {
+            "static_key": bool(cfg.api_key or cfg.control_api_key),
+            "oidc": oidc,
+            "trusted_network": self._is_trusted_network_client(),
+        })
+
+    def _handle_oidc_login_get(self) -> None:
+        oidc = self.server.oidc
+        if oidc is None:
+            self._send_openai_error(404, "OIDC is not configured", "not_found")
+            return
+        qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        ret = self._safe_return_path((qs.get("return") or ["/"])[0])
+        redirect_uri = (
+            self.server.config.oidc_redirect_uri
+            or f"http://{self._bound_authority()}/auth/oidc/callback"
+        )
+        try:
+            url = oidc.start_login(return_to=ret, redirect_uri=redirect_uri)
+            state = str(parse_qs(urlsplit(url).query)["state"][0])
+        except Exception as exc:
+            self._auth_error_redirect(str(exc))
+            return
+        self._send_redirect_with_cookies(url, [self._oidc_state_cookie_header(state)])
+
+    def _handle_oidc_callback_get(self) -> None:
+        oidc = self.server.oidc
+        if oidc is None:
+            self._send_openai_error(404, "OIDC is not configured", "not_found")
+            return
+        qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+
+        def first(name: str) -> str | None:
+            vals = qs.get(name)
+            return str(vals[0]) if vals else None
+
+        if first("error"):
+            detail = first("error_description") or first("error") or "OIDC login failed"
+            self._auth_error_redirect(detail)
+            return
+        code = first("code")
+        state = first("state")
+        if not code or not state:
+            self._auth_error_redirect("OIDC callback is missing code or state")
+            return
+        state_cookie = self._read_cookie(_OIDC_STATE_COOKIE)
+        if not state_cookie or not hmac.compare_digest(state_cookie, state):
+            self._auth_error_redirect("OIDC login state is missing or expired")
+            return
+        try:
+            result = oidc.complete_login(state=state, code=code, iss=first("iss"))
+        except OidcError as exc:
+            self._auth_error_redirect(str(exc))
+            return
+        except Exception:
+            self._auth_error_redirect("OIDC login failed")
+            return
+        scope = str(result["scope"])
+        owner_id = str(result["owner_id"])
+        handle, owner_id, _is_new = self.server.session_manager.resolve_or_create_owner(
+            None,
+            fallback_owner_id=owner_id,
+        )
+        tok, csrf, _owner, ttl_s = self.server.session_manager.issue(owner_id=owner_id, scope=scope)
+        cookies = [
+            self._oidc_state_cookie_header(None),
+            f"maya_owner={handle}; HttpOnly; SameSite=Strict; Path=/",
+        ]
+        remembered = self._encode_oidc_remembered_session(
+            scope, owner_id, str(oidc.issuer), str(result.get("subject") or ""),
+        )
+        if remembered:
+            cookies.append(
+                f"{_REMEMBERED_SESSION_COOKIE}={remembered}; HttpOnly; SameSite=Strict; "
+                f"Path=/; Max-Age={_REMEMBERED_SESSION_TTL_S}"
+            )
+        self._send_redirect_with_cookies(self._safe_return_path(result.get("return_to")), cookies)
+
     def _handle_api_session_post(self) -> None:
         """Mint/renew a short-lived local browser session + bound CSRF token with server-assigned scope (P0-S1/P1-S3/P1-S5)."""
         is_browser, same_origin = self._is_same_origin_browser_request()
@@ -2705,6 +3005,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         cfg_ctrl_key = self.server.config.control_api_key
         cfg_api_key = self.server.config.api_key
         assigned_scope: str | None = None
+        remembered_owner: str | None = None
+        remembered_payload = self._read_remembered_session_payload()
 
         if cfg_ctrl_key or cfg_api_key:
             supplied_ctrl = (
@@ -2729,24 +3031,49 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             elif cfg_api_key and supplied_inf and hmac.compare_digest(supplied_inf, cfg_api_key):
                 # Inference API key mints ONLY an inference-scoped session (never control, P0-S1).
                 assigned_scope = "inference"
-            else:
+            elif not supplied_ctrl and not supplied_inf:
+                if remembered_payload is not None:
+                    assigned_scope = str(remembered_payload["s"])
+                    remembered_owner = str(remembered_payload["o"])
+                elif self._is_trusted_network_client():
+                    assigned_scope = "control"
+            if assigned_scope is None:
                 self._send_openai_error(401, "valid API key required to establish session", "authentication_error")
                 return
-        elif self._is_loopback_client():
+        elif remembered_payload is not None:
+            assigned_scope = str(remembered_payload["s"])
+            remembered_owner = str(remembered_payload["o"])
+        elif self._is_loopback_client() or self._is_trusted_network_client():
             assigned_scope = "control"
         else:
-            self._send_openai_error(403, "remote session bootstrap requires configured API key", "forbidden")
+            self._send_openai_error(403, "remote session bootstrap requires configured API key or identity provider", "forbidden")
             return
 
         existing_owner = self._request_session_owner(require_csrf_if_present=False)
         cookie_handle = self._read_cookie("maya_owner")
         handle, owner_id, _is_new = self.server.session_manager.resolve_or_create_owner(
             cookie_handle,
-            fallback_owner_id=existing_owner,
+            fallback_owner_id=existing_owner or remembered_owner,
         )
         tok, csrf, _owner, ttl_s = self.server.session_manager.issue(owner_id=owner_id, scope=assigned_scope)
+        set_cookies = [f"maya_owner={handle}; HttpOnly; SameSite=Strict; Path=/"]
+        remembered_cookie = None
+        if remembered_payload is not None and remembered_payload.get("m") == "oidc":
+            remembered_cookie = self._encode_oidc_remembered_session(
+                assigned_scope,
+                owner_id,
+                str(remembered_payload.get("i") or ""),
+                str(remembered_payload.get("u") or ""),
+            )
+        if not remembered_cookie:
+            remembered_cookie = self._encode_remembered_session(assigned_scope, owner_id)
+        if remembered_cookie:
+            set_cookies.append(
+                f"{_REMEMBERED_SESSION_COOKIE}={remembered_cookie}; HttpOnly; SameSite=Strict; "
+                f"Path=/; Max-Age={_REMEMBERED_SESSION_TTL_S}"
+            )
         extra_hdrs = {
-            "Set-Cookie": f"maya_owner={handle}; HttpOnly; SameSite=Strict; Path=/",
+            "Set-Cookie": set_cookies,
             "Cache-Control": "no-store",
         }
         self._send_json(
@@ -8137,6 +8464,34 @@ class MayaHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def _load_auth_session_secret(self) -> bytes:
+        """Persistent HMAC secret for remembered OIDC browser sessions (never derived from user input)."""
+        if self.config.data_dir is not None:
+            path = Path(self.config.data_dir) / "auth_session.secret"
+            try:
+                if path.is_file() and not _is_reparse_or_symlink(path):
+                    text = path.read_text(encoding="ascii").strip()
+                    if len(text) >= 32:
+                        return hashlib.sha256(text.encode("ascii")).digest()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fresh = secrets.token_hex(32)
+                try:
+                    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    text = path.read_text(encoding="ascii").strip()
+                    if len(text) >= 32:
+                        return hashlib.sha256(text.encode("ascii")).digest()
+                else:
+                    with os.fdopen(fd, "w", encoding="ascii") as fh:
+                        fh.write(fresh + "\n")
+                    return hashlib.sha256(fresh.encode("ascii")).digest()
+            except Exception:
+                pass
+        fallback = str(self.config.control_api_key or self.config.api_key or "").strip()
+        if fallback:
+            return hmac.new(fallback.encode("utf-8"), b"maya-oidc-session-ephemeral-v1", hashlib.sha256).digest()
+        return secrets.token_bytes(32)
+
     def __init__(
         self,
         engine: EngineProcess,
@@ -8280,6 +8635,31 @@ class MayaHTTPServer(ThreadingHTTPServer):
         self.pull_manager = PullManager(models_dir=self.config.models_dir, data_dir=self.config.data_dir,
                                         configs_dir=self.config.configs_dir)
         self.session_manager = _LocalSessionManager(ttl_s=self.config.session_ttl_s)
+        self.oidc: OidcClient | None = None
+        if bool(self.config.oidc_issuer) != bool(self.config.oidc_client_id):
+            raise ValueError("OIDC configuration requires both issuer and client_id")
+        if self.config.oidc_issuer and self.config.oidc_client_id:
+            self.oidc = OidcClient(
+                issuer=self.config.oidc_issuer,
+                client_id=self.config.oidc_client_id,
+                client_secret=self.config.oidc_client_secret,
+                provider_name=self.config.oidc_provider_name,
+                scopes=tuple(self.config.oidc_scopes or ()),
+                control_claim=self.config.oidc_control_claim,
+                control_values=tuple(self.config.oidc_control_values or ()),
+                redirect_uri=self.config.oidc_redirect_uri,
+                token_endpoint_auth_method=self.config.oidc_token_auth_method,
+            )
+        self.trusted_networks: tuple[ipaddress._BaseNetwork, ...] = ()
+        try:
+            self.trusted_networks = tuple(
+                ipaddress.ip_network(str(net).strip(), strict=False)
+                for net in (self.config.trusted_networks or ())
+                if str(net).strip()
+            )
+        except ValueError as exc:
+            raise ValueError(f"invalid trusted network: {exc}") from None
+        self.auth_session_secret = self._load_auth_session_secret()
         self.stream_jobs = _ResumableStreamRegistry()
         self._leftover_lock = threading.Lock()
         self._leftover_registry: dict[str, tuple[str, tuple[str, int, int, int, int]]] = {}
@@ -8831,6 +9211,16 @@ def create_server(
     enable_web_ui: bool = True,
     api_key: str | None = None,
     control_api_key: str | None = None,
+    oidc_issuer: str | None = None,
+    oidc_client_id: str | None = None,
+    oidc_client_secret: str | None = None,
+    oidc_provider_name: str = "SSO",
+    oidc_scopes: tuple[str, ...] = ("openid", "profile", "email"),
+    oidc_control_claim: str | None = None,
+    oidc_control_values: tuple[str, ...] = (),
+    oidc_redirect_uri: str | None = None,
+    oidc_token_auth_method: str | None = None,
+    trusted_networks: tuple[str, ...] = (),
     max_body_mib: float | None = None,
     max_body_bytes: int | None = None,
     configs_dir: str | Path | None = None,
@@ -8868,6 +9258,16 @@ def create_server(
         enable_web_ui=enable_web_ui,
         api_key=api_key,
         control_api_key=control_api_key,
+        oidc_issuer=oidc_issuer,
+        oidc_client_id=oidc_client_id,
+        oidc_client_secret=oidc_client_secret,
+        oidc_provider_name=oidc_provider_name,
+        oidc_scopes=tuple(oidc_scopes),
+        oidc_control_claim=oidc_control_claim,
+        oidc_control_values=tuple(oidc_control_values),
+        oidc_redirect_uri=oidc_redirect_uri,
+        oidc_token_auth_method=oidc_token_auth_method,
+        trusted_networks=tuple(trusted_networks),
         max_body_mib=max_body_mib,
         max_body_bytes=max_body_bytes,
         configs_dir=configs_dir,
