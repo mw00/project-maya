@@ -84,8 +84,7 @@ def _advanced(ask, choose, say, settings, server, saved, paths):
     while True:
         raw = ask("Expert RAM limit in GiB (0 for disk only)", str(current.get("ram_gb", "auto")))
         if raw.lower() == "auto":
-            if "ram_gb" in current:
-                settings["ram_gb"] = None
+            settings["ram_gb"] = None
             break
         try:
             cli.validate_engine_flag_value("ram_gb", raw, require_nonempty=True)
