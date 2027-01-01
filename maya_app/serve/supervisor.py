@@ -485,10 +485,13 @@ class EngineSupervisor:
             last_error=last_error,
             switch_count=switch_count,
         )
-        if not running and st.phase in ("sleeping", "sleep_error"):
+        owner_error = self._checkpoint_owner_error(eng)
+        if st.phase in ("sleeping", "sleep_error") and (not running or owner_error):
             st.phase = "sleep_error"
-            st.detail = "checkpoint owner exited; explicit unload/load required"
-            st.last_error = "checkpoint owner exited"
+            st.loaded = False
+            st.pid = None
+            st.detail = "checkpoint owner exited or changed; explicit unload/load required"
+            st.last_error = owner_error or "owner_exited"
         if not running and not st.loading and st.phase == "ready":
             # Engine exited unexpectedly (crash or external stop); keep HTTP server alive.
             st.loaded = False
@@ -631,6 +634,17 @@ class EngineSupervisor:
                 return False, f"engine reported model {reported_model!r} (canonical {canon_rep!r}), expected {spec.model_id!r} (canonical {canon_exp!r})"
         return True, ""
 
+    def _checkpoint_owner_error(self, engine: EngineProcess | None) -> str | None:
+        owner = self._checkpoint_owner
+        if owner is None:
+            return None
+        proc, generation = owner
+        if engine is None or engine._proc is not proc or engine.process_generation != generation:
+            return "owner_changed"
+        if proc.poll() is not None:
+            return "owner_exited"
+        return None
+
     def _require_awake(self) -> None:
         if self._enable_cuda_sleep and self._checkpoint_owner is not None:
             proc, generation = self._checkpoint_owner
@@ -659,8 +673,10 @@ class EngineSupervisor:
             engine = self._engine
         running = bool(engine is not None and engine.is_running)
         pid = self._probe_pid(engine) if running else None
-        if not running and phase in ("sleeping", "sleep_error"):
-            phase, error = "sleep_error", "checkpoint owner exited"
+        owner_error = self._checkpoint_owner_error(engine)
+        if phase in ("sleeping", "sleep_error") and (not running or owner_error):
+            phase, error = "sleep_error", owner_error or "owner_exited"
+            state, pid = error, None
         return {"enabled": self._enable_cuda_sleep, "sleeping": phase == "sleeping" and running,
                 "state": state, "phase": phase, "pid": pid, "last_error": error}
 

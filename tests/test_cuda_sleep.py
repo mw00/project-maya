@@ -189,6 +189,13 @@ class LifecycleTests(unittest.TestCase):
         self.sup.cuda_sleep()
         self.eng._proc.exited = True
         self.assertEqual(self.sup.status().phase, "sleep_error")
+        self.assertFalse(self.sup.status().loaded)
+        self.assertIsNone(self.sup.status().pid)
+        st = self.sup.sleep_status()
+        self.assertFalse(st["sleeping"])
+        self.assertEqual(st["state"], "owner_exited")
+        self.assertEqual(st["phase"], "sleep_error")
+        self.assertIsNone(st["pid"])
         with mock.patch.object(self.sup, "_stop_and_release_locked", return_value=True):
             self.sup.unload()
         self.assertIsNone(self.sup._checkpoint_owner)
@@ -197,6 +204,14 @@ class LifecycleTests(unittest.TestCase):
     def test_replaced_process_never_receives_old_checkpoint(self):
         self.sup.cuda_sleep()
         self.eng._proc = Child()
+        self.assertFalse(self.sup.status().loaded)
+        self.assertEqual(self.sup.status().phase, "sleep_error")
+        self.assertIsNone(self.sup.status().pid)
+        st = self.sup.sleep_status()
+        self.assertFalse(st["sleeping"])
+        self.assertEqual(st["state"], "owner_changed")
+        self.assertEqual(st["phase"], "sleep_error")
+        self.assertIsNone(st["pid"])
         count = len(self.driver.calls)
         with self.assertRaises(CheckpointError): self.sup.cuda_sleep(wake=True)
         self.assertEqual(len(self.driver.calls), count)
@@ -232,6 +247,17 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(self.sup.admission_gate.is_frozen)
         self.assertEqual(self.driver.calls, [])
 
+    def test_same_process_object_new_generation_is_not_old_checkpoint(self):
+        self.sup.cuda_sleep()
+        self.eng._process_generation += 1
+        st = self.sup.sleep_status()
+        self.assertEqual(st["state"], "owner_changed")
+        self.assertFalse(st["sleeping"])
+        self.assertIsNone(st["pid"])
+        self.assertEqual(self.sup.status().phase, "sleep_error")
+        with self.assertRaises(CheckpointError): self.sup.cuda_sleep(wake=True)
+        self.assertEqual(self.driver.calls, ["lock", "checkpoint"])
+
     def test_owner_exit_during_lock_never_checkpoints_another_pid(self):
         def lock(pid):
             self.driver.calls.append("lock")
@@ -239,7 +265,8 @@ class LifecycleTests(unittest.TestCase):
         self.driver.lock = lock
         with self.assertRaises(CheckpointError): self.sup.cuda_sleep()
         self.assertEqual(self.driver.calls, ["lock"])
-        self.assertEqual(self.sup.sleep_status()["state"], "unknown")
+        self.assertEqual(self.sup._checkpoint_state, "unknown")
+        self.assertEqual(self.sup.sleep_status()["state"], "owner_exited")
         self.assertTrue(self.sup.admission_gate.is_frozen)
 
 

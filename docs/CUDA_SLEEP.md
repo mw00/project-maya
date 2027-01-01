@@ -54,8 +54,10 @@ the GPU is ready. Inspect `state` and `phase`, then retry `POST /wake`; a failed
 restore never cold-loads a new engine over retained state.
 
 Use `/wake` before `/models/load`, `/models/unload` or model switching. These return
-409 while a checkpoint owner remains alive. If that child exited, its KV is lost;
-explicit unload/load can recover a fresh runtime. Ordinary inference never
+409 while a checkpoint owner remains alive. If that child exited or was replaced, status reports `sleep_error`,
+`sleeping:false`, `pid:null`, and `state:"owner_exited"` or `"owner_changed"`.
+Its checkpoint cannot be used for a replacement child; explicit unload/load can
+recover a fresh runtime. Ordinary inference never
 implicitly recovers a dead checkpoint owner. Shutdown serializes against driver
 operations and terminates the owned child; it does not preserve state across a
 server restart. Direct low-level native commands are blocked during suspension,
