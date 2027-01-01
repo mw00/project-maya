@@ -7955,8 +7955,7 @@ class InstallManager:
                 explicit_catalog_id = explicit_cat_entry.model_id
 
         if require_complete_shards and shard_groups:
-            # A29 / R5-2: Use ONE unified shard-group & Hy4.1 Engram pairing resolver identical across import,
-            # bootstrap, reuse, and removal, informed by verified canonical_family even when --model is omitted!
+            # A29 / R5-2: Hy4.1 pairing needs the full directory and verified family even for file imports.
             mid_low = str(model_id or "").strip().lower()
             allow_hy41_split = (
                 primary_fam == "hy4"
@@ -7965,6 +7964,9 @@ class InstallManager:
                 or mid_low.startswith("hy4.1-")
                 or (approved_revisions is not None)
             )
+            selected_groups = None if selected is None else {
+                (g["dir"], g["prefix"].lower(), g["total"]) for g in shard_groups.values()
+            }
             checked_dirs: set[Path] = set()
             for grp in shard_groups.values():
                 d_rel = str(grp.get("dir") or ".")
@@ -7972,12 +7974,10 @@ class InstallManager:
                 if d_abs in checked_dirs:
                     continue
                 checked_dirs.add(d_abs)
-                analysis = analyze_directory_shard_groups(
-                    d_abs,
-                    allow_hy41_engram=allow_hy41_split,
-                    strict=True,
-                )
+                analysis = analyze_directory_shard_groups(d_abs, allow_hy41_engram=allow_hy41_split, strict=True)
                 for (pref_low, tot), dgrp in analysis["groups"].items():
+                    if selected_groups is not None and (d_rel, pref_low, tot) not in selected_groups:
+                        continue
                     label = f"{d_rel}/{dgrp['prefix']}" if d_rel != "." else str(dgrp["prefix"])
                     if dgrp["duplicate_indices"]:
                         raise ModelImportError(
