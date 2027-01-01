@@ -24,6 +24,7 @@
 #include "src/exec/multi_gpu_plan.h"
 #include "src/exec/multi_gpu_tp.h"
 #include "src/exec/probe_plan.h"
+#include "src/exec/runtime_policy.h"
 #include "src/loader/gguf_model.h"
 #include "src/loader/modules.h"
 #include "src/vision/vision_live.h"
@@ -4163,6 +4164,104 @@ void test_glm53_dflash2_tp3_no_double_count() {
     std::cout << "  PASS  h9/glm53_dflash2_tp3_no_double_count\n";
 }
 
+void test_nemochonk_tp2_tp4_and_gdp_head_split() {
+    using namespace maya::exec;
+
+    // 1. Block-aligned GDP head split for Q6_K (block=256), VD=64, NH=24 -> h_align=4 heads:
+    //    TP=2 -> [12, 12], TP=3 -> [8, 8, 8], TP=4 -> [8, 8, 4, 4] (every rank 256-col aligned!).
+    {
+        constexpr uint32_t NH  = 24u;
+        constexpr uint32_t VD  = 64u;
+        constexpr uint32_t BLK = 256u;
+
+        require(maya::policy::nc_gdp_head_align(NH, VD, BLK, 4u) == 4u,
+                "GDP Q6_K head align at TP=4 must be 4 heads (256 cols)");
+        const uint32_t exp_tp4[4] = {8u, 8u, 4u, 4u};
+        uint32_t acc = 0u;
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const auto [h0, hl] = maya::policy::nc_gdp_head_range(NH, VD, BLK, r, 4u);
+            require(h0 == acc && hl == exp_tp4[r],
+                    "GDP Q6_K TP=4 rank " + std::to_string(r) + " expected [8,8,4,4] head split");
+            require(((h0 * VD) % BLK) == 0u && ((hl * VD) % BLK) == 0u,
+                    "GDP Q6_K TP=4 rank " + std::to_string(r) + " columns must be 256-aligned");
+            acc += hl;
+        }
+        require(acc == NH, "GDP Q6_K TP=4 head split must cover all 24 heads");
+
+        uint32_t acc2 = 0u;
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            const auto [h0, hl] = maya::policy::nc_gdp_head_range(NH, VD, BLK, r, 2u);
+            require(h0 == acc2 && hl == 12u, "GDP Q6_K TP=2 must split 24 heads as [12, 12]");
+            require(((h0 * VD) % BLK) == 0u && ((hl * VD) % BLK) == 0u,
+                    "GDP Q6_K TP=2 columns must be 256-aligned");
+            acc2 += hl;
+        }
+        require(acc2 == NH, "GDP Q6_K TP=2 must cover all 24 heads");
+
+        // Fallback when groups (24 / 4 = 6) < tp_deg (8): falls back to 1-head alignment so
+        // nc_tp_can_shard cleanly vetoes unaligned 192-column slices.
+        require(maya::policy::nc_gdp_head_align(NH, VD, BLK, 8u) == 1u,
+                "GDP Q6_K TP=8 cannot feed 8 ranks with 6 groups -> align fallback 1");
+        const auto [h0_8, hl_8] = maya::policy::nc_gdp_head_range(NH, VD, BLK, 0u, 8u);
+        require(h0_8 == 0u && hl_8 == 3u && ((hl_8 * VD) % BLK) != 0u,
+                "GDP Q6_K TP=8 fallback yields unaligned 3-head (192-col) slice for veto");
+    }
+
+    // 2. NemoChonk-Nano Maya-XS topology planning on 2x 16 GiB (TP=2) and 4x 16 GiB (TP=4).
+    auto make_16g_rig = [](size_t n_gpus) {
+        std::vector<DeviceBudget> devs(n_gpus);
+        for (size_t i = 0; i < n_gpus; ++i) {
+            devs[i].device_index = static_cast<int>(i);
+            devs[i].usable_vram  = (UINT64_C(13) << 30) + (UINT64_C(800) << 20);  // 13.8 GiB usable on 16 GiB card
+            devs[i].speed_score  = 1.0;
+            devs[i].bw_gbps      = 448.0;
+            devs[i].integrated   = false;
+            devs[i].vram_known   = true;
+        }
+        return devs;
+    };
+
+    // Exact NemoChonk Maya-XS sharded vs replicated geometry (mirroring gpu_model::nc_tp_byte_split):
+    //   sharded total ~22.8 GiB (20.9 GiB routed experts + 1.9 GiB sharded GDP/DSA/dense-FFN/shexp)
+    //   replicated trunk ~0.47 GiB (norms, routers, latent proj, DSA wk/wv, indexer + uneven GDP surplus)
+    //   embed ~0.64 GiB (host-mapped shared across TP ranks -> 0 GiB VRAM/rank), head ~0.64 GiB (sharded 1/W)
+    const uint32_t n_layer       = 26u;
+    const uint64_t emb_b         = UINT64_C(655) << 20;
+    const uint64_t head_b        = UINT64_C(655) << 20;
+    const uint64_t repl_b        = UINT64_C(480) << 20;
+    const uint64_t sharded_tot   = (UINT64_C(22) << 30) + (UINT64_C(850) << 20);
+    const uint64_t exp_per_layer = (sharded_tot + n_layer - 1u) / n_layer;
+
+    TopologyInput in{};
+    in.module_id              = "nemochonk";
+    in.architecture           = "nemochonk";
+    in.n_head                 = 4u;
+    in.n_kv_head              = 1u;
+    in.n_expert               = 512u;
+    in.n_vocab                = 131072u;
+    in.n_ff                   = 4096u;
+    in.has_shared_experts     = true;
+    in.allow_head_tp          = true;
+    in.expert_bytes_per_layer = exp_per_layer;
+    in.layer_in.n_layer       = n_layer;
+    in.layer_in.layer_bytes.assign(n_layer, exp_per_layer + repl_b / n_layer);
+    in.layer_in.embed_bytes   = emb_b;
+    in.layer_in.head_bytes    = head_b;
+    in.dense_bytes_total      = emb_b + head_b + repl_b;
+
+    const MultiGpuPlan p2 = plan_multi_gpu_topology(make_16g_rig(2u), in);
+    require(p2.topology == MultiGpuTopology::TensorParallel && p2.tp_worker_ranks.size() == 2u,
+            "nemochonk Maya-XS on 2x16 GiB (13.8 GiB usable) must select TensorParallel TP=2");
+    require(p2.head_tp_enabled, "nemochonk 2x16 GiB homogeneous TP=2 must enable head_tp");
+
+    const MultiGpuPlan p4 = plan_multi_gpu_topology(make_16g_rig(4u), in);
+    require(p4.topology == MultiGpuTopology::TensorParallel && p4.tp_worker_ranks.size() == 4u,
+            "nemochonk Maya-XS on 4x16 GiB (13.8 GiB usable) must select TensorParallel TP=4");
+    require(p4.head_tp_enabled, "nemochonk 4x16 GiB homogeneous TP=4 must enable head_tp");
+
+    std::cout << "  PASS  h9/nemochonk_tp2_tp4_and_gdp_head_split\n";
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -4174,6 +4273,48 @@ int main(int argc, char **argv) {
         test_nemochonk_kv_planning_agreement();
         test_r3_device_memory_ledger_and_oversubscription();
         test_glm53_dflash2_tp3_no_double_count();
+        {
+            // Track E: all 6 active models expose verified 1M max context, honor dynamic trained_context,
+            // and include 786432 / 524288 fallback tiers rather than jumping straight from 1M to 256K.
+            const auto hw_1m = make_host(524288, {make_gpu(0, "nvidia", "Huge GPU", "sm_120", 131072, 128000, 1500.0)});
+            for (const char *mid : {"qwen4moe", "ik2", "nemochonk", "glm53", "ds4", "hy4"}) {
+                maya::exec::FitPlanRequest r;
+                r.model_id = mid;
+                r.context  = 1048576;
+                r.parallel = 1;
+                const auto p = maya::exec::plan_model_fit(r, hw_1m);
+                require(p.in_scope && p.fits && p.recommended_context == 1048576,
+                        std::string("1M max context must fit and stay unclamped for ") + mid);
+                for (const auto &w : p.warnings) {
+                    require(w.find("exceeds trained context") == std::string::npos,
+                            std::string("1M context must not trigger exceeds-trained-context warning for ") + mid);
+                }
+            }
+            // Dynamic trained_context > 1M is honored without artificial clamp.
+            {
+                maya::exec::FitPlanRequest r;
+                r.model_id        = "glm53";
+                r.context         = 1572864;
+                r.trained_context = 2097152;
+                const auto p = maya::exec::plan_model_fit(r, hw_1m);
+                require(p.fits && p.recommended_context == 1572864,
+                        "dynamic trained_context must prevent artificial clamping below GGUF n_ctx_train");
+            }
+            // Intermediate fallback tiers (786432 / 524288) are chosen when 1M does not fit on CPU-only constrained RAM.
+            {
+                maya::exec::HardwareProbe hw_mid = make_host(40960, {});
+                maya::exec::FitPlanRequest r;
+                r.model_id    = "qwen4moe";
+                r.context     = 1048576;
+                r.kv_format   = "f16";
+                r.model_bytes = 20ll * 1024ll * 1024ll * 1024ll;
+                const auto p = maya::exec::plan_model_fit(r, hw_mid);
+                require(!p.fits && (p.recommended_context == 786432 || p.recommended_context == 524288),
+                        "VRAM/RAM-constrained fallback from 1M should land on 786432 or 524288 tier, got " +
+                            std::to_string(p.recommended_context));
+            }
+        }
+        test_nemochonk_tp2_tp4_and_gdp_head_split();
 
         std::string exe;
         std::string self_dir_str;

@@ -323,6 +323,14 @@ public:
             q4_dev_ops::tp_comm_all_reduce(comm_id, rank_in, rank_out, n_floats, rank_residual, sync_after);
         }
     }
+    bool tp_comm_all_reduce_fp32(int32_t comm_id, const float *const *rank_in, float *const *rank_out,
+                                 size_t n_floats, const float *const *rank_residual, bool sync_after) override {
+        if (!api.tp_comm_all_reduce_fp32) return false;
+        uint8_t used{};
+        check(api.tp_comm_all_reduce_fp32(ctx, comm_id, rank_in, rank_out, n_floats, rank_residual,
+                                          sync_after ? 1u : 0u, &used));
+        return used != 0u;
+    }
     int32_t tp_comm_capture(int32_t comm_id, const float *const *rank_in, float *const *rank_out, size_t n_floats,
                             const float *const *rank_residual) override {
         if (!api.tp_comm_capture) return -1;

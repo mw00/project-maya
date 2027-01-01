@@ -856,7 +856,8 @@ class TestShellLaunchersH30(unittest.TestCase):
             capture_output=True, text=True, env=env, timeout=20, check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("MayaEngine 2.0.0", proc.stdout)
+        version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertIn(f"MayaEngine {version}", proc.stdout)
 
     def test_isolated_launcher_routing_matrix(self) -> None:
         """Exercise real shell routing without loading or installing a model."""

@@ -260,6 +260,12 @@ maya_backend_ops_v1 describe() {
                  uint64_t replayed_wire_bytes),
                 device.tp_comm_flush_rank_accounting(comm_id, from_graph_replay != 0u, replayed_collectives,
                                                      replayed_wire_bytes));
+    MAYA_OPTION(tp_comm_all_reduce_fp32,
+                (int32_t comm_id, const float *const *rank_in, float *const *rank_out, size_t n_floats,
+                 const float *const *rank_residual, uint8_t sync_after, uint8_t *used),
+                const bool ok = device.tp_comm_all_reduce_fp32(comm_id, rank_in, rank_out, n_floats, rank_residual,
+                                                               sync_after != 0u);
+                if (used != nullptr) *used = ok ? 1u : 0u);
 #undef MAYA_OPTION
 #undef MAYA_ARGS
 #undef MAYA_BIND

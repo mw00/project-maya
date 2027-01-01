@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // The operating-system layer (see q4_os.h). Written from the platform documentation:
@@ -576,8 +578,9 @@ int dio_alignment(int fd, size_t & mem, size_t & off) {
 #    endif
 }
 
-// mbind(MPOL_PREFERRED) of [p, p + len) to one node, before the pages are first touched.
-bool bind_to_node(void * p, size_t len, int node, std::string & why) {
+// mbind(MPOL_PREFERRED, or MPOL_BIND with safe MPOL_PREFERRED fallback when strict=true) of
+// [p, p + len) to one node, before the pages are first touched.
+bool bind_to_node(void * p, size_t len, int node, std::string & why, bool strict = false) {
 #    if defined(SYS_mbind)
     const size_t               bits = 8 * sizeof(unsigned long);
     std::vector<unsigned long> mask((size_t) node / bits + 1, 0UL);
@@ -585,6 +588,10 @@ bool bind_to_node(void * p, size_t len, int node, std::string & why) {
     // the kernel reads maxnode - 1 bits of the mask
     const unsigned long maxnode        = (unsigned long) (mask.size() * bits + 1);
     const int           mpol_preferred = 1;
+    const int           mpol_bind      = 2;
+    if (strict && syscall(SYS_mbind, p, (unsigned long) len, mpol_bind, mask.data(), maxnode, 0U) == 0) {
+        return true;
+    }
     if (syscall(SYS_mbind, p, (unsigned long) len, mpol_preferred, mask.data(), maxnode, 0U) != 0) {
         why = std::string("mbind: ") + std::strerror(errno);
         return false;
@@ -594,6 +601,7 @@ bool bind_to_node(void * p, size_t len, int node, std::string & why) {
     (void) p;
     (void) len;
     (void) node;
+    (void) strict;
     why = "mbind is not available";
     return false;
 #    endif
@@ -1881,7 +1889,7 @@ host_buffer::host_buffer(size_t bytes, const host_alloc_options & opt) {
             if (faulted(testing::fault_numa)) {
                 add_note(notes, "not placed on NUMA node " + std::to_string(opt.numa_node) + ": refused (simulated)");
 #    if defined(__linux__)
-            } else if (bind_to_node(p, len, opt.numa_node, why)) {
+            } else if (bind_to_node(p, len, opt.numa_node, why, opt.numa_bind_strict)) {
                 node = opt.numa_node;
             } else {
                 add_note(notes, "not placed on NUMA node " + std::to_string(opt.numa_node) + ": " + why);
@@ -2024,6 +2032,130 @@ int numa_node_of_page(const void * p) {
     return node;
 #else
     return -1;
+#endif
+}
+
+bool query_numa_node_mem(int node, numa_node_mem & out) {
+    out = numa_node_mem{};
+#if defined(__linux__)
+    if (node < 0 || node >= 256) return false;
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/devices/system/node/node%d/meminfo", node);
+    std::string text;
+    if (!read_text(path, text)) return false;
+    uint64_t fr = 0, act = 0, inact = 0, mapped = 0;
+    if (!meminfo_kb(text, "MemFree", fr)) return false;
+    (void) meminfo_kb(text, "Active(file)", act);
+    (void) meminfo_kb(text, "Inactive(file)", inact);
+    (void) meminfo_kb(text, "Mapped", mapped);
+    out.free_bytes = fr * KiB;
+    const uint64_t file_tot = act + inact;
+    out.file_bytes = (file_tot > mapped) ? ((file_tot - mapped) * KiB) : 0ull;
+    return true;
+#else
+    (void) node;
+    return false;
+#endif
+}
+
+uint64_t make_numa_room(int node, uint64_t need_bytes, int threads) {
+#if defined(__linux__) && defined(SYS_mbind)
+    if (node < 0 || node >= 256 || need_bytes == 0u) return 0ull;
+    constexpr uint64_t kSlack         = 1ull * GiB;
+    constexpr uint64_t kLeast         = 256ull * MiB;
+    constexpr uint64_t kStep          = 4ull * GiB;
+    constexpr uint64_t kMinNodeMargin = 512ull * MiB;
+    numa_node_mem m{};
+    if (!query_numa_node_mem(node, m)) return 0ull;
+    const uint64_t target = (need_bytes > UINT64_MAX - kSlack) ? UINT64_MAX : (need_bytes + kSlack);
+    if (m.free_bytes >= target) return 0ull;
+    const uint64_t take = std::min<uint64_t>(target - m.free_bytes, (m.file_bytes / 10u) * 9u);
+    if (take < kLeast) return 0ull;
+    const uint64_t free0 = m.free_bytes;
+    const uint64_t want  = free0 + take;
+    const size_t   ps    = page_size();
+    const int      nt_cfg =
+        threads > 0 ? threads : static_cast<int>(std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2u)));
+
+    const size_t               bits = 8 * sizeof(unsigned long);
+    std::vector<unsigned long> mask(static_cast<size_t>(node) / bits + 1u, 0UL);
+    mask[static_cast<size_t>(node) / bits] |= 1UL << (static_cast<size_t>(node) % bits);
+    const unsigned long maxnode   = static_cast<unsigned long>(mask.size() * bits + 1u);
+    const int           mpol_bind = 2;
+
+    std::vector<std::pair<void *, size_t>> held;
+    uint64_t done = 0ull;
+    while (done < want) {
+        const uint64_t step = std::min<uint64_t>(kStep, want - done);
+        if (!query_numa_node_mem(node, m) || m.free_bytes + (m.file_bytes / 10u) * 9u < step + kMinNodeMargin) break;
+        void * p = ::mmap(nullptr, static_cast<size_t>(step), PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) break;
+#    if defined(MADV_NOHUGEPAGE)
+        (void) ::madvise(p, static_cast<size_t>(step), MADV_NOHUGEPAGE);
+#    endif
+        if (syscall(SYS_mbind, p, static_cast<unsigned long>(step), mpol_bind, mask.data(), maxnode, 0U) != 0) {
+            ::munmap(p, static_cast<size_t>(step));
+            break;
+        }
+        const uint64_t total_pages = step / ps;
+        const int      nt = static_cast<int>(std::max<uint64_t>(1u, std::min<uint64_t>(static_cast<uint64_t>(nt_cfg), total_pages)));
+        std::vector<std::thread> th;
+        th.reserve(static_cast<size_t>(nt));
+        for (int t = 0; t < nt; ++t) {
+            th.emplace_back([p, ps, total_pages, t, nt]() {
+                volatile uint8_t * b = static_cast<volatile uint8_t *>(p);
+                const uint64_t     a = (total_pages * static_cast<uint64_t>(t) / static_cast<uint64_t>(nt)) * ps;
+                const uint64_t     e = (total_pages * static_cast<uint64_t>(t + 1) / static_cast<uint64_t>(nt)) * ps;
+                for (uint64_t o = a; o < e; o += ps) b[o] = 1u;
+            });
+        }
+        for (auto & t : th) t.join();
+        held.emplace_back(p, static_cast<size_t>(step));
+        done += step;
+    }
+    for (const auto & h : held) {
+        ::munmap(h.first, h.second);
+    }
+    return (done > free0) ? (done - free0) : 0ull;
+#else
+    (void) node;
+    (void) need_bytes;
+    (void) threads;
+    return 0ull;
+#endif
+}
+
+void populate_fresh_pages(void * p, size_t bytes) {
+#if defined(__linux__)
+    if (!p || bytes == 0u) return;
+    // MADV_POPULATE_WRITE == 23 (Linux 5.14+); fallback to page-stride touch on older kernels.
+    if (::madvise(p, bytes, 23) == 0) return;
+    const size_t       ps = page_size();
+    volatile uint8_t * b  = static_cast<volatile uint8_t *>(p);
+    for (size_t o = 0; o < bytes; o += ps) b[o] = 0u;
+#else
+    (void) p;
+    (void) bytes;
+#endif
+}
+
+void advise_dontneed_mapping(const void * p, size_t bytes) noexcept {
+#if defined(__linux__)
+    if (!p || bytes < 8192u) return;
+    const size_t pg = page_size();
+    if (pg == 0u) return;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t end   = start + bytes;
+    if (end < start) return;
+    const uintptr_t p0    = (start + pg - 1u) & ~(pg - 1u);
+    const uintptr_t p1    = end & ~(pg - 1u);
+    if (p1 > p0) {
+        (void) ::madvise(reinterpret_cast<void *>(p0), static_cast<size_t>(p1 - p0), MADV_DONTNEED);
+    }
+#else
+    (void) p;
+    (void) bytes;
 #endif
 }
 

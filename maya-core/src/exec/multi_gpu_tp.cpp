@@ -11,10 +11,12 @@
 #include "multi_gpu_tp.h"
 
 #include "ds4_v1243_policy.h"
+#include "expert_pool.h"
 #include "gpu/q4a_ds4.h"
 #include "gpu/q4a_norm.h"
 #include "q4_quant.h"
 #include "src/draft/draft_policy_h41k.h"
+#include "tp_worker_pool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -28,6 +30,16 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDA_ARCH__)
+#define MAYA_TP_AR_X86 1
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#else
+#define MAYA_TP_AR_X86 0
+#endif
 
 namespace maya::exec {
 
@@ -138,6 +150,193 @@ bool is_timeout_message(const char *msg) noexcept {
     return lo.find("timeout") != std::string::npos || lo.find("timed out") != std::string::npos;
 }
 
+// Exact IEEE-754 deterministic FP64 reduction over [begin, end):
+//   out[i] = float((((0.0 + double(ptrs[0][i])) + double(ptrs[1][i])) + ...) + double(ptrs[m-1][i]))
+// Preserves strict ascending rank order (no reassociation) and sign-of-zero identity.
+void reduce_fp64_scalar(const float *const *ptrs, size_t m, float *out, size_t begin, size_t end) noexcept {
+    for (size_t i = begin; i < end; ++i) {
+        double acc = 0.0;
+        for (size_t k = 0u; k < m; ++k) {
+            acc += static_cast<double>(ptrs[k][i]);
+        }
+        out[i] = static_cast<float>(acc);
+    }
+}
+
+#if MAYA_TP_AR_X86
+bool tp_ar_has_avx512() noexcept {
+#if defined(_MSC_VER)
+    int info1[4] = {};
+    __cpuid(info1, 1);
+    const bool osxsave = (info1[2] & (1 << 27)) != 0;
+    if (!osxsave) return false;
+    if ((_xgetbv(0) & 0xE6u) != 0xE6u) return false;
+    int info7[4] = {};
+    __cpuidex(info7, 7, 0);
+    return (info7[1] & (1 << 16)) != 0;
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_cpu_supports("avx512f");
+#else
+    return false;
+#endif
+}
+
+bool tp_ar_has_avx2() noexcept {
+#if defined(_MSC_VER)
+    int info1[4] = {};
+    __cpuid(info1, 1);
+    const bool osxsave = (info1[2] & (1 << 27)) != 0;
+    const bool avx     = (info1[2] & (1 << 28)) != 0;
+    if (!osxsave || !avx) return false;
+    if ((_xgetbv(0) & 0x06u) != 0x06u) return false;
+    int info7[4] = {};
+    __cpuidex(info7, 7, 0);
+    return (info7[1] & (1 << 5)) != 0;
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_cpu_supports("avx2");
+#else
+    return false;
+#endif
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx512f")))
+#endif
+void reduce_fp64_avx512(const float *const *ptrs, size_t m, float *out, size_t begin, size_t end) noexcept {
+    size_t i = begin;
+    const __m512d zero = _mm512_setzero_pd();
+    if (m == 4u) {
+        const float *p0 = ptrs[0];
+        const float *p1 = ptrs[1];
+        const float *p2 = ptrs[2];
+        const float *p3 = ptrs[3];
+        for (; i + 16u <= end; i += 16u) {
+            __m512d a0 = _mm512_add_pd(zero, _mm512_cvtps_pd(_mm256_loadu_ps(p0 + i)));
+            __m512d a1 = _mm512_add_pd(zero, _mm512_cvtps_pd(_mm256_loadu_ps(p0 + i + 8u)));
+            a0         = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_loadu_ps(p1 + i)));
+            a1         = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm256_loadu_ps(p1 + i + 8u)));
+            a0         = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_loadu_ps(p2 + i)));
+            a1         = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm256_loadu_ps(p2 + i + 8u)));
+            a0         = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_loadu_ps(p3 + i)));
+            a1         = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm256_loadu_ps(p3 + i + 8u)));
+            _mm256_storeu_ps(out + i, _mm512_cvtpd_ps(a0));
+            _mm256_storeu_ps(out + i + 8u, _mm512_cvtpd_ps(a1));
+        }
+        for (; i + 8u <= end; i += 8u) {
+            __m512d a0 = _mm512_add_pd(zero, _mm512_cvtps_pd(_mm256_loadu_ps(p0 + i)));
+            a0         = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_loadu_ps(p1 + i)));
+            a0         = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_loadu_ps(p2 + i)));
+            a0         = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_loadu_ps(p3 + i)));
+            _mm256_storeu_ps(out + i, _mm512_cvtpd_ps(a0));
+        }
+    } else if (m == 2u) {
+        const float *p0 = ptrs[0];
+        const float *p1 = ptrs[1];
+        for (; i + 16u <= end; i += 16u) {
+            __m512d a0 = _mm512_add_pd(zero, _mm512_cvtps_pd(_mm256_loadu_ps(p0 + i)));
+            __m512d a1 = _mm512_add_pd(zero, _mm512_cvtps_pd(_mm256_loadu_ps(p0 + i + 8u)));
+            a0         = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_loadu_ps(p1 + i)));
+            a1         = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm256_loadu_ps(p1 + i + 8u)));
+            _mm256_storeu_ps(out + i, _mm512_cvtpd_ps(a0));
+            _mm256_storeu_ps(out + i + 8u, _mm512_cvtpd_ps(a1));
+        }
+        for (; i + 8u <= end; i += 8u) {
+            __m512d a0 = _mm512_add_pd(zero, _mm512_cvtps_pd(_mm256_loadu_ps(p0 + i)));
+            a0         = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_loadu_ps(p1 + i)));
+            _mm256_storeu_ps(out + i, _mm512_cvtpd_ps(a0));
+        }
+    } else {
+        for (; i + 8u <= end; i += 8u) {
+            __m512d a0 = zero;
+            for (size_t k = 0u; k < m; ++k) {
+                a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_loadu_ps(ptrs[k] + i)));
+            }
+            _mm256_storeu_ps(out + i, _mm512_cvtpd_ps(a0));
+        }
+    }
+    if (i < end) {
+        reduce_fp64_scalar(ptrs, m, out, i, end);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+void reduce_fp64_avx2(const float *const *ptrs, size_t m, float *out, size_t begin, size_t end) noexcept {
+    size_t i = begin;
+    const __m256d zero = _mm256_setzero_pd();
+    if (m == 4u) {
+        const float *p0 = ptrs[0];
+        const float *p1 = ptrs[1];
+        const float *p2 = ptrs[2];
+        const float *p3 = ptrs[3];
+        for (; i + 8u <= end; i += 8u) {
+            __m256d a0 = _mm256_add_pd(zero, _mm256_cvtps_pd(_mm_loadu_ps(p0 + i)));
+            __m256d a1 = _mm256_add_pd(zero, _mm256_cvtps_pd(_mm_loadu_ps(p0 + i + 4u)));
+            a0         = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm_loadu_ps(p1 + i)));
+            a1         = _mm256_add_pd(a1, _mm256_cvtps_pd(_mm_loadu_ps(p1 + i + 4u)));
+            a0         = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm_loadu_ps(p2 + i)));
+            a1         = _mm256_add_pd(a1, _mm256_cvtps_pd(_mm_loadu_ps(p2 + i + 4u)));
+            a0         = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm_loadu_ps(p3 + i)));
+            a1         = _mm256_add_pd(a1, _mm256_cvtps_pd(_mm_loadu_ps(p3 + i + 4u)));
+            _mm_storeu_ps(out + i, _mm256_cvtpd_ps(a0));
+            _mm_storeu_ps(out + i + 4u, _mm256_cvtpd_ps(a1));
+        }
+        for (; i + 4u <= end; i += 4u) {
+            __m256d a0 = _mm256_add_pd(zero, _mm256_cvtps_pd(_mm_loadu_ps(p0 + i)));
+            a0         = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm_loadu_ps(p1 + i)));
+            a0         = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm_loadu_ps(p2 + i)));
+            a0         = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm_loadu_ps(p3 + i)));
+            _mm_storeu_ps(out + i, _mm256_cvtpd_ps(a0));
+        }
+    } else if (m == 2u) {
+        const float *p0 = ptrs[0];
+        const float *p1 = ptrs[1];
+        for (; i + 8u <= end; i += 8u) {
+            __m256d a0 = _mm256_add_pd(zero, _mm256_cvtps_pd(_mm_loadu_ps(p0 + i)));
+            __m256d a1 = _mm256_add_pd(zero, _mm256_cvtps_pd(_mm_loadu_ps(p0 + i + 4u)));
+            a0         = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm_loadu_ps(p1 + i)));
+            a1         = _mm256_add_pd(a1, _mm256_cvtps_pd(_mm_loadu_ps(p1 + i + 4u)));
+            _mm_storeu_ps(out + i, _mm256_cvtpd_ps(a0));
+            _mm_storeu_ps(out + i + 4u, _mm256_cvtpd_ps(a1));
+        }
+        for (; i + 4u <= end; i += 4u) {
+            __m256d a0 = _mm256_add_pd(zero, _mm256_cvtps_pd(_mm_loadu_ps(p0 + i)));
+            a0         = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm_loadu_ps(p1 + i)));
+            _mm_storeu_ps(out + i, _mm256_cvtpd_ps(a0));
+        }
+    } else {
+        for (; i + 4u <= end; i += 4u) {
+            __m256d a0 = zero;
+            for (size_t k = 0u; k < m; ++k) {
+                a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm_loadu_ps(ptrs[k] + i)));
+            }
+            _mm_storeu_ps(out + i, _mm256_cvtpd_ps(a0));
+        }
+    }
+    if (i < end) {
+        reduce_fp64_scalar(ptrs, m, out, i, end);
+    }
+}
+#endif
+
+void reduce_fp64_range(const float *const *ptrs, size_t m, float *out, size_t begin, size_t end) noexcept {
+    if (begin >= end || m == 0u) return;
+#if MAYA_TP_AR_X86
+    static const bool has_avx512 = tp_ar_has_avx512();
+    static const bool has_avx2   = tp_ar_has_avx2();
+    if (has_avx512) {
+        reduce_fp64_avx512(ptrs, m, out, begin, end);
+        return;
+    }
+    if (has_avx2) {
+        reduce_fp64_avx2(ptrs, m, out, begin, end);
+        return;
+    }
+#endif
+    reduce_fp64_scalar(ptrs, m, out, begin, end);
+}
+
 }  // namespace
 
 const char *tp_allreduce_transport_name(TpAllReduceTransport t) {
@@ -225,6 +424,8 @@ MultiGpuAllReduce::~MultiGpuAllReduce() {
         if (c) c->on_comm_invalidated(/*comm_destroying=*/true);
     }
     coordinators_.clear();
+    fp64_reduce_pool_.reset();
+    release_fp64_pinned_pool();
     destroy_tp_comm(/*rethrow_errors=*/false);
 }
 
@@ -594,50 +795,367 @@ void MultiGpuAllReduce::all_reduce_bf16_graphed(const std::vector<const float *>
     all_reduce_bf16(rank_in, rank_out, n_floats, rank_residual, false);
 }
 
+void MultiGpuAllReduce::wait_fp64_bank(size_t bank, bool rethrow_errors) {
+    if (bank >= 2u) return;
+    auto &bk = fp64_banks_[bank];
+    const size_t n_ev = std::min(bk.ev_h2d.size(), bk.has_ev.size());
+    std::exception_ptr first_err;
+    for (size_t r = 0u; r < n_ev; ++r) {
+        if (bk.has_ev[r] == 0u) continue;
+        const int ev = bk.ev_h2d[r];
+        bk.has_ev[r] = 0u;
+        bk.ev_h2d[r] = 0;
+        try {
+            if (!ops_.event_done(ev)) {
+                q4_dev_wait(ops_, ev);
+            }
+        } catch (...) {
+            if (!first_err) first_err = std::current_exception();
+        }
+        try {
+            ops_.event_free(ev);
+        } catch (...) {
+            if (!first_err) first_err = std::current_exception();
+        }
+    }
+    if (rethrow_errors && first_err) {
+        std::rethrow_exception(first_err);
+    }
+}
+
+void MultiGpuAllReduce::release_fp64_pinned_pool() noexcept {
+    for (size_t b = 0u; b < 2u; ++b) {
+        wait_fp64_bank(b, /*rethrow_errors=*/false);
+        auto &bk = fp64_banks_[b];
+        for (size_t r = 0u; r < bk.h_in.size(); ++r) {
+            if (bk.h_in[r] != nullptr) {
+                try {
+                    ops_.release(devices_[r], bk.h_in[r], q4_mem::host_pinned);
+                } catch (...) {
+                }
+                bk.h_in[r] = nullptr;
+            }
+        }
+        bk.h_in.clear();
+        if (bk.h_out != nullptr) {
+            try {
+                ops_.release(devices_[static_cast<size_t>(root_rank_)], bk.h_out, q4_mem::host_pinned);
+            } catch (...) {
+            }
+            bk.h_out = nullptr;
+        }
+        bk.ev_h2d.clear();
+        bk.has_ev.clear();
+    }
+    fp64_cap_floats_ = 0u;
+}
+
+bool MultiGpuAllReduce::ensure_fp64_pinned_pool(size_t n_floats) {
+    if (fp64_pinned_disabled_ || n_floats == 0u) return false;
+    if (fp64_cap_floats_ >= n_floats && fp64_banks_[0].h_out != nullptr && fp64_banks_[1].h_out != nullptr &&
+        fp64_banks_[0].h_in.size() == devices_.size() && fp64_banks_[1].h_in.size() == devices_.size()) {
+        return true;
+    }
+
+    const size_t prev_cap = fp64_cap_floats_;
+    // Wait for both banks' in-flight H2D transfers before freeing/growing the staging buffers.
+    wait_fp64_bank(0u, /*rethrow_errors=*/true);
+    wait_fp64_bank(1u, /*rethrow_errors=*/true);
+    release_fp64_pinned_pool();
+
+    size_t want = n_floats;
+    if (want <= 65536u) {
+        const size_t doubled = (prev_cap <= (std::numeric_limits<size_t>::max() / 2u)) ? (prev_cap * 2u) : prev_cap;
+        want = std::max<size_t>(want, std::max<size_t>(8192u, doubled));
+    } else {
+        // Align large prefill buffers cleanly to 4096 floats (16 KiB) without 2x oversizing.
+        if (want <= std::numeric_limits<size_t>::max() - 4095u) {
+            want = (want + 4095u) & ~size_t{4095u};
+        }
+    }
+    if (want > std::numeric_limits<size_t>::max() / sizeof(float)) {
+        return false;
+    }
+    const size_t bytes   = want * sizeof(float);
+    const size_t n_ranks = devices_.size();
+
+    try {
+        for (size_t b = 0u; b < 2u; ++b) {
+            auto &bk = fp64_banks_[b];
+            bk.h_in.assign(n_ranks, nullptr);
+            bk.ev_h2d.assign(n_ranks, 0);
+            bk.has_ev.assign(n_ranks, 0u);
+            for (size_t r = 0u; r < n_ranks; ++r) {
+                void *p = ops_.alloc(devices_[r], bytes, q4_mem::host_pinned);
+                if (!p) throw std::bad_alloc();
+                bk.h_in[r] = static_cast<float *>(p);
+            }
+            void *po = ops_.alloc(devices_[static_cast<size_t>(root_rank_)], bytes, q4_mem::host_pinned);
+            if (!po) throw std::bad_alloc();
+            bk.h_out = static_cast<float *>(po);
+        }
+        fp64_cap_floats_ = want;
+        return true;
+    } catch (...) {
+        release_fp64_pinned_pool();
+        if (prev_cap == 0u && want <= 8192u) {
+            // Backend likely does not support host_pinned allocations; avoid repeated throws on small calls.
+            fp64_pinned_disabled_ = true;
+        }
+        return false;
+    }
+}
+
+void MultiGpuAllReduce::reduce_fp64_parallel(const float *const *in_ptrs, size_t n_active, float *out,
+                                             size_t n_floats, ExpertWorkerPool *pool) {
+    constexpr size_t kParallelMinFloats = 65536u;
+    constexpr size_t kMinSliceFloats    = 16384u;
+    if (n_floats == 0u || n_active == 0u) return;
+
+    if (n_floats < kParallelMinFloats) {
+        reduce_fp64_range(in_ptrs, n_active, out, 0u, n_floats);
+        return;
+    }
+
+    if (pool != nullptr && pool->size() > 1) {
+        const size_t n_use = std::min<size_t>(static_cast<size_t>(pool->size()),
+                                              std::max<size_t>(1u, n_floats / kMinSliceFloats));
+        if (n_use <= 1u) {
+            reduce_fp64_range(in_ptrs, n_active, out, 0u, n_floats);
+            return;
+        }
+        const size_t chunk = (((n_floats + n_use - 1u) / n_use) + 15u) & ~size_t{15u};
+        pool->run_workers([&](int wid, int /*numa_node*/) {
+            if (wid < 0 || static_cast<size_t>(wid) >= n_use) return;
+            const size_t lo = static_cast<size_t>(wid) * chunk;
+            if (lo >= n_floats) return;
+            const size_t hi = std::min(n_floats, lo + chunk);
+            reduce_fp64_range(in_ptrs, n_active, out, lo, hi);
+        });
+        return;
+    }
+
+    const unsigned hw          = std::thread::hardware_concurrency();
+    const size_t   max_threads = (hw > 1u) ? std::min<size_t>(static_cast<size_t>(hw), 16u) : 1u;
+    const size_t   n_use       = std::min<size_t>(max_threads, std::max<size_t>(1u, n_floats / kMinSliceFloats));
+    if (n_use <= 1u) {
+        reduce_fp64_range(in_ptrs, n_active, out, 0u, n_floats);
+        return;
+    }
+    if (!fp64_reduce_pool_) {
+        fp64_reduce_pool_ = std::make_unique<TpWorkerPool>();
+    }
+    const size_t chunk = (((n_floats + n_use - 1u) / n_use) + 15u) & ~size_t{15u};
+    fp64_reduce_pool_->run(n_use, [&](size_t wid) {
+        const size_t lo = wid * chunk;
+        if (lo >= n_floats) return;
+        const size_t hi = std::min(n_floats, lo + chunk);
+        reduce_fp64_range(in_ptrs, n_active, out, lo, hi);
+    });
+}
+
+void MultiGpuAllReduce::all_reduce_fp64_pinned(const std::vector<float *> &rank_bufs, uint64_t n_floats,
+                                               bool broadcast, ExpertWorkerPool *pool) {
+    all_reduce_fp64_impl(rank_bufs, n_floats, broadcast, nullptr, pool);
+}
+
+void MultiGpuAllReduce::all_reduce_fp32_fast(const std::vector<float *> &rank_bufs, uint64_t n_floats,
+                                             bool broadcast, ExpertWorkerPool *pool) {
+    const size_t n_ranks = devices_.size();
+    if (rank_bufs.size() != n_ranks) {
+        throw std::invalid_argument("all_reduce_fp32_fast: rank_bufs size mismatch");
+    }
+    if (n_ranks <= 1u || n_floats == 0u) return;
+
+    if (broadcast && !repeatable_ && n_floats <= 8192u &&
+        preferred_transport_ != TpAllReduceTransport::ExactFp64 &&
+        effective_transport_ != TpAllReduceTransport::ExactFp64) {
+        ensure_tp_comm(static_cast<size_t>(n_floats));
+        if (comm_id_ >= 0 && effective_transport_ != TpAllReduceTransport::HostBf16 &&
+            effective_transport_ != TpAllReduceTransport::ExactFp64 && n_ranks <= 8u) {
+            bool all_ptrs_valid = true;
+            const float *in_ptrs[8] = {};
+            for (size_t r = 0u; r < n_ranks; ++r) {
+                if (rank_bufs[r] == nullptr) {
+                    all_ptrs_valid = false;
+                    break;
+                }
+                in_ptrs[r] = rank_bufs[r];
+            }
+            if (all_ptrs_valid &&
+                ops_.tp_comm_all_reduce_fp32(comm_id_, in_ptrs, rank_bufs.data(),
+                                             static_cast<size_t>(n_floats), nullptr,
+                                             /*sync_after=*/false)) {
+                ++stats_.all_reduce_calls;
+                ++stats_.logical_collectives;
+                ++stats_.tp_a2a_calls;
+                stats_.wire_bytes += static_cast<uint64_t>(n_ranks) * n_floats * sizeof(float);
+                return;
+            }
+        }
+    }
+
+    all_reduce_fp64_pinned(rank_bufs, n_floats, broadcast, pool);
+}
+
+void MultiGpuAllReduce::all_reduce_fp64_impl(const std::vector<float *> &rank_bufs, uint64_t n_floats,
+                                             bool broadcast, const std::vector<uint8_t> *active_mask,
+                                             ExpertWorkerPool *pool) {
+    const size_t n_ranks = devices_.size();
+    if (rank_bufs.size() != n_ranks) {
+        throw std::invalid_argument("all_reduce_fp64_pinned: rank_bufs size mismatch");
+    }
+    if (active_mask && active_mask->size() != n_ranks) {
+        throw std::invalid_argument("all_reduce_fp64_pinned: active_mask size mismatch");
+    }
+    if (n_ranks <= 1u || n_floats == 0u) return;
+    if (n_floats > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(float))) {
+        throw std::overflow_error("all_reduce_fp64_pinned: byte size overflow");
+    }
+
+    ++stats_.all_reduce_calls;
+
+    std::vector<size_t> active_ranks;
+    active_ranks.reserve(n_ranks);
+    for (size_t r = 0u; r < n_ranks; ++r) {
+        if (active_mask && (*active_mask)[r] == 0u) continue;
+        if (rank_bufs[r] == nullptr) {
+            throw std::invalid_argument("all_reduce_fp64_pinned: null device buffer for active rank");
+        }
+        active_ranks.push_back(r);
+    }
+    if (active_ranks.empty()) return;
+
+    if (broadcast) {
+        for (size_t r = 0u; r < n_ranks; ++r) {
+            if (rank_bufs[r] == nullptr) {
+                throw std::invalid_argument("all_reduce_fp64_pinned: null destination buffer for broadcast");
+            }
+        }
+    } else if (rank_bufs[static_cast<size_t>(root_rank_)] == nullptr) {
+        throw std::invalid_argument("all_reduce_fp64_pinned: null root destination buffer");
+    }
+
+    const size_t nf    = static_cast<size_t>(n_floats);
+    const size_t bytes = nf * sizeof(float);
+
+    if (ensure_fp64_pinned_pool(nf)) {
+        const size_t bank = static_cast<size_t>(fp64_bank_ & 1u);
+        ++fp64_bank_;
+        wait_fp64_bank(bank, /*rethrow_errors=*/true);
+
+        auto &bk = fp64_banks_[bank];
+        size_t d2h_issued = 0u;
+        try {
+            for (size_t idx = 0u; idx < active_ranks.size(); ++idx) {
+                const size_t r = active_ranks[idx];
+                ops_.copy(make_launch(devices_[r], /*repeatable=*/true), bk.h_in[r], rank_bufs[r], bytes);
+                d2h_issued = idx + 1u;
+                if (static_cast<int>(r) != root_rank_) {
+                    ++stats_.peer_copies;
+                    stats_.peer_bytes += bytes;
+                }
+            }
+            for (size_t r : active_ranks) {
+                ops_.sync(make_launch(devices_[r], /*repeatable=*/true));
+            }
+        } catch (...) {
+            for (size_t idx = 0u; idx < d2h_issued; ++idx) {
+                try {
+                    ops_.sync(make_launch(devices_[active_ranks[idx]], /*repeatable=*/true));
+                } catch (...) {
+                }
+            }
+            throw;
+        }
+
+        std::vector<const float *> in_ptrs;
+        in_ptrs.reserve(active_ranks.size());
+        for (size_t r : active_ranks) in_ptrs.push_back(bk.h_in[r]);
+        reduce_fp64_parallel(in_ptrs.data(), in_ptrs.size(), bk.h_out, nf, pool);
+
+        auto issue_h2d = [&](size_t r) {
+            const q4_launch l = make_launch(devices_[r], /*repeatable=*/true);
+            ops_.copy(l, rank_bufs[r], bk.h_out, bytes);
+            try {
+                bk.ev_h2d[r] = ops_.event_record(l);
+                bk.has_ev[r] = 1u;
+            } catch (...) {
+                ops_.sync(l);
+                bk.ev_h2d[r] = 0;
+                bk.has_ev[r] = 0u;
+            }
+        };
+
+        if (broadcast) {
+            for (size_t r = 0u; r < n_ranks; ++r) {
+                issue_h2d(r);
+                if (static_cast<int>(r) != root_rank_) {
+                    ++stats_.peer_copies;
+                    stats_.peer_bytes += bytes;
+                }
+            }
+        } else {
+            issue_h2d(static_cast<size_t>(root_rank_));
+        }
+        stats_.wire_bytes += 2ull * static_cast<uint64_t>(n_ranks) * static_cast<uint64_t>(bytes);
+        return;
+    }
+
+    // Fallback path when host_pinned allocations are unavailable: pageable staging with identical
+    // deterministic FP64 reduction (AVX-512/AVX2/scalar + parallel) and synchronous H2D.
+    h_partials_.resize(n_ranks);
+    std::vector<const float *> in_ptrs;
+    in_ptrs.reserve(active_ranks.size());
+    for (size_t r : active_ranks) {
+        h_partials_[r].resize(nf);
+        ops_.copy(make_launch(devices_[r], /*repeatable=*/true), h_partials_[r].data(), rank_bufs[r], bytes);
+        in_ptrs.push_back(h_partials_[r].data());
+        if (static_cast<int>(r) != root_rank_) {
+            ++stats_.peer_copies;
+            stats_.peer_bytes += bytes;
+        }
+    }
+    for (size_t r : active_ranks) {
+        ops_.sync(make_launch(devices_[r], /*repeatable=*/true));
+    }
+
+    h_reduced_.resize(nf);
+    reduce_fp64_parallel(in_ptrs.data(), in_ptrs.size(), h_reduced_.data(), nf, pool);
+
+    const int root_dev = devices_[static_cast<size_t>(root_rank_)];
+    ops_.copy(make_launch(root_dev, /*repeatable=*/true), rank_bufs[static_cast<size_t>(root_rank_)],
+              h_reduced_.data(), bytes);
+    if (broadcast) {
+        for (size_t r = 0u; r < n_ranks; ++r) {
+            if (static_cast<int>(r) == root_rank_) continue;
+            ops_.copy(make_launch(devices_[r], /*repeatable=*/true), rank_bufs[r], h_reduced_.data(), bytes);
+            ++stats_.peer_copies;
+            stats_.peer_bytes += bytes;
+        }
+        for (size_t r = 0u; r < n_ranks; ++r) {
+            ops_.sync(make_launch(devices_[r], /*repeatable=*/true));
+        }
+    } else {
+        ops_.sync(make_launch(root_dev, /*repeatable=*/true));
+    }
+    stats_.wire_bytes += 2ull * static_cast<uint64_t>(n_ranks) * static_cast<uint64_t>(bytes);
+}
+
 void MultiGpuAllReduce::all_reduce_sum(const std::vector<float *> &rank_bufs, uint64_t n_floats, bool broadcast,
                                        const std::vector<uint8_t> *active_mask) {
     const size_t n_ranks = devices_.size();
     if (rank_bufs.size() != n_ranks) throw std::invalid_argument("all_reduce_sum: rank_bufs size mismatch");
     if (n_ranks <= 1u || n_floats == 0u) return;
 
-    const size_t bytes    = static_cast<size_t>(n_floats) * sizeof(float);
-    const int    root_dev = devices_[static_cast<size_t>(root_rank_)];
-    ++stats_.all_reduce_calls;
-
     if (repeatable_ || env_override_transport(preferred_transport_) == TpAllReduceTransport::ExactFp64) {
-        // Exact deterministic FP64 host all-reduce in fixed rank order.
-        std::vector<const float *> ptrs;
-        ptrs.reserve(n_ranks);
-        h_partials_.resize(n_ranks);
-        for (size_t r = 0; r < n_ranks; ++r) {
-            if (active_mask && (*active_mask)[r] == 0u) continue;
-            h_partials_[r].resize(static_cast<size_t>(n_floats));
-            ops_.copy(make_launch(devices_[r], true), h_partials_[r].data(), rank_bufs[r], bytes);
-            ptrs.push_back(h_partials_[r].data());
-            if (static_cast<int>(r) != root_rank_) {
-                ++stats_.peer_copies;
-                stats_.peer_bytes += bytes;
-            }
-        }
-        if (ptrs.empty()) return;
-        h_reduced_.resize(static_cast<size_t>(n_floats));
-        maya::multigpu::tp_plan p = maya::multigpu::plan_uneven_tp(static_cast<uint32_t>(ptrs.size()),
-                                                                   static_cast<uint32_t>(ptrs.size()));
-        if (maya::multigpu::host_all_reduce(p, ptrs.data(), n_floats, h_reduced_.data()) != 0) {
-            throw std::runtime_error("all_reduce_sum: host_all_reduce failed");
-        }
-        ops_.copy(make_launch(root_dev, true), rank_bufs[static_cast<size_t>(root_rank_)], h_reduced_.data(), bytes);
-        if (broadcast) {
-            for (size_t r = 0; r < n_ranks; ++r) {
-                if (static_cast<int>(r) == root_rank_) continue;
-                ops_.copy(make_launch(devices_[r], true), rank_bufs[r], h_reduced_.data(), bytes);
-                ++stats_.peer_copies;
-                stats_.peer_bytes += bytes;
-            }
-        }
-        stats_.wire_bytes += 2ull * static_cast<uint64_t>(n_ranks) * static_cast<uint64_t>(bytes);
+        // Exact deterministic FP64 host all-reduce in fixed rank order via fast pinned double-buffered pool.
+        all_reduce_fp64_impl(rank_bufs, n_floats, broadcast, active_mask, nullptr);
         return;
     }
+
+    const size_t bytes = static_cast<size_t>(n_floats) * sizeof(float);
+    ++stats_.all_reduce_calls;
 
     // Live fast path: upgrade slow FP32 star gather to 1-hop P2P BF16 AllReduce via TpA2aCommunicator
     // (with automatic cross-device read-probe fallback to p2p-bf16-copy / host-bf16).
@@ -856,6 +1374,8 @@ void MultiGpuAllReduce::sync_all() {
     for (int d : devices_) {
         ops_.sync(make_launch(d, repeatable_));
     }
+    wait_fp64_bank(0u, /*rethrow_errors=*/false);
+    wait_fp64_bank(1u, /*rethrow_errors=*/false);
 }
 
 bool MultiGpuAllReduce::supports_device_sync_rank(uint64_t n_floats) const {

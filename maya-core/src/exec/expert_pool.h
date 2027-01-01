@@ -53,6 +53,13 @@ public:
     int size() const noexcept { return n_threads_; }
     int numa_nodes() const noexcept { return numa_nodes_; }
     int pinned_workers() const noexcept { return pinned_workers_; }
+    int node_threads(int node) const noexcept {
+        int cnt = 0;
+        for (int nd : worker_numa_) {
+            if (nd == node) ++cnt;
+        }
+        return cnt;
+    }
     uint64_t epoch() const noexcept { return epoch_.load(std::memory_order_acquire); }
     uint64_t tasks_completed() const noexcept { return tasks_completed_.load(std::memory_order_acquire); }
     uint64_t batches_submitted() const noexcept { return batches_submitted_.load(std::memory_order_acquire); }
@@ -567,6 +574,7 @@ public:
     // True when every expert of group is in VRAM or host_mapped RAM (zero host sync needed).
     bool all_gpu_accessible(uint32_t group) const;
     bool all_vram_resident() const;
+    bool all_vram(uint32_t group) const;
     bool all_gpu_accessible_all() const;
     bool has_ram_experts(uint32_t group) const;
     bool has_ram_experts_any() const;
@@ -625,6 +633,21 @@ public:
     uint64_t disk_ring_bytes(uint32_t group) const;
     uint64_t live_device_bytes() const;
     uint64_t peak_device_bytes() const;
+
+    // Classify a selection batch under a single lock acquisition: writes cpu_lane_mask[i] = 1
+    // iff sel[i] is RAM-resident with a live host RAM slot (for CpuRamExpertLane), and accumulates
+    // exact tier hit counts into vram_hits_out / ram_hits_out / disk_hits_out.
+    void classify_selection(uint32_t group, const int32_t *sel, size_t count,
+                            uint8_t *cpu_lane_mask,
+                            uint64_t &vram_hits_out, uint64_t &ram_hits_out,
+                            uint64_t &disk_hits_out) const;
+
+    // Lock-free rollup of per-step lookup hit counts (at most 3 relaxed atomic adds per call)
+    // used when note_and_rebalance() / policy_.record_picks() is bypassed.
+    void record_lookup_summary(uint64_t vram_hits, uint64_t ram_hits, uint64_t disk_hits) noexcept;
+
+    // Classify sel[0..count) under a single lock and roll up its tier counts once.
+    void note_selection_lookups(uint32_t group, const int32_t *sel, size_t count) noexcept;
 
     // Record picks and perform bounded VRAM <-> RAM promotions guarded by the #2166
     // per-device compute -> copy -> compute GPU event fence and hysteresis cooldown.
@@ -944,6 +967,16 @@ private:
         dma_stage_slot_eb_   = 0;
         dma_stage_lru_clock_ = 0;
     }
+    void invalidate_access_cache_locked() noexcept {
+        ++access_cache_epoch_;
+    }
+    void ensure_access_cache_locked() const;
+    mutable uint64_t               access_cache_epoch_            = 0;
+    mutable uint64_t               access_cache_built_epoch_      = UINT64_MAX;
+    mutable uint64_t               access_cache_built_policy_gen_ = UINT64_MAX;
+    mutable bool                   cached_all_gpu_accessible_all_ = false;
+    mutable bool                   cached_can_dma_stage_ram_      = false;
+    mutable std::vector<uint8_t>   cached_group_all_gpu_accessible_;
     uint32_t rebalance_locked(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
                               const int32_t *sel, size_t count, uint32_t max_swaps, uint64_t min_lead);
     uint64_t                       dma_lru_calls_               = 0;
@@ -954,6 +987,9 @@ private:
     std::unordered_map<int, uint64_t> per_device_fences_;
     std::atomic<uint64_t>          residency_gen_{0};
     std::atomic<uint64_t>          structural_residency_gen_{0};
+    std::atomic<uint64_t>          extra_vram_hits_{0};
+    std::atomic<uint64_t>          extra_ram_hits_{0};
+    std::atomic<uint64_t>          extra_disk_hits_{0};
     std::atomic<bool>              corrupted_{false};
     uint64_t                       total_swap_fences_     = 0;
     uint64_t                       late_alloc_denials_    = 0;

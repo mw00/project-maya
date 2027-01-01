@@ -20,6 +20,7 @@
 #include "src/exec/program.h"
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -935,6 +936,348 @@ void test_nc_ext(DevPool & dp) {
         auto st = compare_f32(got_out, ref_out);
         require(st.cosine > 0.999999 && st.max_abs < 1e-4, "nc.moe_w1_w2 Q8_0 parity");
         print_parity("nc.moe_route+w1+w2(Q8_0)", st);
+    }
+
+    // 2c. v1.2.43 native SYCL ops (seal4 pack/unpack/dot, q8_float_gemv, dhead_put_q8)
+    {
+        const int32_t NR = 16, D = 128;
+        auto src_f32 = make_vec(static_cast<size_t>(NR) * static_cast<size_t>(D), 2201, 0.75f);
+        auto q_f32   = make_vec(static_cast<size_t>(D), 2202, 0.5f);
+        const size_t q4_bytes = static_cast<size_t>(NR) * static_cast<size_t>(D / 32) * 18u;
+        auto d_src = dp.upload(src_f32);
+        auto d_q   = dp.upload(q_f32);
+        auto d_q4  = dp.alloc_bytes(q4_bytes);
+        auto d_unp = dp.alloc_bytes(src_f32.size() * sizeof(float));
+        auto d_sc  = dp.alloc_bytes(static_cast<size_t>(NR) * sizeof(float));
+
+        q4a_nc pk{};
+        pk.op  = q4_nc_seal4_pack;
+        pk.T   = NR;
+        pk.D   = D;
+        pk.x   = d_src.cf32();
+        pk.out = reinterpret_cast<float *>(d_q4.ptr);
+        dp.ops->nc_ext(dp.l, pk);
+
+        q4a_nc up{};
+        up.op  = q4_nc_seal4_unpack;
+        up.T   = NR;
+        up.D   = D;
+        up.x   = reinterpret_cast<const float *>(d_q4.ptr);
+        up.out = d_unp.f32();
+        dp.ops->nc_ext(dp.l, up);
+
+        q4a_nc dt{};
+        dt.op         = q4_nc_seal4_dot;
+        dt.kv_cap     = NR;
+        dt.D          = D;
+        dt.attn_scale = 0.25f;
+        dt.x          = d_q.cf32();
+        dt.x2         = reinterpret_cast<const float *>(d_q4.ptr);
+        dt.scores     = d_sc.f32();
+        dp.ops->nc_ext(dp.l, dt);
+
+        auto got_unp = dp.download<float>(d_unp, src_f32.size());
+        auto got_sc  = dp.download<float>(d_sc, static_cast<size_t>(NR));
+        auto st_up   = compare_f32(got_unp, src_f32);
+        require(st_up.cosine > 0.995, "nc.seal4 pack/unpack cosine too low");
+        std::vector<float> ref_sc(static_cast<size_t>(NR), 0.0f);
+        for (int32_t r = 0; r < NR; ++r) {
+            double acc = 0.0;
+            for (int32_t c = 0; c < D; ++c) {
+                acc += static_cast<double>(q_f32[static_cast<size_t>(c)]) *
+                       static_cast<double>(got_unp[static_cast<size_t>(r * D + c)]);
+            }
+            ref_sc[static_cast<size_t>(r)] = static_cast<float>(acc * 0.25);
+        }
+        auto st_dot = compare_f32(got_sc, ref_sc);
+        require(st_dot.cosine > 0.999999 && st_dot.max_abs < 1e-5, "nc.seal4_dot parity");
+        print_parity("nc.seal4(pack+unpack+dot)", st_dot);
+
+        // q8_float_gemv (T=4, n_out=64, n_in=128)
+        const int32_t TG = 4, NOUT = 64, NIN = 128;
+        auto xg = make_vec(static_cast<size_t>(TG * NIN), 2203, 0.5f);
+        std::vector<uint8_t> wg_q8;
+        std::vector<float>   wg_deq;
+        make_q8_matrix(NOUT, NIN, 2204, wg_q8, wg_deq);
+        std::vector<float> ref_yg(static_cast<size_t>(TG * NOUT), 0.0f);
+        for (int32_t t = 0; t < TG; ++t) {
+            for (int32_t r = 0; r < NOUT; ++r) {
+                double s = 0.0;
+                for (int32_t c = 0; c < NIN; ++c) {
+                    s += static_cast<double>(wg_deq[static_cast<size_t>(r * NIN + c)]) *
+                         static_cast<double>(xg[static_cast<size_t>(t * NIN + c)]);
+                }
+                ref_yg[static_cast<size_t>(t * NOUT + r)] = static_cast<float>(s);
+            }
+        }
+        auto dxg = dp.upload(xg), dwg = dp.upload(wg_q8);
+        auto dyg = dp.alloc_bytes(ref_yg.size() * sizeof(float));
+        q4a_nc qg{};
+        qg.op  = q4_nc_q8_float_gemv;
+        qg.T   = TG;
+        qg.E   = NOUT;
+        qg.D   = NIN;
+        qg.w   = reinterpret_cast<const float *>(dwg.ptr);
+        qg.x   = dxg.cf32();
+        qg.out = dyg.f32();
+        dp.ops->nc_ext(dp.l, qg);
+        auto got_yg = dp.download<float>(dyg, ref_yg.size());
+        auto st_qg  = compare_f32(got_yg, ref_yg);
+        require(st_qg.cosine > 0.999999 && st_qg.max_abs < 1e-4, "nc.q8_float_gemv parity");
+        print_parity("nc.q8_float_gemv(T=4)", st_qg);
+
+        // dhead_put_q8 (k_vocab=8, dim=128)
+        const std::vector<int32_t> picks = {3, 17, 0, 63, 12, 41, 7, 55};
+        auto dpicks = dp.upload(picks);
+        auto ddhead = dp.alloc_bytes(picks.size() * static_cast<size_t>(NIN) * sizeof(uint16_t));
+        q4a_nc dh{};
+        dh.op      = q4_nc_dhead_put_q8;
+        dh.E       = static_cast<int32_t>(picks.size());
+        dh.D       = NIN;
+        dh.w       = reinterpret_cast<const float *>(dwg.ptr);
+        dh.sel_idx = dpicks.i32();
+        dh.out     = reinterpret_cast<float *>(ddhead.ptr);
+        dp.ops->nc_ext(dp.l, dh);
+        auto got_bf16 = dp.download<uint16_t>(ddhead, picks.size() * static_cast<size_t>(NIN));
+        std::vector<float> got_dh(got_bf16.size()), ref_dh(got_bf16.size());
+        for (size_t i = 0; i < got_bf16.size(); ++i) {
+            uint32_t u = static_cast<uint32_t>(got_bf16[i]) << 16;
+            std::memcpy(&got_dh[i], &u, 4);
+        }
+        for (size_t k = 0; k < picks.size(); ++k) {
+            const int32_t row = picks[k];
+            for (int32_t c = 0; c < NIN; ++c) {
+                const float f = wg_deq[static_cast<size_t>(row * NIN + c)];
+                uint32_t u = 0;
+                std::memcpy(&u, &f, 4);
+                const uint32_t rne = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+                std::memcpy(&ref_dh[k * static_cast<size_t>(NIN) + static_cast<size_t>(c)], &rne, 4);
+            }
+        }
+        auto st_dh = compare_f32(got_dh, ref_dh);
+        require(st_dh.cosine > 0.999999 && st_dh.max_abs == 0.0, "nc.dhead_put_q8 bit-exact parity");
+        print_parity("nc.dhead_put_q8(bit-exact)", st_dh);
+    }
+
+    // 2d. SG16 MoE w1+w2 across official Maya GGUF IQ/K-quant & MXFP4 formats (mode.fast=1)
+    {
+        q4_launch fl = dp.l;
+        fl.mode.fast = 1;
+        struct MoECase {
+            const char * name;
+            uint32_t     type;
+        };
+        const MoECase cases[] = {
+            {"MXFP4", q4::T_MXFP4}, {"IQ3_S", q4::T_IQ3_S},   {"IQ2_S", q4::T_IQ2_S},
+            {"IQ3_XXS", q4::T_IQ3_XXS}, {"IQ4_XS", q4::T_IQ4_XS}, {"Q4_K", q4::T_Q4_K},
+            {"Q5_K", q4::T_Q5_K},   {"Q6_K", q4::T_Q6_K},
+        };
+        const int32_t T = 2, E = 256, NFF = 256, NE = 4, K = 2;
+        auto x = make_vec(static_cast<size_t>(T * E), 2301, 0.25f);
+        const std::vector<int32_t> sel = {0, 3, 1, 2};
+        const std::vector<float>   wts = {0.6f, 0.4f, 0.35f, 0.65f};
+        auto dx = dp.upload(x), dsel = dp.upload(sel), dwts = dp.upload(wts);
+        auto dhid = dp.alloc_bytes(static_cast<size_t>(T * K * NFF) * sizeof(float));
+        auto dout = dp.alloc_bytes(static_cast<size_t>(T * E) * sizeof(float));
+
+        for (const MoECase & c : cases) {
+            const q4::type_info * ti = q4::get_type_info(c.type);
+            const uint64_t rb_e   = q4::row_bytes(c.type, E);
+            const uint64_t rb_nff = q4::row_bytes(c.type, NFF);
+            auto make_raw = [&](uint64_t rows, uint64_t rb, uint64_t seed) {
+                std::vector<uint8_t> buf(static_cast<size_t>(rows * rb));
+                for (size_t i = 0; i < buf.size(); ++i) {
+                    buf[i] = static_cast<uint8_t>((seed * 1315423911ull + i * 2654435761ull) >> 24);
+                }
+                const uint16_t d16 = q4::fp32_to_fp16(0.002f);
+                const size_t   nb  = buf.size() / static_cast<size_t>(ti->bytes);
+                for (size_t b = 0; b < nb; ++b) {
+                    uint8_t * p = buf.data() + b * static_cast<size_t>(ti->bytes);
+                    if (c.type == q4::T_MXFP4) {
+                        p[0] = static_cast<uint8_t>(118 + (b % 7));
+                    } else if (c.type == q4::T_Q6_K) {
+                        p[208] = static_cast<uint8_t>(d16 & 0xffu);
+                        p[209] = static_cast<uint8_t>(d16 >> 8);
+                    } else if (c.type == q4::T_Q4_K || c.type == q4::T_Q5_K) {
+                        p[0] = p[2] = static_cast<uint8_t>(d16 & 0xffu);
+                        p[1] = p[3] = static_cast<uint8_t>(d16 >> 8);
+                    } else {
+                        p[0] = static_cast<uint8_t>(d16 & 0xffu);
+                        p[1] = static_cast<uint8_t>(d16 >> 8);
+                    }
+                }
+                return buf;
+            };
+            auto w1 = make_raw(static_cast<uint64_t>(NE) * static_cast<uint64_t>(NFF), rb_e, 3100 + c.type);
+            auto w2 = make_raw(static_cast<uint64_t>(NE) * static_cast<uint64_t>(E), rb_nff, 4100 + c.type);
+            auto dw1 = dp.upload(w1), dw2 = dp.upload(w2);
+
+            q4a_nc m1{};
+            m1.op                = q4_nc_moe_w1_sqrelu;
+            m1.T                 = T;
+            m1.top_k             = K;
+            m1.n_expert          = NE;
+            m1.clamp_scale       = 16.0f;
+            m1.x                 = dx.cf32();
+            m1.sel_idx           = dsel.i32();
+            m1.out               = dhid.f32();
+            m1.w_d.data          = dw1.cu8();
+            m1.w_d.type          = c.type;
+            m1.w_d.n_in          = E;
+            m1.w_d.n_out         = NFF;
+            m1.w_d.row_bytes     = rb_e;
+            m1.w_d.expert_stride = rb_e * static_cast<uint64_t>(NFF);
+            m1.w_d.scale         = 1.0f;
+            dp.ops->nc_ext(fl, m1);
+
+            q4a_nc m2{};
+            m2.op                = q4_nc_moe_w2_accum;
+            m2.T                 = T;
+            m2.top_k             = K;
+            m2.n_expert          = NE;
+            m2.x                 = dhid.cf32();
+            m2.sel_idx           = dsel.i32();
+            m2.scores            = dwts.f32();
+            m2.out               = dout.f32();
+            m2.w_d.data          = dw2.cu8();
+            m2.w_d.type          = c.type;
+            m2.w_d.n_in          = NFF;
+            m2.w_d.n_out         = E;
+            m2.w_d.row_bytes     = rb_nff;
+            m2.w_d.expert_stride = rb_nff * static_cast<uint64_t>(E);
+            m2.w_d.scale         = 1.0f;
+            dp.ops->nc_ext(fl, m2);
+
+            auto got_out = dp.download<float>(dout, static_cast<size_t>(T * E));
+            std::vector<float> ref_out(static_cast<size_t>(T * E), 0.0f);
+            std::vector<float> row_e(static_cast<size_t>(E)), row_nff(static_cast<size_t>(NFF)), hid(static_cast<size_t>(NFF));
+            for (int32_t t = 0; t < T; ++t) {
+                for (int32_t k = 0; k < K; ++k) {
+                    const int32_t e = sel[static_cast<size_t>(t * K + k)];
+                    const float   w = wts[static_cast<size_t>(t * K + k)];
+                    const uint8_t * b1 = w1.data() + static_cast<size_t>(e) * static_cast<size_t>(NFF) * rb_e;
+                    const uint8_t * b2 = w2.data() + static_cast<size_t>(e) * static_cast<size_t>(E) * rb_nff;
+                    for (int32_t r = 0; r < NFF; ++r) {
+                        q4::dequantize_row(c.type, b1 + static_cast<size_t>(r) * rb_e, row_e.data(), E);
+                        double s = 0.0;
+                        for (int32_t j = 0; j < E; ++j) s += static_cast<double>(row_e[j]) * static_cast<double>(x[static_cast<size_t>(t * E + j)]);
+                        double y = 0.0;
+                        if (s > 0.0) {
+                            const double u = 16.0 * std::tanh(s / 16.0);
+                            y = u * u;
+                        }
+                        hid[static_cast<size_t>(r)] = static_cast<float>(y);
+                    }
+                    for (int32_t r = 0; r < E; ++r) {
+                        q4::dequantize_row(c.type, b2 + static_cast<size_t>(r) * rb_nff, row_nff.data(), NFF);
+                        double s = 0.0;
+                        for (int32_t j = 0; j < NFF; ++j) s += static_cast<double>(row_nff[j]) * static_cast<double>(hid[j]);
+                        ref_out[static_cast<size_t>(t * E + r)] += w * static_cast<float>(s);
+                    }
+                }
+            }
+            auto st = compare_f32(got_out, ref_out);
+            print_parity(std::string("nc.moe_sg16(") + c.name + ")", st);
+            require(st.cosine > 0.999999 && st.max_abs < 2e-3, std::string("nc.moe_sg16 ") + c.name + " parity");
+        }
+
+        // Quick NemoChonk-shape (768->4096->768, k=10, T=1) generic vs SG16 timing on live Arc GPU
+        const int32_t BE = 768, BNFF = 4096, BNE = 16, BK = 10;
+        auto bx = make_vec(static_cast<size_t>(BE), 2501, 0.2f);
+        std::vector<int32_t> bsel(static_cast<size_t>(BK));
+        std::vector<float>   bwts(static_cast<size_t>(BK), 0.1f);
+        for (int32_t k = 0; k < BK; ++k) bsel[static_cast<size_t>(k)] = k;
+        auto dbx = dp.upload(bx), dbsel = dp.upload(bsel), dbwts = dp.upload(bwts);
+        auto dbhid = dp.alloc_bytes(static_cast<size_t>(BK * BNFF) * sizeof(float));
+        auto dbout = dp.alloc_bytes(static_cast<size_t>(BE) * sizeof(float));
+        const MoECase bcases[] = {{"MXFP4", q4::T_MXFP4}, {"IQ3_S", q4::T_IQ3_S}, {"IQ2_S", q4::T_IQ2_S}, {"Q4_K", q4::T_Q4_K}};
+        for (const MoECase & bc : bcases) {
+            const uint64_t rbe = q4::row_bytes(bc.type, BE);
+            const uint64_t rbf = q4::row_bytes(bc.type, BNFF);
+            auto dw1 = dp.alloc_bytes(static_cast<size_t>(BNE) * static_cast<size_t>(BNFF) * static_cast<size_t>(rbe));
+            auto dw2 = dp.alloc_bytes(static_cast<size_t>(BNE) * static_cast<size_t>(BE) * static_cast<size_t>(rbf));
+            q4a_nc m1{};
+            m1.op = q4_nc_moe_w1_sqrelu; m1.T = 1; m1.top_k = BK; m1.n_expert = BNE; m1.clamp_scale = 16.0f;
+            m1.x = dbx.cf32(); m1.sel_idx = dbsel.i32(); m1.out = dbhid.f32();
+            m1.w_d.data = dw1.cu8(); m1.w_d.type = bc.type; m1.w_d.n_in = BE; m1.w_d.n_out = BNFF;
+            m1.w_d.row_bytes = rbe; m1.w_d.expert_stride = rbe * static_cast<uint64_t>(BNFF); m1.w_d.scale = 1.0f;
+            q4a_nc m2{};
+            m2.op = q4_nc_moe_w2_accum; m2.T = 1; m2.top_k = BK; m2.n_expert = BNE;
+            m2.x = dbhid.cf32(); m2.sel_idx = dbsel.i32(); m2.scores = dbwts.f32(); m2.out = dbout.f32();
+            m2.w_d.data = dw2.cu8(); m2.w_d.type = bc.type; m2.w_d.n_in = BNFF; m2.w_d.n_out = BE;
+            m2.w_d.row_bytes = rbf; m2.w_d.expert_stride = rbf * static_cast<uint64_t>(BE); m2.w_d.scale = 1.0f;
+            auto bench = [&](const q4_launch & ln) {
+                for (int i = 0; i < 4; ++i) { dp.ops->nc_ext(ln, m1); dp.ops->nc_ext(ln, m2); }
+                dp.ops->sync(ln);
+                const auto t0 = std::chrono::steady_clock::now();
+                constexpr int N = 12;
+                for (int i = 0; i < N; ++i) { dp.ops->nc_ext(ln, m1); dp.ops->nc_ext(ln, m2); }
+                dp.ops->sync(ln);
+                return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / N;
+            };
+            const double us_gen  = bench(dp.l);
+            const double us_sg16 = bench(fl);
+            std::printf("  [BENCH] nc.moe(%-5s 768->4096 k=10 T=1): generic=%7.1f us  sg16=%7.1f us  speedup=%.2fx\n",
+                        bc.name, us_gen, us_sg16, us_gen / us_sg16);
+        }
+    }
+
+    // 2e. Fast SYCL dsa_score + dsa_topk (N=4096, K=2048, IH=4, ID=128, mode.fast=1)
+    {
+        q4_launch fl = dp.l;
+        fl.mode.fast = 1;
+        const int32_t T = 1, IH = 4, ID = 128, N = 4096, K = 2048;
+        auto q_idx = make_vec(static_cast<size_t>(T * IH * ID), 2401, 0.3f);
+        auto k_idx = make_vec(static_cast<size_t>(N * ID), 2402, 0.3f);
+        auto iw    = make_vec(static_cast<size_t>(T * IH), 2403, 0.5f);
+        auto dq = dp.upload(q_idx), dk = dp.upload(k_idx), diw = dp.upload(iw);
+        auto dsc = dp.alloc_bytes(static_cast<size_t>(N) * sizeof(float));
+        auto dtk = dp.alloc_bytes(static_cast<size_t>(K) * sizeof(int32_t));
+        const float sc = 1.0f / (std::sqrt(static_cast<float>(ID)) * std::sqrt(static_cast<float>(IH)));
+
+        q4a_nc ds{};
+        ds.op = q4_nc_dsa_score; ds.T = T; ds.pos0 = N - 1; ds.kv_cap = N; ds.mode = 0;
+        ds.IH = IH; ds.ID = ID; ds.attn_scale = sc;
+        ds.x4 = diw.cf32(); ds.x5 = dq.cf32(); ds.x6 = dk.cf32(); ds.scores = dsc.f32();
+        dp.ops->nc_ext(fl, ds);
+
+        q4a_nc tk{};
+        tk.op = q4_nc_dsa_topk; tk.T = T; tk.pos0 = N - 1; tk.kv_cap = N; tk.top_k = K;
+        tk.scores = dsc.f32(); tk.sel_idx = dtk.i32();
+        dp.ops->nc_ext(fl, tk);
+
+        auto got_sc = dp.download<float>(dsc, static_cast<size_t>(N));
+        auto got_tk = dp.download<int32_t>(dtk, static_cast<size_t>(K));
+        std::vector<float> ref_sc(static_cast<size_t>(N), 0.0f);
+        for (int32_t j = 0; j < N; ++j) {
+            double tot = 0.0;
+            for (int32_t h = 0; h < IH; ++h) {
+                double d = 0.0;
+                for (int32_t c = 0; c < ID; ++c) {
+                    d += static_cast<double>(q_idx[static_cast<size_t>(h * ID + c)]) *
+                         static_cast<double>(k_idx[static_cast<size_t>(j * ID + c)]);
+                }
+                const double r = (d * sc > 0.0) ? (d * sc) : 0.0;
+                tot += static_cast<double>(iw[static_cast<size_t>(h)]) * r;
+            }
+            ref_sc[static_cast<size_t>(j)] = static_cast<float>(tot);
+        }
+        auto st_ds = compare_f32(got_sc, ref_sc);
+        require(st_ds.cosine > 0.999999 && st_ds.max_abs < 1e-4, "nc.dsa_score_fast parity");
+        std::vector<int32_t> ref_ord(static_cast<size_t>(N));
+        for (int32_t j = 0; j < N; ++j) ref_ord[static_cast<size_t>(j)] = j;
+        std::partial_sort(ref_ord.begin(), ref_ord.begin() + K, ref_ord.end(), [&](int32_t a, int32_t b) {
+            if (got_sc[static_cast<size_t>(a)] != got_sc[static_cast<size_t>(b)]) {
+                return got_sc[static_cast<size_t>(a)] > got_sc[static_cast<size_t>(b)];
+            }
+            return a < b;
+        });
+        ref_ord.resize(static_cast<size_t>(K));
+        std::sort(ref_ord.begin(), ref_ord.end());
+        auto got_sorted = got_tk;
+        std::sort(got_sorted.begin(), got_sorted.end());
+        require(got_sorted == ref_ord, "nc.dsa_topk_fast exact set mismatch");
+        print_parity("nc.dsa_score+topk_fast(4K->2K)", st_ds);
     }
 }
 

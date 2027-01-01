@@ -790,6 +790,40 @@ void test_cpu_ram_lane_live_parity() {
         double ma = 0.0;
         const double cs = cosine_sim(vh, vr, ma);
         require(cs >= 0.99999 && ma < 1e-4, "merged gate_up clamped SwiGLU parity failed");
+
+        // #2465: Verify ExpertPool lookup/hit accounting under CpuRamExpertLane with allow_rebalance=false
+        // (default runtime path) as well as allow_rebalance=true (no double counting) and reset_cold().
+        {
+            const auto rs = ref_pool.stats_snapshot();
+            require(rs.lookups == static_cast<uint64_t>(T * K) &&
+                        rs.vram_hits == static_cast<uint64_t>(T * K) &&
+                        rs.ram_hits == 0u && rs.disk_hits == 0u,
+                    "#2465 ref_pool allow_rebalance=false all-VRAM lookup counters mismatch");
+            const auto hs = hyb_pool.stats_snapshot();
+            require(hs.lookups == static_cast<uint64_t>(T * K) &&
+                        hs.vram_hits == 4u && hs.ram_hits == 4u && hs.disk_hits == 0u &&
+                        std::fabs(hs.vram_hit_rate() - 0.5) < 1e-9,
+                    "#2465 hyb_pool allow_rebalance=false hybrid lookup counters mismatch");
+            const auto ts = hyb_pool.trunk_stats_snapshot(1u);
+            require(ts.lookups == hs.lookups && ts.vram_hits == hs.vram_hits && ts.ram_hits == hs.ram_hits,
+                    "#2465 trunk_stats_snapshot must include CpuRamExpertLane lookup rollup");
+
+            // With allow_rebalance=true, policy_.record_picks() counts the step once (no double count).
+            ah.allow_rebalance = true;
+            ah.max_swaps       = 0u;
+            lane.execute(ops, launch, hyb_pool, ah);
+            const auto hs2 = hyb_pool.stats_snapshot();
+            require(hs2.lookups == static_cast<uint64_t>(2 * T * K) &&
+                        hs2.vram_hits == 8u && hs2.ram_hits == 8u && hs2.disk_hits == 0u,
+                    "#2465 allow_rebalance=true must not double-count lookups/hits");
+
+            // reset_cold() clears both policy_ and extra rollup counters.
+            hyb_pool.reset_cold(ops, launch);
+            const auto hs0 = hyb_pool.stats_snapshot();
+            require(hs0.lookups == 0u && hs0.vram_hits == 0u && hs0.ram_hits == 0u && hs0.disk_hits == 0u,
+                    "#2465 reset_cold() must zero lookup/hit rollup counters");
+        }
+
         ref_pool.release();
         hyb_pool.release();
     }

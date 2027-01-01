@@ -1078,7 +1078,8 @@ uint64_t estimate_tp_worker_bytes(const TopologyInput &in, uint32_t W, bool has_
         for (uint64_t lb : in.layer_in.layer_bytes) sum_layers = checked_add_u64(sum_layers, lb);
         trunk_dense = ceil_div_u64(sum_layers, W);
     }
-    const uint64_t embed_per_w = (in.module_id == "glm53") ? 0ull : in.layer_in.embed_bytes;
+    const uint64_t embed_per_w =
+        (in.module_id == "glm53" || in.module_id == "nemochonk") ? 0ull : in.layer_in.embed_bytes;
     uint64_t need              = checked_add_u64(exp_per_w, head_per_w);
     need                       = checked_add_u64(need, embed_per_w);
     need                       = checked_add_u64(need, trunk_dense);

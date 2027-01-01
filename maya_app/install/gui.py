@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/packs.md
 """Maya dark-violet Tkinter zero-terminal first-run wizard with headless fallback.
 
 Design rules:
@@ -57,9 +58,11 @@ from .catalog import (
     resolve_quant_option,
 )
 from .downloader import DownloadCancelController
-from .manager import InstallManager, PendingTransactionError
+from .hf_models import plan_download
+from .local_gguf import companion_kind, detect_quant, is_gguf, selected_files
+from .manager import InstallManager, ModelImportError, PendingTransactionError
 
-DEFAULT_WINDOW_TITLE: str = "MayaEngine v2.0.0 Setup"
+DEFAULT_WINDOW_TITLE: str = "MayaEngine v2.0.1 Setup"
 
 # Maya dark-violet theme tokens (strictly no green).
 THEME: Dict[str, str] = {
@@ -252,7 +255,7 @@ def normalize_wizard_options(opts: BootstrapOptions) -> BootstrapOptions:
     eff_discover = bool(opts.discover_official_if_unset)
     if opts.from_bundle is None and eff_index_url is None:
         use_local_active = False
-        if opts.model_dir is not None:
+        if opts.model_dir is not None or opts.download_weights or opts.confirmed_saved_config:
             eff_paths = opts.paths if opts.paths is not None else resolve_paths(data_dir=opts.data_dir)
             mgr_probe = InstallManager(eff_paths.data_dir, production=opts.production)
             if opts.dry_run:
@@ -273,6 +276,16 @@ def normalize_wizard_options(opts: BootstrapOptions) -> BootstrapOptions:
                     active_rel = mgr_probe.get_active_release()
                     if active_rel is not None and str(active_rel.get("release_key") or "").strip():
                         use_local_active = True
+                        if selected_entry and opts.production:
+                            info = mgr_probe.verify_active_release_readonly(probe_binary=False, run_native_module_check=False)
+                            installed = set(info.get("modules", ())) | set(info.get("builtin_models", ()))
+                            packs = info.get("packs", ())
+                            backend = opts.backend or "auto"
+                            available = BootstrapRunner._available_vendors_from_packs(packs)
+                            use_local_active = selected_entry.model_id in installed and (
+                                backend == "cpu" or (backend == "auto" and bool(packs)) or
+                                backend in packs or backend in available
+                            )
                 except Exception:
                     use_local_active = False
         if not use_local_active:
@@ -362,13 +375,11 @@ class MayaSetupWizard:
         if cancel_event is not None and cancel_event.is_set():
             return cls._empty_folder_scan(raw_str, cancelled=True)
         try:
-            if model_dir.is_symlink() or not model_dir.is_dir():
-                return cls._empty_folder_scan(raw_str)
-            root = model_dir.resolve()
-        except OSError:
-            return cls._empty_folder_scan(raw_str)
+            root, selected = selected_files(model_dir)
+        except (OSError, ModelImportError) as exc:
+            return dict(cls._empty_folder_scan(raw_str), pointer_error=str(exc))
 
-        if not allow_broad_path and _is_transient_root_or_system_parent(root):
+        if selected is None and not allow_broad_path and _is_transient_root_or_system_parent(root):
             return cls._empty_folder_scan(raw_str, skipped_broad_path=True)
 
         from .. import registry as _reg
@@ -377,23 +388,19 @@ class MayaSetupWizard:
         by_family_candidates: Dict[str, List[str]] = {entry.model_id: [] for entry in CATALOG}
         untyped_candidates: List[str] = []
         inspected_rels: set[str] = set()
+        detected_quants: Dict[str, str] = {}
 
         def _inspect_candidate_file(p: Path, rel: str, *, allow_non_shard1: bool = False) -> bool:
             if rel in inspected_rels:
                 return True
-            if p.is_symlink() or not p.is_file():
+            if not p.is_file() or (p.is_symlink() and not is_gguf(p)):
                 return False
             fname = p.name
             lname = fname.lower()
             if lname == ".gguf_file" or lname.endswith(".fitq.json") or lname.endswith(".dfly2"):
                 return False
             if lname.endswith((".gguf", ".gguf_file")):
-                if (
-                    "mmproj" in lname
-                    or "drafter" in lname
-                    or lname.startswith(("dfly2", "dflash", "dspark", "mtp-"))
-                    or ".dfly2." in lname
-                ):
+                if companion_kind(lname):
                     return False
                 sm = _GGUF_SHARD_RE.match(fname)
                 if not allow_non_shard1 and sm is not None and int(sm.group("index")) != 1:
@@ -409,6 +416,9 @@ class MayaSetupWizard:
                         )
                         if fam_id in by_family_candidates:
                             by_family_candidates[fam_id].append(rel)
+                            quant = detect_quant(p, fam_id, hdr)
+                            if quant:
+                                detected_quants[rel] = quant
                             return True
                     except Exception:
                         return False
@@ -441,7 +451,10 @@ class MayaSetupWizard:
         pointer_error: Optional[str] = None
         pointer_resolved: bool = False
         ptr_file = root / ".gguf_file"
-        if ptr_file.is_symlink():
+        if selected is not None:
+            for name in sorted(selected):
+                _inspect_candidate_file(root / name, name)
+        elif ptr_file.is_symlink():
             pointer_error = f"Invalid .gguf_file pointer in {root}: symlink pointers are not allowed"
         elif ptr_file.is_file():
             try:
@@ -449,10 +462,10 @@ class MayaSetupWizard:
                 lines = raw_ptr_text.splitlines()
                 if lines and lines[0].strip():
                     cand_p = Path(lines[0].strip())
-                    cand_res = (root / cand_p).resolve() if not cand_p.is_absolute() else cand_p.resolve()
+                    cand_res = Path(os.path.abspath(root / cand_p))
                     if root not in cand_res.parents and cand_res != root:
                         pointer_error = f"Invalid .gguf_file pointer in {root}: target escapes model folder"
-                    elif cand_res.is_symlink():
+                    elif cand_res.is_symlink() and not is_gguf(cand_res):
                         pointer_error = f"Invalid .gguf_file pointer in {root}: symlink targets are not allowed"
                     elif cand_res.is_file():
                         pointer_rel = cand_res.relative_to(root).as_posix()
@@ -474,7 +487,7 @@ class MayaSetupWizard:
         # policy with import_model_dir (no silent dot-dir or named-dir skips), charging EVERY child
         # (including depth-boundary children and symlinks) to max_entries immediately and marking any
         # unreadable directory or subtree incomplete!
-        pending_dirs: collections.deque[Tuple[Path, int]] = collections.deque([(root, 0)])
+        pending_dirs: collections.deque[Tuple[Path, int]] = collections.deque([] if selected else [(root, 0)])
         while pending_dirs:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
@@ -494,12 +507,12 @@ class MayaSetupWizard:
                         try:
                             is_sym = dirent.is_symlink()
                             is_dir = (not is_sym) and dirent.is_dir(follow_symlinks=False)
-                            is_file = (not is_sym) and dirent.is_file(follow_symlinks=False)
+                            is_file = dirent.is_file() and (not is_sym or is_gguf(Path(dirent.path)))
                         except OSError:
                             unreadable_subtree = True
                             truncated = True
                             continue
-                        if is_sym:
+                        if is_sym and not is_file:
                             continue
                         if is_dir:
                             if max_depth is not None and depth >= max_depth:
@@ -538,7 +551,7 @@ class MayaSetupWizard:
             detected_set: set[str] = set()
             pointer_quant: Optional[str] = None
             for rel in cands:
-                matched_for_file = [
+                matched_for_file = [detected_quants[rel]] if rel in detected_quants else [
                     q.quant_id
                     for q in entry.quants
                     if BootstrapRunner._filename_matches_exact_quant(rel, q.quant_id, selected_entry=entry)
@@ -561,7 +574,7 @@ class MayaSetupWizard:
         incomplete_flag = bool(truncated or unreadable_subtree)
         return {
             "raw_path": raw_str,
-            "path": str(root),
+            "path": str(model_dir) if selected else str(root),
             "pointer_rel": pointer_rel,
             "pointer_error": pointer_error,
             "pointer_resolved": pointer_resolved,
@@ -1253,6 +1266,8 @@ class MayaSetupWizard:
             vram_gb=self.opts.vram_gb,
             context_tokens=self.opts.context_tokens,
             include_vision=self.opts.include_vision,
+            download_weights=bool(not is_off and not mdir_raw and not confirmed_saved),
+            include_drafter=state.get("include_drafter"),
             confirmed_saved_config=confirmed_saved,
             saved_cpu_consent_scope=cpu_consent_scope,
         )
@@ -1622,9 +1637,13 @@ class MayaSetupWizard:
 
         root = tk.Tk()
         root.title(_t("setup.title"))
-        root.geometry("800x640")
-        root.minsize(700, 560)
+        root.geometry("920x780")
+        root.minsize(780, 620)
         root.configure(bg=THEME["bg"])
+        btn_row = tk.Frame(root, name="actions", bg=THEME["bg"], padx=20, pady=12)
+        btn_row.pack(side="bottom", fill="x")
+        footer = tk.Frame(root, bg=THEME["bg"], padx=20)
+        footer.pack(side="bottom", fill="x")
 
         style = ttk.Style(root)
         try:
@@ -1649,7 +1668,7 @@ class MayaSetupWizard:
         header_top.pack(fill="x")
         tk.Label(
             header_top,
-            text="MayaEngine v2.0.0",
+            text="MayaEngine v2.0.1",
             font=("Segoe UI", 16, "bold"),
             fg=THEME["fg"],
             bg=THEME["surface"],
@@ -1688,8 +1707,26 @@ class MayaSetupWizard:
             justify="left",
         ).pack(anchor="w", pady=(4, 0))
 
-        body = tk.Frame(root, bg=THEME["bg"], padx=20, pady=12)
-        body.pack(fill="both", expand=True)
+        middle = tk.Frame(root, bg=THEME["bg"])
+        middle.pack(fill="both", expand=True)
+        canvas = tk.Canvas(middle, bg=THEME["bg"], highlightthickness=0, yscrollincrement=24)
+        scrollbar = ttk.Scrollbar(middle, orient="vertical", command=canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(canvas, bg=THEME["bg"], padx=20, pady=12)
+        window = canvas.create_window(0, 0, anchor="nw", window=body)
+        body.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda ev: canvas.itemconfigure(window, width=ev.width))
+
+        def _scroll(event: Any) -> None:
+            if isinstance(event.widget, ttk.Combobox) or body.winfo_reqheight() <= canvas.winfo_height():
+                return
+            direction = -1 if event.num == 4 or (event.num != 5 and event.delta > 0) else 1
+            canvas.yview_scroll(direction * 3, "units")
+
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            root.bind(sequence, _scroll, add="+")
 
         # Source mode (Online / Offline bundle / Local model folder)
         src_card = tk.Frame(body, bg=THEME["card"], padx=14, pady=10, highlightbackground=THEME["border"], highlightthickness=1)
@@ -1740,6 +1777,12 @@ class MayaSetupWizard:
 
         def _browse_model_dir() -> None:
             chosen = filedialog.askdirectory(title=_t("setup.selectFolder"))
+            if chosen:
+                model_dir_var.set(chosen)
+                _trigger_async_folder_scan()
+
+        def _browse_gguf() -> None:
+            chosen = filedialog.askopenfilename(parent=root, title="GGUF", filetypes=[("GGUF", "*.gguf")])
             if chosen:
                 model_dir_var.set(chosen)
                 _trigger_async_folder_scan()
@@ -1806,6 +1849,9 @@ class MayaSetupWizard:
             padx=8,
         )
         browse_folder_btn.grid(row=1, column=2, sticky="e", pady=(4, 0))
+        browse_file_btn = tk.Button(src_grid, text=".gguf", command=_browse_gguf, bg=THEME["surface"],
+                                    fg=THEME["fg"], activebackground=THEME["accent"], relief="flat", padx=8)
+        browse_file_btn.grid(row=1, column=3, sticky="e", padx=(6, 0), pady=(4, 0))
 
         # Strict 6-model catalog selector
         cat_card = tk.Frame(body, bg=THEME["card"], padx=14, pady=10, highlightbackground=THEME["border"], highlightthickness=1)
@@ -1850,6 +1896,32 @@ class MayaSetupWizard:
         tk.Label(quant_row, textvariable=quant_lbl_var, anchor="w", fg=THEME["muted"], bg=THEME["card"]).pack(side="left", padx=(0, 8))
         quant_menu = ttk.Combobox(quant_row, textvariable=selected_quant, state="readonly", width=26)
         quant_menu.pack(side="left")
+        source_summary = tk.StringVar()
+        tk.Label(cat_card, textvariable=source_summary, fg=THEME["accent_soft"], bg=THEME["card"],
+                 wraplength=690, justify="left").pack(anchor="w", pady=3)
+        dflash_var = tk.BooleanVar(value=False)
+        dflash_chk = tk.Checkbutton(cat_card, text="DFlash2 (CC BY-NC-ND 4.0)", variable=dflash_var,
+                                    bg=THEME["card"], fg=THEME["fg"], selectcolor=THEME["surface"])
+
+        def _show_source(*_: Any) -> None:
+            mid = wiz_state["selected_model_id"]
+            cur = wiz_state["saved_states"][mid]
+            quant = wiz_state["selected_quant_id"]
+            dflash_chk.pack_forget()
+            if model_dir_var.get().strip():
+                source_summary.set(_t("setup.localWeights"))
+            elif mode_var.get() == "offline" or (cur.get("saved_config") and
+                    (not wiz_state["quant_overridden"] or quant == cur.get("saved_quant_id"))):
+                source_summary.set("")
+            elif not wiz_state.get("quant_error"):
+                if mid == "glm53":
+                    dflash_chk.pack(anchor="w")
+                plan = plan_download(mid, quant, vision=self.opts.include_vision is not False,
+                                     drafter=dflash_var.get() if mid == "glm53" else None)
+                source_summary.set(_t("setup.downloadWeights", gb=f"{plan.size / 1e9:.2f}"))
+
+        mode_var.trace_add("write", _show_source)
+        dflash_var.trace_add("write", _show_source)
 
         cpu_consent_row = tk.Frame(cat_card, bg=THEME["card"])
         cpu_consent_var = tk.BooleanVar(value=bool(wiz_state["cpu_consent_granted"]))
@@ -1916,6 +1988,7 @@ class MayaSetupWizard:
             elif cpu_consent_row.winfo_ismapped():
                 cpu_consent_row.pack_forget()
             _render_model_rows()
+            _show_source()
 
         def _cancel_folder_debounce() -> None:
             aid = _folder_debounce.get("after_id")
@@ -2022,7 +2095,7 @@ class MayaSetupWizard:
         status_state: Dict[str, Any] = {"kind": "ready", "args": {}}
         status_var = tk.StringVar()
         tk.Label(
-            body,
+            footer,
             textvariable=status_var,
             fg=THEME["fg"],
             bg=THEME["bg"],
@@ -2030,13 +2103,10 @@ class MayaSetupWizard:
             wraplength=740,
             justify="left",
         ).pack(fill="x")
-        pbar = ttk.Progressbar(body, style="Maya.Horizontal.TProgressbar", maximum=100, mode="determinate")
+        pbar = ttk.Progressbar(footer, style="Maya.Horizontal.TProgressbar", maximum=100, mode="determinate")
         pbar.pack(fill="x", pady=(4, 10))
 
         # Action buttons
-        btn_row = tk.Frame(body, bg=THEME["bg"])
-        btn_row.pack(fill="x")
-
         install_btn_var = tk.StringVar()
         cancel_btn_var = tk.StringVar()
         rollback_btn_var = tk.StringVar()
@@ -2151,6 +2221,8 @@ class MayaSetupWizard:
             browse_bundle_btn.configure(state=ctl_state)
             mdir_entry.configure(state=ctl_state)
             browse_folder_btn.configure(state=ctl_state)
+            browse_file_btn.configure(state=ctl_state)
+            dflash_chk.configure(state=ctl_state)
             for rb in model_radios:
                 rb.configure(state=ctl_state)
             quant_menu.configure(state="disabled" if running else "readonly")
@@ -2309,6 +2381,7 @@ class MayaSetupWizard:
             wiz_state["mode"] = mode_var.get()
             wiz_state["index_url"] = index_var.get().strip()
             wiz_state["bundle_path"] = bundle_var.get().strip()
+            wiz_state["include_drafter"] = dflash_var.get() if wiz_state["selected_model_id"] == "glm53" else None
             wiz_state["model_dir"] = model_dir_var.get().strip()
             # R6-5 / R5-3 / R6-6: Run final folder validation strictly OFF the Tk event thread against the
             # displayed snapshot, keeping the broad-path guard intact and returning to Tk for re-confirmation
@@ -2390,9 +2463,10 @@ class MayaSetupWizard:
         install_btn.configure(command=_start_install)
         cancel_btn.configure(command=_do_cancel)
         rollback_btn.configure(command=_do_rollback)
-        install_btn.pack(side="left", padx=(0, 8))
-        cancel_btn.pack(side="left", padx=(0, 8))
-        rollback_btn.pack(side="right")
+        for col, button in enumerate((install_btn, cancel_btn, rollback_btn)):
+            btn_row.columnconfigure(col, weight=1, uniform="actions")
+            button.configure(wraplength=196)
+            button.grid(row=0, column=col, sticky="nsew", padx=4)
 
         root.protocol("WM_DELETE_WINDOW", _on_close)
         root.after(40, _poll_events)

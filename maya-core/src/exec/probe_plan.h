@@ -149,6 +149,7 @@ struct FitPlanRequest {
     int         prefill_chunk  = 0;      // 0 = auto; >0 = explicit --prefill-chunk VRAM headroom check (#2279)
     bool        repeatable     = false;  // true -> repeatable defaults (e.g. f32 on nemochonk)
     bool        mtp_active     = false;  // true -> include separate draft KV row/layer when model has MTP KV
+    int64_t     trained_context = 0;     // 0 = profile default max_context; >0 = dynamic GGUF n_ctx_train
 };
 
 struct FitPlanResult {

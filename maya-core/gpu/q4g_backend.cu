@@ -778,6 +778,9 @@ class q4g_ops final : public q4g_ops_base {
             release_one_noexcept((int) d, moe_pf_[d].i32);
             release_one_noexcept((int) d, moe_pf_[d].x);
             release_one_noexcept((int) d, moe_pf_[d].out);
+            release_one_noexcept((int) d, moe_pf_[d].w1_x16);
+            release_one_noexcept((int) d, moe_pf_[d].w1_cs);
+            release_one_noexcept((int) d, moe_pf_[d].gdp_wy);
             moe_pf_[d] = moe_pf_bufs{};
         }
     }
@@ -1278,6 +1281,47 @@ class q4g_ops final : public q4g_ops_base {
             handle_comm_wrapper_fault(slot, comm_sync_failed ? nullptr : &tok, true);
             throw;
         }
+    }
+
+    bool tp_comm_all_reduce_fp32(int32_t comm_id, const float *const * rank_in, float *const * rank_out,
+                                 size_t n_floats, const float *const * rank_residual, bool sync_after) override {
+        q4g_shared_lock tlk(tp_comms_mu_);
+        TpCommSlot * sp = decode_comm_slot_locked(comm_id);
+        if (sp == nullptr) {
+            throw q4::error("q4g_ops::tp_comm_all_reduce_fp32: invalid or stale comm_id");
+        }
+        auto &       slot = *sp;
+        std::unique_lock<q4g_rw_mutex> slk;
+        if (slot.op_mu) slk = std::unique_lock<q4g_rw_mutex>(*slot.op_mu);
+        const size_t n    = slot.q4_devs.size();
+        if (n_floats == 0u) return true;
+
+        // R39: Validate EVERY rank's input and output pointer on the host BEFORE changing sequence or launching ANY rank!
+        if (rank_in == nullptr || rank_out == nullptr) {
+            throw std::invalid_argument("q4g_ops::tp_comm_all_reduce_fp32: null rank_in or rank_out array");
+        }
+        for (size_t r = 0; r < n; ++r) {
+            if (rank_in[r] == nullptr || rank_out[r] == nullptr) {
+                throw std::invalid_argument("q4g_ops::tp_comm_all_reduce_fp32: null per-rank input or output pointer");
+            }
+        }
+        for (size_t r = 0; r < n; ++r) note_x_write(slot.q4_devs[r]);
+
+        bool ran_fast_1k = false;
+        try {
+            ran_fast_1k = slot.comm->try_all_reduce_fast_1k_fp32(slot.comp_streams.data(), rank_in, rank_out,
+                                                                 n_floats, rank_residual);
+            if (ran_fast_1k && sync_after) {
+                for (size_t r = 0; r < n; ++r) {
+                    sync(q4_launch{slot.q4_devs[r], q4_queue_compute});
+                }
+                slot.comm->sync_all();
+            }
+        } catch (...) {
+            handle_comm_wrapper_fault(slot, nullptr, true);
+            throw;
+        }
+        return ran_fast_1k;
     }
 
     int32_t tp_comm_capture(int32_t comm_id, const float *const * rank_in, float *const * rank_out, size_t n_floats,
@@ -5813,7 +5857,24 @@ class q4g_ops final : public q4g_ops_base {
         if ((ar.op == q4_nc_moe_w1_sqrelu || ar.op == q4_nc_moe_w2_accum) && ar.mode == 0 && l.mode.fast) {
             ar.mode = 1;
         }
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+        if (ar.op == q4_nc_gdp_step && !repeatable_ && !l.mode.verify_window && nc_gdp_wy_ &&
+            ar.T >= 32 && ar.H > 0 && ar.D == 128 && ar.VD == 64 && ar.HH == 3 &&
+            ar.x != nullptr && ar.x2 != nullptr && ar.x3 != nullptr && ar.x4 != nullptr &&
+            ar.x5 != nullptr && ar.x6 != nullptr && ar.x7 != nullptr && ar.state != nullptr && ar.out != nullptr) {
+            const uint64_t need_wy = q4k_nc_gdp_wy_scratch_floats(ar.T, ar.H);
+            float * const  wy_buf  = nc_gdp_wy_buf(l.dev, need_wy);
+            q4g_nc_gdp_wy(st(l), ar, wy_buf, need_wy);
+            return;
+        }
+        if (ar.op == q4_nc_dsa_attn && !repeatable_ && !l.mode.verify_window && nc_dsa_pf_ &&
+            ar.mode == 0 && ar.d_pos == nullptr && ar.T >= 16 && ar.H > 0 && ar.KVH > 0 &&
+            (ar.D == 128 || ar.D == 256) &&
+            ar.x != nullptr && ar.state != nullptr && ar.state2 != nullptr && ar.out != nullptr &&
+            (ar.sel_idx == nullptr || ar.top_k <= 0 || ar.pos0 + 16 <= ar.top_k)) {
+            q4g_nc_dsa_attn_pf(st(l), ar);
+            return;
+        }
         if (ar.op == q4_nc_moe_w2_accum && ar.mode == 1 && ar.T >= 1 && ar.T <= 8 && ar.top_k >= 2 &&
             (ar.w_d.n_in & 31) == 0 && ar.w_d.n_in >= 512 && ar.w_d.n_in <= 8192 && ar.w_d.n_out > 0) {
             const uint64_t per_tok =
@@ -6361,6 +6422,14 @@ class q4g_ops final : public q4g_ops_base {
             return pftc_min_t_env_;
         }
         return gpu_caps(dev).cuda_pftc_min_t();
+    }
+    // Grouped MoE prefill GEMM (moe_pf_grouped_mm) slot threshold: short prompts (T * top_k >= 64 slots) already
+    // beat the scalar grouped fallback on Tensor Core GPUs. MAYA_Q4_GPU_PFTC_MIN_T overrides both thresholds.
+    int32_t moe_pftc_min_t(int dev) const {
+        if (pftc_min_t_env_ > 0) {
+            return pftc_min_t_env_;
+        }
+        return gpu_caps(dev).cuda_moe_pftc_min_t();
     }
 #endif
     // Capability-based NVIDIA kernel selection (#1567): gated by compute capability and per-SM shared memory
@@ -7051,6 +7120,18 @@ class q4g_ops final : public q4g_ops_base {
         const char * e = std::getenv("MAYA_Q4_GPU_FITQ_FAST");
         return e == nullptr || std::atoi(e) != 0;
     }();
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+    // Chunk-parallel WY GDP prefill (on by default when not --repeatable; MAYA_NC_GDP_WY=0 forces pf64 fallback).
+    bool                  nc_gdp_wy_ = [] {
+        const char * e = std::getenv("MAYA_NC_GDP_WY");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    // Q-tiled dense causal prefill DSA attention (on by default when not --repeatable; MAYA_NC_DSA_PF=0 disables).
+    bool                  nc_dsa_pf_ = [] {
+        const char * e = std::getenv("MAYA_NC_DSA_PF");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+#endif
     int32_t               res16_mode_ = [] {
         const char * e = std::getenv("MAYA_Q4_RES16");
         if (e == nullptr || *e == '\0' || std::strcmp(e, "fp16") == 0 || std::strcmp(e, "2") == 0) {
@@ -7076,6 +7157,21 @@ class q4g_ops final : public q4g_ops_base {
         int32_t         last_n_expert = 0;
         int32_t         last_ntile    = 0;
         bool            bucket_valid  = false;
+        // Dedicated NemoChonk w1 X_f16 + inv_cs cache: survives the w2 grouped GEMM that clobbers tc_buf x16, so
+        // multi-bank staged banks of one layer (q4a_nc::slot == 1) skip re-converting the unchanged latent input.
+        uint16_t *      w1_x16        = nullptr;
+        uint64_t        cap_w1_x16    = 0;
+        float *         w1_cs         = nullptr;
+        uint64_t        cap_w1_cs     = 0;
+        const float *   w1_x_src      = nullptr;
+        int32_t         w1_x_rows     = 0;
+        int32_t         w1_x_n_in     = 0;
+        int32_t         w1_x_ldx      = 0;
+        int32_t         w1_x_fmt      = 0;  // 0 = pf_tc f16, 1 = sm120a mxfp8, 2 = sm120a nvfp4
+        bool            w1_x_valid    = false;
+        // Chunk-parallel WY GDP prefill workspace (q4g_nc_gdp_wy).
+        float *         gdp_wy        = nullptr;
+        uint64_t        cap_gdp_wy    = 0;
     };
     std::vector<moe_pf_bufs> moe_pf_;
 
@@ -7197,6 +7293,54 @@ class q4g_ops final : public q4g_ops_base {
         replace_dev_buf_locked(dev, b.x, b.cap_x, need);
         return b.x;
     }
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+    // Returns the dedicated NemoChonk w1 quantized-X scratch; `reuse` is true only when the caller vouches that x is
+    // unchanged (want_reuse) and the cache still holds the same (x, shape, fmt) conversion without reallocation.
+    q4g_tc_bufs nc_w1_x_bufs(int dev, const float * x, int32_t ldx, int32_t x_rows, int32_t n_in, uint64_t need_x16,
+                             uint64_t need_cs, int32_t fmt, bool want_reuse, bool & reuse) {
+        std::unique_lock<q4g_rw_mutex> lk(scratch_mu_);
+        if (dev < 0 || (size_t) dev >= moe_pf_.size()) {
+            throw q4::error("q4g_ops::nc_w1_x_bufs: invalid device ordinal");
+        }
+        moe_pf_bufs & b = moe_pf_[(size_t) dev];
+        if (b.cap_w1_x16 < need_x16 || (need_cs > 0u && b.cap_w1_cs < need_cs)) {
+            b.w1_x_valid = false;
+        }
+        replace_dev_buf_locked(dev, b.w1_x16, b.cap_w1_x16, need_x16);
+        if (need_cs > 0u) {
+            replace_dev_buf_locked(dev, b.w1_cs, b.cap_w1_cs, need_cs);
+        }
+        reuse = want_reuse && b.w1_x_valid && b.w1_x_fmt == fmt && b.w1_x_src == x && b.w1_x_rows == x_rows &&
+                b.w1_x_n_in == n_in && b.w1_x_ldx == ldx;
+        b.w1_x_src   = x;
+        b.w1_x_rows  = x_rows;
+        b.w1_x_n_in  = n_in;
+        b.w1_x_ldx   = ldx;
+        b.w1_x_fmt   = fmt;
+        b.w1_x_valid = true;
+        q4g_tc_bufs tb{};
+        tb.x16     = b.w1_x16;
+        tb.cap_x16 = b.cap_w1_x16;
+        tb.inv_cs  = b.w1_cs;
+        tb.cap_cs  = b.cap_w1_cs;
+        return tb;
+    }
+    void nc_w1_x_invalidate(int dev) {
+        std::unique_lock<q4g_rw_mutex> lk(scratch_mu_);
+        if (dev >= 0 && (size_t) dev < moe_pf_.size()) {
+            moe_pf_[(size_t) dev].w1_x_valid = false;
+        }
+    }
+    float * nc_gdp_wy_buf(int dev, uint64_t need) {
+        std::unique_lock<q4g_rw_mutex> lk(scratch_mu_);
+        if (dev < 0 || (size_t) dev >= moe_pf_.size()) {
+            throw q4::error("q4g_ops::nc_gdp_wy_buf: invalid device ordinal");
+        }
+        moe_pf_bufs & b = moe_pf_[(size_t) dev];
+        replace_dev_buf_locked(dev, b.gdp_wy, b.cap_gdp_wy, need);
+        return b.gdp_wy;
+    }
+#endif
     float * moe_pf_out_buf(int dev, uint64_t need) {
         std::unique_lock<q4g_rw_mutex> lk(scratch_mu_);
         if (dev < 0 || (size_t) dev >= moe_pf_.size()) {
@@ -7305,7 +7449,7 @@ class q4g_ops final : public q4g_ops_base {
                            int32_t x_rows, float * y, int32_t ldy, int32_t T_slots, const int32_t * bucket,
                            const int32_t * tiles, int32_t ntile, bool apply_w_scale, bool reuse_x,
                            bool fuse_swiglu, float clamp_limit, bool fuse_sqrelu,
-                           int32_t max_experts) {
+                           int32_t max_experts, int32_t nc_w1_x = 0) {
         if (max_experts <= 0) {
             throw q4::error("GPU backend: moe_pf_grouped_mm requires positive max_experts");
         }
@@ -7343,13 +7487,16 @@ class q4g_ops final : public q4g_ops_base {
             if (sm120a_native_allowed(l, am.T, true) && am.w.type == q4::T_MXFP4 && (am.w.n_in % 64) == 0 &&
                 am.n_tiles > 0 && x_rows > 0) {
                 q4a_check_pf_gemm(am, "moe_pf_sm120a");
-                const uint64_t      fp8_b = ((uint64_t) x_rows * (uint64_t) am.w.n_in + 255ull) & ~255ull;
-                const uint64_t      sf_b  = (uint64_t) x_rows * (uint64_t) (am.w.n_in >> 5);
-                const uint64_t      x16_n = (fp8_b + sf_b + 1ull) / 2ull;
-                const q4g_tc_bufs & tb    = tc_buf(l.dev, 0, x16_n, 0, 0, 0, false);
-                uint8_t *           x_fp8 = reinterpret_cast<uint8_t *>(tb.x16);
-                uint8_t *           x_sf  = x_fp8 + fp8_b;
-                if (!reuse_x) {
+                const uint64_t fp8_b = ((uint64_t) x_rows * (uint64_t) am.w.n_in + 255ull) & ~255ull;
+                const uint64_t sf_b  = (uint64_t) x_rows * (uint64_t) (am.w.n_in >> 5);
+                const uint64_t x16_n = (fp8_b + sf_b + 1ull) / 2ull;
+                bool           rx    = reuse_x;
+                q4g_tc_bufs    tb    = (nc_w1_x != 0)
+                                           ? nc_w1_x_bufs(l.dev, x, ldx, x_rows, am.w.n_in, x16_n, 0u, 1, nc_w1_x == 2, rx)
+                                           : tc_buf(l.dev, 0, x16_n, 0, 0, 0, false);
+                uint8_t *      x_fp8 = reinterpret_cast<uint8_t *>(tb.x16);
+                uint8_t *      x_sf  = x_fp8 + fp8_b;
+                if (!rx) {
                     q4g_sm120a::launch_quant_f32_to_mxfp8(x, ldx, x_rows, am.w.n_in, x_fp8, x_sf, s);
                     Q4G_CHECK(Q4G(GetLastError)());
                 }
@@ -7360,10 +7507,14 @@ class q4g_ops final : public q4g_ops_base {
             if (sm120a_native_allowed(l, am.T, true) && am.w.type == q4::T_NVFP4 && (am.w.n_in % 64) == 0 &&
                 am.n_tiles > 0) {
                 q4a_check_pf_gemm(am, "moe_pf_sm120a");
-                const uint64_t      need_b  = q4g_sm120a::nvfp4_act_bytes(x_rows, am.w.n_in, true);
-                const q4g_tc_bufs & tb      = tc_buf(l.dev, 0, (need_b + 1ull) / 2ull, 0, 0, 0, false);
-                uint8_t * const     scratch = reinterpret_cast<uint8_t *>(tb.x16);
-                if (!reuse_x) {
+                const uint64_t need_b  = q4g_sm120a::nvfp4_act_bytes(x_rows, am.w.n_in, true);
+                const uint64_t x16_n   = (need_b + 1ull) / 2ull;
+                bool           rx      = reuse_x;
+                q4g_tc_bufs    tb      = (nc_w1_x != 0)
+                                             ? nc_w1_x_bufs(l.dev, x, ldx, x_rows, am.w.n_in, x16_n, 0u, 2, nc_w1_x == 2, rx)
+                                             : tc_buf(l.dev, 0, x16_n, 0, 0, 0, false);
+                uint8_t * const scratch = reinterpret_cast<uint8_t *>(tb.x16);
+                if (!rx) {
                     q4g_sm120a::launch_quant_f32_to_nvfp4(x, ldx, x_rows, am.w.n_in, scratch, true, s);
                     Q4G_CHECK(Q4G(GetLastError)());
                 }
@@ -7375,23 +7526,34 @@ class q4g_ops final : public q4g_ops_base {
 #if defined(Q4_GPU_HIP)
             const int32_t min_t = 1;
 #else
-            const int32_t min_t = pftc_min_t(l.dev);
+            const int32_t min_t = moe_pftc_min_t(l.dev);
 #endif
             if (l.mode.prompt_fast && !l.mode.verify_window && gemmtc_ && g == 0 && am.T >= min_t &&
                 dev_pf_tc(l.dev)) {
-                const int64_t       ldk = q4k_tc_ldk(am.w.n_in);
-                const q4g_tc_bufs & tb  = tc_buf(l.dev, 0, (uint64_t) x_rows * (uint64_t) ldk, 0, (uint64_t) x_rows, 0, false);
+                const int64_t  ldk   = q4k_tc_ldk(am.w.n_in);
+                const uint64_t x16_n = (uint64_t) x_rows * (uint64_t) ldk;
+                const uint64_t cs_n  = (uint64_t) x_rows;
+                bool           rx    = reuse_x;
+                q4g_tc_bufs    tb    = (nc_w1_x != 0)
+                                           ? nc_w1_x_bufs(l.dev, x, ldx, x_rows, am.w.n_in, x16_n, cs_n, 0, nc_w1_x == 2, rx)
+                                           : tc_buf(l.dev, 0, x16_n, 0, cs_n, 0, false);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
-                q4g_pf_tc(s, am, tb, reuse_x, x_div, fuse_swiglu, x_rows, clamp_limit, fuse_sqrelu, nullptr, 0,
+                q4g_pf_tc(s, am, tb, rx, x_div, fuse_swiglu, x_rows, clamp_limit, fuse_sqrelu, nullptr, 0,
                           max_experts);
                 return (fuse_swiglu || fuse_sqrelu);
 #else
-                (void) fuse_swiglu; (void) clamp_limit; (void) fuse_sqrelu;
-                q4g_pf_tc(s, am, tb, reuse_x, x_div, false, x_rows, 0.0f, false, nullptr, 0, max_experts);
-                return false;
+                // CUDA Ampere (sm_80+) and Volta/Turing (sm_70/75) pf_tc epilogues implement fuse_swiglu == 1 (clamped
+                // SwiGLU) and == 2 (soft-clamped squared ReLU) for every Q4_WTYPES decoder.
+                const bool fsw = fuse_swiglu && q4g_pf_tc_fused_swiglu_policy(gpu_caps(l.dev).cc,
+                                                                              q4g_pf_tc_sm80_enabled(), w.type, w.type);
+                const bool fsq = fuse_sqrelu && !fsw;
+                q4g_pf_tc(s, am, tb, rx, x_div, fsw, x_rows, (fsw || fsq) ? clamp_limit : 0.0f, fsq, nullptr, 0,
+                          max_experts);
+                return (fsw || fsq);
 #endif
             }
 #endif
+            (void) nc_w1_x;
             float * x_slot = moe_pf_x_buf(
                 l.dev, (uint64_t) std::max<int64_t>(T_slots, phys_slots_i64) * (uint64_t) am.w.n_in);
             if (!reuse_x) {
@@ -7420,7 +7582,7 @@ class q4g_ops final : public q4g_ops_base {
 #if defined(Q4_GPU_HIP)
             const int32_t min_t = 1;
 #else
-            const int32_t min_t = pftc_min_t(l.dev);
+            const int32_t min_t = moe_pftc_min_t(l.dev);
 #endif
             if (!want_sm120 && l.mode.prompt_fast && !l.mode.verify_window && gemmtc_ && g == 0 &&
                 am.T >= min_t && dev_pf_tc(l.dev)) {
@@ -7658,6 +7820,15 @@ class q4g_ops final : public q4g_ops_base {
 #endif
         const q4g_stream_t s    = st(l);
         const int32_t      step = moe_pf_chunk_t(a.T, a.top_k, a.n_expert);
+        // Multi-bank staged MoE contract: slot == 1 means a.x is unchanged since the previous bank of this layer, so
+        // the dedicated w1 X_f16 cache may be reused (single chunk only; nc_w1_x_bufs re-checks pointer and shape).
+        int32_t nc_w1_x = 0;
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+        nc_w1_x = (step >= a.T) ? ((a.slot == 1) ? 2 : 1) : 0;
+        if (nc_w1_x != 2) {
+            nc_w1_x_invalidate(l.dev);
+        }
+#endif
         for (int32_t t0 = 0; t0 < a.T; t0 += step) {
             const int32_t   tc      = (a.T - t0 < step) ? (a.T - t0) : step;
             const int32_t   t_slots = tc * a.top_k;
@@ -7667,11 +7838,21 @@ class q4g_ops final : public q4g_ops_base {
             int32_t * const tiles   = counts + a.n_expert;
             int32_t * const bucket  = tiles + 3 * (int64_t) ntile;
             float * const   out_c   = a.out + (int64_t) t0 * a.top_k * a.w_d.n_out;
-            q4g_moe_pf_bucket(s, a.sel_idx + (int64_t) t0 * a.top_k, a.top_k, tc, a.top_k, a.top_k, a.n_expert,
-                              counts, tiles, bucket, ntile);
+            const int32_t * sel_c   = a.sel_idx + (int64_t) t0 * a.top_k;
+            q4g_moe_pf_bucket(s, sel_c, a.top_k, tc, a.top_k, a.top_k, a.n_expert, counts, tiles, bucket, ntile);
+            if ((size_t) l.dev < moe_pf_.size()) {
+                // Let the following q4_nc_moe_w2_accum (same sel_idx, single chunk) reuse this bucket scan.
+                moe_pf_bufs & mb = moe_pf_[(size_t) l.dev];
+                mb.last_sel      = sel_c;
+                mb.last_T        = tc;
+                mb.last_k0       = a.top_k;
+                mb.last_n_expert = a.n_expert;
+                mb.last_ntile    = ntile;
+                mb.bucket_valid  = (step >= a.T);
+            }
             if (!moe_pf_grouped_mm(l, a.w_d, a.x + (int64_t) t0 * a.w_d.n_in, a.w_d.n_in, a.top_k, tc, out_c,
                                    a.w_d.n_out, t_slots, bucket, tiles, ntile, true, false, false, a.clamp_scale,
-                                   true, a.n_expert)) {
+                                   true, a.n_expert, nc_w1_x)) {
                 q4a_moe_pf_epi ep{};
                 ep.out   = out_c;
                 ep.T     = t_slots;

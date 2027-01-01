@@ -87,6 +87,9 @@ def _load_launcher_pyw_module():
     return mod
 
 
+VERSION = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+
+
 def _make_gguf(
     path: Path,
     *,
@@ -199,7 +202,7 @@ def _make_safetensors_raw(
 def _build_valid_wheel(
     dest: Path,
     *,
-    version: str = "2.0.0",
+    version: str = VERSION,
     include_record_self_row: bool = True,
     extra_entries: Optional[Mapping[str, bytes]] = None,
 ) -> Path:
@@ -209,8 +212,8 @@ def _build_valid_wheel(
     for rel_py in REQUIRED_APP_PYTHON_MODULES:
         src = REPO_ROOT / "maya_app" / rel_py
         raw = src.read_bytes()
-        if rel_py == "__init__.py" and version != "2.0.0":
-            raw = raw.decode("utf-8").replace('__version__ = "2.0.0"', f'__version__ = "{version}"').encode("utf-8")
+        if rel_py == "__init__.py" and version != VERSION:
+            raw = raw.decode("utf-8").replace(f'__version__ = "{VERSION}"', f'__version__ = "{version}"').encode("utf-8")
         entries[f"maya_app/{rel_py}"] = raw
     for mid in REQUIRED_MODEL_MANIFESTS:
         src = REPO_ROOT / "maya_app" / "resources" / "models" / mid / "manifest.json"
@@ -257,7 +260,7 @@ def _build_linux_payload_dir(payload_dir: Path) -> Path:
 def _stage_minimal_production_release(
     root: Path,
     *,
-    version: str = "2.0.0",
+    version: str = VERSION,
     packs: Sequence[str] = ("cuda13",),
     modules: Optional[Sequence[str]] = None,
     seed: Optional[bytes] = None,
@@ -317,7 +320,7 @@ def _stage_minimal_production_release(
             app_dir=app_dir,
             repo_root=REPO_ROOT,
             ed25519_backend="pure",
-            enforce_version_consistency=(version == "2.0.0" and app_dir is None),
+            enforce_version_consistency=(version == VERSION and app_dir is None),
             allow_replace=allow_replace,
         )
     return dest, seed, pub, plat, eng_bin
@@ -328,7 +331,7 @@ def _create_signed_offline_bundle(
     bundle_zip: Path,
     *,
     pub: bytes,
-    version: str = "2.0.0",
+    version: str = VERSION,
     pack_ids: Sequence[str],
     module_ids: Sequence[str],
 ) -> Path:
@@ -447,20 +450,20 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                 mdoc["formats"] = list(cat_entry["formats"])
                 mdoc["gguf_architecture"] = list(cat_entry["gguf_architecture"])
                 mdoc["hf_model_types"] = list(cat_entry["hf_model_types"])
-                mdoc["build_id"] = f"2.0.0-n13-{mid}"
+                mdoc["build_id"] = f"{VERSION}-n13-{mid}"
                 (mdir / "manifest.json").write_text(json.dumps(mdoc), encoding="utf-8")
                 mp = mdir / f"maya-model-{mid}.so"
                 mp.write_bytes(elf + mid.encode("utf-8"))
                 mods[mid] = mdir
 
-            good_ver = subprocess.CompletedProcess([str(eng_bin), "--version"], 0, "maya-core 2.0.0\n", "")
+            good_ver = subprocess.CompletedProcess([str(eng_bin), "--version"], 0, f"maya-core {VERSION}\n", "")
 
             # 1) Unmanaged populated destination REFUSED both by default AND with allow_replace=True!
             unmanaged = root / "unmanaged_dest"
             unmanaged.mkdir()
             sentinel = unmanaged / "KEEP-SENTINEL.txt"
             sentinel.write_text("do-not-delete", encoding="utf-8")
-            existing_inst = unmanaged / "MayaEngine-2.0.0-linux-x86_64.sh"
+            existing_inst = unmanaged / f"MayaEngine-{VERSION}-linux-x86_64.sh"
             existing_inst.write_text("#!/bin/sh\n# existing installer\n", encoding="utf-8")
             for ar in (False, True):
                 with (
@@ -471,9 +474,9 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                         maya_core_release_pack.stage_production_release(
                             out_dir=unmanaged,
                             engine_bin=eng_bin,
-                            version="2.0.0",
+                            version=VERSION,
                             platform_id=plat,
-                            base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                            base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                             signing_seed=seed,
                             packs={"cuda13": cuda_lib},
                             modules=mods,
@@ -494,9 +497,9 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                     maya_core_release_pack.stage_production_release(
                         out_dir=src,
                         engine_bin=eng_bin,
-                        version="2.0.0",
+                        version=VERSION,
                         platform_id=plat,
-                        base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                        base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                         signing_seed=seed,
                         packs={"cuda13": cuda_lib},
                         modules=mods,
@@ -517,9 +520,9 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                 maya_core_release_pack.stage_production_release(
                     out_dir=managed,
                     engine_bin=eng_bin,
-                    version="2.0.0",
+                    version=VERSION,
                     platform_id=plat,
-                    base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                    base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                     signing_seed=seed,
                     packs={"cuda13": cuda_lib, "hip": hip_lib},
                     modules=mods,
@@ -530,7 +533,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             hip_zip = next(managed.glob("maya-pack-hip-*.zip"))
             note_in_managed = managed / "RELEASE-NOTES.txt"
             note_in_managed.write_text("operator-note", encoding="utf-8")
-            inst_in_managed = managed / "MayaEngine-2.0.0-linux-x86_64.sh"
+            inst_in_managed = managed / f"MayaEngine-{VERSION}-linux-x86_64.sh"
             inst_in_managed.write_text("#!/bin/sh\n# existing installer\n", encoding="utf-8")
 
             with (
@@ -541,9 +544,9 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                     maya_core_release_pack.stage_production_release(
                         out_dir=managed,
                         engine_bin=eng_bin,
-                        version="2.0.0",
+                        version=VERSION,
                         platform_id=plat,
-                        base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                        base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                         signing_seed=seed,
                         packs={"cuda13": cuda_lib},
                         modules=mods,
@@ -563,9 +566,9 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                 maya_core_release_pack.stage_production_release(
                     out_dir=managed,
                     engine_bin=eng_bin,
-                    version="2.0.0",
+                    version=VERSION,
                     platform_id=plat,
-                    base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                    base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                     signing_seed=seed,
                     packs={"cuda13": cuda_lib},
                     modules=mods,
@@ -797,10 +800,10 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
         linux_install = _load_linux_install_module()
         with tempfile.TemporaryDirectory(prefix="maya-r9-a04-") as td:
             root = Path(td)
-            stage_v1, seed, pub, _plat, _ = _stage_minimal_production_release(root, version="2.0.0", tag="a04v1")
-            stage_v2, _, _, _, _ = _stage_minimal_production_release(root, version="2.0.0", seed=seed, pub=pub, tag="a04v2")
-            b1 = _create_signed_offline_bundle(stage_v1, root / "b1.zip", pub=pub, version="2.0.0", pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
-            b2 = _create_signed_offline_bundle(stage_v2, root / "b2.zip", pub=pub, version="2.0.0", pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
+            stage_v1, seed, pub, _plat, _ = _stage_minimal_production_release(root, version=VERSION, tag="a04v1")
+            stage_v2, _, _, _, _ = _stage_minimal_production_release(root, version=VERSION, seed=seed, pub=pub, tag="a04v2")
+            b1 = _create_signed_offline_bundle(stage_v1, root / "b1.zip", pub=pub, version=VERSION, pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
+            b2 = _create_signed_offline_bundle(stage_v2, root / "b2.zip", pub=pub, version=VERSION, pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
 
             # 1) Manager rejects malformed schema values ("2", "1", True, 0, 1.0) without falling into legacy mode!
             data_dir = root / "data_schema"
@@ -1133,13 +1136,13 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                     mdoc["formats"] = list(cat_entry["formats"])
                     mdoc["gguf_architecture"] = list(cat_entry["gguf_architecture"])
                     mdoc["hf_model_types"] = list(cat_entry["hf_model_types"])
-                    mdoc["build_id"] = f"2.0.0-{tag}-{mid}"
+                    mdoc["build_id"] = f"{VERSION}-{tag}-{mid}"
                     (mdir / "manifest.json").write_text(json.dumps(mdoc), encoding="utf-8")
                     mp = mdir / f"maya-model-{mid}.so"
                     mp.write_bytes(elf + mid.encode("utf-8") + tag.encode("utf-8"))
                     mm[mid] = mdir
                 dest = root / f"out_{tag}"
-                gv = subprocess.CompletedProcess([str(eb), "--version"], 0, "maya-core 2.0.0\n", "")
+                gv = subprocess.CompletedProcess([str(eb), "--version"], 0, f"maya-core {VERSION}\n", "")
                 with (
                     mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub_ab.hex()}, clear=False),
                     mock.patch("tools.check_version_consistency.subprocess.run", return_value=gv),
@@ -1147,9 +1150,9 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                     maya_core_release_pack.stage_production_release(
                         out_dir=dest,
                         engine_bin=eb,
-                        version="2.0.0",
+                        version=VERSION,
                         platform_id=plat,
-                        base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                        base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                         signing_seed=seed_ab,
                         packs={"cuda13": pl},
                         modules=mm,
@@ -1161,8 +1164,8 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
 
             stage_a = _stage_with_ab("a18a")
             stage_b = _stage_with_ab("a18b")
-            ba = _create_signed_offline_bundle(stage_a, root / "ba.zip", pub=pub_ab, version="2.0.0", pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
-            bb = _create_signed_offline_bundle(stage_b, root / "bb.zip", pub=pub_ab, version="2.0.0", pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
+            ba = _create_signed_offline_bundle(stage_a, root / "ba.zip", pub=pub_ab, version=VERSION, pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
+            bb = _create_signed_offline_bundle(stage_b, root / "bb.zip", pub=pub_ab, version=VERSION, pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
             with mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub_ab.hex()}, clear=False):
                 inst_mgr.InstallManager(data_a, public_key=pub_ab, production=True).install_from_bundle(ba, probe_binary=False)
                 inst_mgr.InstallManager(data_b, public_key=pub_ab, production=True).install_from_bundle(bb, probe_binary=False)
@@ -1350,7 +1353,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="maya-r9-p002-") as td:
             root = Path(td)
             stage_dir, _seed, pub, plat, eng_bin = _stage_minimal_production_release(
-                root, version="2.0.0", packs=("cuda13", "hip"), tag="p002r9"
+                root, version=VERSION, packs=("cuda13", "hip"), tag="p002r9"
             )
             truth = maya_core_cutover.derive_stage_release_inventory(stage_dir, public_key=pub, production=True)
             self.assertNotEqual(truth["core_archive_sha256"], truth["binary_sha256"])
@@ -1401,14 +1404,14 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                     "url_scope": "core",
                     "release_evidence_mode": True,
                     "distribution_approved": True,
-                    "release_version": "2.0.0",
+                    "release_version": VERSION,
                     "stage_id": truth["stage_id"],
                     "staged_index_sha256": truth["staged_index_sha256"],
                 },
             )
             rel = {
                 "commit": "1234567890abcdef1234567890abcdef12345678",
-                "version": "2.0.0",
+                "version": VERSION,
                 "stage_id": truth["stage_id"],
                 "inventory_sha256": truth["inventory_sha256"],
                 "binary_sha256": truth["binary_sha256"],
@@ -1484,7 +1487,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
 
                 # 5) Same-version replacement with different core binary hash -> REJECTED against original evidence!
                 stage_v2b, _, _, _, _ = _stage_minimal_production_release(
-                    root, version="2.0.0", packs=("cuda13", "hip"), seed=_seed, pub=pub, tag="p002r9_rebuilt"
+                    root, version=VERSION, packs=("cuda13", "hip"), seed=_seed, pub=pub, tag="p002r9_rebuilt"
                 )
                 errs_rep = maya_core_cutover.validate_cutover_json(
                     rep, require_all_ready=True, proposed_release=rel, staged_release_dir=stage_v2b
@@ -1500,7 +1503,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             self.skipTest("POSIX ELF staging test")
         with tempfile.TemporaryDirectory(prefix="maya-r9-p005-") as td:
             root = Path(td)
-            stage_dir, seed, pub, _plat, _ = _stage_minimal_production_release(root, version="2.0.0", tag="p005r9")
+            stage_dir, seed, pub, _plat, _ = _stage_minimal_production_release(root, version=VERSION, tag="p005r9")
             full_idx = json.loads((stage_dir / "index.json").read_text(encoding="utf-8"))
             elf = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56
             ds4_m = (REPO_ROOT / "maya_app" / "resources" / "models" / "ds4" / "manifest.json").read_bytes()
@@ -1535,15 +1538,15 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             shutil.copytree(stage_dir, bad_stage)
             bad_gen = maya_core_release_pack.resolve_stage_generation_dir(bad_stage)
             idx2 = json.loads((bad_gen / "index.json").read_text(encoding="utf-8"))
-            ds4_arc = bad_gen / str(idx2["modules"]["ds4"]["2.0.0"]["filename"])
+            ds4_arc = bad_gen / str(idx2["modules"]["ds4"][VERSION]["filename"])
             with zipfile.ZipFile(ds4_arc, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("manifest.json", ds4_m)
                 zf.writestr("maya-model-ds4.so", elf)
                 zf.writestr("modules/ds4/manifest.json", ds4_m)
             b_bytes = ds4_arc.read_bytes()
-            idx2["modules"]["ds4"]["2.0.0"]["sha256"] = hashlib.sha256(b_bytes).hexdigest()
-            idx2["modules"]["ds4"]["2.0.0"]["size"] = len(b_bytes)
-            idx2["modules"]["ds4"]["2.0.0"]["entries"] = ["manifest.json", "maya-model-ds4.so", "modules/ds4/manifest.json"]
+            idx2["modules"]["ds4"][VERSION]["sha256"] = hashlib.sha256(b_bytes).hexdigest()
+            idx2["modules"]["ds4"][VERSION]["size"] = len(b_bytes)
+            idx2["modules"]["ds4"][VERSION]["entries"] = ["manifest.json", "maya-model-ds4.so", "modules/ds4/manifest.json"]
             idx2.pop("signature", None)
             s_idx2 = crypto.sign_index(idx2, seed, force_pure_python=True)
             (bad_gen / "index.json").write_bytes(maya_core_release_pack.render_index_json(s_idx2))
@@ -1620,10 +1623,10 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="maya-r9-a17-") as td:
             root = Path(td)
             stage_dir, _seed, pub, _plat, _ = _stage_minimal_production_release(
-                root, version="2.0.0", packs=("cuda13", "hip"), tag="a17r9"
+                root, version=VERSION, packs=("cuda13", "hip"), tag="a17r9"
             )
             hip_bundle = _create_signed_offline_bundle(
-                stage_dir, root / "hip.zip", pub=pub, version="2.0.0", pack_ids=["hip"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS)
+                stage_dir, root / "hip.zip", pub=pub, version=VERSION, pack_ids=["hip"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS)
             )
             data_dir = root / "data"
             model_dir = root / "model_q4"
@@ -1709,7 +1712,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                 with mock.patch.object(mgr, "_download_signed_artifact", side_effect=_local_dl):
                     mgr.install_release_set(
                         idx_doc,
-                        version="2.0.0",
+                        version=VERSION,
                         packs=None,  # Merges active hip from installed state -> final resolved packs = ('hip',)
                         modules=["qwen4moe"],
                         probe_binary=False,
@@ -1814,8 +1817,8 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
     def test_13_p1_l1_p105_derived_static_outputs_matching_omission_and_installed_only_hashes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="maya-r9-p105-") as td:
             root = Path(td)
-            whl = _build_valid_wheel(root / "maya_engine-2.0.0-py3-none-any.whl", version="2.0.0")
-            bp_f, bp_hashes = check_legacy_retirement._inspect_built_package_with_hashes(REPO_ROOT, whl, "2.0.0")
+            whl = _build_valid_wheel(root / f"maya_engine-{VERSION}-py3-none-any.whl", version=VERSION)
+            bp_f, bp_hashes = check_legacy_retirement._inspect_built_package_with_hashes(REPO_ROOT, whl, VERSION)
             self.assertEqual(bp_f, [])
 
             linux_install = _load_linux_install_module()
@@ -1852,7 +1855,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                 ext["maya_gui_bin"] = {"path": str(bdir / "maya-gui"), "sha256": owned[f"{bin_sub}/maya-gui"]}
                 manifest = {
                     "schema": 4,
-                    "version": "2.0.0",
+                    "version": VERSION,
                     "platform": "linux",
                     "prefix": str(pref),
                     "data_dir": str(pref),
@@ -1870,7 +1873,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             p_custom = root / "pref_custom"
             _make_prefix(p_custom, bin_sub="custom_bin", omit_shim=False)
             f_ok, _ = check_legacy_retirement.inspect_installed_tree(
-                p_custom, REPO_ROOT, canonical_version="2.0.0", expected_package_hashes=bp_hashes
+                p_custom, REPO_ROOT, canonical_version=VERSION, expected_package_hashes=bp_hashes
             )
             self.assertEqual(f_ok, [], f_ok)
 
@@ -1878,7 +1881,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             p_omit = root / "pref_omit"
             _make_prefix(p_omit, bin_sub="bin", omit_shim=True)
             f_omit, _ = check_legacy_retirement.inspect_installed_tree(
-                p_omit, REPO_ROOT, canonical_version="2.0.0", expected_package_hashes=bp_hashes
+                p_omit, REPO_ROOT, canonical_version=VERSION, expected_package_hashes=bp_hashes
             )
             self.assertTrue(
                 any(f["kind"] in ("install_receipt_missing_output", "incomplete_installed_tree") and "bin/maya" in f["file"] for f in f_omit),
@@ -1888,7 +1891,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             # 3) Installed-only mode (expected_package_hashes=None) STILL checks recorded hashes on disk!
             (p_custom / "custom_bin" / "maya").write_bytes(b"#!/bin/sh\necho tampered\n")
             f_tamp, _ = check_legacy_retirement.inspect_installed_tree(
-                p_custom, REPO_ROOT, canonical_version="2.0.0", expected_package_hashes=None
+                p_custom, REPO_ROOT, canonical_version=VERSION, expected_package_hashes=None
             )
             self.assertTrue(
                 any(f["kind"] == "installed_tree_digest_mismatch" for f in f_tamp),
@@ -1904,7 +1907,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             self.skipTest("POSIX ELF staging test")
         with tempfile.TemporaryDirectory(prefix="maya-r9-p108-") as td:
             root = Path(td)
-            stage_dir, _seed, pub, plat, _ = _stage_minimal_production_release(root, version="2.0.0", tag="p108r9")
+            stage_dir, _seed, pub, plat, _ = _stage_minimal_production_release(root, version=VERSION, tag="p108r9")
             truth = maya_core_cutover.derive_stage_release_inventory(stage_dir, public_key=pub, production=True)
             now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             inv = truth["release_inventory"]
@@ -1944,7 +1947,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             }
             rel = {
                 "commit": "1234567890abcdef1234567890abcdef12345678",
-                "version": "2.0.0",
+                "version": VERSION,
                 "stage_id": truth["stage_id"],
                 "inventory_sha256": truth["inventory_sha256"],
                 "binary_sha256": truth["binary_sha256"],
@@ -1961,7 +1964,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                 "retirement_mode": "retain-out-of-scope",
                 "retired_models_checked": list(maya_core_cutover.CUTOVER_ORDER),
                 "url_scope": "core",
-                "release_version": "2.0.0",
+                "release_version": VERSION,
                 "stage_id": truth["stage_id"],
                 "staged_index_sha256": truth["staged_index_sha256"],
             }
@@ -2010,12 +2013,12 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             self.skipTest("POSIX ELF staging test")
         with tempfile.TemporaryDirectory(prefix="maya-r9-n10-") as td:
             root = Path(td)
-            stage_v1, seed, pub, _, _ = _stage_minimal_production_release(root, version="2.0.0", tag="n10v1")
-            stage_v2, _, _, _, _ = _stage_minimal_production_release(root, version="2.0.0", seed=seed, pub=pub, tag="n10v2")
-            b1 = _create_signed_offline_bundle(stage_v1, root / "b1.zip", pub=pub, version="2.0.0", pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
-            b2 = _create_signed_offline_bundle(stage_v2, root / "b2.zip", pub=pub, version="2.0.0", pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
-            whl = _build_valid_wheel(root / "maya_engine-2.0.0-py3-none-any.whl", version="2.0.0")
-            bp_f, bp_hashes = check_legacy_retirement._inspect_built_package_with_hashes(REPO_ROOT, whl, "2.0.0")
+            stage_v1, seed, pub, _, _ = _stage_minimal_production_release(root, version=VERSION, tag="n10v1")
+            stage_v2, _, _, _, _ = _stage_minimal_production_release(root, version=VERSION, seed=seed, pub=pub, tag="n10v2")
+            b1 = _create_signed_offline_bundle(stage_v1, root / "b1.zip", pub=pub, version=VERSION, pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
+            b2 = _create_signed_offline_bundle(stage_v2, root / "b2.zip", pub=pub, version=VERSION, pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
+            whl = _build_valid_wheel(root / f"maya_engine-{VERSION}-py3-none-any.whl", version=VERSION)
+            bp_f, bp_hashes = check_legacy_retirement._inspect_built_package_with_hashes(REPO_ROOT, whl, VERSION)
             self.assertEqual(bp_f, [])
 
             def _make_tree(pref: Path, ddir: Path, *, declare_release: bool = True, install_two: bool = False) -> None:
@@ -2039,12 +2042,12 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                             mgr.install_from_bundle(b2, probe_binary=False)
                 manifest = {
                     "schema": 4,
-                    "version": "2.0.0",
+                    "version": VERSION,
                     "platform": "linux",
                     "prefix": str(pref),
                     "data_dir": str(ddir),
                     "bin_dir": str(root / "ext_bin"),
-                    "release_version": "2.0.0" if declare_release else None,
+                    "release_version": VERSION if declare_release else None,
                     "active_release": str(ddir / "active_release.json") if declare_release else None,
                     "owned_file_hashes": owned,
                 }
@@ -2056,7 +2059,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             _make_tree(p_miss_root, missing_dd, declare_release=True)
             with mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False):
                 f_mr, _ = check_legacy_retirement.inspect_installed_tree(
-                    p_miss_root, REPO_ROOT, canonical_version="2.0.0", expected_package_hashes=bp_hashes, data_dir=missing_dd, public_key=pub
+                    p_miss_root, REPO_ROOT, canonical_version=VERSION, expected_package_hashes=bp_hashes, data_dir=missing_dd, public_key=pub
                 )
             self.assertTrue(any(f["kind"] == "missing_data_root" for f in f_mr), f_mr)
 
@@ -2068,7 +2071,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             (d_miss_act / "active_release.json").unlink()
             with mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False):
                 f_ma, _ = check_legacy_retirement.inspect_installed_tree(
-                    p_miss_act, REPO_ROOT, canonical_version="2.0.0", expected_package_hashes=bp_hashes, data_dir=d_miss_act, public_key=pub
+                    p_miss_act, REPO_ROOT, canonical_version=VERSION, expected_package_hashes=bp_hashes, data_dir=d_miss_act, public_key=pub
                 )
             self.assertTrue(any(f["kind"] == "missing_active_release" for f in f_ma), f_ma)
 
@@ -2085,7 +2088,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             (p_used / "models" / "user.gguf").write_bytes(b"GGUF")
             with mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False):
                 f_used, _ = check_legacy_retirement.inspect_installed_tree(
-                    p_used, REPO_ROOT, canonical_version="2.0.0", expected_package_hashes=bp_hashes, public_key=pub
+                    p_used, REPO_ROOT, canonical_version=VERSION, expected_package_hashes=bp_hashes, public_key=pub
                 )
             self.assertEqual(f_used, [], f"N10: used co-located prefix must pass cleanly: {f_used}")
 
@@ -2098,7 +2101,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             victim.unlink()
             with mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False):
                 f_ret, _ = check_legacy_retirement.inspect_installed_tree(
-                    p_used, REPO_ROOT, canonical_version="2.0.0", expected_package_hashes=bp_hashes, public_key=pub
+                    p_used, REPO_ROOT, canonical_version=VERSION, expected_package_hashes=bp_hashes, public_key=pub
                 )
             self.assertTrue(any(f["kind"] == "missing_retained_release_file" for f in f_ret), f_ret)
 
@@ -2113,7 +2116,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             root = Path(td)
             out_dir = root / "pub_stage"
             _, seed, pub, plat, eng_bin = _stage_minimal_production_release(
-                root, version="2.0.0", packs=("cuda13",), tag="i01g1", out_dir=out_dir
+                root, version=VERSION, packs=("cuda13",), tag="i01g1", out_dir=out_dir
             )
             self.assertTrue((out_dir / ".current-generation").is_file())
 
@@ -2135,7 +2138,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             th.start()
             try:
                 _stage_minimal_production_release(
-                    root, version="2.0.0", packs=("cuda13",), seed=seed, pub=pub, tag="i01g2", out_dir=out_dir, allow_replace=True
+                    root, version=VERSION, packs=("cuda13",), seed=seed, pub=pub, tag="i01g2", out_dir=out_dir, allow_replace=True
                 )
             finally:
                 stop_ev.set()
@@ -2158,7 +2161,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             with mock.patch.object(inst_mgr, "_fsync_dir", side_effect=_fail_post_switch_fsync):
                 with self.assertRaises(maya_core_release_pack.ReleasePackError) as ctx_unc:
                     _stage_minimal_production_release(
-                        root, version="2.0.0", packs=("cuda13",), seed=seed, pub=pub, tag="i01g3", out_dir=out_dir, allow_replace=True
+                        root, version=VERSION, packs=("cuda13",), seed=seed, pub=pub, tag="i01g3", out_dir=out_dir, allow_replace=True
                     )
             self.assertIn("UNCERTAIN_PUBLISH_STATE", str(ctx_unc.exception))
 
@@ -2171,12 +2174,12 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             self.skipTest("POSIX ELF staging test")
         with tempfile.TemporaryDirectory(prefix="maya-r9-n14-") as td:
             root = Path(td)
-            stage_v1, seed, pub, _, _ = _stage_minimal_production_release(root, version="2.0.0", tag="n14v1")
-            stage_v2, _, _, _, _ = _stage_minimal_production_release(root, version="2.0.0", seed=seed, pub=pub, tag="n14v2")
-            b1 = _create_signed_offline_bundle(stage_v1, root / "b1.zip", pub=pub, version="2.0.0", pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
-            b2 = _create_signed_offline_bundle(stage_v2, root / "b2.zip", pub=pub, version="2.0.0", pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
-            whl = _build_valid_wheel(root / "maya_engine-2.0.0-py3-none-any.whl", version="2.0.0")
-            bp_f, bp_hashes = check_legacy_retirement._inspect_built_package_with_hashes(REPO_ROOT, whl, "2.0.0")
+            stage_v1, seed, pub, _, _ = _stage_minimal_production_release(root, version=VERSION, tag="n14v1")
+            stage_v2, _, _, _, _ = _stage_minimal_production_release(root, version=VERSION, seed=seed, pub=pub, tag="n14v2")
+            b1 = _create_signed_offline_bundle(stage_v1, root / "b1.zip", pub=pub, version=VERSION, pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
+            b2 = _create_signed_offline_bundle(stage_v2, root / "b2.zip", pub=pub, version=VERSION, pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS))
+            whl = _build_valid_wheel(root / f"maya_engine-{VERSION}-py3-none-any.whl", version=VERSION)
+            bp_f, bp_hashes = check_legacy_retirement._inspect_built_package_with_hashes(REPO_ROOT, whl, VERSION)
             self.assertEqual(bp_f, [])
 
             pref = root / "prefix"
@@ -2208,12 +2211,12 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                     )
             manifest = {
                 "schema": 4,
-                "version": "2.0.0",
+                "version": VERSION,
                 "platform": "linux",
                 "prefix": str(pref),
                 "data_dir": str(ddir),
                 "bin_dir": str(root / "ext_bin"),
-                "release_version": "2.0.0",
+                "release_version": VERSION,
                 "active_release": str(ddir / "active_release.json"),
                 "owned_file_hashes": owned,
             }
@@ -2225,7 +2228,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                 with self.assertRaises(inst_mgr.PendingTransactionError):
                     mgr.verify_active_release_readonly(probe_binary=False)
                 findings, _ = check_legacy_retirement.inspect_installed_tree(
-                    pref, REPO_ROOT, canonical_version="2.0.0", expected_package_hashes=bp_hashes, data_dir=ddir, public_key=pub
+                    pref, REPO_ROOT, canonical_version=VERSION, expected_package_hashes=bp_hashes, data_dir=ddir, public_key=pub
                 )
             inv_after = _snapshot_tree_inventory(ddir)
             self.assertEqual(inv_before, inv_after, "N14: read-only verification MUST NOT mutate a single byte!")
@@ -2477,9 +2480,9 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             self.skipTest("POSIX ELF / shell installer test")
         with tempfile.TemporaryDirectory(prefix="maya-r9-a16-") as td:
             root = Path(td)
-            stage_dir, seed, pub, _, eng_bin = _stage_minimal_production_release(root, version="2.0.0", tag="a16r9")
+            stage_dir, seed, pub, _, eng_bin = _stage_minimal_production_release(root, version=VERSION, tag="a16r9")
             real_bundle = _create_signed_offline_bundle(
-                stage_dir, root / "release-bundle.zip", pub=pub, version="2.0.0", pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS)
+                stage_dir, root / "release-bundle.zip", pub=pub, version=VERSION, pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS)
             )
 
             # 1) Extra artifact row in bundle_manifest.json (with NO extra ZIP member!) AND extra top-level key
@@ -2516,9 +2519,9 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
 
             # 2) Build REAL signed Linux installer via packaging/linux/build-installer.sh -> FULL approval!
             real_sh = _build_real_signed_linux_installer(
-                root, bundle_zip=real_bundle, seed=seed, pub=pub, out_sh=root / "MayaEngine-2.0.0-linux-x86_64.sh"
+                root, bundle_zip=real_bundle, seed=seed, pub=pub, out_sh=root / f"MayaEngine-{VERSION}-linux-x86_64.sh"
             )
-            good_ver = subprocess.CompletedProcess([str(eng_bin), "--version"], 0, "maya-core 2.0.0\n", "")
+            good_ver = subprocess.CompletedProcess([str(eng_bin), "--version"], 0, f"maya-core {VERSION}\n", "")
             with (
                 mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
                 mock.patch("tools.check_version_consistency.subprocess.run", return_value=good_ver),
@@ -2539,7 +2542,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             # 3) Oversized outer installer rejected cleanly BEFORE loading whole file into RAM!
             _, f_cap = check_version_consistency._inspect_linux_installer_bounded(
                 real_sh,
-                "2.0.0",
+                VERSION,
                 root=REPO_ROOT,
                 staged_index_canon_sha=check_version_consistency._canonical_index_sha256(
                     (stage_dir / "index.json").read_bytes(), REPO_ROOT
@@ -2580,7 +2583,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                 hdr_part,
                 flags=_re.MULTILINE,
             ).encode("utf-8")
-            dup_sh = root / "MayaEngine-2.0.0-dup.sh"
+            dup_sh = root / f"MayaEngine-{VERSION}-dup.sh"
             dup_bytes = dup_hdr + marker + dup_payload
             dup_sh.write_bytes(dup_bytes)
             (root / f"{dup_sh.name}.sig").write_text(
@@ -2614,41 +2617,41 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             #   (a) valid direct wheel (with RECORD self-row)
             #   (b) direct wheel missing RECORD self-row -> MUST FAIL everywhere!
             #   (c) direct wheel with extra non-Python sibling extra.txt -> MUST FAIL everywhere!
-            w_good = _build_valid_wheel(root / "good" / "maya_engine-2.0.0-py3-none-any.whl", version="2.0.0")
+            w_good = _build_valid_wheel(root / "good" / f"maya_engine-{VERSION}-py3-none-any.whl", version=VERSION)
             w_noself = _build_valid_wheel(
-                root / "noself" / "maya_engine-2.0.0-py3-none-any.whl", version="2.0.0", include_record_self_row=False
+                root / "noself" / f"maya_engine-{VERSION}-py3-none-any.whl", version=VERSION, include_record_self_row=False
             )
             w_extra = _build_valid_wheel(
-                root / "extra" / "maya_engine-2.0.0-py3-none-any.whl",
-                version="2.0.0",
+                root / "extra" / f"maya_engine-{VERSION}-py3-none-any.whl",
+                version=VERSION,
                 extra_entries={"extra_non_python.txt": b"rogue"},
             )
 
             # Consumer 1: validate_app_zip / validate_wheel_zip
             for wp, want_ok in ((w_good, True), (w_noself, False), (w_extra, False)):
                 with zipfile.ZipFile(wp, "r") as zf:
-                    r_app = validate_app_zip(zf, label=wp.name, expected_version="2.0.0", is_wheel_file=True)
-                    r_auto = validate_app_zip(zf, label="renamed.zip", expected_version="2.0.0")  # auto-detected via *.dist-info/!
+                    r_app = validate_app_zip(zf, label=wp.name, expected_version=VERSION, is_wheel_file=True)
+                    r_auto = validate_app_zip(zf, label="renamed.zip", expected_version=VERSION)  # auto-detected via *.dist-info/!
                 self.assertEqual(r_app["ok"], want_ok, f"A28 validate_app_zip({wp.name}): {r_app}")
                 self.assertEqual(r_auto["ok"], want_ok, f"A28 auto-detected wheel({wp.name}): {r_auto}")
 
             # Consumer 2: check_legacy_retirement._inspect_built_package
-            self.assertEqual(check_legacy_retirement._inspect_built_package(REPO_ROOT, w_good, "2.0.0"), [])
-            self.assertTrue(check_legacy_retirement._inspect_built_package(REPO_ROOT, w_noself, "2.0.0"))
-            self.assertTrue(check_legacy_retirement._inspect_built_package(REPO_ROOT, w_extra, "2.0.0"))
+            self.assertEqual(check_legacy_retirement._inspect_built_package(REPO_ROOT, w_good, VERSION), [])
+            self.assertTrue(check_legacy_retirement._inspect_built_package(REPO_ROOT, w_noself, VERSION))
+            self.assertTrue(check_legacy_retirement._inspect_built_package(REPO_ROOT, w_extra, VERSION))
 
             # Consumer 3 & 4: maya_core_release_pack.verify_staging_dir AND InstallManager direct-wheel extraction!
             # Stage genuine production release, then swap app archive to raw .whl directly!
             stage_whl, seed, pub, plat, eng_bin = _stage_minimal_production_release(
-                root, version="2.0.0", packs=("cuda13",), tag="a28_good"
+                root, version=VERSION, packs=("cuda13",), tag="a28_good"
             )
             gen_whl_init = maya_core_release_pack.resolve_stage_generation_dir(stage_whl)
             idx_good = json.loads((gen_whl_init / "index.json").read_text(encoding="utf-8"))
-            old_app_fname = str(idx_good["app"]["2.0.0"]["filename"])
+            old_app_fname = str(idx_good["app"][VERSION]["filename"])
             (gen_whl_init / old_app_fname).unlink()
             if (stage_whl / old_app_fname).exists():
                 (stage_whl / old_app_fname).unlink()
-            direct_whl_name = "maya_engine-2.0.0-py3-none-any.whl"
+            direct_whl_name = f"maya_engine-{VERSION}-py3-none-any.whl"
 
             def _repoint_stage_app(sdir: Path, whl_src: Path) -> Tuple[Any, Path]:
                 gdir = maya_core_release_pack.resolve_stage_generation_dir(sdir)
@@ -2658,11 +2661,11 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                 with zipfile.ZipFile(dst_w, "r") as wzf:
                     w_entries = sorted(n for n in wzf.namelist() if not n.endswith("/"))
                 idx_d = json.loads((gdir / "index.json").read_text(encoding="utf-8"))
-                idx_d["app"]["2.0.0"]["filename"] = direct_whl_name
-                idx_d["app"]["2.0.0"]["sha256"] = hashlib.sha256(wbytes).hexdigest()
-                idx_d["app"]["2.0.0"]["size"] = len(wbytes)
-                idx_d["app"]["2.0.0"]["entries"] = w_entries
-                idx_d["app"]["2.0.0"]["urls"] = [f"https://github.com/mw00/MayaEngine/releases/download/v2.0.0/{direct_whl_name}"]
+                idx_d["app"][VERSION]["filename"] = direct_whl_name
+                idx_d["app"][VERSION]["sha256"] = hashlib.sha256(wbytes).hexdigest()
+                idx_d["app"][VERSION]["size"] = len(wbytes)
+                idx_d["app"][VERSION]["entries"] = w_entries
+                idx_d["app"][VERSION]["urls"] = [f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}/{direct_whl_name}"]
                 idx_d.pop("signature", None)
                 s_idx = crypto.sign_index(idx_d, seed, force_pure_python=True)
                 rendered_idx = maya_core_release_pack.render_index_json(s_idx)
@@ -2672,7 +2675,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                     shutil.copy2(whl_src, sdir / direct_whl_name)
                     (sdir / "index.json").write_bytes(rendered_idx)
                     (sdir / "index.json.sig").write_text(str(s_idx["signature"]) + "\n", encoding="ascii")
-                good_ver_a28 = subprocess.CompletedProcess([str(eng_bin), "--version"], 0, "maya-core 2.0.0\n", "")
+                good_ver_a28 = subprocess.CompletedProcess([str(eng_bin), "--version"], 0, f"maya-core {VERSION}\n", "")
                 with (
                     mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
                     mock.patch("tools.check_version_consistency.subprocess.run", return_value=good_ver_a28),
@@ -2691,13 +2694,13 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             vr_good, _ = _repoint_stage_app(stage_whl, w_good)
             self.assertTrue(vr_good.ok, vr_good.errors)
             b_good = _create_signed_offline_bundle(
-                stage_whl, root / "b_a28_good.zip", pub=pub, version="2.0.0", pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS)
+                stage_whl, root / "b_a28_good.zip", pub=pub, version=VERSION, pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS)
             )
             with mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False):
                 res_good = inst_mgr.InstallManager(root / "data_a28_good", public_key=pub, production=True).install_from_bundle(
                     b_good, probe_binary=False
                 )
-            self.assertEqual(res_good.release_version, "2.0.0")
+            self.assertEqual(res_good.release_version, VERSION)
 
             # (b) Direct wheel missing RECORD self-row AND (c) direct wheel with extra non-Python sibling
             #     MUST FAIL in BOTH verify_staging_dir AND InstallManager direct-wheel extraction!
@@ -2707,7 +2710,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                 vr_bad, _ = _repoint_stage_app(s_bad, bad_whl)
                 self.assertFalse(vr_bad.ok, f"A28 verify_staging_dir MUST reject {label}")
                 b_bad = _create_signed_offline_bundle(
-                    s_bad, root / f"b_a28_{label}.zip", pub=pub, version="2.0.0", pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS)
+                    s_bad, root / f"b_a28_{label}.zip", pub=pub, version=VERSION, pack_ids=["cuda13"], module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS)
                 )
                 with mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False):
                     with self.assertRaises(inst_mgr.InstallError, msg=f"A28 InstallManager MUST reject direct wheel {label}"):
@@ -2719,9 +2722,9 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             unpacked = root / "unpacked_extra"
             with zipfile.ZipFile(w_good, "r") as zf:
                 zf.extractall(unpacked)
-            self.assertTrue(validate_app_directory(unpacked, expected_version="2.0.0")["ok"])
+            self.assertTrue(validate_app_directory(unpacked, expected_version=VERSION)["ok"])
             (unpacked / "extra_non_python.txt").write_bytes(b"rogue")
-            self.assertFalse(validate_app_directory(unpacked, expected_version="2.0.0")["ok"])
+            self.assertFalse(validate_app_directory(unpacked, expected_version=VERSION)["ok"])
 
     # ------------------------------------------------------------------
     # 22. Evidence polish: actual completed probe_results & verified_modules
@@ -2732,12 +2735,12 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
             self.skipTest("POSIX ELF staging test")
         with tempfile.TemporaryDirectory(prefix="maya-r9-probe-") as td:
             root = Path(td)
-            stage_dir, _seed, pub, _, _ = _stage_minimal_production_release(root, version="2.0.0", tag="probe_r9")
+            stage_dir, _seed, pub, _, _ = _stage_minimal_production_release(root, version=VERSION, tag="probe_r9")
             bundle = _create_signed_offline_bundle(
                 stage_dir,
                 root / "bundle.zip",
                 pub=pub,
-                version="2.0.0",
+                version=VERSION,
                 pack_ids=["cuda13"],
                 module_ids=list(maya_core_release_pack.IN_SCOPE_MODELS),
             )
@@ -2780,7 +2783,7 @@ class TestPhase5AppHardeningR9(unittest.TestCase):
                         })
                     if "--packs" in arg_list:
                         return "cuda13\n"
-                    return "maya-core 2.0.0\n"
+                    return f"maya-core {VERSION}\n"
 
                 with (
                     mock.patch.object(inst_mgr, "_run_binary_probe", side_effect=_fake_bin_probe),

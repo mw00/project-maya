@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // gpu/q4g_pf_tc.cu - CUDA/HIP entry points and launchers for grouped MoE Tensor Core GEMM (gpu/q4k_pf_tc.h).
@@ -710,12 +712,15 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reu
                                       a.w.type == q4::T_IQ2_S || a.w.type == q4::T_IQ3_XXS ||
                                       a.w.type == q4::T_IQ3_S);
             if (is_iq_bm128) {
+                void (*k16_128)(const q4a_pf_tc) = nullptr;
                 void (*k32_128)(const q4a_pf_tc) = nullptr;
                 void (*k64_128)(const q4a_pf_tc) = nullptr;
-                size_t lds32_128 = 0u, lds64_128 = 0u;
+                size_t lds16_128 = 0u, lds32_128 = 0u, lds64_128 = 0u;
                 switch (a.w.type) {
 #define Q4_IQ128(T)                                                                    \
     case q4::T_##T:                                                                    \
+        k16_128   = &q4k_pftc_wmma_bm128_bn16_entry<q4::T_##T>;                        \
+        lds16_128 = q4k_pf_tc_amd_lds_bn<128, 16, q4::T_##T>();                        \
         k32_128   = &q4k_pftc_wmma_bm128_bn32_entry<q4::T_##T>;                        \
         lds32_128 = q4k_pf_tc_amd_lds_bn<128, 32, q4::T_##T>();                        \
         k64_128   = &q4k_pftc_wmma_bm128_bn64_entry<q4::T_##T>;                        \
@@ -729,16 +734,24 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reu
 #undef Q4_IQ128
                     default: break;
                 }
-                const bool ok32 = q4g_pf_tc_hip_kernel_ready(cur_dev, (const void *) k32_128, 256, lds32_128);
+                const bool ok16 = q4g_pf_tc_hip_kernel_ready(cur_dev, (const void *) k16_128, 256, lds16_128);
+                const bool ok32 = (a.T <= 16) || q4g_pf_tc_hip_kernel_ready(cur_dev, (const void *) k32_128, 256, lds32_128);
                 const bool ok64 = (a.T <= 32) || q4g_pf_tc_hip_kernel_ready(cur_dev, (const void *) k64_128, 256, lds64_128);
-                if (ok32 && ok64) {
+                if (ok16 && ok32 && ok64) {
                     const dim3 grid128 = make_grid_u64(static_cast<uint64_t>(a.w.n_out), 128ull);
-                    // 2-pass: low-VGPR BM=128 BN=32 for ncol 1..32 (with LDS LUT) + BM=128 BN=64 for 33..64.
-                    q4a_pf_tc pa32 = pa;
-                    pa32.min_ncol  = 1;
-                    pa32.max_ncol  = 32;
-                    Q4_LAUNCH(k32_128, grid128, dim3(256u), lds32_128, s, pa32);
+                    // 3-pass: low-VGPR BM=128 BN=16 for ncol 1..16 + BN=32 for 17..32 + BN=64 for 33..64.
+                    q4a_pf_tc pa16 = pa;
+                    pa16.min_ncol  = 1;
+                    pa16.max_ncol  = 16;
+                    Q4_LAUNCH(k16_128, grid128, dim3(256u), lds16_128, s, pa16);
                     Q4G_CHECK(Q4G(GetLastError)());
+                    if (a.T > 16) {
+                        q4a_pf_tc pa32 = pa;
+                        pa32.min_ncol  = 17;
+                        pa32.max_ncol  = 32;
+                        Q4_LAUNCH(k32_128, grid128, dim3(256u), lds32_128, s, pa32);
+                        Q4G_CHECK(Q4G(GetLastError)());
+                    }
                     if (a.T > 32) {
                         q4a_pf_tc pa64 = pa;
                         pa64.min_ncol  = 33;
@@ -1133,6 +1146,7 @@ void q4g_pf_tc_check() {
         q4g_check_kernel(&q4k_pftc_wmma_bm128_bn32_entry<q4::T_NVFP4>, 256, "q4k_pf_tc_wmma_bm128_bn32<256, NVFP4>");
         q4g_check_kernel(&q4k_pftc_wmma_bm128_bn64_entry<q4::T_NVFP4>, 256, "q4k_pf_tc_wmma_bm128_bn64<256, NVFP4>");
 #define Q4_CHK_BM128(T)                                                                                              \
+        q4g_check_kernel(&q4k_pftc_wmma_bm128_bn16_entry<q4::T_##T>, 256, "q4k_pf_tc_wmma_bm128_bn16<256, " #T ">"); \
         q4g_check_kernel(&q4k_pftc_wmma_bm128_bn32_entry<q4::T_##T>, 256, "q4k_pf_tc_wmma_bm128_bn32<256, " #T ">"); \
         q4g_check_kernel(&q4k_pftc_wmma_bm128_bn64_entry<q4::T_##T>, 256, "q4k_pf_tc_wmma_bm128_bn64<256, " #T ">");
         Q4_CHK_BM128(IQ2_XXS)

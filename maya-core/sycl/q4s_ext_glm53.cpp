@@ -17,13 +17,18 @@ template <int NT> class q4s_k_glm53_hc_init;
 template <int NT> class q4s_k_glm53_hc_joint_rms;
 template <int NT> class q4s_k_glm53_hc_pre_mix;
 template <int NT> class q4s_k_glm53_hc_post;
+template <int NT> class q4s_k_glm53_hc_post_joint_rms;
 template <int NT> class q4s_k_glm53_hc_mean;
 template <int NT> class q4s_k_glm53_rms_norm;
 template <int NT> class q4s_k_glm53_layer_norm;
 template <int NT> class q4s_k_glm53_kda_conv_silu;
+template <int NT> class q4s_k_glm53_kda_conv3_l2;
+template <int NT> class q4s_k_glm53_kda_conv3_l2_pf;
+template <int NT> class q4s_k_glm53_kda_conv3_ring_tail;
 template <int NT> class q4s_k_glm53_kda_l2_heads;
 template <int NT> class q4s_k_glm53_kda_gate;
 template <int NT> class q4s_k_glm53_kda_recurrence;
+template <int NT, int DK_T, int BV, int BC> class q4s_k_glm53_kda_recurrence_wy_chunk;
 template <int NT> class q4s_k_glm53_kda_out_gate;
 template <int NT> class q4s_k_glm53_dsa_cache_append;
 template <int NT> class q4s_k_glm53_dsa_ik_quant;
@@ -31,8 +36,11 @@ template <int NT> class q4s_k_glm53_dsa_pool;
 template <int NT> class q4s_k_glm53_dsa_pool_i8;
 template <int NT> class q4s_k_glm53_idx_dequant;
 template <int NT> class q4s_k_glm53_dsa_score;
+template <int NT> class q4s_k_glm53_dsa_score_fast;
 template <int NT> class q4s_k_glm53_dsa_select;
+template <int NT> class q4s_k_glm53_dsa_select_fast;
 template <int NT> class q4s_k_glm53_mla_attn;
+template <int NT> class q4s_k_glm53_mla_attn_fast;
 template <int NT> class q4s_k_glm53_swiglu_clamp;
 template <int NT> class q4s_k_glm53_swiglu_clamp_masked;
 template <int NT> class q4s_k_glm53_moe_route;
@@ -66,6 +74,142 @@ template <int NT> void launch_glm53_swiglu_clamp(sycl::queue & q, const q4a_glm5
 
 inline size_t glm53_align16(size_t n) {
     return (n + 15u) & ~(size_t) 15u;
+}
+
+// Fast 8-SG coalesced split-KV online-softmax MLA attention for SYCL decode/verify (KVR == 512, NT == 128).
+// Keeps Q and output accumulators in registers (zero barriers in cell loop, 1 KiB SLM merge).
+template <int NT>
+inline void q4s_glm53_mla_attn_fast_body(const q4_item & it, unsigned char * lds, const q4a_glm53 a) {
+    static_assert(NT == 128, "q4s_glm53_mla_attn_fast_body: NT is 128");
+    const int32_t h = it.bx();
+    const int32_t t = it.by();
+    if (h >= a.H || t >= a.T || a.KVR != 512 || a.n_sel <= 0) return;
+
+    const int32_t * const  row       = a.sel_idx + (size_t) t * (size_t) a.n_sel;
+    const float * const    qa        = a.x + ((size_t) t * (size_t) a.H + (size_t) h) * 512u;
+    const float            scale     = (a.attn_scale > 0.0f) ? a.attn_scale : (1.0f / q4_sqrtf((float) a.DK));
+    const uint16_t * const kv16_base = (a.kv_fmt == 1) ? reinterpret_cast<const uint16_t *>(a.state) : nullptr;
+    const int              tid       = it.tid();
+    const int              g         = tid >> 4;  // 0..7 (8 groups of 16 lanes)
+    const int              l16       = tid & 15;
+
+    float qr[32];
+    float ar[32];
+    Q4_UNROLL
+    for (int c = 0; c < 8; ++c) {
+        const size_t off = (size_t) (c * 64 + l16 * 4);
+        qr[c * 4 + 0]    = qa[off + 0];
+        qr[c * 4 + 1]    = qa[off + 1];
+        qr[c * 4 + 2]    = qa[off + 2];
+        qr[c * 4 + 3]    = qa[off + 3];
+        ar[c * 4 + 0]    = 0.0f;
+        ar[c * 4 + 1]    = 0.0f;
+        ar[c * 4 + 2]    = 0.0f;
+        ar[c * 4 + 3]    = 0.0f;
+    }
+
+    float           mw     = q4_neg_inf();
+    float           lw     = 0.0f;
+    constexpr float kLog2E = 1.44269504088896340736f;
+
+    for (int32_t s = g; s < a.n_sel; s += 8) {
+        const int32_t cell = row[s];
+        if (cell < 0 || cell >= a.kv_cap) continue;
+        float kv[32];
+        float part = 0.0f;
+        if (a.kv_fmt == 1) {
+            const uint16_t * const lat16 = kv16_base + (size_t) cell * 512u;
+            Q4_UNROLL
+            for (int c = 0; c < 8; ++c) {
+                const size_t off = (size_t) (c * 64 + l16 * 4);
+                const float  k0  = q4_f16_to_f32(lat16[off + 0]);
+                const float  k1  = q4_f16_to_f32(lat16[off + 1]);
+                const float  k2  = q4_f16_to_f32(lat16[off + 2]);
+                const float  k3  = q4_f16_to_f32(lat16[off + 3]);
+                kv[c * 4 + 0]    = k0;
+                kv[c * 4 + 1]    = k1;
+                kv[c * 4 + 2]    = k2;
+                kv[c * 4 + 3]    = k3;
+                part             = q4_fma(qr[c * 4 + 0], k0,
+                                          q4_fma(qr[c * 4 + 1], k1,
+                                                 q4_fma(qr[c * 4 + 2], k2, q4_fma(qr[c * 4 + 3], k3, part))));
+            }
+        } else {
+            const float * const lat = a.state + (size_t) cell * 512u;
+            Q4_UNROLL
+            for (int c = 0; c < 8; ++c) {
+                const size_t off = (size_t) (c * 64 + l16 * 4);
+                const float  k0  = lat[off + 0];
+                const float  k1  = lat[off + 1];
+                const float  k2  = lat[off + 2];
+                const float  k3  = lat[off + 3];
+                kv[c * 4 + 0]    = k0;
+                kv[c * 4 + 1]    = k1;
+                kv[c * 4 + 2]    = k2;
+                kv[c * 4 + 3]    = k3;
+                part             = q4_fma(qr[c * 4 + 0], k0,
+                                          q4_fma(qr[c * 4 + 1], k1,
+                                                 q4_fma(qr[c * 4 + 2], k2, q4_fma(qr[c * 4 + 3], k3, part))));
+            }
+        }
+        const float dot = q4_sum16(it, part);
+        const float sc  = dot * scale;
+        if (sc > mw) {
+            const float alpha = (lw > 0.0f) ? sycl::exp2((mw - sc) * kLog2E) : 0.0f;
+            lw                = lw * alpha + 1.0f;
+            mw                = sc;
+            Q4_UNROLL
+            for (int i = 0; i < 32; ++i) ar[i] = q4_fma(ar[i], alpha, kv[i]);
+        } else {
+            const float pj = sycl::exp2((sc - mw) * kLog2E);
+            lw += pj;
+            Q4_UNROLL
+            for (int i = 0; i < 32; ++i) ar[i] = q4_fma(pj, kv[i], ar[i]);
+        }
+    }
+
+    float * const sm_m = q4_lds_take<float>(lds, 8u);
+    float * const sm_l = q4_lds_take<float>(lds, 8u);
+    float * const sm_o = q4_lds_take<float>(lds, 8u * 64u);
+    if (l16 == 0) {
+        sm_m[g] = mw;
+        sm_l[g] = lw;
+    }
+    q4_sync(it);
+
+    float mg = q4_neg_inf();
+    Q4_UNROLL
+    for (int k = 0; k < 8; ++k) {
+        if (sm_l[k] > 0.0f && sm_m[k] > mg) mg = sm_m[k];
+    }
+    float lg = 0.0f;
+    float ws[8];
+    Q4_UNROLL
+    for (int k = 0; k < 8; ++k) {
+        if (sm_l[k] > 0.0f) {
+            const float sc = q4x_expf(sm_m[k] - mg);
+            ws[k]          = sc;
+            lg += sm_l[k] * sc;
+        } else {
+            ws[k] = 0.0f;
+        }
+    }
+    const float   inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+    const float   my_sc = ws[g];
+    float * const dst   = a.out + ((size_t) t * (size_t) a.H + (size_t) h) * 512u;
+    for (int c = 0; c < 8; ++c) {
+        sm_o[g * 64 + l16 * 4 + 0] = ar[c * 4 + 0] * my_sc;
+        sm_o[g * 64 + l16 * 4 + 1] = ar[c * 4 + 1] * my_sc;
+        sm_o[g * 64 + l16 * 4 + 2] = ar[c * 4 + 2] * my_sc;
+        sm_o[g * 64 + l16 * 4 + 3] = ar[c * 4 + 3] * my_sc;
+        q4_sync(it);
+        if (tid < 64) {
+            const float sum = sm_o[0 * 64 + tid] + sm_o[1 * 64 + tid] + sm_o[2 * 64 + tid] + sm_o[3 * 64 + tid] +
+                              sm_o[4 * 64 + tid] + sm_o[5 * 64 + tid] + sm_o[6 * 64 + tid] + sm_o[7 * 64 + tid];
+            dst[c * 64 + tid] = sum * inv_l;
+        }
+        if (c + 1 < 8) q4_sync(it);
+    }
 }
 
 // FP32-only (Kahan-compensated) GLM-5.3 MoE router with zero fp64 aspect usage.
@@ -522,7 +666,8 @@ void q4s_glm53_ext(sycl::queue & q, const q4a_glm53 & a, const q4s_ext_ctx * ctx
             if (a.HC < 1 || a.HC > 8) throw q4::error("glm53_ext: hc_pre_mix HC out of range 1..8");
             if (a.T <= 0 || a.E <= 0) return;
             constexpr int NT  = q4k_glm53_nt;
-            const size_t  lds = glm53_align16((size_t) a.HC * sizeof(float));
+            const size_t  lds = glm53_align16((size_t) a.HC * sizeof(float)) +
+                                ((a.x3 != nullptr) ? glm53_align16((size_t) Q4_RED_FLOATS(NT) * sizeof(float)) : 0u);
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc sm(q4s_lds_size(lds), h);
                 h.parallel_for<q4s_k_glm53_hc_pre_mix<NT>>(
@@ -536,11 +681,22 @@ void q4s_glm53_ext(sycl::queue & q, const q4a_glm53 & a, const q4s_ext_ctx * ctx
             if (a.HC < 1 || a.HC > 8) throw q4::error("glm53_ext: hc_post HC out of range 1..8");
             if (a.T <= 0 || a.E <= 0) return;
             constexpr int NT = q4k_glm53_nt;
-            q.submit([&](sycl::handler & h) {
-                h.parallel_for<q4s_k_glm53_hc_post<NT>>(
-                    q4s_range(glm53_ceil((size_t) a.E, NT), (size_t) a.T, 1u, (size_t) NT),
-                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) { q4k_glm53_hc_post_body<NT>(q4_item(ndi), a); });
-            });
+            if (a.out2 != nullptr) {
+                const size_t lds = glm53_align16((size_t) Q4_RED_FLOATS(NT) * sizeof(float));
+                q.submit([&](sycl::handler & h) {
+                    q4s_lds_acc sm(q4s_lds_size(lds), h);
+                    h.parallel_for<q4s_k_glm53_hc_post_joint_rms<NT>>(
+                        q4s_range((size_t) a.T, 1u, 1u, (size_t) NT), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                            q4k_glm53_hc_post_joint_rms_body<NT>(q4_item(ndi), q4s_lds_ptr(sm), a);
+                        });
+                });
+            } else {
+                q.submit([&](sycl::handler & h) {
+                    h.parallel_for<q4s_k_glm53_hc_post<NT>>(
+                        q4s_range(glm53_ceil((size_t) a.E, NT), (size_t) a.T, 1u, (size_t) NT),
+                        [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) { q4k_glm53_hc_post_body<NT>(q4_item(ndi), a); });
+                });
+            }
             break;
         }
         case q4_glm53_hc_mean: {
@@ -591,6 +747,45 @@ void q4s_glm53_ext(sycl::queue & q, const q4a_glm53 & a, const q4s_ext_ctx * ctx
             });
             break;
         }
+        case q4_glm53_kda_conv3_l2: {
+            if (a.CK < 1 || a.CK > 8) throw q4::error("glm53_ext: kda_conv3_l2 CK out of range 1..8");
+            if (a.T <= 0 || a.H <= 0 || a.DK <= 0 || a.DK > q4k_glm53_head_nt) return;
+            constexpr int HNT   = q4k_glm53_head_nt;
+            const size_t  lds   = glm53_align16((size_t) Q4_RED_FLOATS(HNT) * sizeof(float));
+            const bool    pf_ok = (a.T > 16 && a.x != nullptr && a.x2 != nullptr && a.x4 != nullptr &&
+                                   a.x != a.out && a.x2 != a.out2 && a.x4 != a.scores);
+            if (pf_ok) {
+                q.submit([&](sycl::handler & h) {
+                    q4s_lds_acc sm(q4s_lds_size(lds), h);
+                    h.parallel_for<q4s_k_glm53_kda_conv3_l2_pf<HNT>>(
+                        q4s_range((size_t) a.H, glm53_ceil((size_t) a.T, 16u), 1u, (size_t) HNT),
+                        [=](sycl::nd_item<3> ndi) Q4S_KERNEL(HNT) {
+                            q4k_glm53_kda_conv3_l2_pf_body<HNT>(q4_item(ndi), q4s_lds_ptr(sm), a);
+                        });
+                });
+                if (a.CK > 1 && a.state != nullptr && a.state2 != nullptr && a.state3 != nullptr) {
+                    constexpr int NT = q4k_glm53_nt;
+                    const size_t  di = (size_t) a.H * (size_t) a.DK;
+                    q.submit([&](sycl::handler & h) {
+                        h.parallel_for<q4s_k_glm53_kda_conv3_ring_tail<NT>>(
+                            q4s_range(glm53_ceil(di, NT), 1u, 1u, (size_t) NT),
+                            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                                q4k_glm53_kda_conv3_ring_tail_body<NT>(q4_item(ndi), a);
+                            });
+                    });
+                }
+            } else {
+                q.submit([&](sycl::handler & h) {
+                    q4s_lds_acc sm(q4s_lds_size(lds), h);
+                    h.parallel_for<q4s_k_glm53_kda_conv3_l2<HNT>>(
+                        q4s_range((size_t) a.H, 1u, 1u, (size_t) HNT),
+                        [=](sycl::nd_item<3> ndi) Q4S_KERNEL(HNT) {
+                            q4k_glm53_kda_conv3_l2_body<HNT>(q4_item(ndi), q4s_lds_ptr(sm), a);
+                        });
+                });
+            }
+            break;
+        }
         case q4_glm53_kda_l2_heads: {
             if (a.T <= 0 || a.H <= 0 || a.DK <= 0) return;
             constexpr int HNT = q4k_glm53_head_nt;
@@ -620,6 +815,38 @@ void q4s_glm53_ext(sycl::queue & q, const q4a_glm53 & a, const q4s_ext_ctx * ctx
         case q4_glm53_kda_recurrence: {
             if (a.T <= 0 || a.H <= 0) return;
             if (a.DK <= 0 || a.DK > 1024) throw q4::error("glm53_ext: kda_recurrence DK out of range 1..1024");
+            if (a.DK == 128 || a.DK == 64) {
+                constexpr int NT       = q4k_glm53_kda_wy_nt;
+                constexpr int BV       = q4k_glm53_kda_wy_bv;
+                constexpr int BC       = q4k_glm53_kda_wy_bc;
+                const size_t  split_v  = (size_t) (a.DK / BV);
+                const size_t  lds_tile = glm53_align16((size_t) a.DK * (size_t) (BV + 1) * sizeof(float));
+                const size_t  lds_chk  = 3u * glm53_align16((size_t) BC * (size_t) a.DK * sizeof(float)) +
+                                         glm53_align16((size_t) BC * (size_t) BV * sizeof(float)) +
+                                         glm53_align16((size_t) BC * sizeof(float));
+                const size_t  lds_wy   = (lds_tile > lds_chk) ? lds_tile : lds_chk;
+                if (q4s_slm_fits(q, lds_wy)) {
+                    q.submit([&](sycl::handler & h) {
+                        q4s_lds_acc sm(q4s_lds_size(lds_wy), h);
+                        if (a.DK == 128) {
+                            h.parallel_for<q4s_k_glm53_kda_recurrence_wy_chunk<NT, 128, BV, BC>>(
+                                q4s_range((size_t) a.H, split_v, 1u, (size_t) NT),
+                                [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                                    q4k_glm53_kda_recurrence_wy_chunk_body<NT, 128, BV, BC>(q4_item(ndi),
+                                                                                            q4s_lds_ptr(sm), a);
+                                });
+                        } else {
+                            h.parallel_for<q4s_k_glm53_kda_recurrence_wy_chunk<NT, 64, BV, BC>>(
+                                q4s_range((size_t) a.H, split_v, 1u, (size_t) NT),
+                                [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                                    q4k_glm53_kda_recurrence_wy_chunk_body<NT, 64, BV, BC>(q4_item(ndi),
+                                                                                           q4s_lds_ptr(sm), a);
+                                });
+                        }
+                    });
+                    break;
+                }
+            }
             constexpr int HNT = q4k_glm53_head_nt;
             const size_t  lds = 3u * glm53_align16((size_t) a.DK * sizeof(float));
             q.submit([&](sycl::handler & h) {
@@ -719,6 +946,20 @@ void q4s_glm53_ext(sycl::queue & q, const q4a_glm53 & a, const q4s_ext_ctx * ctx
         case q4_glm53_dsa_score: {
             if (a.T <= 0 || a.n_pools <= 0) return;
             if (a.IH <= 0 || a.ID <= 0) throw q4::error("glm53_ext: dsa_score invalid IH/ID");
+            if (a.T >= 1 && a.T <= 8 && a.ID <= 256 && a.IH <= 64) {
+                const size_t lds = glm53_align16((size_t) a.ID * sizeof(float)) + glm53_align16(64u * sizeof(float));
+                if (q4s_slm_fits(q, lds)) {
+                    q.submit([&](sycl::handler & h) {
+                        q4s_lds_acc sm(q4s_lds_size(lds), h);
+                        h.parallel_for<q4s_k_glm53_dsa_score_fast<64>>(
+                            q4s_range((size_t) a.n_pools, (size_t) a.T, 1u, 64u),
+                            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(64) {
+                                q4k_glm53_dsa_score_fast_body<64>(q4_item(ndi), q4s_lds_ptr(sm), a);
+                            });
+                    });
+                    break;
+                }
+            }
             constexpr int NT = q4k_glm53_nt;
             q.submit([&](sycl::handler & h) {
                 h.parallel_for<q4s_k_glm53_dsa_score<NT>>(
@@ -731,6 +972,17 @@ void q4s_glm53_ext(sycl::queue & q, const q4a_glm53 & a, const q4s_ext_ctx * ctx
             if (a.T <= 0) return;
             if (a.KPOOL <= 0 || a.n_sel <= 0) throw q4::error("glm53_ext: dsa_select invalid KPOOL/n_sel");
             constexpr int NT = q4k_glm53_nt;
+            if (a.top_pools > 0 && a.top_pools <= 512 && q4s_slm_fits(q, q4a_glm53_dsa_select_fast_lds())) {
+                const size_t lds = q4a_glm53_dsa_select_fast_lds();
+                q.submit([&](sycl::handler & h) {
+                    q4s_lds_acc sm(q4s_lds_size(lds), h);
+                    h.parallel_for<q4s_k_glm53_dsa_select_fast<NT>>(
+                        q4s_range((size_t) a.T, 1u, 1u, (size_t) NT), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                            q4k_glm53_dsa_select_fast_body<NT>(q4_item(ndi), q4s_lds_ptr(sm), a);
+                        });
+                });
+                break;
+            }
             q.submit([&](sycl::handler & h) {
                 h.parallel_for<q4s_k_glm53_dsa_select<NT>>(
                     q4s_range((size_t) a.T, 1u, 1u, (size_t) NT),
@@ -741,8 +993,34 @@ void q4s_glm53_ext(sycl::queue & q, const q4a_glm53 & a, const q4s_ext_ctx * ctx
         case q4_glm53_mla_attn: {
             if (a.T <= 0 || a.H <= 0 || a.KVR <= 0) return;
             if (a.n_sel <= 0 || a.n_sel > 8192) throw q4::error("glm53_ext: mla_attn n_sel out of range 1..8192");
+            if (ctx != nullptr && ctx->prompt_fast && a.mode == 1 && a.T >= 16 &&
+                q4s_xmx_glm53_mla_attn_supported(q, a)) {
+                q4s_xmx_glm53_mla_attn(q, a);
+                break;
+            }
             constexpr int HNT = q4k_glm53_head_nt;
-            const size_t  lds = glm53_align16((size_t) a.n_sel * sizeof(float));
+            if (a.mode == 1 && a.KVR == 512 && (a.kv_fmt == 0 || a.kv_fmt == 1)) {
+                const size_t flds = glm53_align16(8u * sizeof(float)) + glm53_align16(8u * sizeof(float)) +
+                                    glm53_align16(8u * 64u * sizeof(float));
+                if (q4s_slm_fits(q, flds)) {
+                    q.submit([&](sycl::handler & h) {
+                        q4s_lds_acc sm(q4s_lds_size(flds), h);
+                        h.parallel_for<q4s_k_glm53_mla_attn_fast<HNT>>(
+                            q4s_range((size_t) a.H, (size_t) a.T, 1u, (size_t) HNT),
+                            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(HNT) {
+                                q4s_glm53_mla_attn_fast_body<HNT>(q4_item(ndi), q4s_lds_ptr(sm), a);
+                            });
+                    });
+                    break;
+                }
+            }
+            const size_t lds = (a.KVR == 512 && a.n_sel <= 2560)
+                                   ? (glm53_align16((size_t) Q4_RED_FLOATS(HNT) * sizeof(float)) +
+                                      glm53_align16(512u * sizeof(float)) +
+                                      glm53_align16((size_t) a.n_sel * sizeof(int32_t)) +
+                                      glm53_align16((size_t) a.n_sel * sizeof(float)) +
+                                      glm53_align16(4u * sizeof(int32_t)))
+                                   : glm53_align16((size_t) a.n_sel * sizeof(float));
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc sm(q4s_lds_size(lds), h);
                 h.parallel_for<q4s_k_glm53_mla_attn<HNT>>(
@@ -1053,20 +1331,38 @@ void q4s_glm53_ext_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_glm53_hc_joint_rms<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_hc_joint_rms<256>");
     q4s_check_kernel<q4s_k_glm53_hc_pre_mix<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_hc_pre_mix<256>");
     q4s_check_kernel<q4s_k_glm53_hc_post<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_hc_post<256>");
+    q4s_check_kernel<q4s_k_glm53_hc_post_joint_rms<q4k_glm53_nt>>(q, q4k_glm53_nt,
+                                                                  "q4k_glm53_hc_post_joint_rms<256>");
     q4s_check_kernel<q4s_k_glm53_hc_mean<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_hc_mean<256>");
     q4s_check_kernel<q4s_k_glm53_rms_norm<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_rms_norm<256>");
     q4s_check_kernel<q4s_k_glm53_layer_norm<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_layer_norm<256>");
     q4s_check_kernel<q4s_k_glm53_kda_conv_silu<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_kda_conv_silu<256>");
+    q4s_check_kernel<q4s_k_glm53_kda_conv3_l2<q4k_glm53_head_nt>>(q, q4k_glm53_head_nt,
+                                                                  "q4k_glm53_kda_conv3_l2<128>");
+    q4s_check_kernel<q4s_k_glm53_kda_conv3_l2_pf<q4k_glm53_head_nt>>(q, q4k_glm53_head_nt,
+                                                                     "q4k_glm53_kda_conv3_l2_pf<128>");
+    q4s_check_kernel<q4s_k_glm53_kda_conv3_ring_tail<q4k_glm53_nt>>(q, q4k_glm53_nt,
+                                                                    "q4k_glm53_kda_conv3_ring_tail<256>");
     q4s_check_kernel<q4s_k_glm53_kda_l2_heads<q4k_glm53_head_nt>>(q, q4k_glm53_head_nt, "q4k_glm53_kda_l2_heads<128>");
     q4s_check_kernel<q4s_k_glm53_kda_gate<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_kda_gate<256>");
     q4s_check_kernel<q4s_k_glm53_kda_recurrence<q4k_glm53_head_nt>>(q, q4k_glm53_head_nt,
                                                                     "q4k_glm53_kda_recurrence<128>");
+    q4s_check_kernel<q4s_k_glm53_kda_recurrence_wy_chunk<q4k_glm53_kda_wy_nt, 128, q4k_glm53_kda_wy_bv,
+                                                         q4k_glm53_kda_wy_bc>>(
+        q, q4k_glm53_kda_wy_nt, "q4k_glm53_kda_recurrence_wy_chunk<256,128,16,8>");
+    q4s_check_kernel<q4s_k_glm53_kda_recurrence_wy_chunk<q4k_glm53_kda_wy_nt, 64, q4k_glm53_kda_wy_bv,
+                                                         q4k_glm53_kda_wy_bc>>(
+        q, q4k_glm53_kda_wy_nt, "q4k_glm53_kda_recurrence_wy_chunk<256,64,16,8>");
     q4s_check_kernel<q4s_k_glm53_kda_out_gate<q4k_glm53_head_nt>>(q, q4k_glm53_head_nt, "q4k_glm53_kda_out_gate<128>");
     q4s_check_kernel<q4s_k_glm53_dsa_cache_append<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_dsa_cache_append<256>");
     q4s_check_kernel<q4s_k_glm53_dsa_pool<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_dsa_pool<256>");
     q4s_check_kernel<q4s_k_glm53_dsa_score<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_dsa_score<256>");
+    q4s_check_kernel<q4s_k_glm53_dsa_score_fast<64>>(q, 64u, "q4k_glm53_dsa_score_fast<64>");
     q4s_check_kernel<q4s_k_glm53_dsa_select<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_dsa_select<256>");
+    q4s_check_kernel<q4s_k_glm53_dsa_select_fast<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_dsa_select_fast<256>");
     q4s_check_kernel<q4s_k_glm53_mla_attn<q4k_glm53_head_nt>>(q, q4k_glm53_head_nt, "q4k_glm53_mla_attn<128>");
+    q4s_check_kernel<q4s_k_glm53_mla_attn_fast<q4k_glm53_head_nt>>(q, q4k_glm53_head_nt,
+                                                                   "q4s_glm53_mla_attn_fast<128>");
     q4s_check_kernel<q4s_k_glm53_swiglu_clamp<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_swiglu_clamp<256>");
     q4s_check_kernel<q4s_k_glm53_moe_route<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4s_glm53_moe_route<256>");
     q4s_check_kernel<q4s_k_glm53_moe_accum_add<q4k_glm53_nt>>(q, q4k_glm53_nt, "q4k_glm53_moe_accum_add<256>");

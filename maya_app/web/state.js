@@ -8,7 +8,7 @@ import { getLocale, getLocaleChoice, onLocaleChange } from "./i18n.js";
 // Strict v2.0.0 six-model family profiles (including Hy4.1-Flash's no_think mode).
 export const MODEL_FAMILIES = {
   qwen4: {
-    id: "qwen4",
+    id: "qwen4moe",
     label: "Qwen4-35B-A3B",
     logo: "web/logo-qwen.svg",
     levels: [
@@ -42,7 +42,7 @@ export const MODEL_FAMILIES = {
     sampling: { temperature: 0.7, top_p: 0.95, top_k: 40, min_p: 0.0, repetition_penalty: 1.0, max_tokens: 4096 },
   },
   glm: {
-    id: "glm",
+    id: "glm53",
     label: "GLM-5.3-Flash",
     logo: "web/logo-glm.svg",
     levels: [
@@ -55,7 +55,7 @@ export const MODEL_FAMILIES = {
     sampling: { temperature: 0.7, top_p: 0.95, top_k: 40, min_p: 0.0, repetition_penalty: 1.0, max_tokens: 8192 },
   },
   deepseek: {
-    id: "deepseek",
+    id: "ds4",
     label: "DeepSeek-V4.1-Flash",
     logo: "web/logo-deepseek.svg",
     levels: [
@@ -77,6 +77,9 @@ export const MODEL_FAMILIES = {
     sampling: { temperature: 0.7, top_p: 0.9, top_k: 40, min_p: 0.0, repetition_penalty: 1.0, max_tokens: 8192 },
   },
 };
+
+// Keep public catalog IDs separate from the family aliases used by chat profiles.
+export const MODEL_IDS = Object.values(MODEL_FAMILIES).map((profile) => profile.id);
 
 export const DEFAULT_SAMPLING = {
   temperature: 0.7,
@@ -122,7 +125,7 @@ export function applyTheme(choice) {
   document.documentElement.dataset.theme = effective === "light" ? "light" : "dark";
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
-    meta.setAttribute("content", effective === "light" ? "#f5f5fb" : "#101018");
+    meta.setAttribute("content", getComputedStyle(document.documentElement).getPropertyValue("--me-canvas").trim());
   }
 }
 
@@ -160,12 +163,15 @@ export function setScheme(choice) {
     // Ignore storage errors.
   }
   store.scheme = val;
+  applyTheme(store.theme);
   notify();
 }
 
 export const store = {
   view: "chat",
   sidebarOpen: false,
+  sidebarCollapsed: storeGet("sidebar_collapsed", false),
+  settingsOpen: false,
   theme: getTheme(),
   scheme: getScheme(),
   locale: "en",
@@ -216,13 +222,26 @@ export function useStore() {
 }
 
 export function setActiveView(view) {
-  store.view = view;
+  store.settingsOpen = view === "settings";
+  if (!store.settingsOpen) store.view = view;
   store.sidebarOpen = false;
   notify();
 }
 
 export function setSidebarOpen(open) {
   store.sidebarOpen = Boolean(open);
+  notify();
+}
+
+export function setSidebarCollapsed(value) {
+  store.sidebarCollapsed = value;
+  storeSet("sidebar_collapsed", value);
+  notify();
+}
+
+export function setMcpEnabled(enabled) {
+  store.mcpEnabled = enabled;
+  storeSet("mcp_enabled", enabled);
   notify();
 }
 

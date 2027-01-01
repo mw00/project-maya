@@ -82,8 +82,19 @@ std::vector<uint8_t> make_quant_matrix(uint32_t type, int64_t n_in, int64_t n_ou
         } else if (type == q4::T_Q4_K) {
             put_le16(p, d);
             put_le16(p + 2, d);
-        } else if (type == q4::T_Q8_0) {
+        } else if (type == q4::T_Q4_0 || type == q4::T_Q8_0 || type == q4::T_IQ2_XXS || type == q4::T_IQ2_XS ||
+                   type == q4::T_IQ2_S || type == q4::T_IQ3_XXS || type == q4::T_IQ3_S || type == q4::T_IQ1_S) {
             put_le16(p, d);
+        } else if (type == q4::T_IQ1_M) {
+            // IQ1_M encodes fp16 scale d across the top 4 bits of the 4 uint16 scales at bytes [48..55].
+            const uint16_t s0 = static_cast<uint16_t>((p[48] | (p[49] << 8)) & 0x0FFFu) | static_cast<uint16_t>((d & 0x000Fu) << 12);
+            const uint16_t s1 = static_cast<uint16_t>((p[50] | (p[51] << 8)) & 0x0FFFu) | static_cast<uint16_t>((d & 0x00F0u) << 8);
+            const uint16_t s2 = static_cast<uint16_t>((p[52] | (p[53] << 8)) & 0x0FFFu) | static_cast<uint16_t>((d & 0x0F00u) << 4);
+            const uint16_t s3 = static_cast<uint16_t>((p[54] | (p[55] << 8)) & 0x0FFFu) | static_cast<uint16_t>(d & 0xF000u);
+            put_le16(p + 48, s0);
+            put_le16(p + 50, s1);
+            put_le16(p + 52, s2);
+            put_le16(p + 54, s3);
         } else if (type == q4::T_MXFP4) {
             // Mix normal E8M0 scales and subnormal E8M0 scale codes (0, 1) to test subnormal safety.
             p[0] = static_cast<uint8_t>((b % 17 == 0) ? (b % 2) : (120 + (b % 11)));
@@ -298,8 +309,11 @@ void test_quant_gemm_parity(Rng & rng, q4::thread_pool & pool) {
         {"Q8_0",  q4::T_Q8_0,  544, 29},  // 17 blocks -> 16+1 (AVX-512 tail)
         {"MXFP4", q4::T_MXFP4, 288, 37},  // 9 blocks (odd block count, unaligned 17B stride)
         {"MXFP4", q4::T_MXFP4, 544, 29},  // 17 blocks (16+1 AVX-512 tail)
+        {"MXFP4", q4::T_MXFP4, 768, 37},  // 24 blocks (16+8 AVX-512 NemoChonk w1 shape)
         {"Q4_K",  q4::T_Q4_K,  768, 37},  // 3 super-blocks, odd rows
         {"Q6_K",  q4::T_Q6_K,  768, 37},  // 3 super-blocks, odd rows
+        {"IQ3_S", q4::T_IQ3_S, 768, 37},  // 3 super-blocks (Maya-M NemoChonk shape)
+        {"IQ3_XXS", q4::T_IQ3_XXS, 768, 37},  // 3 super-blocks (Maya-S NemoChonk shape)
     };
 
     const int64_t                     batch_sizes[] = {1, 3, 8, 11};
@@ -633,6 +647,195 @@ void test_json_benchmark() {
     std::cout << "  PASS JSON microbenchmark output verification (T=1 DRAM ceiling & T=4 batched)\n";
 }
 
+void test_prepacked_zero_skip_and_iq_fast_paths(Rng & rng, q4::thread_pool & pool) {
+    struct Case {
+        const char * name;
+        uint32_t     type;
+        int64_t      n_in;
+        int64_t      n_out;
+        int          blk;
+    };
+    const Case cases[] = {
+        {"Q4_0",    q4::T_Q4_0,    544, 37, 32},   // 17 blocks (16+1 tail)
+        {"Q8_0",    q4::T_Q8_0,    544, 37, 32},
+        {"MXFP4",   q4::T_MXFP4,   768, 37, 32},   // 24 blocks (16+8 tail)
+        {"Q4_K",    q4::T_Q4_K,    1024, 37, 256}, // 4 superblocks
+        {"Q6_K",    q4::T_Q6_K,    1024, 37, 256},
+        {"IQ2_XXS", q4::T_IQ2_XXS, 1024, 37, 256}, // exercises 2-row unroll + odd tail
+        {"IQ2_XS",  q4::T_IQ2_XS,  1024, 37, 256},
+        {"IQ2_S",   q4::T_IQ2_S,   1024, 37, 256},
+        {"IQ3_XXS", q4::T_IQ3_XXS, 1024, 37, 256},
+        {"IQ3_S",   q4::T_IQ3_S,   1024, 37, 256},
+        {"IQ1_S",   q4::T_IQ1_S,   1024, 37, 256},
+        {"IQ1_M",   q4::T_IQ1_M,   1024, 37, 256},
+    };
+    const int64_t                     batch_sizes[] = {1, 3, 8, 11};
+    const std::vector<cpu::SprintIsa> isas          = {
+        cpu::SprintIsa::Scalar,
+        cpu::SprintIsa::Avx2,
+        cpu::SprintIsa::Avx512,
+        cpu::SprintIsa::Auto,
+    };
+
+    for (const Case & c : cases) {
+        require(cpu::hybrid_act_block_elems(c.type) == c.blk,
+                std::string(c.name) + " hybrid_act_block_elems mismatch");
+        const size_t rb       = static_cast<size_t>(q4::row_bytes(c.type, c.n_in));
+        const size_t misalign = 5u;
+        const auto   raw      = make_quant_matrix(c.type, c.n_in, c.n_out, rng, misalign);
+
+        cpu::wmat_view w{};
+        w.data  = raw.data() + misalign;
+        w.type  = c.type;
+        w.n_in  = c.n_in;
+        w.n_out = c.n_out;
+        w.rb    = rb;
+
+        const int64_t xs = c.n_in + 3;
+        const int64_t ys = c.n_out + 5;
+
+        // 1. All-zero, sparse (75% zero blocks simulating squared-ReLU), and mixed batch tiles.
+        for (int pattern = 0; pattern < 3; ++pattern) {
+            for (int64_t T : batch_sizes) {
+                std::vector<float> X(static_cast<size_t>(T * xs), 0.0f);
+                const int64_t      nb = c.n_in / c.blk;
+                for (int64_t t = 0; t < T; ++t) {
+                    float * row = X.data() + t * xs;
+                    for (int64_t b = 0; b < nb; ++b) {
+                        bool is_zero_blk = false;
+                        if (pattern == 0) {
+                            is_zero_blk = true;  // 100% zero / subnormal
+                        } else if (pattern == 1) {
+                            // Sparse: ~75% of blocks exact zero across all tokens
+                            is_zero_blk = ((b % 4) != 2);
+                        } else {
+                            // Mixed: block 0 always zero; block 1 zero on even tokens only; block 2 dense
+                            is_zero_blk = (b == 0) || ((b % 3 == 1) && ((t & 1) == 0));
+                        }
+                        for (int64_t j = 0; j < c.blk; ++j) {
+                            if (is_zero_blk) {
+                                row[b * c.blk + j] = (j == 0 && (t & 1)) ? 1e-40f : 0.0f;
+                            } else {
+                                row[b * c.blk + j] = rng.normal() * 0.6f;
+                            }
+                        }
+                    }
+                }
+
+                // Pack activations once and verify any_zero_block flag.
+                cpu::HybridActPack ap;
+                cpu::hybrid_pack_activations(c.blk, X.data(), xs, T, c.n_in, ap);
+                require(ap.any_zero_block, std::string(c.name) + " expected any_zero_block=true");
+
+                // Scalar hybrid_gemm reference.
+                std::vector<float> ref(static_cast<size_t>(T * ys), -333.0f);
+                cpu::hybrid_gemm(w, X.data(), xs, T, ref.data(), ys, nullptr, cpu::SprintIsa::Scalar);
+
+                // For all-zero input (pattern == 0), every output element must be exact +0.0f.
+                if (pattern == 0) {
+                    for (int64_t t = 0; t < T; ++t) {
+                        for (int64_t r = 0; r < c.n_out; ++r) {
+                            uint32_t bits = 0u;
+                            std::memcpy(&bits, &ref[static_cast<size_t>(t * ys + r)], sizeof(bits));
+                            require(bits == 0u, std::string(c.name) + " all-zero input must produce exact +0.0f");
+                        }
+                    }
+                }
+
+                // Compare against existing q4::cpu::matmul (bit-exact across all non-MXFP4 formats, incl. IQ2_XXS).
+                if (c.type != q4::T_MXFP4) {
+                    std::vector<float> ref_lane(static_cast<size_t>(T * ys), -333.0f);
+                    cpu::matmul(cpu::default_lane(), nullptr, w, X.data(), xs, T, ref_lane.data(), ys);
+                    for (int64_t t = 0; t < T; ++t) {
+                        require(std::memcmp(ref_lane.data() + t * ys, ref.data() + t * ys,
+                                            static_cast<size_t>(c.n_out) * sizeof(float)) == 0,
+                                std::string(c.name) + " pat=" + std::to_string(pattern) + " T=" + std::to_string(T) +
+                                    " vs q4::cpu::matmul bit mismatch");
+                    }
+                }
+
+                // Cross-ISA parity for BOTH hybrid_gemm AND hybrid_gemm_prepacked (full + sliced rows).
+                for (cpu::SprintIsa isa : isas) {
+                    std::vector<float> y_direct(static_cast<size_t>(T * ys), -333.0f);
+                    std::vector<float> y_pre(static_cast<size_t>(T * ys), -333.0f);
+                    std::vector<float> y_sliced(static_cast<size_t>(T * ys), -333.0f);
+                    cpu::hybrid_gemm(w, X.data(), xs, T, y_direct.data(), ys, &pool, isa);
+                    cpu::hybrid_gemm_prepacked(w, ap, y_pre.data(), ys, &pool, isa);
+
+                    // Simulate CpuRamExpertLane slicing rows into odd-sized tiles sharing the same read-only ap.
+                    const int64_t slice_rows = 13;
+                    for (int64_t r0 = 0; r0 < c.n_out; r0 += slice_rows) {
+                        const int64_t r1       = std::min<int64_t>(r0 + slice_rows, c.n_out);
+                        cpu::wmat_view sub     = w;
+                        sub.data               = static_cast<const uint8_t *>(w.data) + static_cast<size_t>(r0) * w.rb;
+                        sub.n_out              = r1 - r0;
+                        cpu::hybrid_gemm_prepacked(sub, ap, y_sliced.data() + r0, ys, nullptr, isa);
+                    }
+
+                    for (int64_t t = 0; t < T; ++t) {
+                        require(std::memcmp(y_direct.data() + t * ys, ref.data() + t * ys,
+                                            static_cast<size_t>(c.n_out) * sizeof(float)) == 0,
+                                std::string(c.name) + "/" + cpu::sprint_isa_name(isa) + " direct sparse mismatch");
+                        require(std::memcmp(y_pre.data() + t * ys, ref.data() + t * ys,
+                                            static_cast<size_t>(c.n_out) * sizeof(float)) == 0,
+                                std::string(c.name) + "/" + cpu::sprint_isa_name(isa) + " prepacked mismatch");
+                        require(std::memcmp(y_sliced.data() + t * ys, ref.data() + t * ys,
+                                            static_cast<size_t>(c.n_out) * sizeof(float)) == 0,
+                                std::string(c.name) + "/" + cpu::sprint_isa_name(isa) + " prepacked-sliced mismatch");
+                        require(y_sliced[static_cast<size_t>(t * ys + c.n_out)] == -333.0f,
+                                std::string(c.name) + " prepacked-sliced overwrote sentinel");
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Non-finite weight scale safety: a NaN fp16 scale on a zero activation block MUST propagate NaN, not skip!
+    {
+        std::vector<uint8_t> raw = make_quant_matrix(q4::T_IQ2_XXS, 256, 4, rng, 0u);
+        // Set row 1 block 0 fp16 scale to quiet NaN (0x7E00).
+        const size_t rb = static_cast<size_t>(q4::row_bytes(q4::T_IQ2_XXS, 256));
+        put_le16(raw.data() + rb, 0x7E00u);
+        cpu::wmat_view w{};
+        w.data  = raw.data();
+        w.type  = q4::T_IQ2_XXS;
+        w.n_in  = 256;
+        w.n_out = 4;
+        w.rb    = rb;
+        std::vector<float> X(256, 0.0f);
+        for (cpu::SprintIsa isa : isas) {
+            std::vector<float> y(4, 0.0f);
+            cpu::hybrid_gemm(w, X.data(), 256, 1, y.data(), 4, nullptr, isa);
+            require(y[0] == 0.0f && std::isnan(y[1]) && y[2] == 0.0f && y[3] == 0.0f,
+                    std::string("IQ2_XXS NaN weight scale safety failed on ") + cpu::sprint_isa_name(isa));
+        }
+    }
+
+    // 3. Mismatched pack validation throws std::invalid_argument.
+    {
+        std::vector<float> X(256, 1.0f);
+        cpu::HybridActPack ap32;
+        cpu::hybrid_pack_activations(32, X.data(), 256, 1, 256, ap32);
+        const auto raw = make_quant_matrix(q4::T_IQ2_XXS, 256, 4, rng, 0u);
+        cpu::wmat_view w{};
+        w.data  = raw.data();
+        w.type  = q4::T_IQ2_XXS;
+        w.n_in  = 256;
+        w.n_out = 4;
+        w.rb    = static_cast<size_t>(q4::row_bytes(q4::T_IQ2_XXS, 256));
+        std::vector<float> y(4, 0.0f);
+        bool threw = false;
+        try {
+            cpu::hybrid_gemm_prepacked(w, ap32, y.data(), 4);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        require(threw, "hybrid_gemm_prepacked must reject mismatched block size pack");
+    }
+
+    std::cout << "  PASS prepacked activations, zero-block skip (all-zero/sparse/mixed/NaN-safe), and IQ2/IQ3/IQ1 fast paths\n";
+}
+
 }  // namespace
 
 int main() {
@@ -645,6 +848,7 @@ int main() {
         test_iq2v_iq1v_sign_packing(rng);
         test_quant_gemm_parity(rng, pool);
         test_fitq_gemm_parity(rng, pool);
+        test_prepacked_zero_skip_and_iq_fast_paths(rng, pool);
         test_json_benchmark();
 
         std::cout << "q4_h8_cpu_hybrid_sprint: ALL PASS\n";

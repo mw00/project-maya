@@ -675,20 +675,20 @@ struct ModelFitProfile {
 
 const ModelFitProfile *find_in_scope_profile(const std::string &id) {
     static const std::array<ModelFitProfile, 6> kProfiles = {{
-        // 1. Qwen4 MoE (Qwen4-35B-A3B Q4_K_M representative: 40L, 10 attn + 30 GDN, 256E top-8)
-        {"qwen4moe", "Qwen4 MoE", 40, 10, 0, 0, 16, 2, 256, 8, 1024, 151936, 1024, 0, 32768, 262144, "q8", 21504, 0.14, 60},
-        // 2. Inkling 2 Mini (26B: 24L, 6 global/MLA + 18 SWA w=1024, 128E top-8)
-        {"ik2", "Inkling 2 Mini", 24, 6, 18, 1024, 24, 8, 128, 8, 1024, 131072, 2048, 2048, 65536, 262144, "f16", 15360, 0.16, 24},
+        // 1. Qwen4 MoE (Qwen4-35B-A3B Q4_K_M representative: 40L, 10 attn + 30 GDN, 256E top-8; native 1M GGUF ctx)
+        {"qwen4moe", "Qwen4 MoE", 40, 10, 0, 0, 16, 2, 256, 8, 1024, 151936, 1024, 0, 32768, 1048576, "q8", 21504, 0.14, 60},
+        // 2. Inkling 2 Mini (26B: 24L, 6 global/MLA + 18 SWA w=1024, 128E top-8; native 1M GGUF ctx)
+        {"ik2", "Inkling 2 Mini", 24, 6, 18, 1024, 24, 8, 128, 8, 1024, 131072, 2048, 2048, 65536, 1048576, "f16", 15360, 0.16, 24},
         // 3. NemoChonk / Mistral 5 Nano (95B-A7B: 72L, 8 DSA sparse trunk layers + 1 optional MTP sparse layer,
         //    512E top-10; per active sparse layer per row = 256 K + 256 V + 128 index = 640 elems -> 1,280 B F16 / 2,560 B F32)
         {"nemochonk", "NemoChonk (Mistral 5 Nano)", 72, 8, 0, 0, 16, 1, 512, 10, 2048, 131072, 640, 0, 131072, 1048576, "f16", 53248,
          0.12, 96},
-        // 4. GLM-5.3-Flash (45L, 12 MLA/DSA + 33 KDA, 288E top-8, routed n_ff=1536)
-        {"glm53", "GLM-5.3-Flash", 45, 12, 0, 0, 32, 1, 288, 8, 1536, 151552, 576, 0, 131072, 131072, "q8", 24576, 0.15, 64},
-        // 5. DeepSeek-V4.1-Flash (40L, 4 KV-source MLA + indexer -> 8 equiv MLA layers, 384E top-6)
-        {"ds4", "DeepSeek-V4.1-Flash", 40, 8, 0, 0, 64, 1, 384, 6, 2048, 129280, 576, 0, 131072, 262144, "fp4", 32768, 0.14, 32},
-        // 6. Hy4-Flash (48L, 12 MLA/global + 36 SWA w=1024, 128E top-8)
-        {"hy4", "Hy4-Flash", 48, 12, 36, 1024, 32, 4, 128, 8, 2048, 131072, 1024, 1024, 131072, 262144, "q8", 18432, 0.18, 48},
+        // 4. GLM-5.3-Flash (45L, 12 MLA/DSA + 33 KDA, 288E top-8, routed n_ff=1536; native 1M GGUF ctx)
+        {"glm53", "GLM-5.3-Flash", 45, 12, 0, 0, 32, 1, 288, 8, 1536, 151552, 576, 0, 131072, 1048576, "q8", 24576, 0.15, 64},
+        // 5. DeepSeek-V4.1-Flash (40L, 4 KV-source MLA + indexer -> 8 equiv MLA layers, 384E top-6; native 1M GGUF ctx)
+        {"ds4", "DeepSeek-V4.1-Flash", 40, 8, 0, 0, 64, 1, 384, 6, 2048, 129280, 576, 0, 131072, 1048576, "fp4", 32768, 0.14, 32},
+        // 6. Hy4-Flash (48L, 12 MLA/global + 36 SWA w=1024, 128E top-8; native 1M GGUF ctx)
+        {"hy4", "Hy4-Flash", 48, 12, 36, 1024, 32, 4, 128, 8, 2048, 131072, 1024, 1024, 131072, 1048576, "q8", 18432, 0.18, 48},
     }};
     for (const auto &p : kProfiles) {
         if (id == p.id) return &p;
@@ -2152,9 +2152,11 @@ FitPlanResult plan_model_fit(const FitPlanRequest &req, const HardwareProbe &hw)
     if (!ev.note.empty()) {
         res.warnings.push_back(ev.note);
     }
-    if (req.context > prof->max_context) {
+    // Honor dynamic GGUF n_ctx_train whenever supplied so the planner never clamps below real native context.
+    const int64_t effective_max_context = (req.trained_context > 0) ? req.trained_context : prof->max_context;
+    if (req.context > effective_max_context) {
         res.warnings.push_back("requested context " + std::to_string(req.context) +
-                               " exceeds trained context " + std::to_string(prof->max_context));
+                               " exceeds trained context " + std::to_string(effective_max_context));
     }
     if (ev.kv_streaming) {
         res.warnings.push_back("KV streaming active: " + std::to_string(ev.kv_streaming_ram_mib) +
@@ -2189,16 +2191,16 @@ FitPlanResult plan_model_fit(const FitPlanRequest &req, const HardwareProbe &hw)
 
     // 5. Compute recommended_context & recommended_parallel.
     if (res.fits) {
-        res.recommended_context  = std::min(req.context, prof->max_context);
+        res.recommended_context  = std::min(req.context, effective_max_context);
         res.recommended_parallel = req.parallel;
     } else {
-        static const std::array<int64_t, 9> kCtxTiers = {
-            262144, 131072, 65536, 32768, 16384, 8192, 4096, 2048, 1024
+        static const std::array<int64_t, 12> kCtxTiers = {
+            1048576, 786432, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096, 2048, 1024
         };
         bool found = false;
         for (int p = req.parallel; p >= 1 && !found; --p) {
-            // Try requested context (clamped to max_context) first, then descending tiers.
-            const int64_t cap_ctx = std::min(req.context, prof->max_context);
+            // Try requested context (clamped to effective_max_context) first, then descending tiers.
+            const int64_t cap_ctx = std::min(req.context, effective_max_context);
             std::vector<int64_t> candidates;
             candidates.push_back(cap_ctx);
             for (int64_t tier : kCtxTiers) {

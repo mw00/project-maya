@@ -25,6 +25,8 @@ if str(TOOLS_DIR) not in sys.path:
 
 import maya_core_release_pack as rp  # noqa: E402
 
+VERSION = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+
 
 # Official RFC 8032 Section 7.1 Ed25519 test vectors (Tests 1, 2, and 3).
 RFC8032_VECTORS = (
@@ -629,9 +631,9 @@ class TestProductionPackagingAndNotices(unittest.TestCase):
             rp.stage_production_release(
                 out_dir=self.tmp_path / "unpinned_out",
                 engine_bin=eng,
-                version="2.0.0",
+                version=VERSION,
                 platform_id="linux-x86_64",
-                base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                 signing_seed=FIXED_TEST_SEED,
                 packs={"cuda13": p_cuda13},
                 modules=mods,
@@ -646,9 +648,9 @@ class TestProductionPackagingAndNotices(unittest.TestCase):
                 rp.stage_production_release(
                     out_dir=self.tmp_path / "bad_repo_out",
                     engine_bin=eng,
-                    version="2.0.0",
+                    version=VERSION,
                     platform_id="linux-x86_64",
-                    base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                    base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                     signing_seed=FIXED_TEST_SEED,
                     packs={"cuda13": p_cuda13},
                     modules=mods,
@@ -665,9 +667,9 @@ class TestProductionPackagingAndNotices(unittest.TestCase):
                 rp.stage_production_release(
                     out_dir=self.tmp_path / "bad_magic_out",
                     engine_bin=bad_eng,
-                    version="2.0.0",
+                    version=VERSION,
                     platform_id="linux-x86_64",
-                    base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                    base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                     signing_seed=FIXED_TEST_SEED,
                     packs={"cuda13": p_cuda13},
                     modules=mods,
@@ -681,9 +683,9 @@ class TestProductionPackagingAndNotices(unittest.TestCase):
             staged = rp.stage_production_release(
                 out_dir=prod_out,
                 engine_bin=eng,
-                version="2.0.0",
+                version=VERSION,
                 platform_id="linux-x86_64",
-                base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                 signing_seed=FIXED_TEST_SEED,
                 packs={"cuda13": p_cuda13},
                 modules=mods,
@@ -696,7 +698,7 @@ class TestProductionPackagingAndNotices(unittest.TestCase):
             self.assertEqual(staged.index["repo"], "mw00/MayaEngine")
             self.assertEqual(staged.index["repo_id"], 1407997858)
             gen_prod = rp.resolve_stage_generation_dir(prod_out)
-            app_zip = gen_prod / staged.index["app"]["2.0.0"]["filename"]
+            app_zip = gen_prod / staged.index["app"][VERSION]["filename"]
             with zipfile.ZipFile(app_zip, "r") as zf:
                 names = set(zf.namelist())
                 self.assertIn("app/maya_app/web/LICENSE.lucide.txt", names)

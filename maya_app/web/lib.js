@@ -272,6 +272,14 @@ export function fmtTokens(val) {
   return formatNumber(Math.round(n));
 }
 
+// Context windows use binary multiples. Usage counters keep their decimal units.
+export function fmtContext(tokens) {
+  const n = Number(tokens);
+  if (n > 0 && n % 1048576 === 0) return (n / 1048576) + "M";
+  if (n > 0 && n % 1024 === 0) return (n / 1024) + "K";
+  return fmtTokens(n);
+}
+
 export function fmtBytes(bytes) {
   const n = Number(bytes);
   if (!Number.isFinite(n) || n < 0) return "0 B";

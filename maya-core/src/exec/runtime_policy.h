@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <queue>
 #include <sstream>
@@ -164,7 +165,7 @@ inline uint64_t compute_unpinned_host_ram_budget(const q4::os::memory_info &mi,
                                                  uint64_t commit_floor_bytes = kCommitHeadroomFloorBytes) {
     if (mi.ram_total == 0) return 0;
     const uint64_t total = mi.cgroup_limit > 0 ? std::min(mi.ram_total, mi.cgroup_limit) : mi.ram_total;
-    const uint64_t headroom = std::max<uint64_t>(4ull * kGiB, total / 8u);
+    const uint64_t headroom = std::max<uint64_t>(4ull * kGiB, std::min<uint64_t>(16ull * kGiB, total / 8u));
     const uint64_t avail = q4::os::usable_ram(mi);
     uint64_t budget = avail > headroom ? (avail - headroom) : 0;
     if (mi.commit.known && mi.commit.enforced) {
@@ -265,6 +266,13 @@ inline bool route_persist_ctx_safe(int64_t max_ctx, bool kv_streaming_active) {
     if (kv_streaming_active) return false;
     if (max_ctx >= kRoutePersistMaxCtx) return false;
     return true;
+}
+
+// Drafting calibration runs fixed workload prompts and is valid at full model context (including
+// 128K-1M), suppressing persistence only when KV streaming is active or context is invalid.
+inline bool draft_cal_persist_ctx_safe(int64_t max_ctx, bool kv_streaming_active) {
+    if (kv_streaming_active) return false;
+    return max_ctx > 0;
 }
 
 inline bool prompt_route_rates_sane(double lane_us, const std::vector<double> &str_us,
@@ -983,6 +991,41 @@ inline NcKvFormatResolution resolve_nemochonk_kv_format(const std::string &raw_k
     return out;
 }
 
+// NemoChonk GDP tensor-parallel head window. The GDP output projection is column-sharded
+// (head * v_head_dim), so every rank's column window must start and end on a quant-block
+// boundary of wo. Heads are grouped into the smallest run whose width is a whole number of
+// blocks (h_align = lcm(wo_block, v_head_dim) / v_head_dim) and whole groups are dealt out
+// evenly, lower ranks first: NH=24, VD=64, Q6_K (256) at TP=4 -> groups of 4 heads ->
+// [8, 8, 4, 4] heads ([512, 512, 256, 256] columns), all natively block-aligned.
+// When grouping cannot give every rank a group (or NH is not a multiple of h_align) the
+// plain per-head split is returned unchanged so the caller's alignment check can veto it.
+inline uint32_t nc_gdp_head_align(uint32_t n_heads, uint32_t v_head_dim, uint32_t wo_block,
+                                  uint32_t tp_degree) noexcept {
+    if (wo_block <= 1u || v_head_dim == 0u || tp_degree == 0u) return 1u;
+    uint32_t a = wo_block;
+    uint32_t b = v_head_dim;
+    while (b != 0u) {
+        const uint32_t t = a % b;
+        a                = b;
+        b                = t;
+    }
+    const uint32_t h_align = wo_block / a;
+    if (h_align <= 1u || (n_heads % h_align) != 0u || (n_heads / h_align) < tp_degree) return 1u;
+    return h_align;
+}
+
+inline std::pair<uint32_t, uint32_t> nc_gdp_head_range(uint32_t n_heads, uint32_t v_head_dim, uint32_t wo_block,
+                                                       uint32_t rank, uint32_t tp_degree) noexcept {
+    if (tp_degree <= 1u) return {0u, n_heads};
+    const uint32_t h_align = nc_gdp_head_align(n_heads, v_head_dim, wo_block, tp_degree);
+    const uint32_t groups  = n_heads / h_align;
+    const uint32_t base    = groups / tp_degree;
+    const uint32_t rem     = groups % tp_degree;
+    const uint32_t cnt     = base + ((rank < rem) ? 1u : 0u);
+    const uint32_t off     = rank * base + std::min(rank, rem);
+    return {off * h_align, cnt * h_align};
+}
+
 // Production prefill-chunk auto-cap predicate shared between q4_main.cpp and tests.
 // Only caps automatic prefill chunk to 512 on confirmed host/disk offload with < 6 GiB VRAM experts.
 inline int64_t resolve_auto_prefill_chunk(bool prefill_chunk_given,
@@ -1136,23 +1179,190 @@ inline uint32_t resolve_ds4_exl3_scratch_chunk(uint32_t planned_chunk, uint64_t 
     return chunk;
 }
 
+// Resolves per-layer DS4 EXL3 dynamic `recent` pool target count (v1.2.45 DS4_RECENT, default 32).
+inline uint32_t resolve_ds4_recent_target(const char *env_override = nullptr) noexcept {
+    const char *raw = env_override;
+    if (!raw || !*raw) raw = std::getenv("MAYA_DS4_RECENT");
+    if (!raw || !*raw) raw = std::getenv("DS4_RECENT");
+    if (!raw || !*raw) return 32u;
+    char *end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (!end || end == raw || *end != '\0') return 32u;
+    if (v <= 0L) return 0u;
+    return static_cast<uint32_t>(std::min<long>(v, 1024L));
+}
+
+// Resolves per-layer DS4 EXL3 decode hysteresis window length (DS4_RECENT_WIN, default 8).
+inline uint32_t resolve_ds4_recent_win(const char *env_override = nullptr) noexcept {
+    const char *raw = env_override;
+    if (!raw || !*raw) raw = std::getenv("MAYA_DS4_RECENT_WIN");
+    if (!raw || !*raw) raw = std::getenv("DS4_RECENT_WIN");
+    if (!raw || !*raw) return 8u;
+    char *end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (!end || end == raw || *end != '\0') return 8u;
+    return static_cast<uint32_t>(std::clamp<long>(v, 1L, 64L));
+}
+
+// Resolves per-layer DS4 EXL3 decode hysteresis min hits in window (DS4_RECENT_NEED, default 2).
+inline uint32_t resolve_ds4_recent_need(const char *env_override = nullptr) noexcept {
+    const char *raw = env_override;
+    if (!raw || !*raw) raw = std::getenv("MAYA_DS4_RECENT_NEED");
+    if (!raw || !*raw) raw = std::getenv("DS4_RECENT_NEED");
+    if (!raw || !*raw) return 2u;
+    char *end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (!end || end == raw || *end != '\0') return 2u;
+    return static_cast<uint32_t>(std::clamp<long>(v, 1L, 64L));
+}
+
+// Resolves per-layer DS4 EXL3 decode hysteresis max fills per layer per step (DS4_RECENT_FILLS, default 1).
+inline uint32_t resolve_ds4_recent_fills(const char *env_override = nullptr) noexcept {
+    const char *raw = env_override;
+    if (!raw || !*raw) raw = std::getenv("MAYA_DS4_RECENT_FILLS");
+    if (!raw || !*raw) raw = std::getenv("DS4_RECENT_FILLS");
+    if (!raw || !*raw) return 1u;
+    char *end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (!end || end == raw || *end != '\0') return 1u;
+    return static_cast<uint32_t>(std::clamp<long>(v, 0L, 16L));
+}
+
+// Resolves global per-token DS4 EXL3 decode promotion cap across all layers
+// (DS4_RECENT_STEP_CAP, default 4; 0 = unlimited, clamped to [0, 256]).
+inline uint32_t resolve_ds4_recent_step_cap(const char *env_override = nullptr) noexcept {
+    const char *raw = env_override;
+    if (!raw || !*raw) raw = std::getenv("MAYA_DS4_RECENT_STEP_CAP");
+    if (!raw || !*raw) raw = std::getenv("DS4_RECENT_STEP_CAP");
+    if (!raw || !*raw) return 4u;
+    char *end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (!end || end == raw || *end != '\0') return 4u;
+    return static_cast<uint32_t>(std::clamp<long>(v, 0L, 256L));
+}
+
+// Resolves per-layer DS4 EXL3 end-of-prefill (T >= 16) hot-expert warmup cap into `recent`
+// (MAYA_DS4_PREFILL_WARM_RECENT / DS4_PREFILL_WARM_RECENT, default 0 = off; opt-in clamped to [0, 32]).
+inline uint32_t resolve_ds4_prefill_warm_recent(const char *env_override = nullptr) noexcept {
+    const char *raw = env_override;
+    if (!raw || !*raw) raw = std::getenv("MAYA_DS4_PREFILL_WARM_RECENT");
+    if (!raw || !*raw) raw = std::getenv("DS4_PREFILL_WARM_RECENT");
+    if (!raw || !*raw) return 0u;
+    char *end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (!end || end == raw || *end != '\0') return 0u;
+    return static_cast<uint32_t>(std::clamp<long>(v, 0L, 32L));
+}
+
+// Per-NUMA-node zero-swap OS margin for DS4 EXL3 Pass-2 cold-store prepopulation.
+// On >= 64 GiB hosts, keeps >= 8 GiB headroom per NUMA node (16 GiB across 2 nodes) so all
+// evictable `recent` experts fit in Exl3NumaColdStore while preventing hot-node swap spills.
+inline uint64_t compute_ds4_pass2_per_node_margin(uint64_t total_ram_bytes, int n_numa_nodes) noexcept {
+    constexpr uint64_t kPass2OsMarginMax   = 16ull << 30;
+    constexpr uint64_t kPass2PerNodeMargin = 8ull << 30;
+    const uint64_t n_nodes = static_cast<uint64_t>(std::max(1, n_numa_nodes));
+    if (total_ram_bytes >= (64ull << 30)) {
+        return kPass2PerNodeMargin;
+    }
+    const uint64_t os_margin =
+        (total_ram_bytes >= (32ull << 30)) ? kPass2OsMarginMax : (total_ram_bytes / 4ull);
+    return os_margin / n_nodes;
+}
+
+// Evaluates per-NUMA-node zero-swap headroom for a Pass-2 cold-store batch allocation.
+// Requires `free_bytes + (file_bytes * 7) / 10 >= batch_need[nd] + per_node_margin` on EVERY
+// NUMA node independently (never summing across nodes). If `need_reclaim_out` is non-null,
+// records how many bytes of clean file cache must be reclaimed on each node whose `free_bytes`
+// alone is below `batch_need[nd] + per_node_margin`.
+inline bool ds4_pass2_per_node_headroom_ok(const std::vector<q4::os::numa_node_mem> &node_mem,
+                                           const std::vector<uint64_t> &batch_need,
+                                           uint64_t total_ram_bytes,
+                                           std::vector<uint64_t> *need_reclaim_out = nullptr) {
+    if (node_mem.empty() || node_mem.size() != batch_need.size()) return false;
+    const uint64_t per_node_margin =
+        compute_ds4_pass2_per_node_margin(total_ram_bytes, static_cast<int>(node_mem.size()));
+    if (need_reclaim_out) need_reclaim_out->assign(node_mem.size(), 0ull);
+    for (size_t nd = 0u; nd < node_mem.size(); ++nd) {
+        const uint64_t need = batch_need[nd];
+        const uint64_t req  = (need > std::numeric_limits<uint64_t>::max() - per_node_margin)
+                                  ? std::numeric_limits<uint64_t>::max()
+                                  : (need + per_node_margin);
+        const uint64_t reclaimable = (node_mem[nd].file_bytes / 10ull) * 7ull +
+                                     ((node_mem[nd].file_bytes % 10ull) * 7ull) / 10ull;
+        const uint64_t avail = (reclaimable > std::numeric_limits<uint64_t>::max() - node_mem[nd].free_bytes)
+                                   ? std::numeric_limits<uint64_t>::max()
+                                   : (node_mem[nd].free_bytes + reclaimable);
+        if (avail < req) {
+            if (need_reclaim_out) need_reclaim_out->clear();
+            return false;
+        }
+        if (need_reclaim_out && node_mem[nd].free_bytes < req) {
+            (*need_reclaim_out)[nd] = req - node_mem[nd].free_bytes;
+        }
+    }
+    return true;
+}
+
+// Per-layer (statics, recent) VRAM slot partition for DS4 EXL3.
+struct Ds4LayerPoolSplit {
+    uint32_t total   = 0;
+    uint32_t statics = 0;
+    uint32_t recent  = 0;
+};
+
+// Partitions a layer's `layer_slots` into permanently pinned `statics` [0 .. statics) and
+// dynamic LRU `recent` [statics .. statics + recent).
+// - When `repeatable` is true, `recent_target == 0`, `layer_slots < 2`, or `layer_slots >= layer_experts`:
+//   100% static (`recent = 0`, `statics = min(layer_slots, layer_experts)`).
+// - Otherwise: if `total >= recent_target + 2`, `recent = recent_target`; else `recent = min(recent_target, total / 2)`,
+//   always preserving at least `max(1, total - recent)` statics.
+inline Ds4LayerPoolSplit compute_ds4_layer_pool_split(uint32_t layer_slots,
+                                                      uint32_t layer_experts,
+                                                      bool repeatable,
+                                                      uint32_t recent_target = 32u) noexcept {
+    Ds4LayerPoolSplit out{};
+    out.total = std::min(layer_slots, layer_experts);
+    if (repeatable || recent_target == 0u || out.total < 2u || out.total >= layer_experts) {
+        out.statics = out.total;
+        out.recent  = 0u;
+        return out;
+    }
+    if (out.total >= recent_target + 2u) {
+        out.recent = recent_target;
+    } else {
+        out.recent = std::min<uint32_t>(recent_target, out.total / 2u);
+    }
+    out.statics = out.total - out.recent;
+    if (out.statics == 0u && out.total > 0u) {
+        out.statics = 1u;
+        out.recent  = out.total - 1u;
+    }
+    return out;
+}
+
 // Per-layer dynamic hot-expert promotion budget for DS4 EXL3.
-// Keeps repeatable mode strictly frozen (0) while allowing bounded hysteresis promotion during
-// non-repeatable decode (T == 1) and large prefill chunks (T > 256).
-inline uint32_t ds4_exl3_decode_max_layer_promos(bool repeatable, uint32_t count, bool tp_on) noexcept {
-    if (repeatable) {
+// - Repeatable mode: strictly 0 (100% frozen).
+// - T == 1 decode: bounded by `decode_fills` (default DS4_RECENT_FILLS = 1) and `n_recent`.
+// - Tiny multi-token verify windows (1 < T < 16): strictly 0 so draft verification never flushes `recent`.
+// - Batch prefill prompts (T >= 16): bounded by min(n_recent / 2, prefill_warm_cap)
+//   (default MAYA_DS4_PREFILL_WARM_RECENT = 0 = off; explicit opt-in enforces M >= 4).
+inline uint32_t ds4_exl3_decode_max_layer_promos(bool repeatable,
+                                                 uint32_t count,
+                                                 bool tp_on,
+                                                 uint32_t n_recent = 32u,
+                                                 uint32_t decode_fills = 1u,
+                                                 uint32_t prefill_warm_cap = 0u) noexcept {
+    (void) tp_on;
+    if (repeatable || n_recent == 0u) {
         return 0u;
     }
     if (count == 1u) {
-        return 1u;
+        return std::min<uint32_t>(decode_fills, n_recent);
     }
-    if (count >= 32u && count <= 256u) {
-        return tp_on ? 180u : 90u;
+    if (count < 16u) {
+        return 0u;
     }
-    if (count > 256u) {
-        return tp_on ? 24u : 12u;
-    }
-    return 2u;
+    return std::min<uint32_t>(n_recent / 2u, prefill_warm_cap);
 }
 
 struct Ds4Exl3HeadroomEstimate {
@@ -1338,10 +1548,15 @@ inline bool load_ds4_expert_profile_file(const std::string &path,
     std::vector<uint8_t> raw(static_cast<size_t>(fsz));
     if (!in.read(reinterpret_cast<char *>(raw.data()), static_cast<std::streamsize>(fsz))) return false;
 
+    const size_t row_bytes     = static_cast<size_t>(expected_experts) * sizeof(uint32_t);
     const size_t total_entries = static_cast<size_t>(expected_layers) * static_cast<size_t>(expected_experts);
 
-    // Format 1: Shipped raw packed little-endian uint32_t[n_layers * n_experts].
-    if (raw.size() == total_entries * sizeof(uint32_t) &&
+    // Format 1: Shipped raw packed little-endian uint32_t[file_layers * n_experts]
+    // where file_layers >= expected_layers (e.g. 43 * 384 * 4 = 66,048 B on DS4 EXL3 with 3 MTP layers).
+    // Reads the first expected_layers trunk rows cleanly.
+    if (row_bytes > 0u &&
+        raw.size() >= total_entries * sizeof(uint32_t) &&
+        (raw.size() % row_bytes) == 0u &&
         !(raw.size() >= 17u && std::memcmp(raw.data(), "q4-expert-profile", 17u) == 0) &&
         !(raw.size() >= 8u && std::memcmp(raw.data(), "NCEPROF1", 8u) == 0)) {
         out.n_layers    = expected_layers;
@@ -1446,6 +1661,7 @@ inline std::string find_ds4_expert_profile(const std::string &model_path,
         const std::filesystem::path mdir =
             std::filesystem::is_directory(mp, ec) && !ec ? mp : mp.parent_path();
         if (!mdir.empty()) {
+            if (auto found = check_file(mdir / "maya-ds4" / "expert-profile.bin"); !found.empty()) return found;
             if (auto found = check_file(mdir / "expert-profile.bin"); !found.empty()) return found;
             if (auto found = check_file(mdir / "expert-profile-ds4.bin"); !found.empty()) return found;
         }
@@ -1476,8 +1692,200 @@ struct Ds4HotExpertChoice {
     uint64_t count  = 0;
 };
 
+// Plans per-layer VRAM slot counts across layers [lo, hi) under a byte budget (and optional
+// total slot cap) using marginal `share / unit_bytes` priority-queue pricing (matching v1.2.45
+// ds4_place.hpp:queue() with a profile, and ds4_place.hpp:even() without).
+// `layer_unit_bytes` is indexed by `i = il - lo` (0 => layer has no EXL3 experts and gets 0 slots).
+inline std::vector<uint32_t> plan_ds4_exl3_layer_slots(
+    const Ds4ExpertProfile *profile,
+    uint32_t lo,
+    uint32_t hi,
+    uint32_t n_experts,
+    const std::vector<uint64_t> &layer_unit_bytes,
+    uint64_t byte_budget,
+    uint32_t max_total_slots = std::numeric_limits<uint32_t>::max(),
+    uint32_t ep_mod = 1u,
+    uint32_t ep_rem = 0u) {
+    if (lo >= hi || n_experts == 0u || byte_budget == 0ull || max_total_slots == 0u) {
+        return std::vector<uint32_t>(lo < hi ? (hi - lo) : 0u, 0u);
+    }
+    const uint32_t n_stage = hi - lo;
+    std::vector<uint32_t> quotas(n_stage, 0u);
+
+    struct LayerPlan {
+        uint32_t            il   = 0;
+        uint32_t            cap  = 0;
+        uint64_t            unit = 0;
+        std::vector<double> shares;
+    };
+    std::vector<LayerPlan> layers(n_stage);
+    const bool use_profile = (profile != nullptr && profile->valid() && profile->n_experts == n_experts);
+
+    uint64_t total_cap = 0ull;
+    for (uint32_t i = 0; i < n_stage; ++i) {
+        const uint32_t il = lo + i;
+        auto &lp          = layers[i];
+        lp.il             = il;
+        lp.unit           = (i < layer_unit_bytes.size()) ? layer_unit_bytes[i] : 0ull;
+        if (lp.unit == 0ull) continue;
+
+        std::vector<uint64_t> cnts;
+        cnts.reserve(n_experts);
+        double sum = 0.0;
+        for (uint32_t e = 0; e < n_experts; ++e) {
+            if (ep_mod > 1u && (e % ep_mod) != ep_rem) continue;
+            const uint64_t c = (use_profile && il < profile->n_layers) ? profile->count_at(il, e) : 0ull;
+            cnts.push_back(c);
+            sum += static_cast<double>(c);
+        }
+        lp.cap = static_cast<uint32_t>(cnts.size());
+        total_cap += static_cast<uint64_t>(lp.cap);
+        if (use_profile && lp.cap > 0u) {
+            std::sort(cnts.begin(), cnts.end(), std::greater<uint64_t>());
+            const double inv_n = 1.0 / static_cast<double>(lp.cap);
+            lp.shares.reserve(lp.cap);
+            for (uint64_t c : cnts) {
+                const double raw_s = (sum > 0.0) ? (static_cast<double>(c) / sum) : inv_n;
+                lp.shares.push_back(0.9 * raw_s + 0.1 * inv_n);
+            }
+        }
+    }
+    if (total_cap == 0ull) return quotas;
+
+    if (use_profile) {
+        // Greedy marginal `share / unit_bytes` priority queue across stage layers.
+        // Tie-break on larger layer index for deterministic parity with ds4_place::queue.
+        using Top = std::pair<double, uint32_t>;
+        std::priority_queue<Top> pq;
+        for (uint32_t i = 0; i < n_stage; ++i) {
+            if (layers[i].unit > 0ull && !layers[i].shares.empty()) {
+                pq.push({layers[i].shares[0] / static_cast<double>(layers[i].unit), i});
+            }
+        }
+        uint64_t used_bytes = 0ull;
+        uint32_t assigned   = 0u;
+        while (!pq.empty() && assigned < max_total_slots) {
+            const uint32_t idx = pq.top().second;
+            pq.pop();
+            const uint64_t u = layers[idx].unit;
+            if (u > byte_budget || used_bytes > byte_budget - u) continue;
+            used_bytes += u;
+            const uint32_t k = ++quotas[idx];
+            ++assigned;
+            if (k < layers[idx].shares.size()) {
+                pq.push({layers[idx].shares[k] / static_cast<double>(u), idx});
+            }
+        }
+    } else {
+        // Without a profile: balanced proportional split bounded by both byte_budget and max_total_slots,
+        // then deterministic round-robin fill of remaining whole slots that fit.
+        double want_bytes = 0.0;
+        for (const auto &lp : layers) {
+            want_bytes += static_cast<double>(lp.unit) * static_cast<double>(lp.cap);
+        }
+        const double frac_bytes =
+            (want_bytes > 0.0) ? std::min(1.0, static_cast<double>(byte_budget) / want_bytes) : 0.0;
+        const double frac_slots =
+            (max_total_slots < total_cap) ? (static_cast<double>(max_total_slots) / static_cast<double>(total_cap)) : 1.0;
+        const double frac = std::min(frac_bytes, frac_slots);
+
+        uint64_t used_bytes = 0ull;
+        uint32_t assigned   = 0u;
+        for (uint32_t i = 0; i < n_stage; ++i) {
+            const auto &lp = layers[i];
+            if (lp.unit == 0ull || lp.cap == 0u) continue;
+            uint32_t q = std::min<uint32_t>(lp.cap, static_cast<uint32_t>(std::floor(frac * static_cast<double>(lp.cap))));
+            if (assigned + q > max_total_slots) q = max_total_slots - assigned;
+            while (q > 0u && (static_cast<uint64_t>(q) > (byte_budget - used_bytes) / lp.unit)) {
+                --q;
+            }
+            quotas[i] = q;
+            assigned += q;
+            used_bytes += static_cast<uint64_t>(q) * lp.unit;
+        }
+        bool progressed = true;
+        while (progressed && assigned < max_total_slots) {
+            progressed = false;
+            for (uint32_t i = 0; i < n_stage && assigned < max_total_slots; ++i) {
+                const auto &lp = layers[i];
+                if (quotas[i] < lp.cap && lp.unit > 0ull && lp.unit <= byte_budget - used_bytes) {
+                    ++quotas[i];
+                    ++assigned;
+                    used_bytes += lp.unit;
+                    progressed = true;
+                }
+            }
+        }
+    }
+    return quotas;
+}
+
+// Picks each layer's hottest eligible experts deterministically given explicit per-layer quotas
+// `layer_quotas[i]` for `il = lo + i` (descending profile count, tie-break ascending expert id).
+inline std::vector<Ds4HotExpertChoice> rank_ds4_exl3_hot_experts_for_layer_quotas(
+    const Ds4ExpertProfile *profile,
+    uint32_t lo,
+    uint32_t hi,
+    uint32_t n_experts,
+    const std::vector<uint32_t> &layer_quotas,
+    uint32_t ep_mod = 1u,
+    uint32_t ep_rem = 0u) {
+    std::vector<Ds4HotExpertChoice> out;
+    if (lo >= hi || n_experts == 0u) return out;
+    const uint32_t n_stage = hi - lo;
+    const bool use_profile = (profile != nullptr && profile->valid() && profile->n_experts == n_experts);
+
+    size_t total_out = 0u;
+    for (uint32_t i = 0; i < n_stage && i < layer_quotas.size(); ++i) total_out += layer_quotas[i];
+    out.reserve(total_out);
+
+    std::vector<std::pair<uint64_t, uint32_t>> ranked;
+    ranked.reserve(n_experts);
+    for (uint32_t i = 0; i < n_stage && i < layer_quotas.size(); ++i) {
+        const uint32_t q = layer_quotas[i];
+        if (q == 0u) continue;
+        const uint32_t il = lo + i;
+        ranked.clear();
+        for (uint32_t e = 0; e < n_experts; ++e) {
+            if (ep_mod > 1u && (e % ep_mod) != ep_rem) continue;
+            const uint64_t c = (use_profile && il < profile->n_layers) ? profile->count_at(il, e) : 0ull;
+            ranked.emplace_back(c, e);
+        }
+        if (use_profile) {
+            std::sort(ranked.begin(), ranked.end(),
+                      [](const std::pair<uint64_t, uint32_t> &a, const std::pair<uint64_t, uint32_t> &b) {
+                          if (a.first != b.first) return a.first > b.first;
+                          return a.second < b.second;
+                      });
+        }
+        const uint32_t take = std::min<uint32_t>(q, static_cast<uint32_t>(ranked.size()));
+        for (uint32_t k = 0; k < take; ++k) {
+            out.push_back(Ds4HotExpertChoice{il, ranked[k].second, ranked[k].first});
+        }
+    }
+    return out;
+}
+
+// Allocates VRAM byte budget across layers [lo, hi) by marginal `share / unit_bytes` and returns
+// each layer's hottest eligible experts deterministically.
+inline std::vector<Ds4HotExpertChoice> rank_ds4_exl3_hot_experts_by_budget(
+    const Ds4ExpertProfile *profile,
+    uint32_t lo,
+    uint32_t hi,
+    uint32_t n_experts,
+    const std::vector<uint64_t> &layer_unit_bytes,
+    uint64_t byte_budget,
+    uint32_t max_total_slots = std::numeric_limits<uint32_t>::max(),
+    uint32_t ep_mod = 1u,
+    uint32_t ep_rem = 0u) {
+    const auto quotas = plan_ds4_exl3_layer_slots(
+        profile, lo, hi, n_experts, layer_unit_bytes, byte_budget, max_total_slots, ep_mod, ep_rem);
+    return rank_ds4_exl3_hot_experts_for_layer_quotas(profile, lo, hi, n_experts, quotas, ep_mod, ep_rem);
+}
+
 // Allocates total_slots across layers [lo, hi) using a per-layer smoothed-share priority queue
-// (matching v1.2.45 ds4_place.hpp) and picks each layer's hottest eligible experts deterministically
+// (matching v1.2.45 ds4_place.hpp; optionally priced by marginal `share / unit_bytes` when
+// `layer_unit_bytes` is supplied) and picks each layer's hottest eligible experts deterministically
 // (descending profile count, tie-break ascending expert id). Falls back to balanced uniform
 // sequential allocation when profile is absent or invalid.
 inline std::vector<Ds4HotExpertChoice> rank_ds4_exl3_hot_experts(
@@ -1487,16 +1895,18 @@ inline std::vector<Ds4HotExpertChoice> rank_ds4_exl3_hot_experts(
     uint32_t n_experts,
     uint32_t total_slots,
     uint32_t ep_mod = 1u,
-    uint32_t ep_rem = 0u) {
+    uint32_t ep_rem = 0u,
+    const std::vector<double> *layer_unit_bytes = nullptr) {
     std::vector<Ds4HotExpertChoice> out;
     if (lo >= hi || n_experts == 0u || total_slots == 0u) return out;
     const uint32_t n_stage = hi - lo;
 
     // Build per-layer sorted candidate lists (eligible experts only).
     struct LayerCands {
-        uint32_t                              il = 0;
+        uint32_t                                   il   = 0;
+        double                                     unit = 1.0;
         std::vector<std::pair<uint64_t, uint32_t>> ranked;  // (count, expert_id)
-        std::vector<double>                   shares;       // smoothed descending shares
+        std::vector<double>                        shares;  // smoothed descending shares
     };
     std::vector<LayerCands> layers(n_stage);
     const bool use_profile = (profile != nullptr && profile->valid() && profile->n_experts == n_experts);
@@ -1505,6 +1915,10 @@ inline std::vector<Ds4HotExpertChoice> rank_ds4_exl3_hot_experts(
         const uint32_t il = lo + i;
         auto &lc          = layers[i];
         lc.il             = il;
+        if (layer_unit_bytes != nullptr && i < layer_unit_bytes->size() &&
+            std::isfinite((*layer_unit_bytes)[i]) && (*layer_unit_bytes)[i] > 0.0) {
+            lc.unit = (*layer_unit_bytes)[i];
+        }
         lc.ranked.reserve(n_experts);
         double sum = 0.0;
         for (uint32_t e = 0; e < n_experts; ++e) {
@@ -1530,13 +1944,13 @@ inline std::vector<Ds4HotExpertChoice> rank_ds4_exl3_hot_experts(
 
     std::vector<uint32_t> quotas(n_stage, 0u);
     if (use_profile) {
-        // Per-slot marginal smoothed share priority queue across stage layers.
+        // Per-slot marginal `share / unit_bytes` priority queue across stage layers.
         // Tie-break on larger layer index for deterministic parity with ds4_place::queue.
         using Top = std::pair<double, uint32_t>;
         std::priority_queue<Top> pq;
         for (uint32_t i = 0; i < n_stage; ++i) {
             if (!layers[i].shares.empty()) {
-                pq.push({layers[i].shares[0], i});
+                pq.push({layers[i].shares[0] / layers[i].unit, i});
             }
         }
         uint32_t assigned = 0u;
@@ -1546,7 +1960,7 @@ inline std::vector<Ds4HotExpertChoice> rank_ds4_exl3_hot_experts(
             const uint32_t k = ++quotas[idx];
             ++assigned;
             if (k < layers[idx].shares.size()) {
-                pq.push({layers[idx].shares[k], idx});
+                pq.push({layers[idx].shares[k] / layers[idx].unit, idx});
             }
         }
     } else {

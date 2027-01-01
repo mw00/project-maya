@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/packs.md
 """First-run bootstrap orchestrator for online, offline, repair, and rollback setup.
 
 Shared between the Maya dark-violet Tkinter GUI (``maya_app/install/gui.py``)
@@ -13,7 +14,7 @@ import os
 import platform as _platform
 import shutil
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -32,6 +33,7 @@ from .catalog import (
 )
 from .crypto import PublicKeyInput
 from .downloader import DownloadCancelController, DownloadCancelledError, DownloadConfig, fetch_json
+from .local_gguf import detect_quant, is_gguf
 from .manager import (
     ABSENT,
     BundleInstallResult,
@@ -228,6 +230,8 @@ class BootstrapOptions:
     vram_gb: Optional[float] = None
     context_tokens: Optional[int] = None
     include_vision: Optional[bool] = None
+    download_weights: bool = False
+    include_drafter: Optional[bool] = None
     confirmed_saved_config: Optional[Tuple[str, str, Optional[str]]] = None
     saved_cpu_consent_scope: Optional[Tuple[str, str]] = None
     defer_selection_until_loaded: bool = False
@@ -478,6 +482,12 @@ class BootstrapRunner:
         q_clean = str(quant_id or "").strip().lower()
         if not q_clean:
             return False
+        # Saved configurations can point at renamed files or cache links.
+        weight = Path(path_or_rel)
+        if selected_entry and weight.is_absolute() and is_gguf(weight):
+            detected = detect_quant(weight, selected_entry.model_id)
+            if detected:
+                return detected.lower() == q_clean
         name = Path(str(path_or_rel).replace("\\", "/")).name.lower()
         if q_clean == "fitq" and name.endswith((".fitq", ".fitq.bin")):
             return True
@@ -540,10 +550,13 @@ class BootstrapRunner:
                         f"requested quantisation {quant_id!r} is not supported for {selected_entry.model_id!r} "
                         f"(supported: {', '.join(q.quant_id for q in selected_entry.quants)})"
                     )
+            detected = {r["path"]: r["quant_id"].lower() for r in imported.get("gguf_files", ())
+                        if r.get("quant_id")}
             exact_matches = [
                 rel
                 for rel in candidates
-                if cls._filename_matches_exact_quant(rel, q_clean, selected_entry=selected_entry)
+                if (detected[rel] == q_clean if rel in detected else
+                    cls._filename_matches_exact_quant(rel, q_clean, selected_entry=selected_entry))
             ]
             if len(exact_matches) == 1:
                 return str(root_p / exact_matches[0])
@@ -595,7 +608,7 @@ class BootstrapRunner:
         if not mp_str:
             return None
         mp = Path(mp_str)
-        if mp.is_symlink() or not mp.is_file() or mp.stat().st_size <= 0:
+        if (mp.is_symlink() and not is_gguf(mp)) or not mp.is_file() or mp.stat().st_size <= 0:
             return None
         cfg_q = str(cfg.get("quant") or "").strip().lower()
         if quant_id:
@@ -603,11 +616,11 @@ class BootstrapRunner:
             # A22: Require BOTH stored quant (when present) AND filename quant agreement!
             if cfg_q and cfg_q != q_want:
                 return None
-            if not cls._filename_matches_exact_quant(mp.name, q_want, selected_entry=selected_entry):
+            if not cls._filename_matches_exact_quant(str(mp), q_want, selected_entry=selected_entry):
                 return None
         elif cfg_q:
             # A22: Stored quant must not contradict the weight filename!
-            if not cls._filename_matches_exact_quant(mp.name, cfg_q, selected_entry=selected_entry):
+            if not cls._filename_matches_exact_quant(str(mp), cfg_q, selected_entry=selected_entry):
                 return None
         if mp.suffix.lower() in (".gguf", ".gguf_file"):
             hdr = _reg.inspect_gguf_header_metadata(mp)
@@ -698,7 +711,7 @@ class BootstrapRunner:
 
         root_p = Path(str(imported.get("path") or "")).resolve()
         try:
-            chosen_rel = model_path.resolve().relative_to(root_p).as_posix()
+            chosen_rel = model_path.absolute().relative_to(root_p).as_posix()
         except ValueError:
             return None, []
         mid_low = str(imported.get("id") or "").strip().lower()
@@ -736,7 +749,7 @@ class BootstrapRunner:
         selected_rels: List[str] = []
         for fp in resolved["files"]:
             try:
-                selected_rels.append(Path(fp).resolve().relative_to(root_p).as_posix())
+                selected_rels.append(Path(fp).absolute().relative_to(root_p).as_posix())
             except ValueError:
                 raise InstallError(f"shard file {fp} escapes model import root {root_p}")
         selected_rels = sorted(dict.fromkeys(selected_rels))
@@ -813,6 +826,7 @@ class BootstrapRunner:
         available_packs: Sequence[str] = (),
         enforce_pack_membership: bool = False,
         probe_devices: bool = False,
+        context_tokens: Optional[int] = None,
         confirmed_saved_config: Optional[Tuple[str, str, Optional[str]]] = None,
         saved_cpu_consent_scope: Optional[Tuple[str, str]] = None,
     ) -> Optional[Dict[str, Any]]:
@@ -905,8 +919,8 @@ class BootstrapRunner:
             if not model_path:
                 raise InstallError("imported model folder produced no usable weight file")
             mp = Path(model_path)
-            if mp.is_symlink() or not mp.is_file() or mp.stat().st_size <= 0:
-                raise InstallError(f"selected model file is missing, symlinked, or empty: {mp}")
+            if (mp.is_symlink() and not is_gguf(mp)) or not mp.is_file() or mp.stat().st_size <= 0:
+                raise InstallError(f"selected model file is missing or empty: {mp}")
             # A13: Unified positive format-specific identity validation BEFORE committing.
             fmt_kind, inspected_meta = _reg.inspect_model_file_identity(mp)
             ident = dict(imported.get("model_identity") or {})
@@ -1019,7 +1033,7 @@ class BootstrapRunner:
                 "model_identity": ident,
                 "quant": quant_id or "",
                 "settings": {
-                    "ctx_max": eff_entry.default_context if eff_entry else 32768,
+                    "ctx_max": context_tokens or (eff_entry.default_context if eff_entry else 32768),
                 },
             }
             if eff_gpus is not None:
@@ -1030,7 +1044,7 @@ class BootstrapRunner:
             if imported.get("verified_revisions"):
                 all_revs = dict(imported["verified_revisions"])
                 try:
-                    chosen_rel = mp.resolve().relative_to(Path(import_root_str)).as_posix()
+                    chosen_rel = mp.absolute().relative_to(Path(import_root_str)).as_posix()
                 except ValueError:
                     chosen_rel = ""
                 wanted_rev_keys = set(selected_shard_rels) if selected_shard_rels else ({chosen_rel} if chosen_rel else set())
@@ -1180,8 +1194,10 @@ class BootstrapRunner:
                     "config_file": existing_cfg.name,
                     "quant_id": quant_id or str(reused_cfg.get("quant") or ""),
                 }
-                if need_cfg_update:
+                if need_cfg_update or (context_tokens and context_tokens != self._resolve_saved_context_tokens(reused_cfg)):
                     updated_cfg = dict(reused_cfg)
+                    if context_tokens:
+                        updated_cfg["settings"] = {**updated_cfg.get("settings", {}), "ctx_max": context_tokens}
                     updated_cfg["backend"] = target_backend
                     if target_backend == "cpu" or target_gpus is None:
                         updated_cfg.pop("gpus", None)
@@ -1471,7 +1487,10 @@ class BootstrapRunner:
                     recovery_hint="Confirm the updated quantisation and memory estimate before installing.",
                 )
 
-        if need_usable_model and opts.model_dir is None and not has_existing_usable:
+        if opts.download_weights and (not selected_entry or opts.model_dir or opts.from_bundle):
+            return BootstrapResult(ok=False, mode="config", data_dir=paths.data_dir,
+                                   error="Select one model and an online source to download weights.")
+        if need_usable_model and opts.model_dir is None and not has_existing_usable and not opts.download_weights:
             return BootstrapResult(
                 ok=False,
                 mode="model_required",
@@ -1498,7 +1517,7 @@ class BootstrapRunner:
 
         required_disk_gb = float(opts.min_free_disk_gb)
         check_hw_fit = bool(selected_entry is not None and opts.model_dir is None)
-        if check_hw_fit and selected_entry is not None:
+        if check_hw_fit and selected_entry is not None and not opts.download_weights:
             est = estimate_model_requirements(
                 selected_entry,
                 quant_id=effective_quant_id,
@@ -1603,6 +1622,21 @@ class BootstrapRunner:
             _check_cancel()
             effective_entry: Optional[ModelCatalogEntry] = selected_entry
             required_family: Optional[str] = selected_entry.model_id if selected_entry is not None else None
+            receipt = None
+            if opts.download_weights and selected_entry:
+                from .hf_models import download_model, plan_download
+
+                plan = plan_download(selected_entry.model_id, effective_quant_id,
+                                     vision=opts.include_vision is not False, drafter=opts.include_drafter)
+
+                def _download_progress(done: int, total: int, filename: str) -> None:
+                    _emit(progress, "download", done / total, f"{filename}  {done / 1e9:.2f}/{total / 1e9:.2f} GB")
+
+                receipt = download_model(plan, paths.models_dir, controller=self.cancel_controller,
+                                         progress=_download_progress)
+                opts = replace(opts, model_dir=receipt.directory)
+                effective_quant_id = plan.quant
+                _check_cancel()
             # Stage & verify local model folder WITHOUT writing any live files yet (R3-04/P0-08/P1-08)!
             if opts.model_dir is not None:
                 _emit(
@@ -1640,15 +1674,22 @@ class BootstrapRunner:
                         effective_quant_id = canonicalize_quant_id(effective_entry, effective_quant_id)
                     except ValueError as exc:
                         raise InstallError(str(exc)) from exc
-                # R6-3: Resolve and enforce applicable catalogue approved revisions identically
-                # whether the family was explicit or inferred, while preserving explicit manifests!
+                # Download pins describe the transferred files. User-selected GGUFs
+                # are identified by their headers, with explicit manifests enforced above.
+                if receipt is not None:
+                    receipt.bind_import(imported)
                 chosen_weight_path = self._select_weight_path_for_quant(
                     imported,
                     quant_id=effective_quant_id,
                     selected_entry=effective_entry,
                 )
-                actual_quant_id: Optional[str] = effective_quant_id
-                if actual_quant_id is None and chosen_weight_path:
+                if effective_quant_id is None and chosen_weight_path:
+                    chosen = Path(chosen_weight_path)
+                    effective_quant_id = next(
+                        (r.get("quant_id") for r in imported.get("gguf_files", ())
+                         if Path(imported["path"]) / r["path"] == chosen), None
+                    )
+                if effective_quant_id is None and chosen_weight_path:
                     chosen_fname = Path(chosen_weight_path).name
                     inferred_quants = [
                         q.quant_id
@@ -1658,21 +1699,7 @@ class BootstrapRunner:
                         )
                     ]
                     if len(inferred_quants) == 1:
-                        actual_quant_id = inferred_quants[0]
-                if explicit_approved is None and actual_quant_id is not None:
-                    post_approved = resolve_approved_revisions(
-                        effective_entry,
-                        actual_quant_id,
-                        explicit_override=None,
-                    )
-                    if post_approved is not None:
-                        verified_cat_revs = mgr.verify_approved_revisions_for_import(
-                            Path(str(imported["path"])).resolve(),
-                            imported,
-                            post_approved,
-                        )
-                        imported["verified_revisions"] = verified_cat_revs
-                        imported["approved_revisions_checked"] = True
+                        effective_quant_id = inferred_quants[0]
                 required_family = effective_entry.model_id
                 if required_modules is None:
                     required_modules = (required_family,)
@@ -1754,9 +1781,12 @@ class BootstrapRunner:
                     available_packs=avail_packs,
                     enforce_pack_membership=enforce,
                     probe_devices=opts.probe_binary,
+                    context_tokens=opts.context_tokens,
                     confirmed_saved_config=(opts.confirmed_saved_config if imported is None else None),
                     saved_cpu_consent_scope=opts.saved_cpu_consent_scope,
                 )
+                if receipt and res_stage:
+                    res_stage["config_doc"]["settings"].update(receipt.settings())
                 if need_usable_model and not (res_stage and res_stage.get("selection_doc")):
                     raise InstallError("setup cannot complete without a verified usable model selection")
                 if res_stage and res_stage.get("selection_doc") and opts.defer_selection_until_loaded:

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // q4s_xmx.cpp - Multi-Arc Intel XMX prompt GEMM & attention dispatcher (sycl/q4s_xmx.h):
@@ -255,6 +257,7 @@ class q4s_k_xmx_head_hgemm;
 class q4s_k_xmx_hcmix4;
 class q4s_k_xmx_pf_hgemm;
 template <bool Q_SPLIT> class q4s_k_xmx_attn_pf;
+class q4s_k_xmx_glm53_mla_attn;
 #    endif
 
 namespace {
@@ -1251,6 +1254,42 @@ void q4s_xmx_attn_pf(sycl::queue & q, const q4a_attn & a) {
 #    endif
 }
 
+bool q4s_xmx_glm53_mla_attn_supported(sycl::queue & q, const q4a_glm53 & a) {
+#    if defined(Q4_SYCL_XMX)
+    if (a.mode != 1 || a.T < 16 || a.H <= 0 || a.KVR != 512 || a.n_sel <= 0 || a.n_sel > 8192 ||
+        (a.kv_fmt != 0 && a.kv_fmt != 1) || a.x == nullptr || a.state == nullptr || a.sel_idx == nullptr ||
+        a.out == nullptr) {
+        return false;
+    }
+    if (!q4s_slm_fits(q, q4s_xmx::q4s_glm53_mla_xmx_lds())) {
+        return false;
+    }
+    return q4s_xmx_xe2_ready(q);
+#    else
+    (void) q;
+    (void) a;
+    return false;
+#    endif
+}
+
+void q4s_xmx_glm53_mla_attn(sycl::queue & q, const q4a_glm53 & a) {
+#    if defined(Q4_SYCL_XMX)
+    const size_t gx  = (size_t) ((a.H + 15) / 16);
+    const size_t lds = q4s_xmx::q4s_glm53_mla_xmx_lds();
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc sm(q4s_lds_size(lds), h);
+        h.parallel_for<q4s_k_xmx_glm53_mla_attn>(q4s_range(gx, (size_t) a.T, 1u, 256u),
+                                                 [=](sycl::nd_item<3> ndi) Q4S_KERNEL(256) {
+                                                     q4s_xmx::xmx_glm53_mla_attn_body(q4_item(ndi), q4s_lds_ptr(sm), a);
+                                                 });
+    });
+#    else
+    (void) q;
+    (void) a;
+    throw q4::error("q4s_xmx_glm53_mla_attn: not built for Xe2");
+#    endif
+}
+
 void q4s_xmx_gemm(sycl::queue & q, const q4a_mm & a) {
 #    if defined(Q4_SYCL_XMX)
     q4a_check_gemm(a, "gemm_mma");
@@ -1313,6 +1352,7 @@ void q4s_xmx_check(sycl::queue & q) {
         q4s_check_kernel<q4s_k_xmx_pf_hgemm>(q, q4s_pf_hgemm_nt, "q4s_xmx_pf_hgemm");
         q4s_check_kernel<q4s_k_xmx_attn_pf<false>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<F16>");
         q4s_check_kernel<q4s_k_xmx_attn_pf<true>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<FP22>");
+        q4s_check_kernel<q4s_k_xmx_glm53_mla_attn>(q, 256u, "q4s_xmx_glm53_mla_attn<256>");
 #        define Q4_CHECK(T)                                                                                             \
             q4s_check_kernel<q4s_k_xmx_gemm<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_gemm<256, " #T ">");        \
             q4s_check_kernel<q4s_k_xmx_pf<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_pf<256, " #T ">");
@@ -1743,6 +1783,10 @@ void   q4s_xmx_hc_mix_tc(sycl::queue &, const q4a_hc_mix &, void *, size_t, size
 bool q4s_xmx_attn_pf_supported(sycl::queue &, const q4a_attn &) { return false; }
 void q4s_xmx_attn_pf(sycl::queue &, const q4a_attn &) {
     throw q4::error("q4s_xmx_attn_pf: not built for this sub-group size");
+}
+bool q4s_xmx_glm53_mla_attn_supported(sycl::queue &, const q4a_glm53 &) { return false; }
+void q4s_xmx_glm53_mla_attn(sycl::queue &, const q4a_glm53 &) {
+    throw q4::error("q4s_xmx_glm53_mla_attn: not built for this sub-group size");
 }
 void q4s_xmx_check(sycl::queue &) {}
 q4s_xmx_selftest_status q4s_xmx_run_prep_and_slab_selftests() {

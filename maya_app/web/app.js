@@ -2,8 +2,9 @@
 // Spec: docs/maya-core/spec/web-ui.md
 
 import { html, render, useEffect, useLayoutEffect, useRef, useState } from "./preact.js";
-import { applyTheme, pushToast, setSidebarOpen, setTheme, useStore, store, notify } from "./state.js";
+import { applyTheme, familyProfile, pushToast, setActiveView, setSidebarCollapsed, setSidebarOpen, setTheme, useStore, store, notify } from "./state.js";
 import { getLocale, getLocaleChoice, initLocale, t } from "./i18n.js";
+import { fmtContext, fmtTokens } from "./lib.js";
 import { loadChats } from "./chats.js";
 import {
   dismissUpgradeNotice,
@@ -19,54 +20,50 @@ import { ChatView } from "./chat-view.js";
 import { MonitorView } from "./monitor.js";
 import { ModelsView } from "./models.js";
 import { SettingsView } from "./settings.js";
-import { Badge, Button, Modal, ToastStack } from "./ui.js";
+import { Badge, Button, Icon, Modal, ModelStatus, ToastStack } from "./ui.js";
 
-const VIEW_TITLE_KEYS = {
-  chat: "nav.chat",
-  monitor: "nav.monitor",
-  models: "nav.models",
-  settings: "nav.settings",
-};
-
-function TopBar() {
+function TopBar({ mobile }) {
   const s = useStore();
-  const h = s.health || {};
-  const statusLabel = !s.health ? t("status.connecting") : h.loading
-    ? t("status.loading")
-    : h.running
-      ? t("status.ready")
-      : (h.lazy_load ? t("status.standby") : t("status.offline"));
-  const tone = h.running ? "accent" : (!s.health || h.loading ? "sky" : "warn");
-  const dot = h.running ? "live" : (!s.health || h.loading ? "sky" : "warn");
-
+  const chat = s.view === "chat";
+  const model = s.health?.model;
+  const name = model ? familyProfile(model).label : "Maya";
   const nextTheme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  const viewKey = VIEW_TITLE_KEYS[s.view] || "nav.chat";
+  const max = s.metrics?.max_context || s.contextInfo?.context || s.contextInfo?.max_context;
+  const tokens = s.tokenPreview?.tokens;
+  const percent = max ? Math.min(100, 100 * tokens / max) : 0;
+  const count = t("format.tokens", { count: fmtTokens(tokens) + (max ? " / " + fmtContext(max) : "") });
 
   return html`
-    <header class="me-topbar">
-      <span class="me-mobile-only">
-        <${Button}
-          variant="ghost"
-          size="icon"
-          icon="menu"
-          id="menu-button" aria-expanded=${String(s.sidebarOpen)} aria-controls="navigation"
-          title=${t("nav.open")}
-          onClick=${() => setSidebarOpen(!s.sidebarOpen)}
-        />
-      </span>
-      <h1>${t(viewKey)}</h1>
-      <div class="me-spacer"></div>
-      ${h.model && s.view !== "models" ? html`<span class="me-model-name" title=${h.model}>${h.model}</span>` : null}
-      <span role="status">
-        <${Badge} tone=${tone} dot=${dot}>${statusLabel}</${Badge}>
-      </span>
-      <${Button}
-        variant="ghost"
-        size="icon"
-        icon=${nextTheme === "light" ? "sun" : "moon"}
-        title=${nextTheme === "light" ? t("theme.light") : t("theme.dark")}
-        onClick=${() => setTheme(nextTheme)}
-      />
+    <header class="chat-head">
+      <div class="chat-head__left">
+        ${(mobile || s.sidebarCollapsed) && html`
+          <${Button} variant="ghost" size="icon" icon=${mobile ? "menu" : "panel-left"}
+            id="menu-button" aria-expanded=${String(s.sidebarOpen)} aria-controls="navigation"
+            title=${t("nav.open")} onClick=${() => mobile ? setSidebarOpen(true) : setSidebarCollapsed(false)} />
+        `}
+        ${chat ? html`
+          <button type="button" class="model-btn" title=${t("chat.models")} onClick=${() => setActiveView("models")}>
+            <span>${name}</span><${Icon} name="chevron" />
+          </button>
+        ` : html`<h1>${t(s.view === "models" ? "nav.models" : "nav.monitor")}</h1>`}
+      </div>
+      <div class="chat-head__right">
+        ${chat && tokens != null && html`
+          <span class="meter" title=${count} aria-label=${count}>
+            ${max > 0 && html`<svg viewBox="0 0 24 24" class="meter__ring" aria-hidden="true">
+              <circle cx="12" cy="12" r="10" class="meter__track" />
+              <circle cx="12" cy="12" r="10" pathLength="100" class="meter__fill"
+                stroke-dasharray=${percent + " 100"} />
+            </svg>`}
+            <span>${count}</span>
+          </span>
+        `}
+        ${!chat && html`<${ModelStatus} health=${s.health} />`}
+        <${Button} variant="ghost" size="icon" icon=${nextTheme === "light" ? "sun" : "moon"}
+          title=${nextTheme === "light" ? t("theme.light") : t("theme.dark")} onClick=${() => setTheme(nextTheme)} />
+        ${!chat && html`<${Button} variant="ghost" size="icon" icon="chat"
+          title=${t("nav.chat")} onClick=${() => setActiveView("chat")} />`}
+      </div>
     </header>
   `;
 }
@@ -263,6 +260,7 @@ function UpgradeNoticeModal() {
 
 function App() {
   const s = useStore();
+  const [mobile, setMobile] = useState(() => window.matchMedia("(max-width: 900px)").matches);
   const retriedNoticeRef = useRef(false);
 
   useEffect(() => {
@@ -284,18 +282,25 @@ function App() {
   }, [s.health && s.health.status, s.upgradeNotice]);
 
   useLayoutEffect(() => {
+    const media = window.matchMedia("(max-width: 900px)");
+    const resize = () => {
+      setMobile(media.matches);
+      setSidebarOpen(false);
+    };
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
+
+  useLayoutEffect(() => {
     if (!s.sidebarOpen) return;
     const button = document.getElementById("menu-button");
-    document.querySelector(".me-brand button")?.focus();
-    const media = window.matchMedia("(max-width: 900px)");
+    document.querySelector(".side__head button")?.focus();
     const close = () => setSidebarOpen(false);
     const escape = (ev) => {
       if (ev.key === "Escape" && !document.querySelector("dialog[open]")) close();
     };
-    media.addEventListener("change", close);
     document.addEventListener("keydown", escape);
     return () => {
-      media.removeEventListener("change", close);
       document.removeEventListener("keydown", escape);
       button?.focus();
     };
@@ -316,18 +321,18 @@ function App() {
   let body = null;
   if (s.view === "monitor") body = html`<${MonitorView} />`;
   else if (s.view === "models") body = html`<${ModelsView} />`;
-  else if (s.view === "settings") body = html`<${SettingsView} />`;
-  else body = html`<${ChatView} />`;
+  else body = html`<${ChatView} mobile=${mobile} />`;
 
   return html`
-    <div class="me-shell">
-      <${Sidebar} />
+    <div class=${"me-shell" + (s.sidebarOpen ? " is-open" : "")}>
+      <${Sidebar} mobile=${mobile} />
       <main class="me-main" inert=${s.sidebarOpen || undefined}>
-        <${TopBar} />
+        <${TopBar} mobile=${mobile} />
         ${body}
       </main>
+      ${s.settingsOpen && html`<${SettingsView} />`}
       <${UpgradeNoticeModal} />
-      <${ToastStack} />
+      ${!s.settingsOpen && html`<${ToastStack} />`}
     </div>
   `;
 }

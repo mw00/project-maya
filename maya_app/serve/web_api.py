@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/web-ui.md
 """Clean-room Web UI API helpers for ``maya_app.serve``.
 
 Provides:
@@ -874,84 +875,89 @@ def build_in_scope_catalog() -> dict[str, Any]:
 
 
 class PullManager:
-    """Tracks model download jobs for ``/api/pull``, ``/api/pull/status``, and ``/api/pull/cancel``."""
+    """One cancellable download at a time per server, with aggregate byte progress."""
 
-    def __init__(self, *, starter: Callable[[str, str | None, threading.Event], dict[str, Any]] | None = None) -> None:
+    def __init__(self, *, starter: Callable[[str, str | None, threading.Event], dict[str, Any]] | None = None,
+                 models_dir: str | Path | None = None, data_dir: str | Path | None = None,
+                 configs_dir: str | Path | None = None) -> None:
+        from ..paths import resolve_paths
+
+        paths = resolve_paths(data_dir=data_dir)
+        self._models_dir = Path(models_dir) if models_dir else paths.models_dir
+        self._configs_dir = Path(configs_dir) if configs_dir else paths.managed_configs_dir
+        self._data_dir = paths.data_dir
         self._lock = threading.Lock()
         self._starter = starter
-        self._cancel_event = threading.Event()
+        self._controller = None
+        self._worker: threading.Thread | None = None
         self._state: dict[str, Any] = {
-            "active": False,
-            "status": "idle",
-            "model": None,
-            "variant": None,
-            "progress": 0.0,
-            "bytes_done": 0,
-            "bytes_total": 0,
-            "error": None,
+            "supported": True, "active": False, "status": "idle", "model": None,
+            "variant": None, "progress": 0.0, "bytes_done": 0, "bytes_total": 0, "error": None,
         }
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            out = dict(self._state)
-            out["supported"] = self._starter is not None
-            if self._starter is None:
-                out["reason"] = "Background model downloads require maya wizard or maya install CLI"
-            return out
+            return dict(self._state)
 
-    def start(self, model: str, variant: str | None = None) -> dict[str, Any]:
-        raw = str(model or "").strip()
-        if not raw:
+    def start(self, model: str, variant: str | None = None, *, vision: bool = True,
+              drafter: bool | None = None) -> dict[str, Any]:
+        from ..install import hf_models
+        from ..install.downloader import DownloadCancelController, DownloadError
+
+        if not model:
             raise ValueError("'model' is required")
-        canonical = registry.normalize_model_key(raw)
-        if canonical in registry.OUT_OF_SCOPE_MODEL_IDS or any(
-            tok in raw.lower() for tok in ("glm-5.3-744", "glm53-744b", "inkling-2-small", "ik2-small", "minimax", "mm3", "ling-3", "qwen38", "cyber-frost")
-        ):
-            raise registry.OutOfScopeModelError(canonical if canonical in registry.OUT_OF_SCOPE_MODEL_IDS else raw)
-        if canonical not in registry.IN_SCOPE_MODEL_IDS:
-            raise ValueError(f"unsupported model {raw!r}; v2.0.0 supports: {', '.join(registry.IN_SCOPE_MODEL_IDS)}")
-        if self._starter is None:
-            raise NotImplementedError(
-                "Background model downloads are not configured on this server; use 'maya install' or 'maya wizard'."
-            )
+        if not isinstance(vision, bool) or (drafter is not None and not isinstance(drafter, bool)):
+            raise ValueError("vision and drafter must be booleans")
+        canonical = registry.normalize_model_key(model)
+        if canonical in registry.OUT_OF_SCOPE_MODEL_IDS:
+            raise registry.OutOfScopeModelError(canonical)
+        plan = hf_models.plan_download(canonical, variant, vision=vision, drafter=drafter)
+        ctrl = DownloadCancelController()
+
+        def report(done: int, total: int, filename: str) -> None:
+            with self._lock:
+                self._state.update(progress=done / total, bytes_done=done, bytes_total=total, filename=filename)
+
+        def run() -> None:
+            try:
+                if self._starter:
+                    result = self._starter(plan.model, plan.quant, ctrl.event)
+                else:
+                    receipt = hf_models.download_model(plan, self._models_dir, controller=ctrl, progress=report)
+                    name = hf_models.register_download(receipt, self._data_dir, self._configs_dir, ctrl)
+                    result = {"file": name}
+                completion = {"status": "done", "progress": 1.0, **(result or {})}
+            except Exception as exc:
+                # Network exceptions can contain signed URLs. Never expose those or local paths over HTTP.
+                message = str(exc) if isinstance(exc, DownloadError) and str(exc).startswith(
+                    "Insufficient disk space") else "Model download or verification failed. Retry to resume."
+                completion = {"status": "error", "error": message}
+            with self._lock:
+                if ctrl.is_cancelled:
+                    completion = {"status": "cancelled", "error": None}
+                self._state.update(completion, active=False)
 
         with self._lock:
             if self._state["active"]:
                 raise ValueError("a download is already in progress")
-            self._cancel_event = threading.Event()
+            self._controller = ctrl
             self._state = {
-                "active": True,
-                "status": "pulling",
-                "model": canonical,
-                "variant": variant,
-                "progress": 0.0,
-                "bytes_done": 0,
-                "bytes_total": 0,
-                "error": None,
+                "supported": True, "active": True, "status": "pulling", "model": plan.model,
+                "variant": plan.quant, "progress": 0.0, "bytes_done": 0, "bytes_total": plan.size, "error": None,
             }
-
-        if self._starter is not None:
-            def _run() -> None:
-                try:
-                    res = self._starter(canonical, variant, self._cancel_event)
-                    with self._lock:
-                        if self._cancel_event.is_set():
-                            self._state.update({"active": False, "status": "cancelled"})
-                        else:
-                            self._state.update({"active": False, "status": "done", "progress": 1.0, **(res or {})})
-                except Exception as exc:
-                    with self._lock:
-                        self._state.update({"active": False, "status": "error", "error": str(exc)})
-            threading.Thread(target=_run, name="maya-pull", daemon=True).start()
-        return self.status()
+            self._worker = threading.Thread(target=run, name="maya-pull", daemon=True)
+            self._worker.start()
+            return dict(self._state)
 
     def cancel(self) -> dict[str, Any]:
         with self._lock:
-            self._cancel_event.set()
-            was_active = bool(self._state["active"])
-            self._state["active"] = False
-            self._state["status"] = "cancelled" if was_active else "idle"
-            return {"ok": True, "cancelled": was_active, "state": dict(self._state)}
+            ctrl = self._controller if self._state["active"] else None
+            if ctrl:
+                self._state["status"] = "cancelling"
+                ctrl.event.set()
+        if ctrl:
+            ctrl.cancel(wait=False)
+        return {"ok": True, "cancelled": ctrl is not None, "state": self.status()}
 
 
 LEFTOVER_ALLOWED_EXTENSIONS = frozenset({".gguf", ".gguf_file", ".fitq", ".bin", ".part", ".tmp"})

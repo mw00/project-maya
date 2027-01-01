@@ -6,6 +6,7 @@
 // bridging the portable Q4_DEV kernel bodies of gpu/q4k_w8.h.
 
 using q4g_stream_t = void *;
+#include "../gpu/q4k_v1243_nc_ik2.h"
 #include "../gpu/q4k_w8.h"
 #include "q4s_ext.h"
 #include "q4s_xmx.h"
@@ -19,12 +20,16 @@ template <int NT> class q4s_k_nc_wide_write;
 template <int NT> class q4s_k_nc_sq_relu_clamp;
 template <int NT> class q4s_k_nc_sq_relu_clamp_masked;
 template <int NT> class q4s_k_nc_gdp_conv_silu;
+template <int NT> class q4s_k_nc_gdp_conv_silu_pf;
+template <int NT> class q4s_k_nc_gdp_conv_ring_tail;
 template <int NT> class q4s_k_nc_l2_head_norm;
 template <int NT> class q4s_k_nc_gdp_step;
 template <int NT> class q4s_k_nc_rms_mul_silu;
 template <int NT> class q4s_k_nc_dsa_kv_append;
 template <int NT> class q4s_k_nc_dsa_score;
+template <int NT> class q4s_k_nc_dsa_score_fast;
 template <int NT> class q4s_k_nc_dsa_topk;
+template <int NT> class q4s_k_nc_dsa_topk_fast;
 template <int NT> class q4s_k_nc_dsa_attn;
 template <int NT> class q4s_k_nc_moe_route;
 template <int NT> class q4s_k_nc_moe_accum_add;
@@ -32,6 +37,11 @@ template <int NT, uint32_t TYPE> class q4s_k_nc_moe_w1_sqrelu;
 template <int NT, uint32_t TYPE> class q4s_k_nc_moe_w1_sqrelu_noslm;
 template <int NT, uint32_t TYPE> class q4s_k_nc_moe_w2_accum;
 template <int NT> class q4s_k_nc_moe_w2_combine;
+template <int NT> class q4s_k_nc_seal4_pack;
+template <int NT> class q4s_k_nc_seal4_unpack;
+template <int NT> class q4s_k_nc_seal4_dot;
+template <int NT> class q4s_k_nc_q8_float_gemv;
+template <int NT> class q4s_k_nc_dhead_put_q8;
 #if Q4_SYCL_SG == 16
 template <uint32_t TYPE> class q4s_k_nc_moe_w1_sg16;
 template <uint32_t TYPE> class q4s_k_nc_moe_w2_sg16;
@@ -174,8 +184,90 @@ template <int NT, uint32_t TYPE> void launch_nc_moe_w2(sycl::queue & q, const q4
 }
 
 #if Q4_SYCL_SG == 16
+template <uint32_t TYPE> constexpr size_t q4s_nc_sg16_lds_bytes() {
+    if constexpr (TYPE == q4::T_IQ2_S) {
+        return 1024u * sizeof(uint64_t);
+    } else if constexpr (TYPE == q4::T_IQ2_XXS) {
+        return 256u * sizeof(uint64_t) + 128u * sizeof(uint32_t);
+    } else if constexpr (TYPE == q4::T_IQ3_XXS) {
+        return 256u * sizeof(uint32_t) + 128u * sizeof(uint32_t);
+    } else if constexpr (TYPE == q4::T_IQ3_S) {
+        return 512u * sizeof(uint32_t);
+    } else {
+        return 0u;
+    }
+}
+
 template <uint32_t TYPE>
-inline void q4s_nc_moe_w1_sg16_body(const q4_item & it, const q4a_nc a) {
+inline void q4s_nc_sg16_load_lut(const q4_item & it, unsigned char * lds, uint64_t *& sm_iq2, uint32_t *& sm_iq3,
+                                 uint32_t *& sm_sgn) {
+    sm_iq2 = nullptr;
+    sm_iq3 = nullptr;
+    sm_sgn = nullptr;
+    const int tid = it.tid();
+    if constexpr (TYPE == q4::T_IQ2_S) {
+        sm_iq2 = q4_lds_take<uint64_t>(lds, 1024u);
+        for (int i = tid; i < 1024; i += 128) sm_iq2[i] = mq::grids.twoRows1024[i];
+        q4_sync(it);
+    } else if constexpr (TYPE == q4::T_IQ2_XXS) {
+        sm_iq2 = q4_lds_take<uint64_t>(lds, 256u);
+        sm_sgn = q4_lds_take<uint32_t>(lds, 128u);
+        for (int i = tid; i < 256; i += 128) sm_iq2[i] = mq::grids.twoRows256[i];
+        sm_sgn[tid] = mq::signs.evenMask[tid];
+        q4_sync(it);
+    } else if constexpr (TYPE == q4::T_IQ3_XXS) {
+        sm_iq3 = q4_lds_take<uint32_t>(lds, 256u);
+        sm_sgn = q4_lds_take<uint32_t>(lds, 128u);
+        for (int i = tid; i < 256; i += 128) sm_iq3[i] = mq::grids.threeRows256[i];
+        sm_sgn[tid] = mq::signs.evenMask[tid];
+        q4_sync(it);
+    } else if constexpr (TYPE == q4::T_IQ3_S) {
+        sm_iq3 = q4_lds_take<uint32_t>(lds, 512u);
+        for (int i = tid; i < 512; i += 128) sm_iq3[i] = mq::grids.threeRows512[i];
+        q4_sync(it);
+    } else {
+        (void) lds;
+        (void) tid;
+    }
+}
+
+template <uint32_t TYPE>
+inline void q4s_nc_sg16_2row_dot(const sycl::sub_group & sg, int l16, const uint8_t * row0, const uint8_t * row1,
+                                 int n_in, bool xa16, const uint64_t * sm_iq2, const uint32_t * sm_iq3,
+                                 const uint32_t * sm_sgn, const float * x, float & acc0, float & acc1) {
+    (void) sm_iq2;
+    (void) sm_iq3;
+    (void) sm_sgn;
+    if constexpr (TYPE == q4::T_MXFP4) {
+        q4s_dec::mxfp4_2row_dot_sg16(sg, l16, row0, row1, n_in, xa16, x, acc0, acc1);
+    } else if constexpr (TYPE == q4::T_Q8_0) {
+        q4s_dec::q8_0_2row_dot_sg16(sg, l16, row0, row1, n_in, xa16, x, acc0, acc1);
+    } else if constexpr (TYPE == q4::T_IQ2_XXS) {
+        q4s_dec::iq2_xxs_2row_dot_sg16(sg, l16, row0, row1, n_in, xa16, sm_iq2, sm_sgn, x, acc0, acc1);
+    } else if constexpr (TYPE == q4::T_IQ2_S) {
+        q4s_dec::iq2_s_2row_dot_sg16(sg, l16, row0, row1, n_in, xa16, sm_iq2, x, acc0, acc1);
+    } else if constexpr (TYPE == q4::T_IQ3_XXS) {
+        q4s_dec::iq3_xxs_2row_dot_sg16(sg, l16, row0, row1, n_in, xa16, sm_iq3, sm_sgn, x, acc0, acc1);
+    } else if constexpr (TYPE == q4::T_IQ3_S) {
+        q4s_dec::iq3_s_2row_dot_sg16(sg, l16, row0, row1, n_in, xa16, sm_iq3, x, acc0, acc1);
+    } else if constexpr (TYPE == q4::T_IQ4_XS) {
+        q4s_dec::iq4_xs_2row_dot_sg16(sg, l16, row0, row1, n_in, xa16, x, acc0, acc1);
+    } else if constexpr (TYPE == q4::T_Q4_K) {
+        q4s_dec::q4_k_2row_dot_sg16(sg, l16, row0, row1, n_in, xa16, x, acc0, acc1);
+    } else if constexpr (TYPE == q4::T_Q5_K) {
+        q4s_dec::q5_k_2row_dot_sg16(sg, l16, row0, row1, n_in, xa16, x, acc0, acc1);
+    } else if constexpr (TYPE == q4::T_Q6_K) {
+        q4s_dec::q6_k_2row_dot_sg16(sg, l16, row0, row1, n_in, xa16, x, acc0, acc1);
+    }
+}
+
+template <uint32_t TYPE>
+inline void q4s_nc_moe_w1_sg16_body(const q4_item & it, unsigned char * lds, const q4a_nc a) {
+    uint64_t * sm_iq2 = nullptr;
+    uint32_t * sm_iq3 = nullptr;
+    uint32_t * sm_sgn = nullptr;
+    q4s_nc_sg16_load_lut<TYPE>(it, lds, sm_iq2, sm_iq3, sm_sgn);
+
     const int k = it.by();
     const int t = it.bz();
     if (k >= a.top_k || t >= a.T) return;
@@ -195,11 +287,7 @@ inline void q4s_nc_moe_w1_sg16_body(const q4_item & it, const q4a_nc a) {
     const float *         x    = a.x + (size_t) t * (size_t) a.w_d.n_in;
     const bool            xa16 = ((uintptr_t) x & 15u) == 0u;
     float                 acc0 = 0.0f, acc1 = 0.0f;
-    if constexpr (TYPE == q4::T_MXFP4) {
-        q4s_dec::mxfp4_2row_dot_sg16(sg, l16, row0, row1, a.w_d.n_in, xa16, x, acc0, acc1);
-    } else if constexpr (TYPE == q4::T_Q8_0) {
-        q4s_dec::q8_0_2row_dot_sg16(sg, l16, row0, row1, a.w_d.n_in, xa16, x, acc0, acc1);
-    }
+    q4s_nc_sg16_2row_dot<TYPE>(sg, l16, row0, row1, a.w_d.n_in, xa16, sm_iq2, sm_iq3, sm_sgn, x, acc0, acc1);
     const float v0 = sycl::reduce_over_group(sg, acc0, sycl::plus<float>()) * a.w_d.scale;
     const float v1 = sycl::reduce_over_group(sg, acc1, sycl::plus<float>()) * a.w_d.scale;
     if (l16 == 0) {
@@ -224,7 +312,12 @@ inline void q4s_nc_moe_w1_sg16_body(const q4_item & it, const q4a_nc a) {
 }
 
 template <uint32_t TYPE>
-inline void q4s_nc_moe_w2_sg16_body(const q4_item & it, const q4a_nc a) {
+inline void q4s_nc_moe_w2_sg16_body(const q4_item & it, unsigned char * lds, const q4a_nc a) {
+    uint64_t * sm_iq2 = nullptr;
+    uint32_t * sm_iq3 = nullptr;
+    uint32_t * sm_sgn = nullptr;
+    q4s_nc_sg16_load_lut<TYPE>(it, lds, sm_iq2, sm_iq3, sm_sgn);
+
     const int t = it.by();
     if (t >= a.T) return;
     const int tid = it.tid();
@@ -246,11 +339,7 @@ inline void q4s_nc_moe_w2_sg16_body(const q4_item & it, const q4a_nc a) {
         const float *   x    = a.x + slot * (size_t) a.w_d.n_in;
         const bool      xa16 = ((uintptr_t) x & 15u) == 0u;
         float           acc0 = 0.0f, acc1 = 0.0f;
-        if constexpr (TYPE == q4::T_MXFP4) {
-            q4s_dec::mxfp4_2row_dot_sg16(sg, l16, row0, row1, a.w_d.n_in, xa16, x, acc0, acc1);
-        } else if constexpr (TYPE == q4::T_Q8_0) {
-            q4s_dec::q8_0_2row_dot_sg16(sg, l16, row0, row1, a.w_d.n_in, xa16, x, acc0, acc1);
-        }
+        q4s_nc_sg16_2row_dot<TYPE>(sg, l16, row0, row1, a.w_d.n_in, xa16, sm_iq2, sm_iq3, sm_sgn, x, acc0, acc1);
         const float v0 = sycl::reduce_over_group(sg, acc0, sycl::plus<float>()) * a.w_d.scale;
         const float v1 = sycl::reduce_over_group(sg, acc1, sycl::plus<float>()) * a.w_d.scale;
         if (l16 == 0) {
@@ -265,18 +354,26 @@ inline void q4s_nc_moe_w2_sg16_body(const q4_item & it, const q4a_nc a) {
 }
 
 template <uint32_t TYPE> void launch_nc_moe_w1_sg16(sycl::queue & q, const q4a_nc & a) {
+    constexpr size_t lds = q4s_nc_sg16_lds_bytes<TYPE>();
     q.submit([&](sycl::handler & h) {
+        q4s_lds_acc sm(q4s_lds_size(lds), h);
         h.parallel_for<q4s_k_nc_moe_w1_sg16<TYPE>>(
             q4s_range(nc_ceil((size_t) a.w_d.n_out, 16u), (size_t) a.top_k, (size_t) a.T, 128u),
-            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(128) { q4s_nc_moe_w1_sg16_body<TYPE>(q4_item(ndi), a); });
+            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(128) {
+                q4s_nc_moe_w1_sg16_body<TYPE>(q4_item(ndi), q4s_lds_ptr(sm), a);
+            });
     });
 }
 
 template <uint32_t TYPE> void launch_nc_moe_w2_sg16(sycl::queue & q, const q4a_nc & a) {
+    constexpr size_t lds = q4s_nc_sg16_lds_bytes<TYPE>();
     q.submit([&](sycl::handler & h) {
+        q4s_lds_acc sm(q4s_lds_size(lds), h);
         h.parallel_for<q4s_k_nc_moe_w2_sg16<TYPE>>(
             q4s_range(nc_ceil((size_t) a.w_d.n_out, 16u), (size_t) a.T, 1u, 128u),
-            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(128) { q4s_nc_moe_w2_sg16_body<TYPE>(q4_item(ndi), a); });
+            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(128) {
+                q4s_nc_moe_w2_sg16_body<TYPE>(q4_item(ndi), q4s_lds_ptr(sm), a);
+            });
     });
 }
 #endif
@@ -328,12 +425,32 @@ void q4s_nc_ext(sycl::queue & q, const q4a_nc & a, const q4s_ext_ctx * ctx) {
             if (a.CK < 1 || a.CK > 8) throw q4::error("nc_ext: gdp_conv_silu CK out of range 1..8");
             if (a.T <= 0 || a.E <= 0) return;
             constexpr int NT = q4k_nc_nt;
-            q.submit([&](sycl::handler & h) {
-                h.parallel_for<q4s_k_nc_gdp_conv_silu<NT>>(q4s_range(nc_ceil((size_t) a.E, NT), 1u, 1u, (size_t) NT),
-                                                           [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
-                                                               q4k_nc_gdp_conv_silu_body<NT>(q4_item(ndi), a);
-                                                           });
-            });
+            if (a.T > 16 && a.out != a.x) {
+                q.submit([&](sycl::handler & h) {
+                    h.parallel_for<q4s_k_nc_gdp_conv_silu_pf<NT>>(
+                        q4s_range(nc_ceil((size_t) a.E, NT), nc_ceil((size_t) a.T, 32u), 1u, (size_t) NT),
+                        [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                            q4k_nc_gdp_conv_silu_pf_body<NT>(q4_item(ndi), a);
+                        });
+                });
+                if (a.CK > 1 && a.state != nullptr) {
+                    q.submit([&](sycl::handler & h) {
+                        h.parallel_for<q4s_k_nc_gdp_conv_ring_tail<NT>>(
+                            q4s_range(nc_ceil((size_t) a.E, NT), 1u, 1u, (size_t) NT),
+                            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                                q4k_nc_gdp_conv_ring_tail_body<NT>(q4_item(ndi), a);
+                            });
+                    });
+                }
+            } else {
+                q.submit([&](sycl::handler & h) {
+                    h.parallel_for<q4s_k_nc_gdp_conv_silu<NT>>(
+                        q4s_range(nc_ceil((size_t) a.E, NT), 1u, 1u, (size_t) NT),
+                        [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                            q4k_nc_gdp_conv_silu_body<NT>(q4_item(ndi), a);
+                        });
+                });
+            }
             if (a.D > 0) {
                 if ((a.E % a.D) != 0) throw q4::error("nc_ext: l2_head_norm E not divisible by D");
                 constexpr int GNT = q4k_nc_gdp_nt;
@@ -353,13 +470,14 @@ void q4s_nc_ext(sycl::queue & q, const q4a_nc & a, const q4s_ext_ctx * ctx) {
             if (a.T <= 0 || a.H <= 0) return;
             constexpr int GNT     = q4k_nc_gdp_nt;
             const bool    fast_t1 = (a.T == 1 && a.D > 0 && a.D <= 256 && a.HH > 0 && a.HH <= 8);
+            const size_t  split_v = (fast_t1 && a.VD >= 64) ? 4u : 1u;
             const size_t  lds     = fast_t1
                                         ? ((((size_t) a.HH * (size_t) a.D * sizeof(float) + 15u) & ~(size_t) 15u) +
                                            (((size_t) a.D * sizeof(float) + 15u) & ~(size_t) 15u))
                                         : (((size_t) a.D * sizeof(float) + 15u) & ~(size_t) 15u);
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc sm(q4s_lds_size(lds), h);
-                h.parallel_for<q4s_k_nc_gdp_step<GNT>>(q4s_range((size_t) a.H, 1u, 1u, (size_t) GNT),
+                h.parallel_for<q4s_k_nc_gdp_step<GNT>>(q4s_range((size_t) a.H, split_v, 1u, (size_t) GNT),
                                                        [=](sycl::nd_item<3> ndi) Q4S_KERNEL(GNT) {
                                                            q4k_nc_gdp_step_body<GNT>(q4_item(ndi), q4s_lds_ptr(sm), a);
                                                        });
@@ -402,6 +520,21 @@ void q4s_nc_ext(sycl::queue & q, const q4a_nc & a, const q4s_ext_ctx * ctx) {
             if (a.T <= 0 || max_kv <= 0) return;
             if (a.ID <= 0 || a.IH <= 0) throw q4::error("nc_ext: dsa_score invalid ID/IH");
             constexpr int NT = q4k_nc_nt;
+            if (a.IH <= 64 && (a.ID & 3) == 0 && a.IH * a.ID <= 4096) {
+                const size_t lds = (((size_t) a.IH * (size_t) a.ID * sizeof(float) + 15u) & ~(size_t) 15u) +
+                                   (((size_t) a.IH * sizeof(float) + 15u) & ~(size_t) 15u);
+                if (q4s_slm_fits(q, lds)) {
+                    q.submit([&](sycl::handler & h) {
+                        q4s_lds_acc sm(q4s_lds_size(lds), h);
+                        h.parallel_for<q4s_k_nc_dsa_score_fast<NT>>(
+                            q4s_range(nc_ceil((size_t) max_kv, NT), (size_t) a.T, 1u, (size_t) NT),
+                            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                                q4k_nc_dsa_score_fast_body<NT>(q4_item(ndi), q4s_lds_ptr(sm), a);
+                            });
+                    });
+                    break;
+                }
+            }
             q.submit([&](sycl::handler & h) {
                 h.parallel_for<q4s_k_nc_dsa_score<NT>>(
                     q4s_range(nc_ceil((size_t) max_kv, NT), (size_t) a.T, 1u, (size_t) NT),
@@ -412,9 +545,26 @@ void q4s_nc_ext(sycl::queue & q, const q4a_nc & a, const q4s_ext_ctx * ctx) {
         case q4_nc_dsa_topk: {
             if (a.T <= 0) return;
             if (a.top_k <= 0) throw q4::error("nc_ext: dsa_topk top_k must be positive");
-            constexpr int NT  = q4k_nc_nt;
-            const size_t  lds = (((size_t) NT * sizeof(float) + 15u) & ~(size_t) 15u) +
-                                (((size_t) NT * sizeof(int32_t) + 15u) & ~(size_t) 15u);
+            constexpr int NT = q4k_nc_nt;
+            if (a.top_k <= 2048) {
+                const size_t fast_lds = (((size_t) 2048u * sizeof(uint32_t) + 15u) & ~(size_t) 15u) +
+                                        (((size_t) 2048u * sizeof(int32_t) + 15u) & ~(size_t) 15u) +
+                                        (((size_t) 16u * sizeof(uint32_t) + 15u) & ~(size_t) 15u) +
+                                        (((size_t) 8u * sizeof(uint32_t) + 15u) & ~(size_t) 15u);
+                if (q4s_slm_fits(q, fast_lds)) {
+                    q.submit([&](sycl::handler & h) {
+                        q4s_lds_acc sm(q4s_lds_size(fast_lds), h);
+                        h.parallel_for<q4s_k_nc_dsa_topk_fast<NT>>(
+                            q4s_range((size_t) a.T, 1u, 1u, (size_t) NT),
+                            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                                q4k_nc_dsa_topk_fast_body<NT>(q4_item(ndi), q4s_lds_ptr(sm), a);
+                            });
+                    });
+                    break;
+                }
+            }
+            const size_t lds = (((size_t) NT * sizeof(float) + 15u) & ~(size_t) 15u) +
+                               (((size_t) NT * sizeof(int32_t) + 15u) & ~(size_t) 15u);
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc sm(q4s_lds_size(lds), h);
                 h.parallel_for<q4s_k_nc_dsa_topk<NT>>(q4s_range((size_t) a.T, 1u, 1u, (size_t) NT),
@@ -544,13 +694,32 @@ void q4s_nc_ext(sycl::queue & q, const q4a_nc & a, const q4s_ext_ctx * ctx) {
             }
             bool did_sg16 = false;
 #if Q4_SYCL_SG == 16
-            if (ctx != nullptr && ctx->fast && (fb.w_d.n_in % 32) == 0) {
-                if (fb.w_d.type == q4::T_MXFP4) {
+            if (ctx != nullptr && ctx->fast) {
+                if ((fb.w_d.n_in % 32) == 0 && fb.w_d.type == q4::T_MXFP4) {
                     launch_nc_moe_w1_sg16<q4::T_MXFP4>(q, fb);
                     did_sg16 = true;
-                } else if (fb.w_d.type == q4::T_Q8_0) {
+                } else if ((fb.w_d.n_in % 32) == 0 && fb.w_d.type == q4::T_Q8_0) {
                     launch_nc_moe_w1_sg16<q4::T_Q8_0>(q, fb);
                     did_sg16 = true;
+                } else if ((fb.w_d.n_in % 256) == 0) {
+                    auto try_sg16 = [&](auto tag_type) {
+                        constexpr uint32_t TT = decltype(tag_type)::value;
+                        if (q4s_slm_fits(q, q4s_nc_sg16_lds_bytes<TT>())) {
+                            launch_nc_moe_w1_sg16<TT>(q, fb);
+                            did_sg16 = true;
+                        }
+                    };
+                    switch (fb.w_d.type) {
+                        case q4::T_IQ3_S:   try_sg16(std::integral_constant<uint32_t, q4::T_IQ3_S>{}); break;
+                        case q4::T_IQ2_S:   try_sg16(std::integral_constant<uint32_t, q4::T_IQ2_S>{}); break;
+                        case q4::T_IQ3_XXS: try_sg16(std::integral_constant<uint32_t, q4::T_IQ3_XXS>{}); break;
+                        case q4::T_IQ2_XXS: try_sg16(std::integral_constant<uint32_t, q4::T_IQ2_XXS>{}); break;
+                        case q4::T_IQ4_XS:  try_sg16(std::integral_constant<uint32_t, q4::T_IQ4_XS>{}); break;
+                        case q4::T_Q4_K:    try_sg16(std::integral_constant<uint32_t, q4::T_Q4_K>{}); break;
+                        case q4::T_Q5_K:    try_sg16(std::integral_constant<uint32_t, q4::T_Q5_K>{}); break;
+                        case q4::T_Q6_K:    try_sg16(std::integral_constant<uint32_t, q4::T_Q6_K>{}); break;
+                        default: break;
+                    }
                 }
             }
 #endif
@@ -654,13 +823,32 @@ void q4s_nc_ext(sycl::queue & q, const q4a_nc & a, const q4s_ext_ctx * ctx) {
             }
             bool did_sg16 = false;
 #if Q4_SYCL_SG == 16
-            if (ctx != nullptr && ctx->fast && (fb.w_d.n_in % 32) == 0) {
-                if (fb.w_d.type == q4::T_MXFP4) {
+            if (ctx != nullptr && ctx->fast) {
+                if ((fb.w_d.n_in % 32) == 0 && fb.w_d.type == q4::T_MXFP4) {
                     launch_nc_moe_w2_sg16<q4::T_MXFP4>(q, fb);
                     did_sg16 = true;
-                } else if (fb.w_d.type == q4::T_Q8_0) {
+                } else if ((fb.w_d.n_in % 32) == 0 && fb.w_d.type == q4::T_Q8_0) {
                     launch_nc_moe_w2_sg16<q4::T_Q8_0>(q, fb);
                     did_sg16 = true;
+                } else if ((fb.w_d.n_in % 256) == 0) {
+                    auto try_sg16 = [&](auto tag_type) {
+                        constexpr uint32_t TT = decltype(tag_type)::value;
+                        if (q4s_slm_fits(q, q4s_nc_sg16_lds_bytes<TT>())) {
+                            launch_nc_moe_w2_sg16<TT>(q, fb);
+                            did_sg16 = true;
+                        }
+                    };
+                    switch (fb.w_d.type) {
+                        case q4::T_IQ3_S:   try_sg16(std::integral_constant<uint32_t, q4::T_IQ3_S>{}); break;
+                        case q4::T_IQ2_S:   try_sg16(std::integral_constant<uint32_t, q4::T_IQ2_S>{}); break;
+                        case q4::T_IQ3_XXS: try_sg16(std::integral_constant<uint32_t, q4::T_IQ3_XXS>{}); break;
+                        case q4::T_IQ2_XXS: try_sg16(std::integral_constant<uint32_t, q4::T_IQ2_XXS>{}); break;
+                        case q4::T_IQ4_XS:  try_sg16(std::integral_constant<uint32_t, q4::T_IQ4_XS>{}); break;
+                        case q4::T_Q4_K:    try_sg16(std::integral_constant<uint32_t, q4::T_Q4_K>{}); break;
+                        case q4::T_Q5_K:    try_sg16(std::integral_constant<uint32_t, q4::T_Q5_K>{}); break;
+                        case q4::T_Q6_K:    try_sg16(std::integral_constant<uint32_t, q4::T_Q6_K>{}); break;
+                        default: break;
+                    }
                 }
             }
 #endif
@@ -678,12 +866,114 @@ void q4s_nc_ext(sycl::queue & q, const q4a_nc & a, const q4s_ext_ctx * ctx) {
             }
             break;
         }
-        case q4_nc_seal4_pack:
-        case q4_nc_seal4_unpack:
-        case q4_nc_seal4_dot:
-        case q4_nc_q8_float_gemv:
-        case q4_nc_dhead_put_q8:
-            throw q4::error("nc_ext: v1243 op " + std::to_string(a.op) + " uses CUDA/HIP fast path; use portable fallback on SYCL");
+        case q4_nc_seal4_pack: {
+            if (a.T <= 0 || a.D <= 0) return;
+            if ((a.D & 31) != 0 || a.x == nullptr || a.out == nullptr) {
+                throw q4::error("nc_ext: seal4_pack invalid args");
+            }
+            q4a_seal4_codec sc{};
+            sc.src_f32 = a.x;
+            sc.dst_q4  = reinterpret_cast<uint8_t *>(a.out);
+            sc.n_rows  = a.T;
+            sc.dim     = a.D;
+            const size_t total = (size_t) a.T * (size_t) (a.D / q4k_seal4_blk_elems);
+            constexpr int NT   = q4k_seal4_nt;
+            q.submit([&](sycl::handler & h) {
+                h.parallel_for<q4s_k_nc_seal4_pack<NT>>(
+                    q4s_range(nc_ceil(total, (size_t) NT), 1u, 1u, (size_t) NT),
+                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                        q4k_nc_seal4_pack<NT>(q4_item(ndi), nullptr, sc);
+                    });
+            });
+            break;
+        }
+        case q4_nc_seal4_unpack: {
+            if (a.T <= 0 || a.D <= 0) return;
+            if ((a.D & 31) != 0 || a.x == nullptr || a.out == nullptr) {
+                throw q4::error("nc_ext: seal4_unpack invalid args");
+            }
+            q4a_seal4_codec sc{};
+            sc.src_q4  = reinterpret_cast<const uint8_t *>(a.x);
+            sc.dst_f32 = a.out;
+            sc.n_rows  = a.T;
+            sc.dim     = a.D;
+            const size_t total = (size_t) a.T * (size_t) (a.D / q4k_seal4_blk_elems);
+            constexpr int NT   = q4k_seal4_nt;
+            q.submit([&](sycl::handler & h) {
+                h.parallel_for<q4s_k_nc_seal4_unpack<NT>>(
+                    q4s_range(nc_ceil(total, (size_t) NT), 1u, 1u, (size_t) NT),
+                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                        q4k_nc_seal4_unpack<NT>(q4_item(ndi), nullptr, sc);
+                    });
+            });
+            break;
+        }
+        case q4_nc_seal4_dot: {
+            if (a.kv_cap <= 0 || a.D <= 0) return;
+            if ((a.D & 31) != 0 || a.x == nullptr || a.x2 == nullptr || a.scores == nullptr) {
+                throw q4::error("nc_ext: seal4_dot invalid args");
+            }
+            q4a_seal4_dot sd{};
+            sd.q      = a.x;
+            sd.k_q4   = reinterpret_cast<const uint8_t *>(a.x2);
+            sd.scores = a.scores;
+            sd.scale  = a.attn_scale;
+            sd.n_keys = a.kv_cap;
+            sd.dim    = a.D;
+            constexpr int NT = q4k_seal4_nt;
+            q.submit([&](sycl::handler & h) {
+                h.parallel_for<q4s_k_nc_seal4_dot<NT>>(
+                    q4s_range(nc_ceil((size_t) a.kv_cap, (size_t) NT), 1u, 1u, (size_t) NT),
+                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                        q4k_nc_seal4_dot<NT>(q4_item(ndi), nullptr, sd);
+                    });
+            });
+            break;
+        }
+        case q4_nc_q8_float_gemv: {
+            if (a.T <= 0 || a.E <= 0 || a.D <= 0) return;
+            if (a.T > 8 || (a.D & 31) != 0 || a.w == nullptr || a.x == nullptr || a.out == nullptr) {
+                throw q4::error("nc_ext: q8_float_gemv invalid args");
+            }
+            q4a_q8_float_gemv qg{};
+            qg.w      = reinterpret_cast<const uint8_t *>(a.w);
+            qg.x      = a.x;
+            qg.y      = a.out;
+            qg.n_rows = a.T;
+            qg.n_out  = a.E;
+            qg.n_in   = a.D;
+            constexpr int NT = q4k_q8f_nt;
+            q.submit([&](sycl::handler & h) {
+                h.parallel_for<q4s_k_nc_q8_float_gemv<NT>>(
+                    q4s_range(nc_ceil((size_t) a.E, 16u), 1u, 1u, (size_t) NT),
+                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                        q4k_nc_q8_float_gemv<NT>(q4_item(ndi), nullptr, qg);
+                    });
+            });
+            break;
+        }
+        case q4_nc_dhead_put_q8: {
+            if (a.E <= 0 || a.D <= 0) return;
+            if ((a.D & 31) != 0 || a.w == nullptr || a.sel_idx == nullptr || a.out == nullptr) {
+                throw q4::error("nc_ext: dhead_put_q8 invalid args");
+            }
+            q4a_dhead_put_q8 dh{};
+            dh.src_q8   = reinterpret_cast<const uint8_t *>(a.w);
+            dh.pick_ids = a.sel_idx;
+            dh.dst_bf16 = reinterpret_cast<uint16_t *>(a.out);
+            dh.k_vocab  = a.E;
+            dh.dim      = a.D;
+            const size_t nb = (size_t) (a.D / 32);
+            constexpr int NT = q4k_dhead_q8_nt;
+            q.submit([&](sycl::handler & h) {
+                h.parallel_for<q4s_k_nc_dhead_put_q8<NT>>(
+                    q4s_range(nc_ceil(nb, (size_t) NT), (size_t) a.E, 1u, (size_t) NT),
+                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                        q4k_nc_dhead_put_q8<NT>(q4_item(ndi), nullptr, dh);
+                    });
+            });
+            break;
+        }
         default:
             throw q4::error("nc_ext: unknown op " + std::to_string(a.op));
     }
@@ -695,20 +985,45 @@ void q4s_nc_ext_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_nc_wide_write<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_wide_write<256>");
     q4s_check_kernel<q4s_k_nc_sq_relu_clamp<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_sq_relu_clamp<256>");
     q4s_check_kernel<q4s_k_nc_gdp_conv_silu<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_gdp_conv_silu<256>");
+    q4s_check_kernel<q4s_k_nc_gdp_conv_silu_pf<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_gdp_conv_silu_pf<256>");
+    q4s_check_kernel<q4s_k_nc_gdp_conv_ring_tail<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_gdp_conv_ring_tail<256>");
     q4s_check_kernel<q4s_k_nc_l2_head_norm<q4k_nc_gdp_nt>>(q, q4k_nc_gdp_nt, "q4k_nc_l2_head_norm<128>");
     q4s_check_kernel<q4s_k_nc_gdp_step<q4k_nc_gdp_nt>>(q, q4k_nc_gdp_nt, "q4k_nc_gdp_step<128>");
     q4s_check_kernel<q4s_k_nc_rms_mul_silu<q4k_nc_gdp_nt>>(q, q4k_nc_gdp_nt, "q4k_nc_rms_mul_silu<128>");
     q4s_check_kernel<q4s_k_nc_dsa_kv_append<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_dsa_kv_append<256>");
     q4s_check_kernel<q4s_k_nc_dsa_score<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_dsa_score<256>");
+    q4s_check_kernel<q4s_k_nc_dsa_score_fast<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_dsa_score_fast<256>");
     q4s_check_kernel<q4s_k_nc_dsa_topk<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_dsa_topk<256>");
+    q4s_check_kernel<q4s_k_nc_dsa_topk_fast<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_dsa_topk_fast<256>");
     q4s_check_kernel<q4s_k_nc_dsa_attn<q4k_nc_gdp_nt>>(q, q4k_nc_gdp_nt, "q4k_nc_dsa_attn<128>");
     q4s_check_kernel<q4s_k_nc_moe_route<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_moe_route<256>");
     q4s_check_kernel<q4s_k_nc_moe_accum_add<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_moe_accum_add<256>");
     q4s_check_kernel<q4s_k_nc_moe_w2_combine<q4k_nc_nt>>(q, q4k_nc_nt, "q4s_nc_moe_w2_combine<256>");
+    q4s_check_kernel<q4s_k_nc_seal4_pack<q4k_seal4_nt>>(q, q4k_seal4_nt, "q4k_nc_seal4_pack<256>");
+    q4s_check_kernel<q4s_k_nc_seal4_unpack<q4k_seal4_nt>>(q, q4k_seal4_nt, "q4k_nc_seal4_unpack<256>");
+    q4s_check_kernel<q4s_k_nc_seal4_dot<q4k_seal4_nt>>(q, q4k_seal4_nt, "q4k_nc_seal4_dot<256>");
+    q4s_check_kernel<q4s_k_nc_q8_float_gemv<q4k_q8f_nt>>(q, q4k_q8f_nt, "q4k_nc_q8_float_gemv<256>");
+    q4s_check_kernel<q4s_k_nc_dhead_put_q8<q4k_dhead_q8_nt>>(q, q4k_dhead_q8_nt, "q4k_nc_dhead_put_q8<256>");
 #if Q4_SYCL_SG == 16
     q4s_check_kernel<q4s_k_nc_moe_w1_sg16<q4::T_MXFP4>>(q, 128u, "q4s_nc_moe_w1_sg16<MXFP4>");
     q4s_check_kernel<q4s_k_nc_moe_w1_sg16<q4::T_Q8_0>>(q, 128u, "q4s_nc_moe_w1_sg16<Q8_0>");
+    q4s_check_kernel<q4s_k_nc_moe_w1_sg16<q4::T_IQ3_S>>(q, 128u, "q4s_nc_moe_w1_sg16<IQ3_S>");
+    q4s_check_kernel<q4s_k_nc_moe_w1_sg16<q4::T_IQ2_S>>(q, 128u, "q4s_nc_moe_w1_sg16<IQ2_S>");
+    q4s_check_kernel<q4s_k_nc_moe_w1_sg16<q4::T_IQ3_XXS>>(q, 128u, "q4s_nc_moe_w1_sg16<IQ3_XXS>");
+    q4s_check_kernel<q4s_k_nc_moe_w1_sg16<q4::T_IQ2_XXS>>(q, 128u, "q4s_nc_moe_w1_sg16<IQ2_XXS>");
+    q4s_check_kernel<q4s_k_nc_moe_w1_sg16<q4::T_IQ4_XS>>(q, 128u, "q4s_nc_moe_w1_sg16<IQ4_XS>");
+    q4s_check_kernel<q4s_k_nc_moe_w1_sg16<q4::T_Q4_K>>(q, 128u, "q4s_nc_moe_w1_sg16<Q4_K>");
+    q4s_check_kernel<q4s_k_nc_moe_w1_sg16<q4::T_Q5_K>>(q, 128u, "q4s_nc_moe_w1_sg16<Q5_K>");
+    q4s_check_kernel<q4s_k_nc_moe_w1_sg16<q4::T_Q6_K>>(q, 128u, "q4s_nc_moe_w1_sg16<Q6_K>");
     q4s_check_kernel<q4s_k_nc_moe_w2_sg16<q4::T_MXFP4>>(q, 128u, "q4s_nc_moe_w2_sg16<MXFP4>");
     q4s_check_kernel<q4s_k_nc_moe_w2_sg16<q4::T_Q8_0>>(q, 128u, "q4s_nc_moe_w2_sg16<Q8_0>");
+    q4s_check_kernel<q4s_k_nc_moe_w2_sg16<q4::T_IQ3_S>>(q, 128u, "q4s_nc_moe_w2_sg16<IQ3_S>");
+    q4s_check_kernel<q4s_k_nc_moe_w2_sg16<q4::T_IQ2_S>>(q, 128u, "q4s_nc_moe_w2_sg16<IQ2_S>");
+    q4s_check_kernel<q4s_k_nc_moe_w2_sg16<q4::T_IQ3_XXS>>(q, 128u, "q4s_nc_moe_w2_sg16<IQ3_XXS>");
+    q4s_check_kernel<q4s_k_nc_moe_w2_sg16<q4::T_IQ2_XXS>>(q, 128u, "q4s_nc_moe_w2_sg16<IQ2_XXS>");
+    q4s_check_kernel<q4s_k_nc_moe_w2_sg16<q4::T_IQ4_XS>>(q, 128u, "q4s_nc_moe_w2_sg16<IQ4_XS>");
+    q4s_check_kernel<q4s_k_nc_moe_w2_sg16<q4::T_Q4_K>>(q, 128u, "q4s_nc_moe_w2_sg16<Q4_K>");
+    q4s_check_kernel<q4s_k_nc_moe_w2_sg16<q4::T_Q5_K>>(q, 128u, "q4s_nc_moe_w2_sg16<Q5_K>");
+    q4s_check_kernel<q4s_k_nc_moe_w2_sg16<q4::T_Q6_K>>(q, 128u, "q4s_nc_moe_w2_sg16<Q6_K>");
 #endif
 }

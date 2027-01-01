@@ -131,6 +131,16 @@ inline uint64_t tp_pool_resolve_watchdog_ms(const char * ms_env, const char * s_
     return bounded_def;
 }
 
+// Strict parser for MAYA_TP_WORKER_SPIN_US: bounded spin window in microseconds (0 disables spinning,
+// clamped at 50,000 us = 50 ms so idle pools always sleep with 0% CPU).
+inline uint32_t tp_pool_resolve_spin_us(const char * e, uint32_t default_us = 2000u) noexcept {
+    uint64_t v = 0u;
+    if (!tp_pool_try_parse_u64_strict(e, v)) {
+        return default_us;
+    }
+    return (v > 50000ull) ? 50000u : static_cast<uint32_t>(v);
+}
+
 class TpWorkerPool {
 public:
     using TestPauseHook    = std::function<void(size_t rank, uint64_t gen)>;
@@ -151,6 +161,8 @@ public:
             tp_pool_resolve_watchdog_ms(std::getenv("MAYA_TP_WORKER_WATCHDOG_MS"),
                                         std::getenv("MAYA_Q4_WATCHDOG_S"), 30000u),
             std::memory_order_release);
+        spin_us_.store(tp_pool_resolve_spin_us(std::getenv("MAYA_TP_WORKER_SPIN_US"), 2000u),
+                       std::memory_order_release);
     }
     ~TpWorkerPool() { shutdown(); }
 
@@ -190,7 +202,16 @@ public:
     void set_test_spin_iters(int iters) {
         std::lock_guard<std::mutex> lk(run_mu_);
         std::lock_guard<std::mutex> mlk(mu_);
-        test_spin_iters_ = (iters >= 0) ? iters : 2000;
+        test_spin_iters_            = (iters >= 0) ? iters : 2000;
+        test_spin_iters_overridden_ = true;
+    }
+
+    void set_spin_us(uint32_t us) noexcept {
+        spin_us_.store((us > 50000u) ? 50000u : us, std::memory_order_release);
+    }
+
+    uint32_t spin_us() const noexcept {
+        return spin_us_.load(std::memory_order_acquire);
     }
 
     // A01: Watchdog & escalation settings use lock-free atomics and immutable shared_ptr<const EscalationConfig>
@@ -595,20 +616,55 @@ private:
         for (;;) {
             uint64_t req = ws->req_gen.load(std::memory_order_acquire);
             if (req == seen_gen) {
-                int spin_limit = 2000;
+                int              spin_limit      = 2000;
+                bool             spin_overridden = false;
                 TestPreSleepHook pre_sleep_copy;
                 TestPreSleepHook wait_lock_copy;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
-                    spin_limit     = test_spin_iters_;
-                    pre_sleep_copy = test_pre_sleep_hook_;
-                    wait_lock_copy = test_wait_lock_hook_;
+                    spin_limit      = test_spin_iters_;
+                    spin_overridden = test_spin_iters_overridden_;
+                    pre_sleep_copy  = test_pre_sleep_hook_;
+                    wait_lock_copy  = test_wait_lock_hook_;
                 }
-                for (int spin = 0; spin < spin_limit; ++spin) {
-                    if (stop_.load(std::memory_order_acquire)) return;
-                    req = ws->req_gen.load(std::memory_order_acquire);
-                    if (req != seen_gen) break;
-                    tp_pool_cpu_pause();
+                const uint32_t spin_us = spin_us_.load(std::memory_order_acquire);
+                const bool use_timed_spin =
+                    !spin_overridden && !pre_sleep_copy && !wait_lock_copy && spin_us > 0u;
+                if (use_timed_spin) {
+                    // Fast initial pause spin without clock overhead, then bounded steady_clock window
+                    // (default 2000 us) so TP workers stay warm across inter-layer gaps without futex
+                    // wake storms while still sleeping cleanly with 0% idle CPU once work ends.
+                    for (int spin = 0; spin < 256; ++spin) {
+                        if (stop_.load(std::memory_order_acquire)) return;
+                        req = ws->req_gen.load(std::memory_order_acquire);
+                        if (req != seen_gen) break;
+                        tp_pool_cpu_pause();
+                    }
+                    if (req == seen_gen) {
+                        const auto t_spin0 = std::chrono::steady_clock::now();
+                        uint32_t   iters   = 0u;
+                        while (!stop_.load(std::memory_order_acquire)) {
+                            req = ws->req_gen.load(std::memory_order_acquire);
+                            if (req != seen_gen) break;
+                            tp_pool_cpu_pause();
+                            if ((++iters & 255u) == 0u) {
+                                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                    std::chrono::steady_clock::now() - t_spin0)
+                                                    .count();
+                                if (us >= static_cast<int64_t>(spin_us)) break;
+                            }
+                        }
+                        if (stop_.load(std::memory_order_acquire)) return;
+                    }
+                } else {
+                    const int eff_spin_limit =
+                        (spin_overridden || pre_sleep_copy || wait_lock_copy) ? spin_limit : 0;
+                    for (int spin = 0; spin < eff_spin_limit; ++spin) {
+                        if (stop_.load(std::memory_order_acquire)) return;
+                        req = ws->req_gen.load(std::memory_order_acquire);
+                        if (req != seen_gen) break;
+                        tp_pool_cpu_pause();
+                    }
                 }
                 if (req == seen_gen) {
                     if (pre_sleep_copy) {
@@ -873,6 +929,7 @@ private:
     std::atomic<uint64_t>                    last_escalated_gen_{0u};
     std::atomic<uint64_t>                    last_fired_gen_{0u};
     std::atomic<uint64_t>                    watchdog_ms_{30000u};
+    std::atomic<uint32_t>                    spin_us_{2000u};
     std::atomic<bool>                        test_fail_supervisor_spawn_{false};
     uint64_t                                 dispatch_gen_       = 0u;
     std::shared_ptr<const EscalationConfig>  escalation_cfg_;
@@ -886,8 +943,9 @@ private:
     std::chrono::steady_clock::time_point    sup_start_{};
     std::chrono::steady_clock::time_point    sup_deadline_{};
     std::chrono::steady_clock::time_point    sup_escalation_deadline_{};
-    int                                      test_fail_spawn_at_ = -1;
-    int                                      test_spin_iters_    = 2000;
+    int                                      test_fail_spawn_at_         = -1;
+    int                                      test_spin_iters_            = 2000;
+    bool                                     test_spin_iters_overridden_ = false;
     TestPauseHook                            test_pause_hook_;
     TestPreSleepHook                         test_pre_sleep_hook_;
     TestPreSleepHook                         test_wait_lock_hook_;

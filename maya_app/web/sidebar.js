@@ -1,153 +1,122 @@
 // SPDX-License-Identifier: MIT
 // Spec: docs/maya-core/spec/web-ui.md
 
-import { html, useEffect, useState } from "./preact.js";
+import { html, useEffect, useRef, useState } from "./preact.js";
 import { fmtNumber, fmtUsd } from "./lib.js";
 import { t } from "./i18n.js";
-import { setActiveView, setSidebarOpen, useStore } from "./state.js";
+import { familyProfile, setActiveView, setSidebarCollapsed, setSidebarOpen, useStore } from "./state.js";
 import { createChat, deleteChat, selectChat, togglePinChat } from "./chats.js";
 import { refreshSavings, refreshUsage, resetSavings } from "./server.js";
-import { Button, Icon, Modal } from "./ui.js";
+import { Button, FamilyLogo, Icon, Modal, ModelStatus } from "./ui.js";
 
 const NAV_ITEMS = [
-  { id: "chat", labelKey: "nav.chat", icon: "chat" },
-  { id: "monitor", labelKey: "nav.monitor", icon: "activity" },
   { id: "models", labelKey: "nav.models", icon: "boxes" },
+  { id: "monitor", labelKey: "nav.monitor", icon: "activity" },
   { id: "settings", labelKey: "nav.settings", icon: "settings" },
 ];
 
-export function Sidebar() {
+function ChatRow({ chat, current }) {
+  const title = chat.title || t("nav.untitled");
+  return html`
+    <div class=${"row" + (current ? " is-current" : "")}>
+      <button type="button" class="row__open" aria-current=${current ? "true" : undefined}
+        title=${title} onClick=${() => { selectChat(chat.id); setActiveView("chat"); }}>
+        ${title}
+      </button>
+      ${chat.messages.at(-1)?.streaming && html`<span class="answer__live-dot" aria-label=${t("chat.generating")}></span>`}
+      <div class="row__tools">
+        <${Button} variant="ghost" size="icon" icon=${chat.pinned ? "pin-off" : "pin"}
+          title=${t(chat.pinned ? "nav.unpin" : "nav.pin")} onClick=${() => togglePinChat(chat.id)} />
+        <${Button} variant="ghost" size="icon" icon="trash" title=${t("nav.delete")}
+          onClick=${() => window.confirm(t("nav.confirm")) && deleteChat(chat.id)} />
+      </div>
+    </div>
+  `;
+}
+
+export function Sidebar({ mobile }) {
   const s = useStore();
   const [query, setQuery] = useState("");
+  const [searching, setSearching] = useState(false);
   const [savingsModal, setSavingsModal] = useState(false);
+  const search = useRef(null);
+  const hidden = mobile ? !s.sidebarOpen : s.sidebarCollapsed;
+  const model = s.health?.model;
 
+  useEffect(() => { refreshSavings(); }, []);
   useEffect(() => {
-    refreshSavings();
-  }, []);
+    if (searching && !hidden) search.current?.focus();
+  }, [searching, hidden]);
 
   const needle = query.trim().toLowerCase();
-  const filtered = needle
-    ? s.chats.filter((c) => (c.title || "").toLowerCase().includes(needle))
-    : s.chats;
-
-  const totalUsd = s.savings ? s.savings.total_usd : (s.metrics && s.metrics.savings ? s.metrics.savings.total_usd : 0);
+  const filtered = needle ? s.chats.filter((c) => c.title?.toLowerCase().includes(needle)) : s.chats;
+  const totalUsd = s.savings?.total_usd ?? s.metrics?.savings?.total_usd ?? 0;
+  const closeSearch = () => { setSearching(false); setQuery(""); };
 
   return html`
-    ${s.sidebarOpen ? html`
-      <div class="me-drawer-backdrop" onClick=${() => setSidebarOpen(false)}></div>
-    ` : null}
-    <aside id="navigation" role=${s.sidebarOpen ? "dialog" : undefined}
-      aria-modal=${s.sidebarOpen ? "true" : undefined} aria-label=${t("nav.navigation")} class=${"me-sidebar" + (s.sidebarOpen ? " me-sidebar-open" : "")}>
-      <div class="me-brand">
-        <img class="me-brand-logo" src="web/icon-192.png" alt="" />
-        <div class="me-spacer">
-          <div class="me-brand-name">MayaEngine</div>
-          <div class="me-brand-tag">${t("nav.local")}</div>
-        </div>
-        <${Button}
-          variant="ghost"
-          size="icon"
-          icon="close"
-          title=${t("nav.close")}
-          onClick=${() => setSidebarOpen(false)}
-        />
+    <aside id="navigation" role=${s.sidebarOpen ? "dialog" : undefined} hidden=${hidden}
+      aria-modal=${s.sidebarOpen ? "true" : undefined} aria-label=${t("nav.navigation")} class="side">
+      <div class="side__head">
+        <span class="side__brand"><img src="web/icon-192.png" width="30" height="30" alt="" />Maya</span>
+        <${Button} variant="ghost" size="icon" icon=${mobile ? "close" : "panel-left"} title=${t("nav.close")}
+          onClick=${() => mobile ? setSidebarOpen(false) : setSidebarCollapsed(true)} />
       </div>
-
-      <nav class="me-nav" aria-label=${t("nav.main")}>
+      <nav aria-label=${t("nav.main")}>
+        <button type="button" class="nav-item" onClick=${() => {
+          closeSearch();
+          createChat();
+          setActiveView("chat");
+        }}>
+          <${Icon} name="new-chat" /><span>${t("nav.new")}</span>
+        </button>
+        ${searching ? html`
+          <div class="side__search">
+            <${Icon} name="search" />
+            <input ref=${search} type="search" placeholder=${t("nav.search")} aria-label=${t("nav.filter")}
+              value=${query} onInput=${(ev) => setQuery(ev.target.value)}
+              onKeyDown=${(ev) => { if (ev.key === "Escape") { ev.stopPropagation(); closeSearch(); } }} />
+            <${Button} variant="ghost" size="icon" icon="close" title=${t("common.close")} onClick=${closeSearch} />
+          </div>
+        ` : html`
+          <button type="button" class="nav-item" onClick=${() => setSearching(true)}>
+            <${Icon} name="search" /><span>${t("nav.search")}</span>
+          </button>
+        `}
         ${NAV_ITEMS.map((item) => html`
-          <button
-            key=${item.id}
-            type="button"
-            class="me-nav-btn"
-            aria-current=${s.view === item.id ? "page" : undefined}
-            onClick=${() => setActiveView(item.id)}
-          >
-            <${Icon} name=${item.icon} />
-            <span>${t(item.labelKey)}</span>
+          <button key=${item.id} type="button" class="nav-item"
+            aria-current=${(s.settingsOpen ? "settings" : s.view) === item.id ? "page" : undefined}
+            onClick=${() => setActiveView(item.id)}>
+            <${Icon} name=${item.icon} /><span>${t(item.labelKey)}</span>
           </button>
         `)}
       </nav>
-
-      <div class="me-chat-rail-actions">
-        <${Button}
-          variant="primary"
-          size="sm"
-          icon="new-chat"
-          onClick=${() => {
-            createChat();
-            setActiveView("chat");
-          }}
-        >
-          ${t("nav.new")}
-        </${Button}>
-        <input
-          class="me-input"
-          type="search"
-          placeholder=${t("nav.search")}
-          aria-label=${t("nav.filter")}
-          value=${query}
-          onInput=${(ev) => setQuery(ev.target.value)}
-        />
-      </div>
-
-      <div class="me-chat-list" role="list">
-        ${filtered.length === 0 ? html`
-          <div class="me-empty">
-            <span class="me-muted">${needle ? t("nav.noResults") : t("nav.empty")}</span>
-          </div>
-        ` : filtered.map((chat) => {
-          const active = s.view === "chat" && chat.id === s.activeChatId;
-          const displayTitle = chat.title || t("nav.untitled");
-          return html`
-            <div
-              key=${chat.id}
-              role="listitem"
-              class=${"me-chat-item" + (active ? " me-chat-item-active" : "")}
-            >
-              <button type="button" class="me-chat-link" aria-current=${active ? "true" : undefined}
-                title=${displayTitle} onClick=${() => {
-                  selectChat(chat.id);
-                  setActiveView("chat");
-                }}>
-                <${Icon} name=${chat.pinned ? "pin" : "chat"} />
-                <span class="me-chat-item-title">${displayTitle}</span>
-              </button>
-              <div class="me-chat-item-tools">
-                <${Button}
-                  variant="ghost"
-                  size="sm"
-                  icon=${chat.pinned ? "pin-off" : "pin"}
-                  title=${chat.pinned ? t("nav.unpin") : t("nav.pin")}
-                  onClick=${() => togglePinChat(chat.id)}
-                />
-                <${Button}
-                  variant="ghost"
-                  size="sm"
-                  icon="trash"
-                  title=${t("nav.delete")}
-                  onClick=${() => window.confirm(t("nav.confirm")) && deleteChat(chat.id)}
-                />
-              </div>
-            </div>
-          `;
+      <div class="side__list">
+        ${[true, false].map((pinned) => {
+          const rows = filtered.filter((c) => Boolean(c.pinned) === pinned);
+          if (!rows.length) return null;
+          return html`<div class="side__label">${t(pinned ? "nav.pinned" : "nav.recent")}</div>
+            ${rows.map((chat) => html`<${ChatRow} key=${chat.id} chat=${chat}
+              current=${s.view === "chat" && chat.id === s.activeChatId} />`)}`;
         })}
+        ${!filtered.length && html`<div class="side__note">${t(needle ? "nav.noResults" : "nav.empty")}</div>`}
       </div>
-
-      <div class="me-rail-foot">
-        <${Button}
-          variant="ghost"
-          size="sm"
-          icon="dollar"
-          title=${t("savings.view")}
-          onClick=${() => {
-            refreshSavings();
-            setSavingsModal(true);
-          }}
-        >
-          ${s.view === "settings" ? t("savings.estimate") : t("savings.amount", { amount: fmtUsd(totalUsd) })}
-        </${Button}>
+      <div class="side__foot">
+        <button type="button" class="saved__line" title=${t("savings.view")}
+          onClick=${() => { refreshSavings(); setSavingsModal(true); }}>
+          <span class="saved__icon"><${Icon} name="dollar" /></span>
+          <span class="saved__text">${t("savings.amount", { amount: fmtUsd(totalUsd) })}</span>
+          <${Icon} name="chevron-right" />
+        </button>
+        <button type="button" class="status-card" title=${t("nav.monitor")} onClick=${() => setActiveView("monitor")}>
+          <${FamilyLogo} model=${model} />
+          <span class="status-card__text">
+            <b>${model ? familyProfile(model).label : "MayaEngine"}</b>
+            <${ModelStatus} health=${s.health} />
+          </span>
+        </button>
       </div>
-
+    </aside>
+    ${s.sidebarOpen && html`<div class="me-drawer-backdrop" onClick=${() => setSidebarOpen(false)}></div>`}
       <${Modal}
         open=${savingsModal}
         title=${t("savings.title")}
@@ -183,6 +152,6 @@ export function Sidebar() {
           </div>
         ` : html`<p class="me-muted">${t("savings.empty")}</p>`}
       </${Modal}>
-    </aside>
+
   `;
 }

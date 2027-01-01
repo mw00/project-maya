@@ -484,6 +484,20 @@ template <int NT> __global__ void Q4_CUDA_LB(NT, 4) q4k_nc_gdp_step_pf64_entry(c
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_nc_gdp_step_pf64_body<NT>(q4_item(), lds, a);
 }
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+template <int NT>
+__global__ void Q4_CUDA_LB(NT, 2)
+    q4k_nc_gdp_wy_mat_entry(const q4a_nc a, float * wy_base, int32_t t_base, int32_t T_wave) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_nc_gdp_wy_mat_body<NT>(q4_item(), lds, a, wy_base, t_base, T_wave);
+}
+template <int NT>
+__global__ void Q4_CUDA_LB(NT, 2)
+    q4k_nc_gdp_wy_state_entry(const q4a_nc a, const float * wy_base, int32_t t_base, int32_t T_wave) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_nc_gdp_wy_state_body<NT>(q4_item(), lds, a, wy_base, t_base, T_wave);
+}
+#endif
 template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_l2_head_norm_entry(const q4a_nc a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_nc_l2_head_norm_body<NT>(q4_item(), lds, a);
@@ -504,7 +518,8 @@ template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_dsa_score_entry(const
 }
 #if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
 template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_dsa_score_fast_entry(const q4a_nc a) {
-    q4k_nc_dsa_score_fast_body<NT>(q4_item(), a);
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_nc_dsa_score_fast_body<NT>(q4_item(), lds, a);
 }
 #endif
 template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_dsa_topk_entry(const q4a_nc a) {
@@ -513,7 +528,8 @@ template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_dsa_topk_entry(const 
 }
 #if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
 template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_dsa_topk_fast_entry(const q4a_nc a) {
-    q4k_nc_dsa_topk_fast_body<NT>(q4_item(), a);
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_nc_dsa_topk_fast_body<NT>(q4_item(), lds, a);
 }
 #endif
 template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_dsa_attn_entry(const q4a_nc a) {
@@ -526,6 +542,10 @@ template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_dsa_attn_split_part_e
 }
 template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_dsa_attn_split_reduce_entry(const q4a_nc a) {
     q4k_nc_dsa_attn_split_reduce_body<NT>(q4_item(), a);
+}
+template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_dsa_attn_pf_entry(const q4a_nc a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_nc_dsa_attn_pf_body<NT>(q4_item(), lds, a);
 }
 #endif
 template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_moe_route_entry(const q4a_nc a) {
@@ -551,7 +571,7 @@ template <int NT, uint32_t TYPE> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_moe_w2
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_nc_moe_w2_accum_fast_body<NT, TYPE>(q4_item(), lds, a);
 }
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
 template <int NT>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_nc_quant_q8p1_rows_entry(const float * x_base, int32_t n_in, int32_t n_slots,
                                                                   float * q_buf, uint64_t q_row_f, bool need_sum) {
@@ -698,8 +718,10 @@ void q4g_nc_ext(q4g_stream_t s, const q4a_nc & a, float * scratch, uint64_t scra
             if (a.ID <= 0 || a.IH <= 0) throw q4::error("nc_ext: dsa_score invalid ID/IH");
 #if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
             if (a.IH <= 64 && (a.ID & 3) == 0 && a.IH * a.ID <= 4096) {
+                const size_t lds = (((size_t) a.IH * (size_t) a.ID * sizeof(float) + 15u) & ~(size_t) 15u) +
+                                   (((size_t) a.IH * sizeof(float) + 15u) & ~(size_t) 15u);
                 Q4_LAUNCH((&q4k_nc_dsa_score_fast_entry<q4k_nc_nt>),
-                          dim3(ceil_u((size_t) max_kv, q4k_nc_nt), (unsigned) a.T), dim3(q4k_nc_nt), 0, s, a);
+                          dim3(ceil_u((size_t) max_kv, q4k_nc_nt), (unsigned) a.T), dim3(q4k_nc_nt), lds, s, a);
                 break;
             }
 #endif
@@ -712,7 +734,11 @@ void q4g_nc_ext(q4g_stream_t s, const q4a_nc & a, float * scratch, uint64_t scra
             if (a.top_k <= 0) throw q4::error("nc_ext: dsa_topk top_k must be positive");
 #if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
             if (a.top_k <= 2048) {
-                Q4_LAUNCH((&q4k_nc_dsa_topk_fast_entry<q4k_nc_nt>), dim3((unsigned) a.T), dim3(q4k_nc_nt), 0, s, a);
+                const size_t lds = (((size_t) 2048u * sizeof(uint32_t) + 15u) & ~(size_t) 15u) +
+                                   (((size_t) 2048u * sizeof(int32_t) + 15u) & ~(size_t) 15u) +
+                                   (((size_t) 16u * sizeof(uint32_t) + 15u) & ~(size_t) 15u) +
+                                   (((size_t) 8u * sizeof(uint32_t) + 15u) & ~(size_t) 15u);
+                Q4_LAUNCH((&q4k_nc_dsa_topk_fast_entry<q4k_nc_nt>), dim3((unsigned) a.T), dim3(q4k_nc_nt), lds, s, a);
                 break;
             }
 #endif
@@ -763,15 +789,13 @@ void q4g_nc_ext(q4g_stream_t s, const q4a_nc & a, float * scratch, uint64_t scra
             }
             const bool can_fast_shape =
                 (a.mode == 1) && (a.T >= 1 && a.T <= 8) && ((a.w_d.n_in & 31) == 0) && (a.w_d.n_in <= 2048) &&
-                (a.w_d.row_bytes > 0u) && ((a.w_d.type != q4::T_MXFP4) || (32u * a.w_d.row_bytes <= 16384u));
+                (a.w_d.row_bytes > 0u);
             if (can_fast_shape) {
                 void (*kf)(const q4a_nc) = nullptr;
                 bool need_s  = false;
-                bool stage_w = false;
                 switch (a.w_d.type) {
                     case q4::T_MXFP4:
-                        kf      = &q4k_nc_moe_w1_sqrelu_fast_entry<q4k_nc_nt, q4::T_MXFP4>;
-                        stage_w = true;
+                        kf = &q4k_nc_moe_w1_sqrelu_fast_entry<q4k_nc_nt, q4::T_MXFP4>;
                         break;
 #define Q4NC_W1F_CASE(T)                                                               \
     case q4::T_##T:                                                                    \
@@ -788,11 +812,8 @@ void q4g_nc_ext(q4g_stream_t s, const q4a_nc & a, float * scratch, uint64_t scra
                     const size_t qlds = ((nb * 8u * sizeof(int) + 15u) & ~(size_t) 15u) +
                                         ((nb * sizeof(float) + 15u) & ~(size_t) 15u) +
                                         (need_s ? ((nb * sizeof(float) + 15u) & ~(size_t) 15u) : 0u);
-                    const size_t wlds = stage_w
-                                            ? ((((size_t) 32u * (size_t) a.w_d.row_bytes + 31u) & ~(size_t) 15u) + 16u)
-                                            : 0u;
                     Q4_LAUNCH(kf, dim3(ceil_u((size_t) a.w_d.n_out, 32u), (unsigned) a.top_k, (unsigned) a.T),
-                              dim3(q4k_nc_nt), qlds + wlds, s, a);
+                              dim3(q4k_nc_nt), qlds, s, a);
                     break;
                 }
             }
@@ -816,21 +837,14 @@ void q4g_nc_ext(q4g_stream_t s, const q4a_nc & a, float * scratch, uint64_t scra
                 !a.out) {
                 throw q4::error("nc_ext: moe_w2_accum invalid args");
             }
-#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
-            if (maya::rdna_h41i::try_nc_moe_w2_rdna(reinterpret_cast<void *>(s), a)) {
-                break;
-            }
-#endif
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
             if (scratch != nullptr && scratch_floats > 0u && a.mode == 1 && a.T >= 1 && a.T <= 8 && a.top_k >= 2 &&
                 (a.w_d.n_in & 31) == 0 && a.w_d.n_in >= 512 && a.w_d.n_in <= 8192 && a.w_d.row_bytes > 0u) {
                 void (*kp)(const q4a_nc, int32_t, int32_t, const float *, uint64_t, float *) = nullptr;
                 bool need_s  = false;
-                bool stage_w = false;
                 switch (a.w_d.type) {
                     case q4::T_MXFP4:
-                        kp      = &q4k_nc_moe_w2_part_entry<q4k_nc_nt, q4::T_MXFP4>;
-                        stage_w = true;
+                        kp = &q4k_nc_moe_w2_part_entry<q4k_nc_nt, q4::T_MXFP4>;
                         break;
 #define Q4NC_W2P_CASE(T)                                                               \
     case q4::T_##T:                                                                    \
@@ -842,10 +856,9 @@ void q4g_nc_ext(q4g_stream_t s, const q4a_nc & a, float * scratch, uint64_t scra
                     default:
                         break;
                 }
-                const size_t wlds = stage_w ? ((((size_t) 8u * (size_t) a.w_d.row_bytes + 31u) & ~(size_t) 15u) + 16u) : 0u;
                 const uint64_t q_row_f = q4k_nc_w2_par_qrow_floats(a.w_d.n_in);
                 const uint64_t per_tok = (uint64_t) a.top_k * (q_row_f + (uint64_t) a.w_d.n_out);
-                if (kp != nullptr && wlds <= (size_t) Q4_LDS_MAX && per_tok > 0u && scratch_floats >= per_tok) {
+                if (kp != nullptr && per_tok > 0u && scratch_floats >= per_tok) {
                     const int32_t tc_max = (int32_t) std::min<uint64_t>((uint64_t) a.T, scratch_floats / per_tok);
                     for (int32_t t0 = 0; t0 < a.T; t0 += tc_max) {
                         const int32_t  tc      = (a.T - t0 < tc_max) ? (a.T - t0) : tc_max;
@@ -856,7 +869,7 @@ void q4g_nc_ext(q4g_stream_t s, const q4a_nc & a, float * scratch, uint64_t scra
                         Q4_LAUNCH((&q4k_nc_quant_q8p1_rows_entry<q4k_nc_nt>), dim3((unsigned) n_slots),
                                   dim3(q4k_nc_nt), 0, s, x_base, a.w_d.n_in, n_slots, q_buf, q_row_f, need_s);
                         Q4_LAUNCH(kp, dim3(ceil_u((size_t) a.w_d.n_out, 8u), (unsigned) a.top_k, (unsigned) tc),
-                                  dim3(q4k_nc_nt), wlds, s, a, t0, tc, q_buf, q_row_f, p_buf);
+                                  dim3(q4k_nc_nt), 0, s, a, t0, tc, q_buf, q_row_f, p_buf);
                         Q4_LAUNCH((&q4k_nc_moe_w2_reduce_entry<q4k_nc_nt>),
                                   dim3(ceil_u((size_t) a.w_d.n_out, q4k_nc_nt), (unsigned) tc),
                                   dim3(q4k_nc_nt), 0, s, a, t0, tc, p_buf);
@@ -867,6 +880,11 @@ void q4g_nc_ext(q4g_stream_t s, const q4a_nc & a, float * scratch, uint64_t scra
 #else
             (void) scratch;
             (void) scratch_floats;
+#endif
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+            if (maya::rdna_h41i::try_nc_moe_w2_rdna(reinterpret_cast<void *>(s), a)) {
+                break;
+            }
 #endif
             const bool can_fast_shape =
                 (a.mode == 1) && (a.T >= 1 && a.T <= 8) && ((a.w_d.n_in & 31) == 0) && (a.w_d.n_in <= 8192) &&
@@ -925,6 +943,68 @@ void q4g_nc_ext(q4g_stream_t s, const q4a_nc & a, float * scratch, uint64_t scra
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+void q4g_nc_gdp_wy(q4g_stream_t s, const q4a_nc & a, float * wy_buf, uint64_t wy_floats) {
+    if (a.T <= 0 || a.H <= 0) return;
+    if (a.D != 128 || a.VD != 64 || a.HH != 3 || wy_buf == nullptr) {
+        throw q4::error("q4g_nc_gdp_wy: requires D=128, VD=64, HH=3 and valid scratch");
+    }
+    const uint64_t blk_per_ch = (uint64_t) a.H * q4k_nc_gdp_wy_blk_floats;
+    int32_t        wave_ch    = (blk_per_ch > 0u) ? (int32_t) (wy_floats / blk_per_ch) : 0;
+    if (wave_ch > q4k_nc_gdp_wy_wave_ch) wave_ch = q4k_nc_gdp_wy_wave_ch;
+    if (wave_ch < 1) {
+        throw q4::error("q4g_nc_gdp_wy: scratch buffer too small for 1 chunk");
+    }
+    const int32_t  wave_t   = wave_ch * q4k_nc_gdp_wy_ct;
+    const size_t   lds_mat  = q4k_nc_gdp_wy_mat_lds();
+    const size_t   lds_st   = q4k_nc_gdp_wy_state_lds();
+    const unsigned grid_v   = (unsigned) ((a.VD + 31) / 32);
+    for (int32_t t_base = 0; t_base < a.T; t_base += wave_t) {
+        const int32_t T_wave = (a.T - t_base < wave_t) ? (a.T - t_base) : wave_t;
+        const int32_t nch    = (T_wave + q4k_nc_gdp_wy_ct - 1) / q4k_nc_gdp_wy_ct;
+        Q4_LAUNCH((&q4k_nc_gdp_wy_mat_entry<256>), dim3((unsigned) nch, (unsigned) a.H), dim3(256u), lds_mat, s, a,
+                  wy_buf, t_base, T_wave);
+        Q4G_CHECK(Q4G(GetLastError)());
+        Q4_LAUNCH((&q4k_nc_gdp_wy_state_entry<256>), dim3((unsigned) a.H, grid_v), dim3(256u), lds_st, s, a, wy_buf,
+                  t_base, T_wave);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+}
+
+void q4g_nc_dsa_attn_pf(q4g_stream_t s, const q4a_nc & a) {
+    if (a.T <= 0 || a.H <= 0 || a.KVH <= 0) return;
+    if ((a.D != 128 && a.D != 256) || a.d_pos != nullptr) {
+        q4g_nc_ext(s, a);
+        return;
+    }
+    int32_t t_dense = a.T;
+    if (a.sel_idx != nullptr && a.top_k > 0 && a.pos0 + a.T > a.top_k) {
+        t_dense = a.top_k - a.pos0;
+    }
+    if (t_dense < 16) {
+        q4g_nc_ext(s, a);
+        return;
+    }
+    q4a_nc a_dense  = a;
+    a_dense.T       = t_dense;
+    a_dense.sel_idx = nullptr;
+    const size_t   lds = q4k_nc_dsa_attn_pf_lds(a_dense.D);
+    const unsigned gy  = (unsigned) ((t_dense + q4k_nc_dsa_pf_bq - 1) / q4k_nc_dsa_pf_bq);
+    Q4_LAUNCH((&q4k_nc_dsa_attn_pf_entry<q4k_nc_dsa_pf_nt>), dim3((unsigned) a_dense.H, gy),
+              dim3((unsigned) q4k_nc_dsa_pf_nt), lds, s, a_dense);
+    Q4G_CHECK(Q4G(GetLastError)());
+    if (t_dense < a.T) {
+        q4a_nc a_sparse  = a;
+        a_sparse.T       = a.T - t_dense;
+        a_sparse.pos0    = a.pos0 + t_dense;
+        a_sparse.x       = a.x + (size_t) t_dense * (size_t) a.H * (size_t) a.D;
+        a_sparse.out     = a.out + (size_t) t_dense * (size_t) a.H * (size_t) a.D;
+        a_sparse.sel_idx = a.sel_idx + (size_t) t_dense * (size_t) a.top_k;
+        q4g_nc_ext(s, a_sparse);
+    }
+}
+#endif
+
 void q4g_w8_check() {
     q4g_check_kernel(&q4k_nc_wide_init_entry<q4k_nc_nt>, q4k_nc_nt, "q4k_nc_wide_init<256>");
     q4g_check_kernel(&q4k_nc_wide_read_entry<q4k_nc_nt>, q4k_nc_nt, "q4k_nc_wide_read<256>");
@@ -934,6 +1014,10 @@ void q4g_w8_check() {
     q4g_check_kernel(&q4k_nc_gdp_conv_silu_pf_entry<q4k_nc_nt>, q4k_nc_nt, "q4k_nc_gdp_conv_silu_pf<256>");
     q4g_check_kernel(&q4k_nc_gdp_conv_ring_tail_entry<q4k_nc_nt>, q4k_nc_nt, "q4k_nc_gdp_conv_ring_tail<256>");
     q4g_check_kernel(&q4k_nc_gdp_step_pf64_entry<64>, 64, "q4k_nc_gdp_step_pf64<64>");
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+    q4g_check_kernel(&q4k_nc_gdp_wy_mat_entry<256>, 256, "q4k_nc_gdp_wy_mat<256>");
+    q4g_check_kernel(&q4k_nc_gdp_wy_state_entry<256>, 256, "q4k_nc_gdp_wy_state<256>");
+#endif
     q4g_check_kernel(&q4k_nc_l2_head_norm_entry<q4k_nc_gdp_nt>, q4k_nc_gdp_nt, "q4k_nc_l2_head_norm<128>");
     q4g_check_kernel(&q4k_nc_gdp_step_entry<q4k_nc_gdp_nt>, q4k_nc_gdp_nt, "q4k_nc_gdp_step<128>");
     q4g_check_kernel(&q4k_nc_rms_mul_silu_entry<q4k_nc_gdp_nt>, q4k_nc_gdp_nt, "q4k_nc_rms_mul_silu<128>");
@@ -950,6 +1034,7 @@ void q4g_w8_check() {
 #if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4k_nc_dsa_attn_split_part_entry<q4k_nc_gdp_nt>, q4k_nc_gdp_nt, "q4k_nc_dsa_attn_split_part<128>");
     q4g_check_kernel(&q4k_nc_dsa_attn_split_reduce_entry<q4k_nc_gdp_nt>, q4k_nc_gdp_nt, "q4k_nc_dsa_attn_split_reduce<128>");
+    q4g_check_kernel(&q4k_nc_dsa_attn_pf_entry<q4k_nc_dsa_pf_nt>, q4k_nc_dsa_pf_nt, "q4k_nc_dsa_attn_pf<256>");
 #endif
     q4g_check_kernel(&q4k_nc_moe_route_entry<q4k_nc_nt>, q4k_nc_nt, "q4k_nc_moe_route<256>");
     q4g_check_kernel(&q4k_nc_moe_accum_add_entry<q4k_nc_nt>, q4k_nc_nt, "q4k_nc_moe_accum_add<256>");
@@ -973,6 +1058,10 @@ template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_glm53_hc_pre_mix_entry(c
 template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_glm53_hc_post_entry(const q4a_glm53 a) {
     q4k_glm53_hc_post_body<NT>(q4_item(), a);
 }
+template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_glm53_hc_post_joint_rms_entry(const q4a_glm53 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_glm53_hc_post_joint_rms_body<NT>(q4_item(), lds, a);
+}
 template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_glm53_hc_mean_entry(const q4a_glm53 a) {
     q4k_glm53_hc_mean_body<NT>(q4_item(), a);
 }
@@ -990,6 +1079,13 @@ template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_glm53_kda_conv_silu_entr
 template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_glm53_kda_conv3_l2_entry(const q4a_glm53 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_glm53_kda_conv3_l2_body<NT>(q4_item(), lds, a);
+}
+template <int NT, int BT = 16> __global__ void Q4_CUDA_LB(NT, 2) q4k_glm53_kda_conv3_l2_pf_entry(const q4a_glm53 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_glm53_kda_conv3_l2_pf_body<NT, BT>(q4_item(), lds, a);
+}
+template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_glm53_kda_conv3_ring_tail_entry(const q4a_glm53 a) {
+    q4k_glm53_kda_conv3_ring_tail_body<NT>(q4_item(), a);
 }
 
 template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_glm53_kda_l2_heads_entry(const q4a_glm53 a) {
@@ -1043,7 +1139,8 @@ template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_glm53_dsa_select_entry(c
 }
 #if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
 template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_glm53_dsa_select_fast_entry(const q4a_glm53 a) {
-    q4k_glm53_dsa_select_fast_body<NT>(q4_item(), a);
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_glm53_dsa_select_fast_body<NT>(q4_item(), lds, a);
 }
 #endif
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
@@ -1151,15 +1248,22 @@ void q4g_glm53_ext(q4g_stream_t s, const q4a_glm53 & a) {
         case q4_glm53_hc_pre_mix: {
             if (a.HC < 1 || a.HC > 8) throw q4::error("glm53_ext: hc_pre_mix HC out of range 1..8");
             if (a.T <= 0 || a.E <= 0) return;
-            const size_t lds = align16((size_t) a.HC * sizeof(float));
+            const size_t lds = align16((size_t) a.HC * sizeof(float)) +
+                               ((a.x3 != nullptr) ? align16((size_t) Q4_RED_FLOATS(q4k_glm53_nt) * sizeof(float)) : 0u);
             Q4_LAUNCH((&q4k_glm53_hc_pre_mix_entry<q4k_glm53_nt>), dim3((unsigned) a.T), dim3(q4k_glm53_nt), lds, s, a);
             break;
         }
         case q4_glm53_hc_post: {
             if (a.HC < 1 || a.HC > 8) throw q4::error("glm53_ext: hc_post HC out of range 1..8");
             if (a.T <= 0 || a.E <= 0) return;
-            Q4_LAUNCH((&q4k_glm53_hc_post_entry<q4k_glm53_nt>), dim3(ceil_u((size_t) a.E, q4k_glm53_nt), (unsigned) a.T),
-                      dim3(q4k_glm53_nt), 0, s, a);
+            if (a.out2 != nullptr) {
+                const size_t lds = align16((size_t) Q4_RED_FLOATS(q4k_glm53_nt) * sizeof(float));
+                Q4_LAUNCH((&q4k_glm53_hc_post_joint_rms_entry<q4k_glm53_nt>), dim3((unsigned) a.T), dim3(q4k_glm53_nt),
+                          lds, s, a);
+            } else {
+                Q4_LAUNCH((&q4k_glm53_hc_post_entry<q4k_glm53_nt>), dim3(ceil_u((size_t) a.E, q4k_glm53_nt), (unsigned) a.T),
+                          dim3(q4k_glm53_nt), 0, s, a);
+            }
             break;
         }
         case q4_glm53_hc_mean: {
@@ -1199,8 +1303,25 @@ void q4g_glm53_ext(q4g_stream_t s, const q4a_glm53 & a) {
             if (a.CK < 1 || a.CK > 8) throw q4::error("glm53_ext: kda_conv3_l2 CK out of range 1..8");
             if (a.T <= 0 || a.H <= 0 || a.DK <= 0 || a.DK > q4k_glm53_head_nt) return;
             const size_t lds = align16((size_t) Q4_RED_FLOATS(q4k_glm53_head_nt) * sizeof(float));
-            Q4_LAUNCH((&q4k_glm53_kda_conv3_l2_entry<q4k_glm53_head_nt>), dim3((unsigned) a.H),
-                      dim3(q4k_glm53_head_nt), lds, s, a);
+            const bool   pf_ok = (a.T > 16 && a.x != nullptr && a.x2 != nullptr && a.x4 != nullptr &&
+                                  a.x != a.out && a.x2 != a.out2 && a.x4 != a.scores);
+            if (pf_ok) {
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                Q4_LAUNCH((&q4k_glm53_kda_conv3_l2_pf_entry<q4k_glm53_head_nt, 1>),
+                          dim3((unsigned) a.H, (unsigned) a.T), dim3(q4k_glm53_head_nt), lds, s, a);
+#else
+                Q4_LAUNCH((&q4k_glm53_kda_conv3_l2_pf_entry<q4k_glm53_head_nt, 16>),
+                          dim3((unsigned) a.H, ceil_u((size_t) a.T, 16u)), dim3(q4k_glm53_head_nt), lds, s, a);
+#endif
+                if (a.CK > 1 && a.state != nullptr && a.state2 != nullptr && a.state3 != nullptr) {
+                    const size_t di = (size_t) a.H * (size_t) a.DK;
+                    Q4_LAUNCH((&q4k_glm53_kda_conv3_ring_tail_entry<q4k_glm53_nt>),
+                              dim3(ceil_u(di, q4k_glm53_nt)), dim3(q4k_glm53_nt), 0, s, a);
+                }
+            } else {
+                Q4_LAUNCH((&q4k_glm53_kda_conv3_l2_entry<q4k_glm53_head_nt>), dim3((unsigned) a.H),
+                          dim3(q4k_glm53_head_nt), lds, s, a);
+            }
             break;
         }
         case q4_glm53_kda_gate: {
@@ -1309,8 +1430,8 @@ void q4g_glm53_ext(q4g_stream_t s, const q4a_glm53 & a) {
             if (a.KPOOL <= 0 || a.n_sel <= 0) throw q4::error("glm53_ext: dsa_select invalid KPOOL/n_sel");
 #if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
             if (a.top_pools > 0 && a.top_pools <= 512) {
-                Q4_LAUNCH((&q4k_glm53_dsa_select_fast_entry<q4k_glm53_nt>), dim3((unsigned) a.T), dim3(q4k_glm53_nt), 0,
-                          s, a);
+                Q4_LAUNCH((&q4k_glm53_dsa_select_fast_entry<q4k_glm53_nt>), dim3((unsigned) a.T), dim3(q4k_glm53_nt),
+                          q4a_glm53_dsa_select_fast_lds(), s, a);
                 break;
             }
 #endif
@@ -1387,7 +1508,11 @@ void q4g_glm53_ext(q4g_stream_t s, const q4a_glm53 & a) {
                 a.w_g.row_bytes > 0u && ((a.w_g.row_bytes & 1u) == 0u) &&
                 (fused || ((a.w_u.row_bytes & 1u) == 0u))) {
                 const size_t nb   = (size_t) (n_in >> 5);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                const size_t qlds = align16(nb * 8u * sizeof(int)) + align16(nb * sizeof(float));
+#else
                 const size_t qlds = align16(nb * 16u * sizeof(int)) + align16(nb * sizeof(float));
+#endif
                 Q4_LAUNCH((&q4k_glm53_moe_gu_clamp_iq2xxs_entry<q4k_glm53_nt>),
                           dim3(ceil_u((size_t) n_out, 32u), (unsigned) a.top_k, (unsigned) a.T), dim3(q4k_glm53_nt),
                           qlds, s, a);
@@ -1496,15 +1621,20 @@ void q4g_glm53_ext(q4g_stream_t s, const q4a_glm53 & a) {
             const int32_t n_in = a.w_g.n_in;
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
             if (a.mode == 1 && a.T >= 16) {
+                const auto hints      = maya::rdna_h41i::get_launch_hints(reinterpret_cast<const void *>(s));
+                const bool allow_wmma = (hints.stream == reinterpret_cast<const void *>(s))
+                                            ? (hints.fast && hints.prompt_fast)
+                                            : true;
                 q4a_hy4 ha{};
                 ha.T     = a.T;
                 ha.H     = a.H;
+                ha.mode  = a.mode;
                 ha.ldx_h = a.ldx_h;
                 ha.ldy_h = a.ldy_h;
                 ha.x     = a.x;
                 ha.out   = a.out;
                 ha.w_g   = a.w_g;
-                if (maya::rdna_h41i::try_hy4_head_mm_wmma_rdna(reinterpret_cast<void *>(s), ha)) {
+                if (allow_wmma && maya::rdna_h41i::try_hy4_head_mm_wmma_rdna(reinterpret_cast<void *>(s), ha, true)) {
                     break;
                 }
             }
@@ -1571,10 +1701,23 @@ void q4g_glm53_check() {
     q4g_check_kernel(&q4k_glm53_hc_joint_rms_entry<q4k_glm53_nt>, q4k_glm53_nt, "q4k_glm53_hc_joint_rms<256>");
     q4g_check_kernel(&q4k_glm53_hc_pre_mix_entry<q4k_glm53_nt>, q4k_glm53_nt, "q4k_glm53_hc_pre_mix<256>");
     q4g_check_kernel(&q4k_glm53_hc_post_entry<q4k_glm53_nt>, q4k_glm53_nt, "q4k_glm53_hc_post<256>");
+    q4g_check_kernel(&q4k_glm53_hc_post_joint_rms_entry<q4k_glm53_nt>, q4k_glm53_nt,
+                     "q4k_glm53_hc_post_joint_rms<256>");
     q4g_check_kernel(&q4k_glm53_hc_mean_entry<q4k_glm53_nt>, q4k_glm53_nt, "q4k_glm53_hc_mean<256>");
     q4g_check_kernel(&q4k_glm53_rms_norm_entry<q4k_glm53_nt>, q4k_glm53_nt, "q4k_glm53_rms_norm<256>");
     q4g_check_kernel(&q4k_glm53_layer_norm_entry<q4k_glm53_nt>, q4k_glm53_nt, "q4k_glm53_layer_norm<256>");
     q4g_check_kernel(&q4k_glm53_kda_conv_silu_entry<q4k_glm53_nt>, q4k_glm53_nt, "q4k_glm53_kda_conv_silu<256>");
+    q4g_check_kernel(&q4k_glm53_kda_conv3_l2_entry<q4k_glm53_head_nt>, q4k_glm53_head_nt,
+                     "q4k_glm53_kda_conv3_l2<128>");
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    q4g_check_kernel(&q4k_glm53_kda_conv3_l2_pf_entry<q4k_glm53_head_nt, 1>, q4k_glm53_head_nt,
+                     "q4k_glm53_kda_conv3_l2_pf<128,1>");
+#else
+    q4g_check_kernel(&q4k_glm53_kda_conv3_l2_pf_entry<q4k_glm53_head_nt, 16>, q4k_glm53_head_nt,
+                     "q4k_glm53_kda_conv3_l2_pf<128,16>");
+#endif
+    q4g_check_kernel(&q4k_glm53_kda_conv3_ring_tail_entry<q4k_glm53_nt>, q4k_glm53_nt,
+                     "q4k_glm53_kda_conv3_ring_tail<256>");
     q4g_check_kernel(&q4k_glm53_kda_l2_heads_entry<q4k_glm53_head_nt>, q4k_glm53_head_nt,
                      "q4k_glm53_kda_l2_heads<128>");
     q4g_check_kernel(&q4k_glm53_kda_gate_entry<q4k_glm53_nt>, q4k_glm53_nt, "q4k_glm53_kda_gate<256>");

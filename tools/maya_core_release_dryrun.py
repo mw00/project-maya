@@ -153,7 +153,10 @@ _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 FULL_1A_GATE_COMMANDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("check_windows_portability", (sys.executable, "tools/check_windows_portability.py")),
     ("check_hip_compat", (sys.executable, "tools/check_hip_compat.py")),
-    ("version_consistency", (sys.executable, "tools/check_version_consistency.py", "--binary-version", "2.0.0")),
+    ("version_consistency", (
+        sys.executable, "tools/check_version_consistency.py",
+        "--binary-version", (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(),
+    )),
     ("parity_inventory_check", (sys.executable, "tools/qwen4/parity_inventory.py", "--check")),
     ("cutover_validate_docs", (sys.executable, "tools/maya_core_cutover.py", "--validate-docs")),
     (

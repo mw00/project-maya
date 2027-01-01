@@ -1065,10 +1065,7 @@ class OfflineIndex(unittest.TestCase):
         self.source = "deleted/kernel.cpp"
         self.table = [str(i ** 3 + 503) for i in range(64)]
 
-    def matches(self, plant, source=LEGACY_MIX, target=None):
-        import hashlib
-        from unittest.mock import patch
-        target = target or self.target
+    def source_tree(self, plant, target):
         spec = "docs/maya-core/spec/controls.md"
         with open(os.path.join(ROOT, "maya-core", "LICENSE"), encoding="utf-8") as afh:
             apache_text = afh.read()
@@ -1082,7 +1079,12 @@ class OfflineIndex(unittest.TestCase):
         if not target.startswith(self.guard.SPEC_DIR):
             plant = "// " + self.guard.ENGINE_SPDX + "\n// Spec: " + spec + "\n" + plant
         files[target] = plant
-        tree = Tree(files)
+        return files
+
+    def matches(self, plant, source=LEGACY_MIX, target=None):
+        import hashlib
+        from unittest.mock import patch
+        tree = Tree(self.source_tree(plant, target or self.target))
         self.addCleanup(tree.close)
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "index")
@@ -1204,6 +1206,69 @@ class OfflineIndex(unittest.TestCase):
         })
         self.assertEqual({v["rule"] for v in violations if v["path"] == "tests/maya-core/new.py"},
                          {"R3", "R8", "L1"})
+
+    def shared_pair(self, *, structural_only, edit=None, duplicate=False, frozen=False):
+        import hashlib
+        from unittest.mock import patch
+
+        core, tool = self.target, "tools/old.cpp"
+        files = self.source_tree(LEGACY_MIX, core)
+        files[tool] = LEGACY_MIX
+        raw = json.dumps({
+            "legacy_headers": {core: hashlib.sha256(files[core].encode()).hexdigest()},
+            "support_files": {tool: hashlib.sha256(files[tool].encode()).hexdigest()},
+            "test_imports": {},
+            "shared_sources": [[core, tool]],
+        }).encode()
+        if edit:
+            files[edit] += "// changed outside the shared block\n"
+        if duplicate:
+            files["tools/other.cpp"] = LEGACY_MIX
+        tree = Tree(files)
+        self.addCleanup(tree.close)
+
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "structural_baseline.json"), "wb") as fh:
+                fh.write(raw)
+            path = os.path.join(td, "index")
+            with open(path, "w+b") as index:
+                index.write(b"{}\n")
+                if frozen:
+                    self.fp.write_document(index, self.guard, "c3aeeefd/" + tool, LEGACY_MIX, "c")
+                index.seek(0)
+                pin = hashlib.sha256(index.read()).hexdigest()
+            with patch.object(self.guard, "__file__", os.path.join(td, "check_clean.py")), \
+                    patch.object(self.guard, "STRUCTURAL_BASELINE_SHA256", hashlib.sha256(raw).hexdigest()), \
+                    patch.object(self.guard, "CORPUS_SHA256", pin):
+                return self.guard.run_guard(tree.root, use_git=False, corpus=path, structural_only=structural_only)
+
+    def test_pinned_shared_pair_passes_in_both_modes(self):
+        for structural_only in (True, False):
+            with self.subTest(structural_only=structural_only):
+                report = self.shared_pair(structural_only=structural_only)
+                self.assertEqual(report.violations, [])
+                self.assertTrue(any(v.rule == "R4" and "tools/old.cpp" in v.message for v in report.waived))
+                self.assertEqual("corpus_sha256" in report.stats, not structural_only)
+
+    def test_changed_shared_pair_fails_in_both_modes(self):
+        for structural_only in (True, False):
+            for path in (self.target, "tools/old.cpp"):
+                with self.subTest(structural_only=structural_only, changed=path):
+                    report = self.shared_pair(structural_only=structural_only, edit=path)
+                    self.assertTrue(any(v.rule == "R4" and v.path == self.target and "tools/old.cpp" in v.message
+                                        for v in report.violations))
+
+    def test_other_copy_fails_in_both_modes(self):
+        for structural_only in (True, False):
+            with self.subTest(structural_only=structural_only):
+                report = self.shared_pair(structural_only=structural_only, duplicate=True)
+                self.assertTrue(any(v.rule == "R4" and "tools/old.cpp" in v.message for v in report.waived))
+                self.assertTrue(any(v.rule == "R4" and "tools/other.cpp" in v.message for v in report.violations))
+
+    def test_live_pair_never_waives_frozen_fingerprint(self):
+        report = self.shared_pair(structural_only=False, frozen=True)
+        self.assertTrue(any(v.rule == "R4" and "tools/old.cpp" in v.message for v in report.waived))
+        self.assertTrue(any(v.rule == "R4" and "c3aeeefd/tools/old.cpp" in v.message for v in report.violations))
 
     def test_structural_baseline_is_bound_to_both_paths_and_contents(self):
         import hashlib

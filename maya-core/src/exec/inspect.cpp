@@ -5684,10 +5684,13 @@ PlanReconcileOutcome reconcile_execution_plans_ex(const EffectiveExecutionPlan &
                 const auto &pd = planned.devices[i];
                 const auto &od = observed.devices[i];
                 if (pd.physical_id.empty() || od.physical_id.empty()) {
-                    why_out = "missing persistent physical device ID at slot " + std::to_string(i);
-                    return PlanReconcileOutcome::mismatch;
-                }
-                if (to_lower_ascii(pd.physical_id) != to_lower_ascii(od.physical_id)) {
+                    if (pd.physical_id.empty() && od.physical_id.empty()) {
+                        note_missing("missing persistent physical device ID at slot " + std::to_string(i));
+                    } else {
+                        why_out = "missing persistent physical device ID at slot " + std::to_string(i);
+                        return PlanReconcileOutcome::mismatch;
+                    }
+                } else if (to_lower_ascii(pd.physical_id) != to_lower_ascii(od.physical_id)) {
                     why_out = "observed device at slot " + std::to_string(i) + " ('" + od.physical_id +
                               "') != planned ('" + pd.physical_id + "')";
                     return PlanReconcileOutcome::mismatch;

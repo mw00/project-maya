@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/packs.md
+# Spec: docs/maya-core/spec/web-ui.md
 """Installed ``maya`` and ``maya-gui`` entry points and ``maya launch`` coordinator (2b / P0-08).
 
 Provides:
@@ -816,13 +818,14 @@ def _reverify_model_shards_on_reuse(cfg_doc: Mapping[str, Any], paths: MayaPaths
     from . import cli as _cli
     from . import registry as _reg
     from .install.crypto import verify_sha256_file
+    from .install.local_gguf import is_gguf
     from .install.manager import ModelImportError, _GGUF_SHARD_RE, resolve_model_shard_group
 
     mp_str = str(cfg_doc.get("model_path") or "").strip()
     if not mp_str:
         return False
     mp = Path(mp_str)
-    if mp.is_symlink() or not mp.exists():
+    if not mp.exists() or (mp.is_symlink() and not is_gguf(mp)):
         return False
     is_dir_model = mp.is_dir()
     if not is_dir_model:
@@ -897,7 +900,7 @@ def _reverify_model_shards_on_reuse(cfg_doc: Mapping[str, Any], paths: MayaPaths
             if not isinstance(sp_raw, str) or not sp_raw.strip():
                 return False
             sp = Path(sp_raw.strip())
-            if sp.is_symlink() or not sp.is_file() or sp.stat().st_size <= 0:
+            if (sp.is_symlink() and not is_gguf(sp)) or not sp.is_file() or sp.stat().st_size <= 0:
                 return False
             declared_shards.append(sp)
 
@@ -967,7 +970,7 @@ def _reverify_model_shards_on_reuse(cfg_doc: Mapping[str, Any], paths: MayaPaths
             return False
         root_res_opt = root_dir.resolve()
 
-    mp_res = mp.resolve()
+    mp_res = mp.absolute() if is_gguf(mp) else mp.resolve()
 
     def _lib_entry_matches_selected(ev: Mapping[str, Any]) -> bool:
         raw_ep = ev.get("path")
@@ -1055,10 +1058,10 @@ def _reverify_model_shards_on_reuse(cfg_doc: Mapping[str, Any], paths: MayaPaths
             if not rel_p or rel_p.startswith("/") or "\\" in rel_p or ".." in Path(rel_p).parts:
                 return False
             target = root_dir / rel_p
-            if target.is_symlink() or not target.is_file():
+            if not target.is_file() or (target.is_symlink() and not is_gguf(target)):
                 return False
             t_res = target.resolve()
-            if root_res not in t_res.parents and t_res != root_res:
+            if root_res not in t_res.parents and t_res != root_res and not is_gguf(target):
                 return False
             try:
                 verify_sha256_file(target, exp_sha)
@@ -1131,7 +1134,7 @@ def _load_saved_model_selection(
                 mp_res = Path(mp_s).resolve()
             except OSError:
                 return False
-            if mp_res != req_dir_res and req_dir_res not in mp_res.parents:
+            if mp_res != req_dir_res and req_dir_res not in mp_res.parents and req_dir_res not in Path(mp_s).absolute().parents:
                 return False
         doc_entry = _resolve_catalog_entry_for_identity(doc, requested_model_id)
         if requested_quant_id:
@@ -1470,6 +1473,7 @@ def _start_real_http_controller(
     mcp_config: Optional[Any] = None,
     api_key: Optional[str] = None,
     force_lazy_standby: bool = False,
+    ready_timeout: float = 600.0,
 ) -> Tuple[Any, threading.Thread, Any, int, str, Dict[str, Any]]:
     """Start and own the real ``MayaHTTPServer`` through the ONE unified runtime factory shared with ``cli.py serve`` (A22 / P0-08 / P1-01 / R6-1)."""
     import copy as _copy
@@ -1602,6 +1606,7 @@ def _start_real_http_controller(
             port=port,
             extra_engine_args=extra_args,
             parallel=max(1, int(opts.get("parallel", 1) or 1)),
+            ready_timeout=float(ready_timeout),
             auto_restart=False,
             lazy_load=(not has_model) or force_lazy_standby,
             api_key=api_key,
@@ -1719,6 +1724,7 @@ def run_launch(
     strict_port: bool = False,
     open_browser: bool = True,
     headless: bool = False,
+    force_wizard: bool = False,
     dry_run: bool = False,
     from_bundle: Optional[Path] = None,
     index_url: Optional[str] = None,
@@ -1742,6 +1748,7 @@ def run_launch(
     api_key: Optional[str] = None,
     repo_root: Optional[Path] = None,
     force_lazy_standby: bool = False,
+    ready_timeout: float = 600.0,
     browser_opener: Callable[[str], Any] = webbrowser.open,
     server_starter: Optional[Callable[..., Tuple[int, str]]] = None,
     on_server_ready: Optional[Callable[[Any, str, InstanceLock], None]] = None,
@@ -2657,7 +2664,7 @@ def run_launch(
             requested_quant_id=quant_id,
             requested_config_file=config_file,
         )
-        if verified is not None and saved_sel_status == "blocked" and model_dir is None and from_bundle is None and not allow_empty_start:
+        if not force_wizard and verified is not None and saved_sel_status == "blocked" and model_dir is None and from_bundle is None and not allow_empty_start:
             from . import legacy_upgrade as _lu_sel_blk
 
             blk_s = _lu_sel_blk.read_blocked_selection(paths)
@@ -2678,7 +2685,7 @@ def run_launch(
                 log_file=paths.launch_log_file,
                 error=err_msg,
             )
-        if verified is not None and saved_sel_status == "broken" and model_dir is None and from_bundle is None and not allow_empty_start:
+        if not force_wizard and verified is not None and saved_sel_status == "broken" and model_dir is None and from_bundle is None and not allow_empty_start:
             err_msg = (
                 "Saved model selection is corrupt or failed shard/revision verification "
                 "(repair with 'maya setup --model-dir <DIR>' or pass --allow-empty to start without a model)."
@@ -2697,7 +2704,7 @@ def run_launch(
             and saved_cfg_name is None
             and (model_dir is not None or model_id is not None or quant_id is not None)
         )
-        if verified is None or need_model_bootstrap:
+        if force_wizard or verified is None or need_model_bootstrap:
             append_utf8_log(paths.launch_log_file, "starting bootstrap (missing installation or requested model selection)")
             b_opts = BootstrapOptions(
                 data_dir=paths.data_dir,
@@ -2847,6 +2854,8 @@ def run_launch(
                     ss_kwargs["backend"] = eff_backend_override
                 if "allow_cpu" in ss_params or ss_has_varkw:
                     ss_kwargs["allow_cpu"] = allow_cpu
+            if "ready_timeout" in ss_params or ss_has_varkw:
+                ss_kwargs["ready_timeout"] = float(ready_timeout)
             child_pid, final_url = server_starter(
                 verified, paths, bind_host, chosen_port, lock.token, **ss_kwargs
             )
@@ -2905,6 +2914,7 @@ def run_launch(
                 mcp_config=validated_mcp_cfg,
                 api_key=api_key,
                 force_lazy_standby=force_lazy_standby,
+                ready_timeout=float(ready_timeout),
             )
         except _cfg_store.MCPConfigError as exc:
             return LaunchOutcome(
@@ -3042,11 +3052,13 @@ def _build_launch_arg_parser(*, translator: Optional[Any] = None, for_wizard: bo
     ap.add_argument("--strict-port", action="store_true", help="Fail instead of picking another port when busy")
     ap.add_argument("--allow-empty", action="store_true", help="Allow starting UI without a verified selected model")
     ap.add_argument("--no-browser", action="store_true", help="Do not open a web browser after launch")
-    ap.add_argument("--headless", action="store_true", help="Use headless setup instead of Tkinter GUI wizard")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--headless", action="store_true", help="Run without setup prompts")
+    modes.add_argument("--gui", action="store_true", help="Open the graphical setup wizard")
     ap.add_argument("--dry-run", action="store_true", help="Verify installation and port without starting server")
     ap.add_argument("--from", dest="from_bundle", default=None, help="Install offline bundle .zip on first run")
     ap.add_argument("--index", dest="index_url", default=None, help="Signed release index URL for first-run setup")
-    ap.add_argument("--model-dir", default=None, help="Optional local model directory to import")
+    ap.add_argument("--model-dir", default=None, help="Optional local GGUF file or model directory to import")
     ap.add_argument("--model", dest="model_id", default=None, help="Optional model ID from the 6-model catalog")
     ap.add_argument("--quant", dest="quant_id", default=None, help="Optional quantisation ID to require")
     ap.add_argument("--backend", default=None, help="Optional backend override (use --cpu for explicit CPU opt-in)")
@@ -3060,6 +3072,7 @@ def _build_launch_arg_parser(*, translator: Optional[Any] = None, for_wizard: bo
     ap.add_argument("--allow-loopback", action="store_true", help="Allow loopback HTTP test servers (testing only)")
     ap.add_argument("--no-probe", action="store_true", help="Skip native binary --packs probe (testing only)")
     ap.add_argument("--mcp-config", default=None, help="Path to local MCP servers JSON configuration file")
+    ap.add_argument("--ready-timeout", type=float, default=600.0, help="Engine READY stall timeout in seconds")
     ap.add_argument("--json", action="store_true", dest="json_out", help="Print machine-readable JSON outcome")
     return ap
 
@@ -3102,7 +3115,7 @@ def _print_top_help() -> None:
     print(
         "usage: maya [command] [options]\n"
         "\n"
-        "MayaEngine v2.0.0 installed launcher & CLI\n"
+        "MayaEngine v2.0.1 installed launcher & CLI\n"
         "\n"
         "commands:\n"
         "  launch               Start verified MayaEngine installation (default when no command given)\n"
@@ -3211,11 +3224,17 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
         return 2
     eff_paths = resolve_paths(data_dir=cli_data_dir) if cli_data_dir is not None else (paths or resolve_paths())
 
+    if not clean_raw:
+        from . import tui_setup
+
+        if tui_setup.interactive():
+            return tui_setup.run_setup(BootstrapOptions(paths=eff_paths, data_dir=eff_paths.data_dir))
+
     if clean_raw and clean_raw[0] in ("-h", "--help"):
         _print_top_help()
         return 0
     if clean_raw and clean_raw[0] == "--version":
-        print("MayaEngine 2.0.0")
+        print("MayaEngine 2.0.1")
         return 0
     if clean_raw and clean_raw[0] == "paths":
         paths_tail = clean_raw[1:]
@@ -3258,6 +3277,7 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
                 strict_port=ns.strict_port,
                 open_browser=not ns.no_browser,
                 headless=ns.headless,
+                force_wizard=ns.gui,
                 dry_run=ns.dry_run,
                 from_bundle=Path(ns.from_bundle) if ns.from_bundle else None,
                 index_url=ns.index_url,
@@ -3272,6 +3292,7 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
                 probe_binary=not ns.no_probe,
                 allow_empty_start=bool(getattr(ns, "allow_empty", False)),
                 mcp_config_path=getattr(ns, "mcp_config", None),
+                ready_timeout=float(getattr(ns, "ready_timeout", 600.0)),
                 lang=getattr(ns, "lang", None),
                 translator=tr_launch,
             )
@@ -3419,6 +3440,7 @@ def gui_main(argv: Optional[Sequence[str]] = None) -> int:
             strict_port=ns.strict_port,
             open_browser=not ns.no_browser,
             headless=ns.headless or (not has_gui_display()),
+            force_wizard=not (ns.headless or ns.dry_run) and has_gui_display(),
             dry_run=ns.dry_run,
             from_bundle=Path(ns.from_bundle) if ns.from_bundle else None,
             index_url=ns.index_url,
@@ -3433,6 +3455,7 @@ def gui_main(argv: Optional[Sequence[str]] = None) -> int:
             probe_binary=not ns.no_probe,
             allow_empty_start=bool(getattr(ns, "allow_empty", False)),
             mcp_config_path=getattr(ns, "mcp_config", None),
+            ready_timeout=float(getattr(ns, "ready_timeout", 600.0)),
             lang=getattr(ns, "lang", None),
             translator=tr,
         )

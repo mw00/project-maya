@@ -45,6 +45,8 @@ from maya_app.install import (  # noqa: E402
 )
 from tools import maya_core_release_pack as rp  # noqa: E402
 
+VERSION = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+
 
 def _make_probe_executable(path: Path, *, packs: Sequence[str] = ("cpu",)) -> Path:
     """Create a cross-platform mock native binary that responds to ``--packs``."""
@@ -231,7 +233,7 @@ class TestUnifiedReleaseSchemaAndUnicodeSigningP004(unittest.TestCase):
                     "formats": list(cspec["formats"]),
                     "gguf_architecture": list(cspec["gguf_architecture"]),
                     "hf_model_types": list(cspec["hf_model_types"]),
-                    "build_id": f"2.0.0-{mid}",
+                    "build_id": f"{VERSION}-{mid}",
                 })
                 (mdir / "manifest.json").write_text(json.dumps(mdoc), encoding="utf-8")
                 mlib = mdir / f"maya-model-{mid}{lib_ext}"
@@ -242,9 +244,9 @@ class TestUnifiedReleaseSchemaAndUnicodeSigningP004(unittest.TestCase):
             fixture = rp.stage_production_release(
                 out_dir=root / "fixture",
                 engine_bin=engine_bin,
-                version="2.0.0",
+                version=VERSION,
                 platform_id=plat,
-                base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                 signing_seed=seed,
                 packs={"sycl": pack_lib},
                 modules={"qwen4moe": all_mods["qwen4moe"]},
@@ -264,7 +266,7 @@ class TestUnifiedReleaseSchemaAndUnicodeSigningP004(unittest.TestCase):
             # Real pinned 6-model production Unicode round-trip with FULL version consistency!
             import subprocess as _sp
 
-            fake_ver_proc = _sp.CompletedProcess([str(engine_bin), "--version"], 0, "maya-core 2.0.0\n", "")
+            fake_ver_proc = _sp.CompletedProcess([str(engine_bin), "--version"], 0, f"maya-core {VERSION}\n", "")
             with (
                 mock.patch.dict(rid.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
                 mock.patch("tools.check_version_consistency.subprocess.run", return_value=fake_ver_proc),
@@ -272,14 +274,14 @@ class TestUnifiedReleaseSchemaAndUnicodeSigningP004(unittest.TestCase):
                 staged = rp.stage_production_release(
                     out_dir=root / "prod",
                     engine_bin=engine_bin,
-                    version="2.0.0",
+                    version=VERSION,
                     platform_id=plat,
-                    base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                    base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                     signing_seed=seed,
                     packs={"sycl": pack_lib},
                     modules=all_mods,
                     repo_root=REPO_ROOT,
-                    metadata={"release_note": "MayaEngine v2.0.0 日本語 & Português résumé 🚀"},
+                    metadata={"release_note": f"MayaEngine v{VERSION} 日本語 & Português résumé 🚀"},
                     ed25519_backend="pure",
                     enforce_pinned_key=True,
                     enforce_version_consistency=True,
@@ -297,7 +299,7 @@ class TestUnifiedReleaseSchemaAndUnicodeSigningP004(unittest.TestCase):
                 self.assertTrue(vres.ok, vres.errors)
 
                 idx_doc = json.loads((root / "prod" / "index.json").read_text(encoding="utf-8"))
-                self.assertEqual(idx_doc["metadata"]["release_note"], "MayaEngine v2.0.0 日本語 & Português résumé 🚀")
+                self.assertEqual(idx_doc["metadata"]["release_note"], f"MayaEngine v{VERSION} 日本語 & Português résumé 🚀")
                 verified = ri.verify_release_index(
                     idx_doc,
                     public_key=pub,

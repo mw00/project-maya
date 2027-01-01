@@ -83,6 +83,9 @@ def _load_linux_install_module() -> Any:
     return mod
 
 
+VERSION = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+
+
 def _make_gguf(path: Path, *, arch: str = "qwen4exp", name: str = "Qwen4") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     kvs = [("general.architecture", arch), ("general.name", name)]
@@ -418,9 +421,9 @@ def _build_minimal_wheel(dest: Path, *, version: str) -> Path:
         rel = p.relative_to(REPO_ROOT).as_posix()
         raw = p.read_bytes()
         if rel == "maya_app/__init__.py":
-            raw = raw.replace(b'"2.0.0"', f'"{version}"'.encode("utf-8"))
+            raw = raw.replace(f'"{VERSION}"'.encode("utf-8"), f'"{version}"'.encode("utf-8"))
         elif rel == "maya_app/web/settings.js":
-            raw = raw.replace(b"v2.0.0", f"v{version}".encode("utf-8")).replace(b"2.0.0", version.encode("utf-8"))
+            raw = raw.replace(f'"v{VERSION}"'.encode("utf-8"), f'"v{version}"'.encode("utf-8"))
         files[rel] = raw
     files[f"{dist_info}/METADATA"] = f"Metadata-Version: 2.1\nName: maya-engine\nVersion: {version}\n".encode("utf-8")
     files[f"{dist_info}/WHEEL"] = (
@@ -440,6 +443,18 @@ def _build_minimal_wheel(dest: Path, *, version: str) -> Path:
         for name, payload in sorted(files.items()):
             zf.writestr(name, payload)
     return dest
+
+
+def _release_app_fixture(directory: Path, engine: Path, version: str) -> Tuple[Optional[Path], Any]:
+    """Use the live version gate for this checkout and a versioned wheel for the other upgrade endpoint."""
+    if version == VERSION:
+        probe = subprocess.CompletedProcess([str(engine), "--version"], 0, f"maya-core {version}\n", "")
+        return None, mock.patch("tools.check_version_consistency.subprocess.run", return_value=probe)
+    _build_minimal_wheel(directory / f"maya_engine-{version}-py3-none-any.whl", version=version)
+    return directory, mock.patch(
+        "tools.check_version_consistency.check_version_consistency",
+        return_value={"passed": True, "release_approved": True, "version": version, "findings": []},
+    )
 
 
 class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
@@ -462,15 +477,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                     mid: _make_generated_module_dir(src, mid, build_id=f"{ver}-b1", include_catalog=(mid == "qwen4moe"))
                     for mid in ri.IN_SCOPE_MODELS
                 }
-                app_dir_arg: Optional[Path] = None
-                vc_cm: Any = mock.patch("tools.check_version_consistency.subprocess.run", return_value=subprocess.CompletedProcess([str(elf_bin), "--version"], 0, f"maya-core {ver}\n", ""))
-                if ver != "2.0.0":
-                    app_dir_arg = root / f"app_whl_{ver}"
-                    _build_minimal_wheel(app_dir_arg / f"maya_engine-{ver}-py3-none-any.whl", version=ver)
-                    vc_cm = mock.patch(
-                        "tools.check_version_consistency.check_version_consistency",
-                        return_value={"passed": True, "release_approved": True, "version": ver, "findings": []},
-                    )
+                app_dir_arg, vc_cm = _release_app_fixture(root / f"app_whl_{ver}", elf_bin, ver)
                 st_out = root / f"stage_{ver}"
                 with (
                     mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
@@ -789,18 +796,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                     eng.chmod(0o755)
                 pack_so = src / f"maya-backend-cuda13{ext}"
                 pack_so.write_bytes(bin_hdr + f"cuda13:{ver}".encode("utf-8"))
-                app_dir_arg: Optional[Path] = None
-                vc_cm: Any = mock.patch(
-                    "tools.check_version_consistency.subprocess.run",
-                    return_value=subprocess.CompletedProcess([str(eng), "--version"], 0, f"maya-core {ver}\n", ""),
-                )
-                if ver != "2.0.0":
-                    app_dir_arg = root / f"app_bi_{ver}"
-                    _build_minimal_wheel(app_dir_arg / f"maya_engine-{ver}-py3-none-any.whl", version=ver)
-                    vc_cm = mock.patch(
-                        "tools.check_version_consistency.check_version_consistency",
-                        return_value={"passed": True, "release_approved": True, "version": ver, "findings": []},
-                    )
+                app_dir_arg, vc_cm = _release_app_fixture(root / f"app_bi_{ver}", eng, ver)
                 st_out = root / f"stage_bi_{ver}"
                 with (
                     mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
@@ -988,13 +984,13 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
             if use_live_elf:
                 eng_bi = _compile_native_elf_stub(
                     src / "maya-core",
-                    version="2.0.0",
+                    version=VERSION,
                     core_build_mode=ri.CORE_BUILD_MODE_BUILTIN,
                     builtin_models=supported_builtins,
                 )
                 eng_mod_fake = _compile_native_elf_stub(
                     src / "maya-core-modular",
-                    version="2.0.0",
+                    version=VERSION,
                     core_build_mode=ri.CORE_BUILD_MODE_MODULAR,
                 )
             else:
@@ -1006,7 +1002,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
             pack_so.write_bytes(bin_hdr + b"cuda13-200")
 
             st_bi = root / "stage_bi"
-            good_ver = subprocess.CompletedProcess([str(eng_bi), "--version"], 0, "maya-core 2.0.0\n", "")
+            good_ver = subprocess.CompletedProcess([str(eng_bi), "--version"], 0, f"maya-core {VERSION}\n", "")
             with (
                 mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
                 mock.patch("tools.check_version_consistency.subprocess.run", return_value=good_ver),
@@ -1014,9 +1010,9 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                 maya_core_release_pack.stage_production_release(
                     out_dir=st_bi,
                     engine_bin=eng_bi,
-                    version="2.0.0",
+                    version=VERSION,
                     platform_id=plat,
-                    base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                    base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                     signing_seed=seed,
                     packs={"cuda13": pack_so},
                     modules={},
@@ -1053,7 +1049,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
 
             gen_bi = maya_core_release_pack.resolve_stage_generation_dir(st_bi)
             idx_bi = json.loads((gen_bi / "index.json").read_text(encoding="utf-8"))
-            self.assertEqual(idx_bi["core"]["2.0.0"]["builtin_models"], list(supported_builtins))
+            self.assertEqual(idx_bi["core"][VERSION]["builtin_models"], list(supported_builtins))
 
             qwen_dir = root / "qwen_w"
             qwen_gguf = _make_gguf(qwen_dir / "Qwen4-35B-A3B-UD-IQ4_XS.gguf", arch="qwen4exp", name="Qwen4")
@@ -1074,8 +1070,8 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                 root / "builtin_subset.zip",
                 idx_bi,
                 gen_bi,
-                core_versions=["2.0.0"],
-                pack_versions={"cuda13": ["2.0.0"]},
+                core_versions=[VERSION],
+                pack_versions={"cuda13": [VERSION]},
                 module_versions={},
             )
             with mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False):
@@ -1145,7 +1141,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                         raw_txt = fp.read_text(encoding="utf-8")
                         doc = json.loads(
                             raw_txt.replace(
-                                "https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                                f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                                 f"http://127.0.0.1:{bi_on_port}",
                             )
                         )
@@ -1398,12 +1394,11 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
 
             st_bi = root / "stage_bi"
             st_mod = root / "stage_mod"
-            good_ver_200 = subprocess.CompletedProcess([str(eng_bi), "--version"], 0, "maya-core 2.0.0\n", "")
-            app_201_dir = root / "app_whl_201"
-            _build_minimal_wheel(app_201_dir / "maya_engine-2.0.1-py3-none-any.whl", version="2.0.1")
+            app_200_dir, vc_200 = _release_app_fixture(root / "app_whl_200", eng_bi, "2.0.0")
+            app_201_dir, vc_201 = _release_app_fixture(root / "app_whl_201", eng_mod, "2.0.1")
             with (
                 mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
-                mock.patch("tools.check_version_consistency.subprocess.run", return_value=good_ver_200),
+                vc_200,
             ):
                 maya_core_release_pack.stage_production_release(
                     out_dir=st_bi,
@@ -1414,6 +1409,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                     signing_seed=seed,
                     packs={"cuda13": pack_so},
                     modules={},
+                    app_dir=app_200_dir,
                     core_build_mode=ri.CORE_BUILD_MODE_BUILTIN,
                     builtin_models=supported_builtins,
                     models_dir=REPO_ROOT / "models",
@@ -1423,10 +1419,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                 )
             with (
                 mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
-                mock.patch(
-                    "tools.check_version_consistency.check_version_consistency",
-                    return_value={"passed": True, "release_approved": True, "version": "2.0.1", "findings": []},
-                ),
+                vc_201,
             ):
                 maya_core_release_pack.stage_production_release(
                     out_dir=st_mod,
@@ -2057,18 +2050,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
 
             def _stage_and_bundle(tag: str, ver: str, eng: Path, mode: str, mods: Dict[str, Path]) -> Path:
                 st_dir = root / f"st_{tag}"
-                app_arg: Optional[Path] = None
-                vc_cm: Any = mock.patch(
-                    "tools.check_version_consistency.subprocess.run",
-                    return_value=subprocess.CompletedProcess([str(eng), "--version"], 0, f"maya-core {ver}\n", ""),
-                )
-                if ver != "2.0.0":
-                    app_arg = root / f"app_whl_{tag}"
-                    _build_minimal_wheel(app_arg / f"maya_engine-{ver}-py3-none-any.whl", version=ver)
-                    vc_cm = mock.patch(
-                        "tools.check_version_consistency.check_version_consistency",
-                        return_value={"passed": True, "release_approved": True, "version": ver, "findings": []},
-                    )
+                app_arg, vc_cm = _release_app_fixture(root / f"app_whl_{tag}", eng, ver)
                 with (
                     mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
                     vc_cm,
@@ -2166,7 +2148,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                 {
                     "schema": 1,
                     "id": "cuda13",
-                    "version": "2.0.0",
+                    "version": VERSION,
                     "platform": plat,
                     "vendor": "cuda",
                     "backend_abi_major": maya_core_release_pack.BACKEND_ABI_MAJOR,
@@ -2186,7 +2168,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
             (pack_exact_dir / lib_name).write_bytes(bin_hdr + b"cuda13-exact")
             (pack_exact_dir / "pack_manifest.json").write_bytes(exact_pm)
             st_exact = root / "st_exact"
-            good_ver_r43 = subprocess.CompletedProcess([str(eng), "--version"], 0, "maya-core 2.0.0\n", "")
+            good_ver_r43 = subprocess.CompletedProcess([str(eng), "--version"], 0, f"maya-core {VERSION}\n", "")
             with (
                 mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
                 mock.patch("tools.check_version_consistency.subprocess.run", return_value=good_ver_r43),
@@ -2194,9 +2176,9 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                 maya_core_release_pack.stage_production_release(
                     out_dir=st_exact,
                     engine_bin=eng,
-                    version="2.0.0",
+                    version=VERSION,
                     platform_id=plat,
-                    base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                    base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                     signing_seed=seed,
                     packs={"cuda13": pack_exact_dir},
                     modules={},
@@ -2231,9 +2213,9 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                 maya_core_release_pack.stage_production_release(
                     out_dir=root / "st_over",
                     engine_bin=eng,
-                    version="2.0.0",
+                    version=VERSION,
                     platform_id=plat,
-                    base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                    base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                     signing_seed=seed,
                     packs={"cuda13": pack_over_dir},
                     modules={},
@@ -2248,7 +2230,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
 
             # 3) CATALOGUE_MAX_BYTES + 1 inside a manually crafted signed pack ZIP -> rejected by verifier!
             gen_exact = maya_core_release_pack.resolve_stage_generation_dir(st_exact)
-            pack_zip_name = f"maya-pack-cuda13-2.0.0-{plat}.zip"
+            pack_zip_name = f"maya-pack-cuda13-{VERSION}-{plat}.zip"
             pack_zip_path = gen_exact / pack_zip_name
             orig_lib_bytes = (pack_exact_dir / lib_name).read_bytes()
             new_art = maya_core_release_pack.build_deterministic_zip(
@@ -2260,8 +2242,8 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
             )
             idx_path = gen_exact / "index.json"
             idx_doc = json.loads(idx_path.read_text(encoding="utf-8"))
-            idx_doc["packs"]["cuda13"]["2.0.0"]["size"] = new_art.size
-            idx_doc["packs"]["cuda13"]["2.0.0"]["sha256"] = new_art.sha256
+            idx_doc["packs"]["cuda13"][VERSION]["size"] = new_art.size
+            idx_doc["packs"]["cuda13"][VERSION]["sha256"] = new_art.sha256
             idx_doc.pop("signature", None)
             signed_over = crypto.sign_index(idx_doc, seed, key_id="maya-v2-release-2026", force_pure_python=True)
             idx_path.write_text(json.dumps(signed_over, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -2514,13 +2496,13 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
             pack_lib.write_bytes(elf + b"cuda13")
 
             good_mods = {
-                mid: _make_generated_module_dir(root / "good", mid, build_id="2.0.0-m2", include_catalog=(mid == "qwen4moe"))
+                mid: _make_generated_module_dir(root / "good", mid, build_id=f"{VERSION}-m2", include_catalog=(mid == "qwen4moe"))
                 for mid in ri.IN_SCOPE_MODELS
             }
-            good_ver = subprocess.CompletedProcess([str(eng), "--version"], 0, "maya-core 2.0.0\n", "")
+            good_ver = subprocess.CompletedProcess([str(eng), "--version"], 0, f"maya-core {VERSION}\n", "")
 
             # 1) Bare .so without generated manifest -> REJECTED in production packaging!
-            base_url = "https://github.com/mw00/MayaEngine/releases/download/v2.0.0"
+            base_url = f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}"
             bad_bare = dict(good_mods)
             bare_so = root / f"maya-model-qwen4moe{ext}"
             bare_so.write_bytes(elf + b"bare")
@@ -2533,7 +2515,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                     maya_core_release_pack.stage_production_release(
                         out_dir=root / "out_bare",
                         engine_bin=eng,
-                        version="2.0.0",
+                        version=VERSION,
                         platform_id=plat,
                         base_url=base_url,
                         signing_seed=seed,
@@ -2560,7 +2542,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                     maya_core_release_pack.stage_production_release(
                         out_dir=root / "out_nobid",
                         engine_bin=eng,
-                        version="2.0.0",
+                        version=VERSION,
                         platform_id=plat,
                         base_url=base_url,
                         signing_seed=seed,
@@ -2574,7 +2556,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
             # 3) Loose extra regular file in module directory -> REJECTED!
             bad_extra = dict(good_mods)
             bad_extra["ik2"] = _make_generated_module_dir(
-                root / "extra", "ik2", build_id="2.0.0-m2", extra_file=("stray.txt", b"extra")
+                root / "extra", "ik2", build_id=f"{VERSION}-m2", extra_file=("stray.txt", b"extra")
             )
             with (
                 mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
@@ -2584,7 +2566,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                     maya_core_release_pack.stage_production_release(
                         out_dir=root / "out_extra",
                         engine_bin=eng,
-                        version="2.0.0",
+                        version=VERSION,
                         platform_id=plat,
                         base_url=base_url,
                         signing_seed=seed,
@@ -2603,7 +2585,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                 maya_core_release_pack.stage_production_release(
                     out_dir=root / "out_good",
                     engine_bin=eng,
-                    version="2.0.0",
+                    version=VERSION,
                     platform_id=plat,
                     base_url=base_url,
                     signing_seed=seed,
@@ -2660,7 +2642,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                 ("wrong_hf_model_types", {"hf_model_types": ["qwen4exp"]}),
             ):
                 bad_mdir = _make_generated_module_dir(
-                    root / f"m2_{field_case}", "qwen4moe", build_id="2.0.0-m2", manifest_overrides=overrides
+                    root / f"m2_{field_case}", "qwen4moe", build_id=f"{VERSION}-m2", manifest_overrides=overrides
                 )
                 with self.assertRaises(inst_mgr.ModuleCheckError, msg=f"validate_module_manifest must reject {field_case}"):
                     inst_mgr.validate_module_manifest(bad_mdir, expected_module_id="qwen4moe", require_build_id=True, production=True)
@@ -2674,7 +2656,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                         maya_core_release_pack.stage_production_release(
                             out_dir=root / f"out_{field_case}",
                             engine_bin=eng,
-                            version="2.0.0",
+                            version=VERSION,
                             platform_id=plat,
                             base_url=base_url,
                             signing_seed=seed,
@@ -2720,7 +2702,7 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
             empty_disc_dir = _make_generated_module_dir(
                 root / "m2_empty_disc",
                 "qwen4moe",
-                build_id="2.0.0-m2",
+                build_id=f"{VERSION}-m2",
                 manifest_overrides={"discriminators": {"family": ""}},
             )
             mgr_m2 = inst_mgr.InstallManager(root / "m2_data", public_key=pub, production=True)
@@ -2728,19 +2710,19 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
                 mgr_m2.verify_module_dir(
                     empty_disc_dir,
                     module_id="qwen4moe",
-                    version="2.0.0",
+                    version=VERSION,
                     run_native_probe=False,
                 )
             good_disc_dir = _make_generated_module_dir(
                 root / "m2_good_disc",
                 "qwen4moe",
-                build_id="2.0.0-m2",
+                build_id=f"{VERSION}-m2",
                 manifest_overrides={"discriminators": {"family": "qwen4"}},
             )
             mgr_m2.verify_module_dir(
                 good_disc_dir,
                 module_id="qwen4moe",
-                version="2.0.0",
+                version=VERSION,
                 run_native_probe=False,
             )
 
@@ -2748,22 +2730,22 @@ class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
             sa_ok_dir = root / "m2_sa_ok" / "qwen4moe"
             shutil.copytree(good_mods["qwen4moe"], sa_ok_dir)
             (sa_ok_dir / inst_mgr.INVENTORY_FILENAME).write_text(json.dumps({"files": {}}), encoding="utf-8")
-            mgr_m2.verify_module_dir(sa_ok_dir, module_id="qwen4moe", version="2.0.0", run_native_probe=False)
+            mgr_m2.verify_module_dir(sa_ok_dir, module_id="qwen4moe", version=VERSION, run_native_probe=False)
 
             sa_extra_dir = root / "m2_sa_extra" / "qwen4moe"
             shutil.copytree(good_mods["qwen4moe"], sa_extra_dir)
             (sa_extra_dir / "stray.txt").write_text("not allowed\n", encoding="utf-8")
             with self.assertRaises(inst_mgr.ModuleCheckError):
-                mgr_m2.verify_module_dir(sa_extra_dir, module_id="qwen4moe", version="2.0.0", run_native_probe=False)
+                mgr_m2.verify_module_dir(sa_extra_dir, module_id="qwen4moe", version=VERSION, run_native_probe=False)
 
             sa_sub_dir = root / "m2_sa_sub" / "qwen4moe"
             shutil.copytree(good_mods["qwen4moe"], sa_sub_dir)
             (sa_sub_dir / "nested").mkdir()
             with self.assertRaises(inst_mgr.ModuleCheckError):
-                mgr_m2.verify_module_dir(sa_sub_dir, module_id="qwen4moe", version="2.0.0", run_native_probe=False)
+                mgr_m2.verify_module_dir(sa_sub_dir, module_id="qwen4moe", version=VERSION, run_native_probe=False)
 
             # 11) M2 (R4): Bounded reads in release_pack.py check member size / read at most MAX_BYTES + 1 before loading!
-            big_mod_dir = _make_generated_module_dir(root / "m2_big_disk", "qwen4moe", build_id="2.0.0-m2")
+            big_mod_dir = _make_generated_module_dir(root / "m2_big_disk", "qwen4moe", build_id=f"{VERSION}-m2")
             (big_mod_dir / "manifest.json").write_bytes(big_man_bytes)
             with self.assertRaises(maya_core_release_pack.ReleasePackError) as ctx_disk:
                 maya_core_release_pack._collect_module_entries(
@@ -4639,7 +4621,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
             pack_so = root / f"maya-backend-cuda13{ext}"
             pack_so.write_bytes(bin_hdr + b"cuda13-l4")
             st_dir = root / "st_l4"
-            good_ver_l4 = subprocess.CompletedProcess([str(eng), "--version"], 0, "maya-core 2.0.0\n", "")
+            good_ver_l4 = subprocess.CompletedProcess([str(eng), "--version"], 0, f"maya-core {VERSION}\n", "")
             with (
                 mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
                 mock.patch("tools.check_version_consistency.subprocess.run", return_value=good_ver_l4),
@@ -4647,9 +4629,9 @@ class TestT1AndL1ToL5(unittest.TestCase):
                 maya_core_release_pack.stage_production_release(
                     out_dir=st_dir,
                     engine_bin=eng,
-                    version="2.0.0",
+                    version=VERSION,
                     platform_id=plat,
-                    base_url="https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                    base_url=f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                     signing_seed=seed,
                     packs={"cuda13": pack_so},
                     modules={},
@@ -4667,8 +4649,8 @@ class TestT1AndL1ToL5(unittest.TestCase):
                 root / "bundle_l4.zip",
                 idx,
                 gen,
-                core_versions=["2.0.0"],
-                pack_versions={"cuda13": ["2.0.0"]},
+                core_versions=[VERSION],
+                pack_versions={"cuda13": [VERSION]},
                 module_versions={},
             )
 
@@ -4781,7 +4763,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
                 "host": "127.0.0.1",
                 "port": 18123,
                 "url": "http://127.0.0.1:18123",
-                "version": "2.0.0",
+                "version": VERSION,
                 "pid": os.getpid(),
                 "ui_ready": True,
                 "model_loaded": True,
@@ -5595,7 +5577,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
         self,
         root: Path,
         *,
-        version: str = "2.0.0",
+        version: str = VERSION,
         signing_keypair: Optional[Tuple[bytes, bytes]] = None,
         enforce_version_consistency: bool = True,
         pack_id: str = "cuda13",
@@ -5631,19 +5613,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
 
         st_mod = root / f"stage_mod_{tag_sfx}"
         st_bi = root / f"stage_bi_{tag_sfx}"
-        good_ver = subprocess.CompletedProcess([str(eng), "--version"], 0, f"maya-core {version}\n", "")
-        custom_app_dir: Optional[Path] = None
-        if version != "2.0.0":
-            custom_app_dir = root / f"app_whl_{tag_sfx}"
-            _build_minimal_wheel(custom_app_dir / f"maya_engine-{version}-py3-none-any.whl", version=version)
-        vc_ctx = (
-            mock.patch(
-                "tools.check_version_consistency.check_version_consistency",
-                return_value={"passed": True, "release_approved": True, "version": version, "findings": []},
-            )
-            if version != "2.0.0"
-            else mock.patch("tools.check_version_consistency.subprocess.run", return_value=good_ver)
-        )
+        custom_app_dir, vc_ctx = _release_app_fixture(root / f"app_whl_{tag_sfx}", eng, version)
         with (
             mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False),
             vc_ctx,
@@ -5726,7 +5696,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
         for Tk and headless setup; and canonicalises aliases/case while rejecting unknown explicit choices."""
         with tempfile.TemporaryDirectory(prefix="maya-r7-m1-l4-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             seed, pub, plat = b["seed"], b["pub"], b["plat"]
             qwen_dir = root / "weights_qwen"
             _make_gguf(qwen_dir / "Qwen4-35B-A3B-UD-IQ4_XS.gguf", arch="qwen4exp", name="Qwen4")
@@ -5795,13 +5765,13 @@ class TestT1AndL1ToL5(unittest.TestCase):
             bad_pin_argv = [
                 "setup",
                 "--data-dir", str(dd_m1),
-                "--core-version", "2.0.0",
+                "--core-version", VERSION,
                 "--pack", "cuda13",
-                "--module", "qwen4moe@2.0.0",
-                "--module", "ik2@2.0.0",
-                "--module", "nemochonk@2.0.0",
-                "--module", "glm53@2.0.0",
-                "--module", "ds4@2.0.0",
+                "--module", f"qwen4moe@{VERSION}",
+                "--module", f"ik2@{VERSION}",
+                "--module", f"nemochonk@{VERSION}",
+                "--module", f"glm53@{VERSION}",
+                "--module", f"ds4@{VERSION}",
                 "--module", "hy4@9.9.9",
                 "--allow-loopback",
                 "--no-probe",
@@ -5824,14 +5794,14 @@ class TestT1AndL1ToL5(unittest.TestCase):
             good_pin_argv = [
                 "setup",
                 "--data-dir", str(dd_m1),
-                "--core-version", "2.0.0",
+                "--core-version", VERSION,
                 "--pack", "cuda13",
-                "--module", "qwen4moe@2.0.0",
-                "--module", "ik2@2.0.0",
-                "--module", "nemochonk@2.0.0",
-                "--module", "glm53@2.0.0",
-                "--module", "ds4@2.0.0",
-                "--module", "hy4@2.0.0",
+                "--module", f"qwen4moe@{VERSION}",
+                "--module", f"ik2@{VERSION}",
+                "--module", f"nemochonk@{VERSION}",
+                "--module", f"glm53@{VERSION}",
+                "--module", f"ds4@{VERSION}",
+                "--module", f"hy4@{VERSION}",
                 "--allow-loopback",
                 "--no-probe",
             ]
@@ -5874,7 +5844,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
                         raw_txt = fp.read_text(encoding="utf-8")
                         doc = json.loads(
                             raw_txt.replace(
-                                "https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                                f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                                 f"http://127.0.0.1:{l4_port}",
                             )
                         )
@@ -6083,13 +6053,13 @@ class TestT1AndL1ToL5(unittest.TestCase):
         """R5-2 [P1] + R6-2 [P1] + R6-3 [P1]:
         - Two-part Hy4.1 + Engram layout works with AND without --model across offline, online, and local reuse
           (while still rejecting duplicates, 2:1 ambiguity, and non-Hy4 prefix mismatches).
-        - R6-3: Catalogue approved revisions for NemoChonk Maya-XS apply identically whether family is explicit or inferred,
+        - R6-3: Supplied catalogue revisions for NemoChonk Maya-XS apply identically whether family is explicit or inferred,
           while preserving explicit manifest overrides.
         - R6-2: Neutral-folder replacement after an explicit XS import retains exact library_id and does NOT inherit
           the previous folder's revision list on reload/launch."""
         with tempfile.TemporaryDirectory(prefix="maya-r7-r52-r62-r63-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             seed, pub = b["seed"], b["pub"]
 
             # --- 1) R5-2: Supported 2-part Hy4.1 + Engram layout with AND without --model across all 3 flows ---
@@ -6112,7 +6082,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
                         raw_txt = fp.read_text(encoding="utf-8")
                         doc = json.loads(
                             raw_txt.replace(
-                                "https://github.com/mw00/MayaEngine/releases/download/v2.0.0",
+                                f"https://github.com/mw00/MayaEngine/releases/download/v{VERSION}",
                                 f"http://127.0.0.1:{hy_port}",
                             )
                         )
@@ -6215,6 +6185,11 @@ class TestT1AndL1ToL5(unittest.TestCase):
             xs_actual_sha = crypto.sha256_file(xs_file)
 
             with mock.patch.dict(repo_identity.PINNED_RELEASE_PUBLIC_KEYS, {"maya-v2-release-2026": pub.hex()}, clear=False):
+                # Local GGUFs use header identification. Supply the catalogue manifest to require digest verification.
+                nc_entry = catalog.CATALOG_BY_ID["nemochonk"]
+                approved = catalog.resolve_approved_revisions(nc_entry, "Maya-XS")
+                self.assertTrue(approved)
+                self.assertNotIn(xs_actual_sha, approved[xs_file.name])
                 # (a) Against real catalogue digest (mismatching synthetic bytes), BOTH explicit and inferred MUST reject!
                 for mid_arg, q_arg in (("nemochonk", "Maya-XS"), (None, "Maya-XS"), (None, None)):
                     res_rej = bootstrap.run_headless_bootstrap(
@@ -6224,6 +6199,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
                             model_id=mid_arg,
                             quant_id=q_arg,
                             model_dir=xs_dir,
+                            approved_revisions=approved,
                             public_key=pub,
                             production=True,
                             allow_loopback_urls=True,
@@ -6234,7 +6210,6 @@ class TestT1AndL1ToL5(unittest.TestCase):
                     self.assertIn("approved shard verification failed", res_rej.error.lower())
 
                 # (b) With matching catalogue digest, explicit AND inferred MUST succeed with identical saved revisions!
-                nc_entry = catalog.CATALOG_BY_ID["nemochonk"]
                 patched_quants = tuple(
                     catalog.QuantOption(
                         **{
@@ -6250,6 +6225,8 @@ class TestT1AndL1ToL5(unittest.TestCase):
                 )
                 patched_nc = catalog.ModelCatalogEntry(**{**nc_entry.__dict__, "quants": patched_quants})
                 with mock.patch.dict(catalog.CATALOG_BY_ID, {"nemochonk": patched_nc}, clear=False):
+                    matching = catalog.resolve_approved_revisions(patched_nc, "Maya-XS")
+                    self.assertEqual(matching, {xs_file.name: (xs_actual_sha,)})
                     dd_exp = root / "dd_r63_exp"
                     dd_inf = root / "dd_r63_inf"
                     res_exp = bootstrap.run_headless_bootstrap(
@@ -6259,6 +6236,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
                             model_id="nemochonk",
                             quant_id="Maya-XS",
                             model_dir=xs_dir,
+                            approved_revisions=matching,
                             public_key=pub,
                             production=True,
                             allow_loopback_urls=True,
@@ -6272,6 +6250,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
                             model_id=None,
                             quant_id="Maya-XS",
                             model_dir=xs_dir,
+                            approved_revisions=matching,
                             public_key=pub,
                             production=True,
                             allow_loopback_urls=True,
@@ -6307,6 +6286,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
                         )
                     )
                     self.assertFalse(res_ovr.ok, "R6-3: explicit approved_revisions override must remain authoritative")
+                    self.assertIn("approved shard verification failed", res_ovr.error.lower())
 
                     # --- 3) R6-2: Consecutive replacement in neutral folder 'weights' (Maya-L) after explicit
                     #        XS import MUST NOT inherit folder A's XS revision list on reload! ---
@@ -6320,6 +6300,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
                             model_id="nemochonk",
                             quant_id="Maya-XS",
                             model_dir=xs_dir,
+                            approved_revisions=matching,
                             public_key=pub,
                             production=True,
                             allow_loopback_urls=True,
@@ -6391,6 +6372,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
                                 model_id=None,
                                 quant_id="Maya-XS",
                                 model_dir=xs_tamper_dir,
+                                approved_revisions=catalog.resolve_approved_revisions(patched_nc_t, "Maya-XS"),
                                 public_key=pub,
                                 production=True,
                                 allow_loopback_urls=True,
@@ -6412,7 +6394,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
           and abort cleanly on concurrent edits."""
         with tempfile.TemporaryDirectory(prefix="maya-r7-r61-r64-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             nc_dir = root / "nc_r61"
             nc_l = _make_gguf(nc_dir / "Mistral-5-Nano-Maya-L.gguf", arch="nemochonk", name="NemoChonk")
@@ -6626,7 +6608,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
                     "host": "127.0.0.1",
                     "port": 18080,
                     "url": "http://127.0.0.1:18080",
-                    "version": "2.0.0",
+                    "version": VERSION,
                     "pid": os.getpid(),
                     "ui_ready": True,
                     "model_loaded": True,
@@ -6812,7 +6794,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
           to a fresh folder (same family) or config edit, while preserving explicit CLI --cpu."""
         with tempfile.TemporaryDirectory(prefix="maya-r7-gui-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub, plat = b["pub"], b["plat"]
             fake_disk = types.SimpleNamespace(total=200 * (1024 ** 3), used=10 * (1024 ** 3), free=190 * (1024 ** 3))
             pf_24_64 = bootstrap.SystemPreflight(
@@ -7279,7 +7261,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="maya-r8-r74-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             qwen_dir = root / "qwen_r74"
             _make_gguf(qwen_dir / "Qwen4-35B-A3B-UD-IQ4_XS.gguf", arch="qwen4exp", name="Qwen4")
@@ -7397,7 +7379,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
         Worker must abort cleanly with mode='confirm_changed' and return to refreshed Maya-L estimate."""
         with tempfile.TemporaryDirectory(prefix="maya-r8-r53-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             fake_disk = types.SimpleNamespace(total=200 * (1024 ** 3), used=10 * (1024 ** 3), free=190 * (1024 ** 3))
             pf_48_128 = bootstrap.SystemPreflight(
@@ -7512,7 +7494,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
            inventory is unavailable."""
         with tempfile.TemporaryDirectory(prefix="maya-r8-r61-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             qwen_dir = root / "qwen_sw"
             qwen_f = _make_gguf(qwen_dir / "Qwen4-35B-A3B-UD-IQ4_XS.gguf", arch="qwen4exp", name="Qwen4")
@@ -7729,7 +7711,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
         3) Entry budget counts directories as well as filenames so broad directory trees cannot stall."""
         with tempfile.TemporaryDirectory(prefix="maya-r8-r65-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             pf_24_64 = bootstrap.SystemPreflight(
                 platform_id=ri.current_platform_id(),
@@ -7838,7 +7820,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
         explicit launches pass _reverify_model_shards_on_reuse."""
         with tempfile.TemporaryDirectory(prefix="maya-r8-r71-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
 
             dir_a = root / "A" / "weights"
@@ -7927,7 +7909,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="maya-r8-r73-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             nc_dir = root / "nc_r73"
             _make_gguf(nc_dir / "Mistral-5-Nano-Maya-L.gguf", arch="nemochonk", name="NemoChonk")
@@ -8040,7 +8022,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
            the model config), while --backend cuda12 is rejected when only cuda13 is installed."""
         with tempfile.TemporaryDirectory(prefix="maya-r8-l4-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             dd = root / "dd_l4"
             ps = maya_paths.resolve_paths(data_dir=dd)
@@ -8181,7 +8163,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
         leaving the GPU config untouched, while explicit CLI --cpu remains independent."""
         with tempfile.TemporaryDirectory(prefix="maya-r8-r67-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             fake_disk = types.SimpleNamespace(total=200 * (1024 ** 3), used=10 * (1024 ** 3), free=190 * (1024 ** 3))
             pf_24_64 = bootstrap.SystemPreflight(
@@ -8303,7 +8285,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
         2) Depth-pruned and entry-capped scans are flagged truncated/incomplete and NEVER bind fallback Maya-S."""
         with tempfile.TemporaryDirectory(prefix="maya-r8-r72-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             fake_disk = types.SimpleNamespace(total=200 * (1024 ** 3), used=10 * (1024 ** 3), free=190 * (1024 ** 3))
             pf_48_128 = bootstrap.SystemPreflight(
@@ -8415,7 +8397,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
         3) Corrupt library.json propagates ModelImportError rather than silently returning base_id."""
         with tempfile.TemporaryDirectory(prefix="maya-r9-r71-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             dir_a = root / "A" / "weights"
             _make_gguf(dir_a / "Qwen4-35B-A3B-UD-IQ4_XS.gguf", arch="qwen4exp", name="Qwen4")
@@ -8602,7 +8584,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="maya-r9-r73-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             nc_dir = root / "nc_r9_r73"
             _make_gguf(nc_dir / "Mistral-5-Nano-Maya-L.gguf", arch="nemochonk", name="NemoChonk")
@@ -8698,7 +8680,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
         and refresh to B for re-confirmation rather than silently installing B."""
         with tempfile.TemporaryDirectory(prefix="maya-r9-r53-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             fake_disk = types.SimpleNamespace(total=200 * (1024 ** 3), used=10 * (1024 ** 3), free=190 * (1024 ** 3))
             pf_48_128 = bootstrap.SystemPreflight(
@@ -8800,7 +8782,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
         in folder/target MUST require re-confirmation instead of silently submitting B."""
         with tempfile.TemporaryDirectory(prefix="maya-r9-r81-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             fake_disk = types.SimpleNamespace(total=200 * (1024 ** 3), used=10 * (1024 ** 3), free=190 * (1024 ** 3))
             pf_48_128 = bootstrap.SystemPreflight(
@@ -9250,7 +9232,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
             self.assertLess(seen_dirs["n"], 12, "R6-5: import_model_dir must abort promptly on cancel")
 
             # (4) Cancel landing in the exact interval between prepare_submission returning and runner.run starting!
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             dd_c = root / "dd_pre_run_cancel"
             ps_c = maya_paths.resolve_paths(data_dir=dd_c)
@@ -9325,8 +9307,8 @@ class TestT1AndL1ToL5(unittest.TestCase):
             root = Path(td)
             plat = ri.current_platform_id()
             seed, pub = crypto.generate_ed25519_keypair(force_pure_python=True)
-            b13 = self._build_r7_test_bundles(root / "b_c13", version="2.0.0", signing_keypair=(seed, pub), pack_id="cuda13")
-            b12 = self._build_r7_test_bundles(root / "b_c12", version="2.0.0", signing_keypair=(seed, pub), pack_id="cuda12")
+            b13 = self._build_r7_test_bundles(root / "b_c13", version=VERSION, signing_keypair=(seed, pub), pack_id="cuda13")
+            b12 = self._build_r7_test_bundles(root / "b_c12", version=VERSION, signing_keypair=(seed, pub), pack_id="cuda12")
             bundle_c13 = b13["bundle_bi"]
             bundle_c12 = b12["bundle_bi"]
             nc_dir = root / "nc_implicit"
@@ -9508,7 +9490,7 @@ class TestT1AndL1ToL5(unittest.TestCase):
            unconfirmed recommended Maya-S and installs cleanly."""
         with tempfile.TemporaryDirectory(prefix="maya-r9-r72-") as td:
             root = Path(td)
-            b = self._build_r7_test_bundles(root, version="2.0.0")
+            b = self._build_r7_test_bundles(root)
             pub = b["pub"]
             fake_disk = types.SimpleNamespace(total=200 * (1024 ** 3), used=10 * (1024 ** 3), free=190 * (1024 ** 3))
             pf_48_128 = bootstrap.SystemPreflight(

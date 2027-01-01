@@ -183,6 +183,7 @@ class TestP02AutoBootstrapAndGpuForwarding(unittest.TestCase):
             self.assertEqual(captured["gpus"], [1])
             self.assertFalse(captured["allow_empty_start"])
 
+    @mock.patch.object(maya_app, "__version__", "2.0.0")
     def test_bootstrap_failure_surfaces_actionable_warning_and_enters_standby(self) -> None:
         with tempfile.TemporaryDirectory(prefix="maya-p02-fail-") as td:
             root = Path(td)
@@ -230,6 +231,8 @@ class TestP02AutoBootstrapAndGpuForwarding(unittest.TestCase):
             self.assertEqual(standby_called["port"], 18099)
             self.assertTrue(any("maya setup" in w for w in warns), warns)
             notice = legacy_upgrade.load_upgrade_notice(paths)
+            self.assertTrue(notice["operational_retry_active"])
+            self.assertEqual(notice["operational_warnings"][0]["reason_code"], "bootstrap_failed")
             self.assertTrue(
                 any(w.get("reason_code") == "bootstrap_failed" for w in notice["missing_weight_warnings"]),
                 notice["missing_weight_warnings"],
@@ -519,6 +522,7 @@ class TestP03DrafterAndP112ProducerGrammar(unittest.TestCase):
 class TestLoopbackApiKeyOnlyUpgradeNoticeAuth(unittest.TestCase):
     """Loopback --api-key-only migrated server allows inference session ONLY on /api/upgrade-notice*."""
 
+    @mock.patch.object(maya_app, "__version__", "2.0.0")
     def test_loopback_api_key_only_upgrade_notice_allowed_while_p0s1_preserved(self) -> None:
         with tempfile.TemporaryDirectory(prefix="maya-notice-auth-") as td:
             root = Path(td)
@@ -714,6 +718,7 @@ class TestP11P12StableIdentityMultiQuantAndRecoverableMigration(unittest.TestCas
             self.assertIsNone(r3.active_model_id)
             self.assertIsNone(r3.active_config_file)
 
+    @mock.patch.object(maya_app, "__version__", "2.0.0")
     def test_posix_0600_corrupt_library_preserved_and_interrupted_import_resumes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="maya-p12-") as td:
             root = Path(td)

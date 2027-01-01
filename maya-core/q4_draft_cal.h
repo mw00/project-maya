@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Spec: docs/maya-core/SPEC.md
+// Spec: docs/maya-core/spec/modules.md
 // Project Maya - Maya-Core
 //
 // What a start decides about drafting, and its measurements (docs/maya-core/PROTOCOL.md section 8):
@@ -100,6 +100,10 @@ struct drafting_request {
     // P1-04: Optional slot receiving the verified backend opened during a cache-hit reconciliation so
     // callers (e.g. q4_main) can reuse it directly without double-loading the model.
     std::unique_ptr<backend> * adopted_backend_out = nullptr;
+    // Optional factories for measuring a trained external drafter (e.g. DFlash2) end-to-end against
+    // the plain off baseline (prefill + decode + greedy exactness) when trained_measurable is true.
+    std::function<std::unique_ptr<backend>()>          make_trained_backend;
+    std::function<std::unique_ptr<drafter>(backend &)> make_trained_drafter;
 };
 
 // R4-P1-02 / P1-05: Resolved final serve drafting options derived without unmeasured substitution.

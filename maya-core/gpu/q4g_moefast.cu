@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // gpu/q4g_moefast.cu - CUDA / HIP / emulation launchers for fused routed-expert gate+up+SwiGLU (gpu/q4k_moefast.h).
@@ -121,8 +123,14 @@ void q4g_moef_down_cu(q4g_stream_t s, const q4a_moevf & g, int prec) {
             default: break;
         }
         if (kp != nullptr) {
-            Q4_LAUNCH(kp, dim3((unsigned) g.mm.w.n_out, (unsigned) g.mm.T, 1u), dim3(nt),
-                      (size_t) g.k_il * sizeof(float), s, g);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+            const unsigned k8_gx  = (unsigned) ((g.mm.w.n_out + 3) / 4);
+            const size_t   k8_lds = 4u * (size_t) g.k_il * sizeof(float);
+#else
+            const unsigned k8_gx  = (unsigned) g.mm.w.n_out;
+            const size_t   k8_lds = (size_t) g.k_il * sizeof(float);
+#endif
+            Q4_LAUNCH(kp, dim3(k8_gx, (unsigned) g.mm.T, 1u), dim3(nt), k8_lds, s, g);
             Q4G_CHECK(Q4G(GetLastError)());
             return;
         }
