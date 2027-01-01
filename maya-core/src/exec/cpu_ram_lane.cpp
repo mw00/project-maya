@@ -505,12 +505,19 @@ static bool use_hybrid_sprint_matvec(const q4::cpu::wmat_view &w) noexcept {
         case q4::T_MXFP4:
         case q4::T_Q4_K:
         case q4::T_Q6_K:
-        case q4::T_IQ2_XXS:
-        case q4::T_IQ2_XS:
-        case q4::T_IQ2_S:
         case q4::T_IQ1_S:
         case q4::T_IQ1_M:
             return true;
+        case q4::T_IQ2_XXS:
+        case q4::T_IQ2_XS:
+        case q4::T_IQ2_S:
+            // On AVX2 without AVX-512, pre-quantized gemm256_sgn_multirow beats hybrid_gemm by ~20%
+            // and avoids per-tile activation re-quantization.
+#if defined(__AVX512F__)
+            return true;
+#else
+            return false;
+#endif
         case q4::T_FITQ:
             return w.fq != nullptr;
         default:
@@ -1414,7 +1421,7 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
     const size_t n_groups     = groups.size();
     const size_t nw           = (worker_pool_ && worker_pool_->size() > 1) ? static_cast<size_t>(worker_pool_->size()) : 1u;
 
-    if (nw > 1u && n_groups < nw) {
+    if (nw > 1u && n_groups < nw * 4u) {
         row_parallel_steps_.fetch_add(1, std::memory_order_relaxed);
         // Two-wave NUMA-aware row-parallel AVX-512 dispatch across ALL physical cores when fewer than nw
         // experts spill (T=1 decode & T=2..8 verify). Eliminates 3*n_groups sequential barriers!
@@ -1449,18 +1456,37 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
             return make_ram_wmat_view(pool, args.group, tidx, eid, n_in, n_out);
         };
 
-        auto run_row_slice = [&](const q4::cpu::wmat_view &w, const float *x_in, int64_t M,
+        // Pre-quantize input activations ONCE per expert group before Wave 1 so row-parallel slices
+        // never redundantly re-quantize the same rows across every 128-row tile.
+        std::vector<q4::cpu::act_rows>   up_acts(n_groups);
+        std::vector<q4::cpu::act_format> up_fmts(n_groups, q4::cpu::act_format::none);
+        for (size_t gi = 0; gi < n_groups; ++gi) {
+            const auto &g = groups[gi];
+            const auto w0 = make_view(args.act == MoEActKind::Relu2Clamped ? args.up_idx : args.gate_idx, g.eid, E, NFF);
+            if (!use_hybrid_sprint_matvec(w0) && w0.type != q4::T_FITQ) {
+                const auto fmt = q4::cpu::act_format_of(w0.type);
+                if (fmt != q4::cpu::act_format::none) {
+                    const int64_t M = static_cast<int64_t>(g.tok_wt.size());
+                    up_acts[gi].prepare(lane_, fmt, cpu_x_pack_.data() + g.row_off * Esz, E, M, E);
+                    up_fmts[gi] = fmt;
+                }
+            }
+        }
+
+        auto run_row_slice = [&](const q4::cpu::wmat_view &w, const float *x_in, const q4::cpu::act_rows *pre,
+                                 q4::cpu::act_format pre_fmt, int64_t M,
                                  int64_t r0, int64_t r1, float *y_base, int64_t y_stride) {
             q4::cpu::wmat_view sub = w;
             sub.data               = static_cast<const uint8_t *>(w.data) + static_cast<size_t>(r0) * w.rb;
             sub.n_out              = static_cast<int32_t>(r1 - r0);
             if (use_hybrid_sprint_matvec(sub)) {
                 q4::cpu::hybrid_gemm(sub, x_in, w.n_in, M, y_base + static_cast<size_t>(r0), y_stride, nullptr);
+            } else if (pre != nullptr && pre_fmt != q4::cpu::act_format::none &&
+                       w.type != q4::T_FITQ && q4::cpu::act_format_of(w.type) == pre_fmt) {
+                q4::cpu::matmul_prequant(lane_, nullptr, sub, pre->rows(), M,
+                                         y_base + static_cast<size_t>(r0), y_stride);
             } else {
-                for (int64_t m = 0; m < M; ++m) {
-                    q4::cpu::matvec(lane_, nullptr, sub, x_in + static_cast<size_t>(m) * static_cast<size_t>(w.n_in),
-                                    y_base + static_cast<size_t>(m) * static_cast<size_t>(y_stride) + static_cast<size_t>(r0));
-                }
+                q4::cpu::matmul(lane_, nullptr, sub, x_in, w.n_in, M, y_base + static_cast<size_t>(r0), y_stride);
             }
         };
 
@@ -1508,18 +1534,20 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
                 const auto   &g   = groups[tk.gi];
                 const int64_t M   = static_cast<int64_t>(g.tok_wt.size());
                 const float  *xin = cpu_x_pack_.data() + g.row_off * Esz;
+                const q4::cpu::act_rows *pre = (up_fmts[tk.gi] != q4::cpu::act_format::none) ? &up_acts[tk.gi] : nullptr;
+                const auto pfmt              = up_fmts[tk.gi];
                 if (args.act == MoEActKind::Relu2Clamped) {
                     const auto wu = make_view(args.up_idx, g.eid, E, NFF);
-                    run_row_slice(wu, xin, M, tk.r0, tk.r1, cpu_gate_buf_.data() + g.row_off * NFFsz, NFF);
+                    run_row_slice(wu, xin, pre, pfmt, M, tk.r0, tk.r1, cpu_gate_buf_.data() + g.row_off * NFFsz, NFF);
                 } else if (args.merged_gu) {
                     const auto wgu = make_view(args.gate_idx, g.eid, E, 2 * NFF);
-                    run_row_slice(wgu, xin, M, tk.r0, tk.r1, cpu_up_buf_.data() + g.row_off * 2u * NFFsz, 2LL * NFF);
+                    run_row_slice(wgu, xin, pre, pfmt, M, tk.r0, tk.r1, cpu_up_buf_.data() + g.row_off * 2u * NFFsz, 2LL * NFF);
                 } else if (tk.which == 0u) {
                     const auto wg = make_view(args.gate_idx, g.eid, E, NFF);
-                    run_row_slice(wg, xin, M, tk.r0, tk.r1, cpu_gate_buf_.data() + g.row_off * NFFsz, NFF);
+                    run_row_slice(wg, xin, pre, pfmt, M, tk.r0, tk.r1, cpu_gate_buf_.data() + g.row_off * NFFsz, NFF);
                 } else {
                     const auto wu = make_view(args.up_idx, g.eid, E, NFF);
-                    run_row_slice(wu, xin, M, tk.r0, tk.r1, cpu_up_buf_.data() + g.row_off * NFFsz, NFF);
+                    run_row_slice(wu, xin, pre, pfmt, M, tk.r0, tk.r1, cpu_up_buf_.data() + g.row_off * NFFsz, NFF);
                 }
             };
             worker_pool_->run_workers([&](int /*wid*/, int nd) {
@@ -1611,6 +1639,22 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
             run_act(0u);
         }
 
+        // Pre-quantize post-activation rows ONCE per expert group before Wave 2.
+        std::vector<q4::cpu::act_rows>   dn_acts(n_groups);
+        std::vector<q4::cpu::act_format> dn_fmts(n_groups, q4::cpu::act_format::none);
+        for (size_t gi = 0; gi < n_groups; ++gi) {
+            const auto &g = groups[gi];
+            const auto wd = make_view(args.down_idx, g.eid, NFF, E);
+            if (!use_hybrid_sprint_matvec(wd) && wd.type != q4::T_FITQ) {
+                const auto fmt = q4::cpu::act_format_of(wd.type);
+                if (fmt != q4::cpu::act_format::none) {
+                    const int64_t M = static_cast<int64_t>(g.tok_wt.size());
+                    dn_acts[gi].prepare(lane_, fmt, cpu_gate_buf_.data() + g.row_off * NFFsz, NFF, M, NFF);
+                    dn_fmts[gi] = fmt;
+                }
+            }
+        }
+
         // Wave 2: Down projection across all physical cores with NUMA-local work-stealing.
         {
             std::atomic<size_t> next_dn[2];
@@ -1622,7 +1666,8 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
                 const auto   &g   = groups[tk.gi];
                 const int64_t M   = static_cast<int64_t>(g.tok_wt.size());
                 const auto    wd  = make_view(args.down_idx, g.eid, NFF, E);
-                run_row_slice(wd, cpu_gate_buf_.data() + g.row_off * NFFsz, M, tk.r0, tk.r1,
+                const q4::cpu::act_rows *pre = (dn_fmts[tk.gi] != q4::cpu::act_format::none) ? &dn_acts[tk.gi] : nullptr;
+                run_row_slice(wd, cpu_gate_buf_.data() + g.row_off * NFFsz, pre, dn_fmts[tk.gi], M, tk.r0, tk.r1,
                               partials_ptr + g.row_off * Esz, E);
             };
             worker_pool_->run_workers([&](int /*wid*/, int nd) {

@@ -150,6 +150,11 @@ void matvec(const lane & ln, thread_pool * pool, const wmat_view & w, const floa
 void matmul(const lane & ln, thread_pool * pool, const wmat_view & w, const float * x, int64_t xs, int64_t T,
             float * y, int64_t ys);
 
+// Same as matmul() using caller-owned pre-quantized activation rows (act_format_of(w.type)), avoiding repeated
+// per-tile quantization when splitting one matrix across row-parallel worker tasks.
+void matmul_prequant(const lane & ln, thread_pool * pool, const wmat_view & w, const act_row * acts, int64_t T,
+                     float * y, int64_t ys);
+
 // The routed experts and the shared expert of one MoE layer.
 struct moe_weights {
     int64_t n_embd   = 0;  // input and output width

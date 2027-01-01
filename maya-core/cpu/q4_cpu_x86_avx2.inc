@@ -705,6 +705,118 @@ void gemm256(const void * w, size_t rb, int64_t nr, const act_row * a, int64_t n
     }
 }
 
+// Generic AVX2 multi-row GEMV/matvec for signed no-min 256-value quant blocks
+// (Q3_K, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S): 4-row & 2-row accumulators sharing quantized input loads
+// with software prefetching. Bit-identical to dot256<T> for every row.
+template <class T>
+[[maybe_unused]] static void gemm256_sgn_multirow(const void * w, size_t rb, int64_t nr, const act_row * a,
+                                                  int64_t nt, int64_t n, float * y, int64_t ys) {
+    if (nt != 1) {
+        gemm256<T>(w, rb, nr, a, nt, n, y, ys);
+        return;
+    }
+    const int64_t   nb   = n / 256;
+    const act_row & a0   = a[0];
+    const uint8_t * base = static_cast<const uint8_t *>(w);
+    int64_t         r    = 0;
+
+    for (; r + 4 <= nr; r += 4) {
+        const uint8_t * p0 = base + (size_t) (r + 0) * rb;
+        const uint8_t * p1 = base + (size_t) (r + 1) * rb;
+        const uint8_t * p2 = base + (size_t) (r + 2) * rb;
+        const uint8_t * p3 = base + (size_t) (r + 3) * rb;
+        float           acc[4][8];
+        std::memset(acc, 0, sizeof acc);
+
+        for (int64_t i = 0; i < nb; ++i) {
+            if (i + 2 < nb) {
+                _mm_prefetch(reinterpret_cast<const char *>(p0 + (i + 2) * T::bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(p1 + (i + 2) * T::bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(p2 + (i + 2) * T::bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(p3 + (i + 2) * T::bytes), _MM_HINT_T0);
+            }
+            const uint8_t * b0 = p0 + i * T::bytes;
+            const uint8_t * b1 = p1 + i * T::bytes;
+            const uint8_t * b2 = p2 + i * T::bytes;
+            const uint8_t * b3 = p3 + i * T::bytes;
+            typename T::hdr h0, h1, h2, h3;
+            float           fd0, fd1, fd2, fd3, fm_unused;
+            __m256i         mn_unused;
+            T::head(b0, h0, fd0, fm_unused, mn_unused);
+            T::head(b1, h1, fd1, fm_unused, mn_unused);
+            T::head(b2, h2, fd2, fm_unused, mn_unused);
+            T::head(b3, h3, fd3, fm_unused, mn_unused);
+
+            const int8_t * qi = a0.q + 256 * i;
+            __m256i        s0 = _mm256_setzero_si256();
+            __m256i        s1 = _mm256_setzero_si256();
+            __m256i        s2 = _mm256_setzero_si256();
+            __m256i        s3 = _mm256_setzero_si256();
+            for (int j = 0; j < 8; ++j) {
+                const __m256i qv = ld256(qi + 32 * j);
+                __m256i       u, ws, m;
+                T::sub(b0, h0, j, u, ws, m);
+                s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_maddubs_epi16(u, _mm256_sign_epi8(qv, ws)), m));
+                T::sub(b1, h1, j, u, ws, m);
+                s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(_mm256_maddubs_epi16(u, _mm256_sign_epi8(qv, ws)), m));
+                T::sub(b2, h2, j, u, ws, m);
+                s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(_mm256_maddubs_epi16(u, _mm256_sign_epi8(qv, ws)), m));
+                T::sub(b3, h3, j, u, ws, m);
+                s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(_mm256_maddubs_epi16(u, _mm256_sign_epi8(qv, ws)), m));
+            }
+            const float dx = a0.d[i];
+            acc[0][i & 7]  = acc[0][i & 7] + (fd0 * dx) * (float) hsum_i32(s0);
+            acc[1][i & 7]  = acc[1][i & 7] + (fd1 * dx) * (float) hsum_i32(s1);
+            acc[2][i & 7]  = acc[2][i & 7] + (fd2 * dx) * (float) hsum_i32(s2);
+            acc[3][i & 7]  = acc[3][i & 7] + (fd3 * dx) * (float) hsum_i32(s3);
+        }
+        y[r + 0] = k_reduce8(acc[0]);
+        y[r + 1] = k_reduce8(acc[1]);
+        y[r + 2] = k_reduce8(acc[2]);
+        y[r + 3] = k_reduce8(acc[3]);
+    }
+    for (; r + 2 <= nr; r += 2) {
+        const uint8_t * p0 = base + (size_t) (r + 0) * rb;
+        const uint8_t * p1 = base + (size_t) (r + 1) * rb;
+        float           acc[2][8];
+        std::memset(acc, 0, sizeof acc);
+
+        for (int64_t i = 0; i < nb; ++i) {
+            if (i + 2 < nb) {
+                _mm_prefetch(reinterpret_cast<const char *>(p0 + (i + 2) * T::bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(p1 + (i + 2) * T::bytes), _MM_HINT_T0);
+            }
+            const uint8_t * b0 = p0 + i * T::bytes;
+            const uint8_t * b1 = p1 + i * T::bytes;
+            typename T::hdr h0, h1;
+            float           fd0, fd1, fm_unused;
+            __m256i         mn_unused;
+            T::head(b0, h0, fd0, fm_unused, mn_unused);
+            T::head(b1, h1, fd1, fm_unused, mn_unused);
+
+            const int8_t * qi = a0.q + 256 * i;
+            __m256i        s0 = _mm256_setzero_si256();
+            __m256i        s1 = _mm256_setzero_si256();
+            for (int j = 0; j < 8; ++j) {
+                const __m256i qv = ld256(qi + 32 * j);
+                __m256i       u, ws, m;
+                T::sub(b0, h0, j, u, ws, m);
+                s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_maddubs_epi16(u, _mm256_sign_epi8(qv, ws)), m));
+                T::sub(b1, h1, j, u, ws, m);
+                s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(_mm256_maddubs_epi16(u, _mm256_sign_epi8(qv, ws)), m));
+            }
+            const float dx = a0.d[i];
+            acc[0][i & 7]  = acc[0][i & 7] + (fd0 * dx) * (float) hsum_i32(s0);
+            acc[1][i & 7]  = acc[1][i & 7] + (fd1 * dx) * (float) hsum_i32(s1);
+        }
+        y[r + 0] = k_reduce8(acc[0]);
+        y[r + 1] = k_reduce8(acc[1]);
+    }
+    for (; r < nr; ++r) {
+        y[r] = dot256<T>(base + (size_t) r * rb, a0, n);
+    }
+}
+
 // #2136: AVX2 multi-row Q3_K GEMV/matvec (4-row and 2-row accumulators sharing quantized input vector loads).
 // Bit-identical to dot256<t_q3_K> for every row (exact int32 block sums and identical 8-lane FP32 accumulation).
 [[maybe_unused]] static void gemm256_q3_K_multirow(const void * w, size_t rb, int64_t nr, const act_row * a,

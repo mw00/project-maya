@@ -1779,6 +1779,18 @@ void matmul(const lane & ln, thread_pool * pool, const wmat_view & w, const floa
     run_matrix(ln, pool, w, acts.rows(), T, y, ys);
 }
 
+void matmul_prequant(const lane & ln, thread_pool * pool, const wmat_view & w, const act_row * acts, int64_t T,
+                     float * y, int64_t ys) {
+    if (T <= 0 || w.n_out <= 0) {
+        return;
+    }
+    if (w.type == T_FITQ || acts == nullptr) {
+        fail("matmul_prequant: invalid view or null acts");
+    }
+    check_view(w, "matmul_prequant");
+    run_matrix(ln, pool, w, acts, T, y, ys);
+}
+
 void moe_ffn(const lane & ln, thread_pool * pool, const moe_weights & mw, const float * x, int64_t xs, int64_t N,
              const int32_t * ids, const float * wts, int k, int k_use, float * out, int64_t os) {
     if (N <= 0) {
