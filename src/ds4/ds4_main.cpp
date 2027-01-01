@@ -2108,7 +2108,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             maya::ds4::last_window_enabled(ds4_env("DS4_LAST_WINDOW"), repeatable, ds4_env("DS4_LANE_PARITY"));
         static const bool batch_marked_tail = [] {
             const char* v = ds4_env("DS4_BATCH_MARKED_TAIL");
-            return v != nullptr && std::strcmp(v, "1") == 0;
+            return v == nullptr || std::strcmp(v, "0") != 0;
         }();
         m.set_cancel(stop_now);
         std::string err;
