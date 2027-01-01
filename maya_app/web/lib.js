@@ -90,6 +90,7 @@ let _csrfToken = "";
 let _disconnected = false;
 let _authEpoch = 0;
 let _pendingSessionAbort = null;
+let _renewPromise = null;
 const _disconnectListeners = new Set();
 
 function _consumeInjectedMeta(name) {
@@ -139,6 +140,7 @@ export function setSessionToken(tok, csrf = "") {
     _csrfToken = csrf.trim();
   }
   _disconnected = false;
+  _renewPromise = null;
 }
 
 export function clearSessionToken() {
@@ -146,6 +148,7 @@ export function clearSessionToken() {
   _sessionToken = "";
   _csrfToken = "";
   _disconnected = true;
+  _renewPromise = null;
   if (_pendingSessionAbort) {
     try {
       _pendingSessionAbort.abort();
@@ -164,15 +167,36 @@ export function clearSessionToken() {
   }
 }
 
+export async function disconnectSession() {
+  try {
+    await fetch("api/session/logout", {
+      method: "POST",
+      headers: authHeaders(false),
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+  } catch (_err) {
+    // Clear local state even if the logout request cannot be delivered.
+  } finally {
+    clearSessionToken();
+  }
+}
+
 export async function establishSession(apiKey = "", opts = {}) {
   const keyText = typeof apiKey === "string" ? apiKey.trim() : "";
   const explicit = Boolean((opts && opts.explicit) || keyText);
   if (!explicit && _disconnected) {
     throw new Error("Session is disconnected");
   }
+  // Concurrent renewal attempts (mount bootstrap, polling retries, 401 retry)
+  // share one exchange instead of aborting each other.
+  if (!explicit && _renewPromise) {
+    return _renewPromise;
+  }
   if (explicit) {
     _authEpoch += 1;
     _disconnected = false;
+    _renewPromise = null;
   }
   const myEpoch = _authEpoch;
   if (_pendingSessionAbort) {
@@ -195,33 +219,52 @@ export async function establishSession(apiKey = "", opts = {}) {
     hdrs["X-Maya-CSRF"] = _csrfToken;
   }
   const body = keyText ? { api_key: keyText } : {};
-  try {
-    const resp = await fetch("api/session", {
-      method: "POST",
-      headers: hdrs,
-      body: JSON.stringify(body),
-      cache: "no-store",
-      credentials: "same-origin",
-      signal: controller.signal,
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (_disconnected || myEpoch !== _authEpoch) {
-      throw new Error("Session exchange cancelled by disconnect");
+  let requestPromise = null;
+  requestPromise = (async () => {
+    try {
+      const resp = await fetch("api/session", {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify(body),
+        cache: "no-store",
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (_disconnected || myEpoch !== _authEpoch) {
+        const err = new Error("Session exchange cancelled by disconnect");
+        err.cancelled = true;
+        throw err;
+      }
+      if (!resp.ok || !data.session_token) {
+        throw new Error((data && data.error && data.error.message) || ("HTTP " + resp.status));
+      }
+      storeDel("api_key");
+      _scope = data.scope;
+      _sessionToken = String(data.session_token);
+      _csrfToken = String(data.csrf_token || "");
+      _disconnected = false;
+      return data;
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        const cancelled = new Error("Session exchange cancelled");
+        cancelled.cancelled = true;
+        throw cancelled;
+      }
+      throw err;
+    } finally {
+      if (_pendingSessionAbort === controller) {
+        _pendingSessionAbort = null;
+      }
+      if (!explicit && _renewPromise === requestPromise) {
+        _renewPromise = null;
+      }
     }
-    if (!resp.ok || !data.session_token) {
-      throw new Error((data && data.error && data.error.message) || ("HTTP " + resp.status));
-    }
-    storeDel("api_key");
-    _scope = data.scope;
-    _sessionToken = String(data.session_token);
-    _csrfToken = String(data.csrf_token || "");
-    _disconnected = false;
-    return data;
-  } finally {
-    if (_pendingSessionAbort === controller) {
-      _pendingSessionAbort = null;
-    }
+  })();
+  if (!explicit) {
+    _renewPromise = requestPromise;
   }
+  return requestPromise;
 }
 
 export function authHeaders(withJson = false) {

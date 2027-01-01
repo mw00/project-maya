@@ -12,6 +12,21 @@ weights and the selected runtime. Launch that configuration with `./maya.sh laun
 - `--backend` selects a backend for setup. Use `--cpu` for explicit CPU execution.
 - `--port` changes the HTTP port. Keep the service on loopback unless access controls are in place.
 
+## Web authentication
+
+Browser sign-in and remote access are configured under `server.auth` in the model config (or
+equivalent environment variables). Defaults remain loopback-only with no authentication configured.
+
+- `server.api_key` / `server.control_api_key` set static inference and control keys for machine
+  clients and the Connect dialog.
+- `server.auth.oidc` configures a standard OIDC Authorization Code + PKCE provider: `issuer`,
+  `client_id`, optional `client_secret`, `provider_name`, `scopes`, `control_claim`, `control_values`,
+  `redirect_uri`, and `token_endpoint_auth_method`. Environment equivalents are `MAYA_OIDC_*`.
+- `server.auth.trusted_networks` lists source CIDRs admitted without a key or sign-in (or
+  `MAYA_TRUSTED_NETWORKS`). Only enable this on networks you control.
+
+See [SETUP.md](SETUP.md#web-authentication) for configuration details and security notes.
+
 ## The expert pool's size
 
 Allow for model weights, context, parallel requests, the display and other applications.

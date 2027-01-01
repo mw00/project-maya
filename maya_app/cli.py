@@ -1860,6 +1860,46 @@ def select_effective_saved_args(cfg_doc: Mapping[str, Any]) -> List[str]:
     return []
 
 
+def resolve_web_auth_config(cfg_doc: Optional[Mapping[str, Any]], env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """Resolve the web auth options from ``server.auth`` (and optional MAYA_OIDC_*/MAYA_TRUSTED_NETWORKS env)."""
+    env_map = os.environ if env is None else env
+    srv = cfg_doc.get("server") if isinstance(cfg_doc, Mapping) else None
+    auth = srv.get("auth") if isinstance(srv, Mapping) else None
+    oidc = auth.get("oidc") if isinstance(auth, Mapping) else None
+    oidc = oidc if isinstance(oidc, Mapping) else {}
+    auth = auth if isinstance(auth, Mapping) else {}
+
+    def env_text(name: str) -> str:
+        return str(env_map.get(name) or "").strip()
+
+    def text(key: str, env_name: str) -> str:
+        return env_text(env_name) or str(oidc.get(key) or "").strip()
+
+    def str_list(raw: Any) -> List[str]:
+        if isinstance(raw, str):
+            parts = raw.replace(",", " ").split()
+            return [p.strip() for p in parts if p.strip()]
+        if isinstance(raw, (list, tuple)):
+            return [str(x).strip() for x in raw if str(x).strip()]
+        return []
+
+    scopes = str_list(env_text("MAYA_OIDC_SCOPES")) or str_list(oidc.get("scopes")) or ["openid", "profile", "email"]
+    control_values = str_list(env_text("MAYA_OIDC_CONTROL_VALUES")) or str_list(oidc.get("control_values"))
+    trusted_networks = str_list(env_text("MAYA_TRUSTED_NETWORKS")) or str_list(auth.get("trusted_networks"))
+    return {
+        "oidc_issuer": text("issuer", "MAYA_OIDC_ISSUER") or None,
+        "oidc_client_id": text("client_id", "MAYA_OIDC_CLIENT_ID") or None,
+        "oidc_client_secret": text("client_secret", "MAYA_OIDC_CLIENT_SECRET") or None,
+        "oidc_provider_name": text("provider_name", "MAYA_OIDC_PROVIDER_NAME") or "SSO",
+        "oidc_scopes": tuple(scopes),
+        "oidc_control_claim": text("control_claim", "MAYA_OIDC_CONTROL_CLAIM") or None,
+        "oidc_control_values": tuple(control_values),
+        "oidc_redirect_uri": text("redirect_uri", "MAYA_OIDC_REDIRECT_URI") or None,
+        "oidc_token_auth_method": text("token_endpoint_auth_method", "MAYA_OIDC_TOKEN_AUTH_METHOD") or None,
+        "trusted_networks": tuple(trusted_networks),
+    }
+
+
 def _merge_saved_config_into_opts(opts: Dict[str, Any], cfg_doc: Mapping[str, Any]) -> List[str]:
     """Merge a saved model config uniformly for plan & serve, preserving exact token order & repeated values (P1-02 / R3-11)."""
     if not opts.get("model_path") and cfg_doc.get("model_path"):
@@ -1872,6 +1912,11 @@ def _merge_saved_config_into_opts(opts: Dict[str, Any], cfg_doc: Mapping[str, An
     for sk, sv in (cfg_doc.get("settings") or {}).items():
         if sv is not None:
             opts.setdefault(sk, sv)
+    srv_cfg = cfg_doc.get("server")
+    if isinstance(srv_cfg, Mapping):
+        for opt_key in ("api_key", "host", "port", "control_api_key"):
+            if opts.get(opt_key) in (None, "") and srv_cfg.get(opt_key) not in (None, ""):
+                opts[opt_key] = srv_cfg[opt_key]
     # Merge saved environment (top-level + settings.env) without dropping CLI overrides.
     merged_env: Dict[str, str] = {}
     for env_src in (cfg_doc.get("env"), (cfg_doc.get("settings") or {}).get("env") if isinstance(cfg_doc.get("settings"), Mapping) else None, opts.get("env")):
@@ -2078,6 +2123,16 @@ def create_unified_runtime_server(
     web_dir: Optional[UnionPath] = None,
     api_key: Optional[str] = None,
     control_api_key: Optional[str] = None,
+    oidc_issuer: Optional[str] = None,
+    oidc_client_id: Optional[str] = None,
+    oidc_client_secret: Optional[str] = None,
+    oidc_provider_name: str = "SSO",
+    oidc_scopes: tuple[str, ...] = ("openid", "profile", "email"),
+    oidc_control_claim: Optional[str] = None,
+    oidc_control_values: tuple[str, ...] = (),
+    oidc_redirect_uri: Optional[str] = None,
+    oidc_token_auth_method: Optional[str] = None,
+    trusted_networks: tuple[str, ...] = (),
     instance_token: Optional[str] = None,
     release_key: str = "",
     maya_version: Optional[str] = None,
@@ -2215,6 +2270,34 @@ def create_unified_runtime_server(
             max_context=int(eff_opts.get("ctx_max", 0) or 0),
             config=eff_active_cfg_doc,
         )
+        resolved_auth = resolve_web_auth_config(eff_active_cfg_doc, env)
+        if oidc_issuer:
+            resolved_auth["oidc_issuer"] = oidc_issuer
+        if oidc_client_id:
+            resolved_auth["oidc_client_id"] = oidc_client_id
+        if oidc_client_secret:
+            resolved_auth["oidc_client_secret"] = oidc_client_secret
+        if oidc_provider_name and oidc_provider_name != "SSO":
+            resolved_auth["oidc_provider_name"] = oidc_provider_name
+        if oidc_scopes and tuple(oidc_scopes) != ("openid", "profile", "email"):
+            resolved_auth["oidc_scopes"] = tuple(oidc_scopes)
+        if oidc_control_claim:
+            resolved_auth["oidc_control_claim"] = oidc_control_claim
+        if oidc_control_values:
+            resolved_auth["oidc_control_values"] = tuple(oidc_control_values)
+        if oidc_redirect_uri:
+            resolved_auth["oidc_redirect_uri"] = oidc_redirect_uri
+        if oidc_token_auth_method:
+            resolved_auth["oidc_token_auth_method"] = oidc_token_auth_method
+        if trusted_networks:
+            resolved_auth["trusted_networks"] = tuple(trusted_networks)
+        if not control_api_key:
+            srv_cfg = eff_active_cfg_doc.get("server") if isinstance(eff_active_cfg_doc, Mapping) else None
+            if isinstance(srv_cfg, Mapping) and srv_cfg.get("control_api_key"):
+                control_api_key = str(srv_cfg.get("control_api_key")).strip() or None
+            if not control_api_key:
+                active_env = os.environ if env is None else env
+                control_api_key = str(active_env.get("MAYA_CONTROL_API_KEY") or "").strip() or None
         http_srv = serve.create_server(
             engine,
             host=host,
@@ -2228,6 +2311,16 @@ def create_unified_runtime_server(
             enable_web_ui=enable_web_ui,
             api_key=api_key,
             control_api_key=control_api_key,
+            oidc_issuer=resolved_auth["oidc_issuer"],
+            oidc_client_id=resolved_auth["oidc_client_id"],
+            oidc_client_secret=resolved_auth["oidc_client_secret"],
+            oidc_provider_name=resolved_auth["oidc_provider_name"],
+            oidc_scopes=tuple(resolved_auth["oidc_scopes"]),
+            oidc_control_claim=resolved_auth["oidc_control_claim"],
+            oidc_control_values=tuple(resolved_auth["oidc_control_values"]),
+            oidc_redirect_uri=resolved_auth["oidc_redirect_uri"],
+            oidc_token_auth_method=resolved_auth["oidc_token_auth_method"],
+            trusted_networks=tuple(resolved_auth["trusted_networks"]),
             configs_dir=paths.managed_configs_dir,
             settings_file=paths.settings_file,
             models_dir=paths.models_dir,
@@ -2840,7 +2933,11 @@ def _cmd_serve(
     control_api_key = (
         str(known.control_api_key).strip()
         if getattr(known, "control_api_key", None)
-        else (str(active_env.get("MAYA_CONTROL_API_KEY") or "").strip() or None)
+        else (
+            str(opts.get("control_api_key")).strip()
+            if opts.get("control_api_key")
+            else (str(active_env.get("MAYA_CONTROL_API_KEY") or "").strip() or None)
+        )
     )
     auto_restart_env = str(active_env.get("MAYA_AUTO_RESTART", "1")).strip().lower()
     auto_restart = (not known.no_auto_restart) and auto_restart_env not in ("0", "false", "off", "no")
@@ -2895,6 +2992,7 @@ def _cmd_serve(
             web_dir=known.web_dir,
             api_key=api_key,
             control_api_key=control_api_key,
+            **resolve_web_auth_config(active_cfg_doc, active_env),
             release_key=active_rel_key,
             maya_version=_current_app_version(),
             active_config_file=active_cfg_name,
