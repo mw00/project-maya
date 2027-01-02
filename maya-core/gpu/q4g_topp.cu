@@ -16,11 +16,11 @@
 
 namespace {
 
-constexpr int     q4g_topp_nt        = 256;
+constexpr int     q4g_topp_nt        = 1024;
 constexpr int32_t q4g_topp_max_vocab = 1 << 23;
 
 template <int NT>
-__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_topp_sample_entry(const q4a_topp a, double sT) {
+__global__ void Q4_CUDA_LB(NT, 1) q4k_topp_sample_entry(const q4a_topp a, double sT) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_topp_sample<NT>(q4_item(), lds, a, sT);
 }

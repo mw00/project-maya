@@ -11,8 +11,28 @@
   "cli_aliases": ["maya-qwen4moe"],
   "legacy_engine": true,
   "hardware": {"backends": ["cpu", "cuda", "hip", "sycl"]},
-  "capabilities": {"parallel": true, "vision": true, "mtp": true},
+  "capabilities": {"parallel": true, "vision": true, "mtp": true, "drafter": "mtp"},
+  "policy": {
+    "kv_default": "q8",
+    "kv_allowed": ["q8", "f16", "f32", "q4_0", "k8v4", "kvarn2", "kvarn3", "kvarn4", "kvarn5", "kvarn6", "kvarn7", "kvarn8"],
+    "drafter_default": "mtp",
+    "drafter_sycl_default": "off",
+    "fitq_mtp_vram_rule": "q8_if_full_vram_else_builtin",
+    "draft_min_gain": 1.05
+  },
   "defaults": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "reasoning_effort": "high",
+    "thinking_budget": 32768,
+    "ablate_default": "off",
+    "kv": "q8",
+    "drafting": "auto",
+    "spec_min_p": 0.5,
+    "ctx_default": 32768,
+    "ctx_recommended_gpu": 131072,
     "ctx_max": 1048576
   },
   "chat": {"template": "from_model"}

@@ -785,5 +785,13 @@
   "web.ctxFewer": "Cabem cerca de {n} especialistas a menos na VRAM.",
   "web.ctxExtra": "Cabem cerca de {n} especialistas a mais na VRAM.",
   "web.exact": "exato",
-  "web.presetHint": "Com temperatura 0, a mesma pergunta recebe a mesma resposta."
+  "web.presetHint": "Com temperatura 0, a mesma pergunta recebe a mesma resposta.",
+  "web.prompt_read": "Prompt lido",
+  "web.showAll": "Mostrar todos ({n})",
+  "web.showFewer": "Mostrar menos",
+  "web.loopGuard": "Proteção contra loops",
+  "web.stopAnswerEsc": "Parar a resposta (Esc)",
+  "web.controlKeyNeeded": "Chave de controle necessária",
+  "web.controlAccessMonitor": "É necessário acesso de controle para ver o Monitor. Adicione uma chave de controle em Ajustes > Conectar suas ferramentas.",
+  "web.modelUnloaded": "Modelo descarregado - carregue-o em Modelos ou envie uma mensagem."
 }

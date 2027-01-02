@@ -8,10 +8,13 @@
 // compute->copy->compute swap event fences.
 #include "expert_pool.h"
 #include "cold_start_policy.h"
+#include "cpu_ram_lane.h"
 #include "runtime_policy.h"
 
+#include "cpu/cpu_schedule_policy.h"
 #include "q4_dev_tiers.h"
 #include "q4_quant.h"
+#include "q4_threads.h"
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -45,12 +49,42 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #endif
 
 namespace maya::exec {
+
+bool should_trim_disk_mmap_for_ram(uint64_t total_phys, uint64_t avail_phys) noexcept {
+#if defined(_WIN32)
+    if (total_phys == 0u) return false;
+    const uint64_t keep_free = std::max<uint64_t>(10ull << 30, total_phys / 9ull);
+    return avail_phys < keep_free;
+#else
+    (void) total_phys;
+    (void) avail_phys;
+    return false;
+#endif
+}
+
 namespace {
 
 constexpr uint64_t kAlign = 256u;
+
+#if defined(_WIN32)
+uint64_t win_hip_vram_chunk_gran(uint64_t ref_bytes, uint64_t max_chunk, size_t n_groups) noexcept {
+    const uint64_t g_cnt  = std::max<uint64_t>(1ull, static_cast<uint64_t>(n_groups));
+    const uint64_t target = ref_bytes / std::max<uint64_t>(g_cnt * 2ull, 32ull);
+    const uint64_t lo_b   = (ref_bytes < (8ull << 30)) ? (16ull << 20) : (32ull << 20);
+    const uint64_t hi_b   = (ref_bytes >= (16ull << 30)) ? std::min<uint64_t>(max_chunk, 512ull << 20)
+                          : (ref_bytes >= (8ull << 30))  ? std::min<uint64_t>(max_chunk, 128ull << 20)
+                                                         : (64ull << 20);
+    uint64_t gran = lo_b;
+    while ((gran << 1u) <= target && (gran << 1u) <= hi_b) {
+        gran <<= 1u;
+    }
+    return std::min<uint64_t>(max_chunk, std::max<uint64_t>(lo_b, std::min<uint64_t>(gran, hi_b)));
+}
+#endif
 
 // RAM tier bytes held by every pool of this process that may use pageable RAM (the pools of one
 // process share the machine's RAM, and the system's available figure does not fall with their memory).
@@ -171,17 +205,11 @@ void decode_slice_f32(const q4::gguf_tensor *t, uint32_t expert, std::vector<flo
 }
 
 int resolve_worker_threads(int requested) {
-    if (requested > 0) return std::min(requested, 64);
-    const unsigned hw = std::thread::hardware_concurrency();
-    if (hw <= 1u) return 1;
-    return static_cast<int>(std::min<unsigned>(hw, 16u));
+    if (requested > 0) return std::min(requested, 256);
+    const int hw = std::max(1, q4::os::cpu_count_online());
+    if (hw <= 1) return 1;
+    return std::min(hw, 16);
 }
-
-struct NumaCoreLayout {
-    int              numa_nodes = 1;
-    std::vector<int> physical_cpus;  // interleaved across NUMA nodes, 1 logical CPU per physical core
-    std::vector<int> physical_nodes; // parallel NUMA node ID for each entry in physical_cpus
-};
 
 inline void cpu_relax() noexcept {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
@@ -204,96 +232,234 @@ uint32_t resolve_spin_us(bool numa_pin) noexcept {
     return numa_pin ? 5000u : 0u;
 }
 
-NumaCoreLayout discover_numa_physical_cores() {
-    NumaCoreLayout out{};
-#if defined(__linux__)
+}  // namespace
+
+PhysicalCorePlan build_interleaved_physical_core_plan(
+    const std::vector<int> &group_max_cpus,
+    const std::vector<PhysicalCoreDescriptor> &cores,
+    int requested_threads,
+    int max_threads) {
+    PhysicalCorePlan out{};
+    const int cap = std::max(1, max_threads);
+    const q4::os::group_layout layout = q4::os::make_group_layout(group_max_cpus);
+
+    struct CoreItem {
+        int      global_cpu = -1;
+        int      numa_node  = 0;
+        uint16_t group      = 0;
+    };
+    std::map<std::pair<int, uint16_t>, std::vector<CoreItem>> buckets;
+    std::unordered_set<int> seen_cpus;
+
+    for (const auto &c : cores) {
+        if (c.group_mask == 0ull) continue;
+        uint64_t m   = c.group_mask;
+        int      bit = 0;
+        while ((m & 1ull) == 0ull && bit < 64) {
+            m >>= 1u;
+            ++bit;
+        }
+        if (bit >= 64) continue;
+        const int gcpu = q4::os::group_cpu(layout, c.processor_group, bit);
+        if (gcpu < 0 || !seen_cpus.insert(gcpu).second) continue;
+        const int nd = std::max(0, c.numa_node);
+        buckets[{nd, c.processor_group}].push_back(CoreItem{gcpu, nd, c.processor_group});
+    }
+
+    if (buckets.empty()) {
+        return out;
+    }
+
+    size_t max_len = 0u;
+    for (auto &kv : buckets) {
+        std::sort(kv.second.begin(), kv.second.end(),
+                  [](const CoreItem &a, const CoreItem &b) { return a.global_cpu < b.global_cpu; });
+        max_len = std::max(max_len, kv.second.size());
+    }
+
+    const size_t limit = static_cast<size_t>(
+        (requested_threads > 0) ? std::min(requested_threads, cap) : cap);
+    out.physical_cpus.reserve(std::min(seen_cpus.size(), limit));
+    out.physical_nodes.reserve(std::min(seen_cpus.size(), limit));
+    out.physical_groups.reserve(std::min(seen_cpus.size(), limit));
+
+    for (size_t idx = 0u; idx < max_len && out.physical_cpus.size() < limit; ++idx) {
+        for (const auto &kv : buckets) {
+            if (idx < kv.second.size() && out.physical_cpus.size() < limit) {
+                const CoreItem &it = kv.second[idx];
+                out.physical_cpus.push_back(it.global_cpu);
+                out.physical_nodes.push_back(it.numa_node);
+                out.physical_groups.push_back(it.group);
+            }
+        }
+    }
+
+    std::unordered_set<int>      uniq_nodes;
+    std::unordered_set<uint16_t> uniq_groups;
+    for (size_t i = 0u; i < out.physical_cpus.size(); ++i) {
+        uniq_nodes.insert(out.physical_nodes[i]);
+        uniq_groups.insert(out.physical_groups[i]);
+    }
+    out.numa_nodes       = std::max(1, static_cast<int>(uniq_nodes.size()));
+    out.processor_groups = std::max(1, static_cast<int>(uniq_groups.size()));
+    return out;
+}
+
+PhysicalCorePlan discover_host_physical_core_plan(int max_threads) {
+    const int cap = std::max(1, max_threads);
+#if defined(_WIN32)
+    constexpr int kAffBits = static_cast<int>(8u * sizeof(KAFFINITY));
+    WORD ng = GetMaximumProcessorGroupCount();
+    if (ng == 0) ng = 1;
+    std::vector<int> group_max_cpus;
+    group_max_cpus.reserve(ng);
+    for (WORD g = 0; g < ng; ++g) {
+        group_max_cpus.push_back(std::min<int>(static_cast<int>(GetMaximumProcessorCount(g)), kAffBits));
+    }
+
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len == 0) {
+        return PhysicalCorePlan{};
+    }
+    std::vector<char> buf(len);
+    auto *info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data());
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, info, &len)) {
+        return PhysicalCorePlan{};
+    }
+
+    DWORD_PTR allowed = 0, system_mask = 0;
+    const bool restricted = GetActiveProcessorGroupCount() == 1 &&
+                            GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system_mask) &&
+                            allowed != 0 && allowed != system_mask;
+
+    std::vector<PhysicalCoreDescriptor> descs;
+    for (DWORD off = 0; off < len;) {
+        auto *rec = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+        if (rec->Size == 0) break;
+        if (rec->Relationship == RelationProcessorCore && rec->Processor.GroupCount > 0) {
+            const GROUP_AFFINITY &ga = rec->Processor.GroupMask[0];
+            uint64_t mask = static_cast<uint64_t>(ga.Mask);
+            if (restricted) {
+                mask &= static_cast<uint64_t>(allowed);
+            }
+            if (mask != 0ull) {
+                uint64_t m = mask;
+                int bit    = 0;
+                while ((m & 1ull) == 0ull && bit < 64) {
+                    m >>= 1u;
+                    ++bit;
+                }
+                PROCESSOR_NUMBER pn{};
+                pn.Group  = ga.Group;
+                pn.Number = static_cast<BYTE>(bit);
+                USHORT nd = 0;
+                const int node = (GetNumaProcessorNodeEx(&pn, &nd) && nd != 0xFFFFu) ? static_cast<int>(nd) : 0;
+                descs.push_back(PhysicalCoreDescriptor{ga.Group, mask, node});
+            }
+        }
+        off += rec->Size;
+    }
+    return build_interleaved_physical_core_plan(group_max_cpus, descs, 0, cap);
+#elif defined(__linux__)
     // Parse /sys/devices/system/cpu/cpu*/topology/{physical_package_id,core_id}
     // to pick exactly one logical CPU per physical core, interleaved across NUMA nodes.
-    std::unordered_map<int, std::vector<int>> node_cpus;
+    PhysicalCorePlan out{};
+    q4::os::cpu_list allowed;
+    const bool has_allowed = q4::os::thread_affinity(allowed) && !allowed.empty();
+    std::vector<int> candidates;
+    if (has_allowed) {
+        candidates = allowed;
+    } else {
+        const int hw = std::min(std::max(1, q4::os::cpu_count_online()), 1024);
+        candidates.reserve(static_cast<size_t>(hw));
+        for (int c = 0; c < hw; ++c) candidates.push_back(c);
+    }
+
+    std::map<int, std::vector<int>> node_cpus;
     std::unordered_map<uint64_t, bool> seen_core;
-    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    for (unsigned cpu = 0; cpu < hw && cpu < 512u; ++cpu) {
+    for (int cpu : candidates) {
         const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/";
         std::ifstream f_pkg(base + "physical_package_id");
         std::ifstream f_cid(base + "core_id");
         int pkg = 0;
-        int cid = static_cast<int>(cpu);
+        int cid = cpu;
         if (f_pkg.good()) f_pkg >> pkg;
         if (f_cid.good()) f_cid >> cid;
         if (pkg < 0) pkg = 0;
         const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(pkg)) << 32) |
                              static_cast<uint32_t>(cid);
         if (seen_core.emplace(key, true).second) {
-            node_cpus[pkg].push_back(static_cast<int>(cpu));
+            int nd = q4::os::numa_node_of_cpu(cpu);
+            if (nd < 0) nd = pkg;
+            node_cpus[nd].push_back(cpu);
         }
     }
     if (!node_cpus.empty()) {
-        std::vector<int> nodes;
-        nodes.reserve(node_cpus.size());
-        for (const auto &kv : node_cpus) nodes.push_back(kv.first);
-        std::sort(nodes.begin(), nodes.end());
-        out.numa_nodes = static_cast<int>(nodes.size());
-        size_t max_len = 0;
-        for (int nd : nodes) {
-            std::sort(node_cpus[nd].begin(), node_cpus[nd].end());
-            max_len = std::max(max_len, node_cpus[nd].size());
+        out.numa_nodes       = static_cast<int>(node_cpus.size());
+        out.processor_groups = 1;
+        size_t max_len       = 0u;
+        for (auto &kv : node_cpus) {
+            std::sort(kv.second.begin(), kv.second.end());
+            max_len = std::max(max_len, kv.second.size());
         }
-        out.physical_cpus.reserve(max_len * nodes.size());
-        out.physical_nodes.reserve(max_len * nodes.size());
-        for (size_t idx = 0; idx < max_len; ++idx) {
-            for (int nd : nodes) {
-                if (idx < node_cpus[nd].size()) {
-                    out.physical_cpus.push_back(node_cpus[nd][idx]);
-                    out.physical_nodes.push_back(nd);
+        const size_t limit = static_cast<size_t>(cap);
+        out.physical_cpus.reserve(std::min(max_len * node_cpus.size(), limit));
+        out.physical_nodes.reserve(std::min(max_len * node_cpus.size(), limit));
+        out.physical_groups.reserve(std::min(max_len * node_cpus.size(), limit));
+        for (size_t idx = 0u; idx < max_len && out.physical_cpus.size() < limit; ++idx) {
+            for (const auto &kv : node_cpus) {
+                if (idx < kv.second.size() && out.physical_cpus.size() < limit) {
+                    out.physical_cpus.push_back(kv.second[idx]);
+                    out.physical_nodes.push_back(kv.first);
+                    out.physical_groups.push_back(0u);
                 }
             }
         }
     }
-#endif
     return out;
-}
-
-bool pin_thread_to_cpu(std::thread &th, int cpu_id) noexcept {
-#if defined(__linux__)
-    if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) return false;
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-    CPU_SET(cpu_id, &cpuset);
-    return ::pthread_setaffinity_np(th.native_handle(), sizeof(cpu_set_t), &cpuset) == 0;
 #else
-    (void) th;
-    (void) cpu_id;
-    return false;
+    (void) cap;
+    return PhysicalCorePlan{};
 #endif
 }
-
-}  // namespace
 
 // ---- #2113 ExpertWorkerPool -------------------------------------------------
 
 ExpertWorkerPool::ExpertWorkerPool(int n_threads, bool numa_pin)
     : n_threads_(resolve_worker_threads(n_threads)),
       spin_us_(resolve_spin_us(numa_pin)) {
-    NumaCoreLayout layout;
+    PhysicalCorePlan layout;
     size_t pin_base = 1u;
     if (numa_pin) {
-        layout      = discover_numa_physical_cores();
-        numa_nodes_ = std::max(1, layout.numa_nodes);
+        layout            = discover_host_physical_core_plan(256);
+        numa_nodes_       = std::max(1, layout.numa_nodes);
+        processor_groups_ = std::max(1, layout.processor_groups);
         if (!layout.physical_nodes.empty()) {
             caller_numa_ = layout.physical_nodes[0];
         }
         // When n_threads == 0 (auto) on a NUMA-pinned pool, use all physical cores across
-        // all sockets (capped at 64) rather than the 16-thread unit-pool default.
-        // Caller (wid 0) owns physical core 0 on node 0; workers 1..N-1 pin to physical
-        // cores 1..N-1 interleaved across sockets (e.g., 22 + 22 = 44 physical cores on 2x Xeon 6152).
-        if (n_threads <= 0 && !layout.physical_cpus.empty()) {
-            n_threads_ = std::min<int>(static_cast<int>(layout.physical_cpus.size()), 64);
+        // all sockets / Windows processor groups (capped at 256) rather than the 16-thread
+        // unit-pool default. Fall back to q4::physical_core_count() if topology is unavailable.
+        if (n_threads <= 0) {
+            if (!layout.physical_cpus.empty()) {
+                n_threads_ = std::min<int>(static_cast<int>(layout.physical_cpus.size()), 256);
+            } else {
+                n_threads_ = std::max(1, std::min<int>(q4::physical_core_count(), 256));
+            }
         }
         pin_base = 1u;
     }
     const int n_workers = std::max(0, n_threads_ - 1);
     workers_.reserve(static_cast<size_t>(n_workers));
     worker_numa_.assign(static_cast<size_t>(n_threads_), caller_numa_);
+    worker_cpus_.assign(static_cast<size_t>(n_threads_), -1);
+    if (numa_pin && !layout.physical_cpus.empty()) {
+        worker_cpus_[0] = layout.physical_cpus[0];
+    }
+
+    std::atomic<int> init_done{0};
+    std::atomic<int> init_pinned{0};
     for (int i = 0; i < n_workers; ++i) {
         int w_numa = caller_numa_;
         int cpu_id = -1;
@@ -303,11 +469,21 @@ ExpertWorkerPool::ExpertWorkerPool(int n_threads, bool numa_pin)
             w_numa = layout.physical_nodes[idx];
         }
         worker_numa_[static_cast<size_t>(i + 1)] = w_numa;
-        workers_.emplace_back([this, wid = i + 1, w_numa]() { worker_loop(wid, w_numa); });
-        if (cpu_id >= 0 && pin_thread_to_cpu(workers_.back(), cpu_id)) {
-            ++pinned_workers_;
-        }
+        worker_cpus_[static_cast<size_t>(i + 1)] = cpu_id;
+        workers_.emplace_back([this, wid = i + 1, w_numa, cpu_id, &init_done, &init_pinned]() {
+            if (cpu_id >= 0) {
+                if (q4::os::set_thread_affinity(q4::os::cpu_list{cpu_id})) {
+                    init_pinned.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            init_done.fetch_add(1, std::memory_order_release);
+            worker_loop(wid, w_numa);
+        });
     }
+    while (init_done.load(std::memory_order_acquire) < n_workers) {
+        cpu_relax();
+    }
+    pinned_workers_ = init_pinned.load(std::memory_order_relaxed);
 }
 
 ExpertWorkerPool::~ExpertWorkerPool() noexcept {
@@ -594,7 +770,13 @@ VramBudgetBreakdown compute_vram_budget(const q4_dev_info &di, const q4::os::mem
                    ? (512ull << 20)
                    : ((di.mem_total > 0u && di.mem_total <= (10ull << 30))
                           ? maya::policy::adaptive_discrete_driver_margin(di.mem_free, ext.user_reserve_bytes)
+#if defined(__linux__)
+                          : ((di.backend == "cuda" && di.mem_total >= (24ull << 30))
+                                 ? (256ull << 20)
+                                 : (1ull << 30))));
+#else
                           : (1ull << 30)));
+#endif
     const uint64_t driver_margin =
         ext.explicit_driver_margin ? ext.driver_margin_bytes : default_driver_margin;
     out.driver_margin_bytes = driver_margin;
@@ -730,6 +912,8 @@ void ExpertPoolPolicy::plan(uint64_t vram_budget_bytes, uint64_t ram_budget_byte
     size_t flat = 0;
     for (uint32_t g = 0; g < groups_.size(); ++g) {
         auto &gs = groups_[g];
+        gs.group_step = 0;
+        gs.heat_scale = 1.0;
         for (uint32_t e = 0; e < gs.spec.n_expert; ++e) {
             gs.entries[e] = Entry{};
             const uint64_t sc = (flat < hot_scores.size()) ? hot_scores[flat] : 0u;
@@ -795,6 +979,20 @@ void ExpertPoolPolicy::record_picks(uint32_t group, const int32_t *sel, size_t c
     if (group >= groups_.size() || !sel || count == 0) return;
     auto &gs = groups_[group];
     ++step_clock_;
+    ++gs.group_step;
+    // O(1) lazy-decay heat tracking: true heat(e) = raw_heat(e) / heat_scale.
+    // Multiplying heat_scale by 1/0.90 decays every expert in this group by 0.90 in O(1),
+    // with amortized O(1) renormalization whenever heat_scale crosses 1e30.
+    constexpr double kInvDecay = 1.0 / 0.90;
+    constexpr double kRenorm   = 1e30;
+    gs.heat_scale *= kInvDecay;
+    if (gs.heat_scale >= kRenorm) {
+        const double inv = 1.0 / gs.heat_scale;
+        for (auto &en : gs.entries) {
+            en.raw_heat *= inv;
+        }
+        gs.heat_scale = 1.0;
+    }
     for (size_t i = 0; i < count; ++i) {
         const int32_t ei = sel[i];
         if (ei < 0 || static_cast<uint32_t>(ei) >= gs.spec.n_expert) continue;
@@ -802,7 +1000,9 @@ void ExpertPoolPolicy::record_picks(uint32_t group, const int32_t *sel, size_t c
         if (en.tier == ExpertTier::Unowned) continue;
         ++en.recent_picks;
         ++en.total_picks;
-        en.last_step = step_clock_;
+        en.last_step       = step_clock_;
+        en.last_group_step = gs.group_step;
+        en.raw_heat       += gs.heat_scale;
         ++stats_.lookups;
         if (en.tier == ExpertTier::Vram) {
             ++stats_.vram_hits;
@@ -821,9 +1021,151 @@ void ExpertPoolPolicy::cool() {
     for (auto &gs : groups_) {
         for (auto &en : gs.entries) {
             en.recent_picks >>= 1u;
+            en.raw_heat      *= 0.5;
         }
     }
     ++stats_.cools;
+}
+
+double ExpertPoolPolicy::expert_heat(uint32_t g, uint32_t e) const {
+    if (g >= groups_.size()) return 0.0;
+    const auto &gs = groups_[g];
+    if (e >= gs.spec.n_expert || gs.heat_scale <= 0.0) return 0.0;
+    return gs.entries[e].raw_heat / gs.heat_scale;
+}
+
+uint64_t ExpertPoolPolicy::group_step_clock(uint32_t g) const {
+    if (g >= groups_.size()) return 0u;
+    return groups_[g].group_step;
+}
+
+double ExpertPoolPolicy::group_heat_scale(uint32_t g) const {
+    if (g >= groups_.size()) return 1.0;
+    return groups_[g].heat_scale;
+}
+
+std::vector<ExpertSwap> ExpertPoolPolicy::propose_swaps_lazy_decay(uint32_t group, const int32_t *sel, size_t count,
+                                                                   uint32_t max_swaps, double min_heat_margin,
+                                                                   uint64_t *hysteresis_skips_out,
+                                                                   const uint8_t *busy_mask) const {
+    std::vector<ExpertSwap> swaps;
+    if (hysteresis_skips_out) *hysteresis_skips_out = 0;
+    if (group >= groups_.size() || !sel || count == 0 || max_swaps == 0) return swaps;
+    const auto &gs = groups_[group];
+    if (gs.vram_count == 0 || gs.ram_count == 0 || gs.heat_scale <= 0.0) return swaps;
+
+    // Decode/verify (count <= 64): strict <= 2 swaps/layer/step cap + current-step active guard +
+    // oldest-16 LRU window preferring unused-since-last-step (#1868 anti-thrash).
+    // Large prefill chunks (count > 64, e.g. T=128..512): allow up to 8 top-heat promotions per chunk
+    // and do NOT exclude VRAM experts merely for appearing once in 512 tokens (cold heat ~1 vs hot ~150).
+    const bool     is_prefill_chunk = (count > 64u);
+    const uint32_t eff_max          = std::min<uint32_t>(max_swaps, is_prefill_chunk ? 8u : 2u);
+    const double   inv_sc           = 1.0 / gs.heat_scale;
+    uint64_t       hyst_skips       = 0;
+
+    // Track current-step picks on decode/verify so active VRAM experts are never evicted on the step used.
+    std::vector<uint8_t> cur_step_used(is_prefill_chunk ? 0u : gs.spec.n_expert, 0u);
+    std::vector<uint32_t> cands;
+    cands.reserve(std::min<size_t>(count, gs.spec.n_expert));
+    std::vector<uint8_t> seen_cand(gs.spec.n_expert, 0u);
+    for (size_t i = 0; i < count; ++i) {
+        const int32_t ei = sel[i];
+        if (ei < 0 || static_cast<uint32_t>(ei) >= gs.spec.n_expert) continue;
+        const uint32_t e = static_cast<uint32_t>(ei);
+        if (!is_prefill_chunk) cur_step_used[e] = 1u;
+        if (gs.entries[e].tier != ExpertTier::Ram) continue;
+        if (busy_mask != nullptr && busy_mask[e] != 0u) continue;
+        if (step_clock_ < gs.entries[e].cooldown_until_step) {
+            ++hyst_skips;
+            continue;
+        }
+        if (!seen_cand[e]) {
+            seen_cand[e] = 1u;
+            cands.push_back(e);
+        }
+    }
+    if (cands.empty()) {
+        if (hysteresis_skips_out) *hysteresis_skips_out = hyst_skips;
+        return swaps;
+    }
+
+    std::sort(cands.begin(), cands.end(), [&](uint32_t a, uint32_t b) {
+        const double ha = gs.entries[a].raw_heat;
+        const double hb = gs.entries[b].raw_heat;
+        if (ha != hb) return ha > hb;
+        return a < b;
+    });
+
+    // Collect eligible VRAM residents, prefer those unused since the last step (#1868 9560b02bf
+    // anti-thrash discipline), and narrow to the oldest 16 resident slots by LRU tick on decode.
+    struct VramCand {
+        uint32_t e = 0;
+        bool     unused_since_last = false;
+        uint64_t lru_step = 0;
+        double   heat = 0.0;
+    };
+    std::vector<VramCand> vram_cands;
+    vram_cands.reserve(gs.vram_count);
+    bool saw_cooled_vram = false;
+    for (uint32_t e = 0; e < gs.spec.n_expert; ++e) {
+        const Entry &en = gs.entries[e];
+        if (en.tier != ExpertTier::Vram) continue;
+        if (!is_prefill_chunk && cur_step_used[e] != 0u) continue;
+        if (busy_mask != nullptr && busy_mask[e] != 0u) continue;
+        if (step_clock_ < en.cooldown_until_step) {
+            saw_cooled_vram = true;
+            continue;
+        }
+        const bool unused_prev = is_prefill_chunk
+                                     ? false
+                                     : ((gs.group_step <= 1u) ? (en.last_group_step == 0u)
+                                                              : (en.last_group_step + 1u < gs.group_step));
+        vram_cands.push_back(VramCand{e, unused_prev, en.last_group_step, en.raw_heat * inv_sc});
+    }
+    if (vram_cands.empty()) {
+        if (saw_cooled_vram) ++hyst_skips;
+        if (hysteresis_skips_out) *hysteresis_skips_out = hyst_skips;
+        return swaps;
+    }
+
+    if (!is_prefill_chunk) {
+        // Order by oldest LRU tick (preferring unused-since-last-step first) and restrict to oldest 16 slots.
+        constexpr size_t kOldestVictimWindow = 16u;
+        const auto lru_order = [](const VramCand &a, const VramCand &b) {
+            if (a.unused_since_last != b.unused_since_last) return a.unused_since_last > b.unused_since_last;
+            if (a.lru_step != b.lru_step) return a.lru_step < b.lru_step;
+            return a.e < b.e;
+        };
+        if (vram_cands.size() > kOldestVictimWindow) {
+            std::partial_sort(vram_cands.begin(), vram_cands.begin() + static_cast<ptrdiff_t>(kOldestVictimWindow),
+                              vram_cands.end(), lru_order);
+            vram_cands.resize(kOldestVictimWindow);
+        } else {
+            std::sort(vram_cands.begin(), vram_cands.end(), lru_order);
+        }
+    }
+
+    // Rank victims coldest-first (unused-since-last first on decode, then lowest heat,
+    // then oldest LRU tick, then deterministic id).
+    std::sort(vram_cands.begin(), vram_cands.end(), [](const VramCand &a, const VramCand &b) {
+        if (a.unused_since_last != b.unused_since_last) return a.unused_since_last > b.unused_since_last;
+        if (a.heat != b.heat) return a.heat < b.heat;
+        if (a.lru_step != b.lru_step) return a.lru_step < b.lru_step;
+        return a.e < b.e;
+    });
+
+    size_t v_idx = 0u;
+    for (uint32_t hot_e : cands) {
+        if (swaps.size() >= eff_max || v_idx >= vram_cands.size()) break;
+        const double hot_heat  = gs.entries[hot_e].raw_heat * inv_sc;
+        const double cold_heat = vram_cands[v_idx].heat;
+        if (hot_heat >= cold_heat + min_heat_margin) {
+            swaps.push_back(ExpertSwap{group, hot_e, vram_cands[v_idx].e});
+            ++v_idx;
+        }
+    }
+    if (hysteresis_skips_out) *hysteresis_skips_out = hyst_skips;
+    return swaps;
 }
 
 std::vector<ExpertSwap> ExpertPoolPolicy::propose_swaps(uint32_t group, const int32_t *sel, size_t count,
@@ -1034,6 +1376,8 @@ uint32_t ExpertPoolPolicy::demote_unpinned_ram_to_disk(uint32_t group, uint32_t 
 void ExpertPoolPolicy::reset_cold() {
     bool changed = (stats_.promotions > 0 || stats_.demotions > 0);
     for (auto &gs : groups_) {
+        gs.group_step = 0;
+        gs.heat_scale = 1.0;
         for (auto &en : gs.entries) {
             if (en.tier != en.init_tier || en.slot != en.init_slot) changed = true;
             en.tier                = en.init_tier;
@@ -1041,6 +1385,8 @@ void ExpertPoolPolicy::reset_cold() {
             en.recent_picks        = 0;
             en.total_picks         = 0;
             en.last_step           = 0;
+            en.last_group_step     = 0;
+            en.raw_heat            = 0.0;
             en.cooldown_until_step = 0;
         }
     }
@@ -1199,12 +1545,17 @@ std::vector<uint64_t> ExpertPoolPolicy::load_profile(const std::string &path) co
                     " layers, model group requires layer_id " + std::to_string(gs.spec.layer_id) + ")");
             }
         }
+        const uint32_t max_extra =
+            (exp_extra > 0u) ? exp_extra : ((exp_layers == 40u && exp_nexp == 384u) ? 4u : 0u);
+        if (max_extra > (UINT32_MAX - exp_layers)) {
+            throw std::runtime_error("ExpertPool: invalid raw DS4 profile configuration for " + path);
+        }
         const uint64_t row_bytes = static_cast<uint64_t>(exp_nexp) * sizeof(uint32_t);
-        if (row_bytes == 0ull || static_cast<uint64_t>(exp_layers + exp_extra) > (UINT64_MAX / row_bytes)) {
+        if (row_bytes == 0ull || static_cast<uint64_t>(exp_layers + max_extra) > (UINT64_MAX / row_bytes)) {
             throw std::runtime_error("ExpertPool: raw DS4 profile byte size overflow for " + path);
         }
         const uint64_t trunk_bytes = static_cast<uint64_t>(exp_layers) * row_bytes;
-        const uint64_t mtp_bytes   = static_cast<uint64_t>(exp_layers + exp_extra) * row_bytes;
+        const uint64_t max_bytes   = static_cast<uint64_t>(exp_layers + max_extra) * row_bytes;
 
         const std::filesystem::path fp = maya::policy::utf8_path(path);
         std::error_code ec;
@@ -1215,19 +1566,20 @@ std::vector<uint64_t> ExpertPoolPolicy::load_profile(const std::string &path) co
         if (ec) {
             throw std::runtime_error("ExpertPool: failed to read raw DS4 profile size " + path);
         }
-        const bool size_ok = (fsz == trunk_bytes) || (exp_extra > 0u && fsz == mtp_bytes);
+        const bool size_ok = (fsz >= trunk_bytes) && (fsz <= max_bytes) && ((fsz % row_bytes) == 0ull);
         if (!size_ok) {
             std::string msg = "ExpertPool: invalid raw DS4 profile size in " + path + " (got " +
                               std::to_string(fsz) + " bytes, expected " + std::to_string(trunk_bytes);
-            if (exp_extra > 0u) {
-                msg += " or " + std::to_string(mtp_bytes);
+            if (max_extra > 0u) {
+                msg += ".." + std::to_string(max_bytes) + " in " + std::to_string(row_bytes) + "-byte row steps";
             }
             msg += " bytes for " + std::to_string(exp_layers) + "x" + std::to_string(exp_nexp) + " uint32)";
             throw std::runtime_error(msg);
         }
 
         maya::policy::Ds4ExpertProfile ds4_prof{};
-        if (!maya::policy::load_ds4_expert_profile_file(path, exp_layers, exp_nexp, ds4_prof) || !ds4_prof.valid()) {
+        if (!maya::policy::load_ds4_expert_profile_file(path, exp_layers, exp_nexp, ds4_prof, max_extra) ||
+            !ds4_prof.valid()) {
             throw std::runtime_error("ExpertPool: failed to decode raw DS4 profile " + path);
         }
         for (size_t g = 0; g < groups_.size(); ++g) {
@@ -1895,7 +2247,13 @@ bool ExpertPool::ensure_dma_h_sel_locked(q4_dev_ops &ops, size_t sel_bytes) {
 bool ExpertPool::ensure_disk_sel_buffers_locked(q4_dev_ops &ops, size_t sel_bytes) {
     if (dma_d_vram_sel_ != nullptr && dma_vram_sel_bytes_ >= sel_bytes) return true;
     const uint64_t need_dev = align_up(sel_bytes);
-    if (!live_vram_fits_locked(ops, need_dev)) return false;
+    // Tiny control-plane int32 selection mask buffer for bounded multi-wave disk staging (#2524):
+    // prefer staying above the reserve floor, but never bounce back to unbounded ring growth when
+    // raw live VRAM can still hold this small index buffer (<= 4 MiB).
+    if (!live_vram_fits_locked(ops, need_dev)) {
+        const q4_dev_info di = ops.info(dev_);
+        if (need_dev > (4ull << 20) || di.mem_free < need_dev) return false;
+    }
     void *nd = nullptr;
     try {
         nd = alloc_tracked(sel_bytes, q4_mem::device);
@@ -2468,7 +2826,7 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
 
     const q4_dev_info di         = ops.info(dev);
     integrated_                  = di.integrated;
-    const q4::os::memory_info mi = q4::os::query_memory();
+    const q4::os::memory_info mi = host_mem_query_ ? host_mem_query_() : q4::os::query_memory();
     const q4_mem_knobs knobs     = q4_mem_knobs_env();
 
     // #2119 External VRAM Reserve Accounting.
@@ -2502,8 +2860,19 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
     }
     vram_budget_.usable_vram_bytes = vram_budget;
 
-    allow_pageable_ram_  = (!di.integrated && !disable_ram_tier && di.backend == "sycl");
-    const bool track_process_pageable_ram = (allow_pageable_ram_ && !has_ram_cap_ && ram_budget_override == 0u);
+    is_win_hip_discrete_ =
+#if defined(_WIN32)
+        (!di.integrated && di.backend == "hip");
+#else
+        false;
+#endif
+    const bool win_hip_pageable = is_win_hip_discrete_ && !disable_ram_tier;
+    // #2465 (@DarkSkar): Allow aligned pageable host RAM overflow on ALL discrete backends
+    // (CUDA, HIP, SYCL) whenever usable host RAM exceeds OS pin cap so experts never falsely
+    // spill to SSD while host RAM still fits the model.
+    allow_pageable_ram_ = (!di.integrated && !disable_ram_tier);
+    const bool track_process_pageable_ram =
+        (allow_pageable_ram_ && di.backend == "sycl" && !win_hip_pageable && !has_ram_cap_ && ram_budget_override == 0u);
     std::unique_lock<std::mutex> pageable_plan_lk(g_pageable_ram_plan_mtx, std::defer_lock);
     if (track_process_pageable_ram) {
         pageable_plan_lk.lock();
@@ -2512,39 +2881,44 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
     uint64_t ram_pin_cap = UINT64_MAX;
     uint64_t ram_budget  = disable_ram_tier ? 0ull : ram_budget_override;
     if (di.integrated || disable_ram_tier) {
-        ram_budget  = 0;
-        ram_pin_cap = 0;
-        os_pin_cap  = 0;
+        ram_budget               = 0;
+        ram_pin_cap              = 0;
+        os_pin_cap               = 0;
+        usable_ram_budget_bytes_ = 0;
+        pin_budget_bytes_        = 0;
     } else {
         const char *unp_env = std::getenv("MAYA_Q4_WSL2_UNPIN");
         const bool sycl_full_wsl_pin =
             (mi.wsl == 2 && di.backend == "sycl" && !(unp_env != nullptr && std::atoi(unp_env) != 0));
-        os_pin_cap              = q4::os::pin_budget_for(mi, !sycl_full_wsl_pin).bytes;
-        const uint64_t tier_cap = q4::os::ram_tier_budget_for(mi, !sycl_full_wsl_pin).bytes;
-        ram_pin_cap             = os_pin_cap;
+        os_pin_cap                    = q4::os::pin_budget_for(mi, !sycl_full_wsl_pin).bytes;
+        const uint64_t usable_ram_cap = compute_usable_ram_budget(mi, !sycl_full_wsl_pin);
+        ram_pin_cap                   = os_pin_cap;
         if (ram_budget == 0) {
-            if (allow_pageable_ram_ && !has_ram_cap_) {
-                // Respect tier_cap without letting a larger pin_cap raise it (P1.9); the pools of one
-                // process share the machine's RAM, so what they already hold is not available here.
-                ram_budget = sub_sat(tier_cap, g_pageable_ram_tier_bytes.load(std::memory_order_acquire));
-                if (knobs.experts_ram_pct >= 0) {
-                    const uint64_t pct_cap =
-                        (total_expert_bytes / 100u) * static_cast<uint64_t>(knobs.experts_ram_pct);
-                    ram_budget = std::min(ram_budget, pct_cap);
-                }
-            } else {
-                ram_budget = maya::policy::resolve_ram_expert_budget(
-                    os_pin_cap, has_ram_cap_, ram_cap_bytes_,
-                    std::getenv("MAYA_Q4_RAM_PIN_CAP_MIB"),
-                    knobs.experts_ram_pct, total_expert_bytes);
+            // Experts beyond pin_budget_bytes overflow into 64B/256B-aligned pageable RAM inside
+            // ExpertTier::Ram so disk_slots == 0 whenever model weights fit in VRAM + usable RAM.
+            uint64_t base_usable = track_process_pageable_ram
+                                       ? sub_sat(usable_ram_cap, g_pageable_ram_tier_bytes.load(std::memory_order_acquire))
+                                       : usable_ram_cap;
+            ram_budget = base_usable;
+            if (has_ram_cap_) {
+                ram_budget = std::min(ram_budget, ram_cap_bytes_);
+            }
+            if (knobs.experts_ram_pct >= 0) {
+                const uint64_t pct_cap =
+                    (total_expert_bytes / 100u) * static_cast<uint64_t>(knobs.experts_ram_pct);
+                ram_budget = std::min(ram_budget, pct_cap);
             }
         }
 #if defined(_WIN32)
-        if (allow_pageable_ram_ && !has_ram_cap_ && mi.ram_total > 0u) {
-            // Windows WDDM caps shared GPU host-USM at ~50% of physical RAM. Leave generous
-            // headroom below that limit so ExpertPool slabs never exhaust host_pinned for
-            // post-finalize DMA staging, Engram stagers, or h2d_ring, and overflow cleanly
-            // into pageable host RAM instead of stalling WDDM or triggering pagefile thrashing.
+        if (win_hip_pageable) {
+            // Windows WDDM AMD HIP: keep cold expert RAM tier in aligned pageable host RAM (0 WDDM SHR bloat)
+            // while preserving pinned budget for small hot DMA staging rings and Engram stagers
+            // (overridable via MAYA_Q4_RAM_PIN_CAP_MIB).
+            ram_pin_cap = 0ull;
+        } else if (allow_pageable_ram_ && !has_ram_cap_ && mi.ram_total > 0u) {
+            // Windows WDDM caps shared GPU pinned/USM memory at ~50% of physical RAM. Leave headroom
+            // below that limit for DMA staging and Engram stagers, overflowing cleanly into aligned
+            // pageable host RAM instead of spilling to SSD.
             const uint64_t wddm_half = mi.ram_total / 2u;
             const uint64_t wddm_keep = 4ull << 30;
             const uint64_t wddm_cap  = sub_sat(wddm_half, wddm_keep);
@@ -2557,6 +2931,8 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
                 ram_pin_cap = static_cast<uint64_t>(mb) << 20;
             }
         }
+        usable_ram_budget_bytes_ = ram_budget;
+        pin_budget_bytes_        = std::min(ram_pin_cap, ram_budget);
     }
     ram_pin_cap_       = ram_pin_cap;
     ram_pin_exhausted_ = (ram_pin_cap_ == 0u);
@@ -2571,19 +2947,25 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
             shared_ram_budget_->tighten_limit(0ull, 0ull);
         }
     } else if (!shared_ram_budget_) {
-        const uint64_t phys_cap = (allow_pageable_ram_ && !has_ram_cap_) ? std::max(os_pin_cap, ram_budget) : os_pin_cap;
-        shared_ram_budget_      = std::make_shared<SharedRamBudget>(ram_budget, phys_cap);
+        shared_ram_budget_ = std::make_shared<SharedRamBudget>(ram_budget, os_pin_cap);
     } else {
-        const uint64_t phys_cap = (allow_pageable_ram_ && !has_ram_cap_) ? std::max(os_pin_cap, ram_budget) : os_pin_cap;
-        if (has_ram_cap_) {
+        // If module_backend pre-created SharedRamBudget(os_pin_cap, os_pin_cap) with no explicit
+        // --ram-gb cap, decouple usable pageable RAM from the OS pin limit so experts overflow
+        // into pageable RAM instead of falsely spilling to SSD (#2465 @DarkSkar).
+        if (!has_ram_cap_ && ram_budget_override == 0u && os_pin_cap > 0u &&
+            ram_budget > os_pin_cap &&
+            shared_ram_budget_->limit_bytes() == os_pin_cap &&
+            shared_ram_budget_->os_pin_cap_bytes() == os_pin_cap) {
+            shared_ram_budget_->expand_usable_limit_for_pageable(ram_budget);
+        } else if (has_ram_cap_) {
             shared_ram_budget_->tighten_limit(ram_cap_bytes_, os_pin_cap);
         } else if (ram_budget_override > 0u) {
-            shared_ram_budget_->tighten_limit(ram_budget_override, phys_cap);
-        } else if (phys_cap > 0u) {
-            shared_ram_budget_->tighten_limit(phys_cap, phys_cap);
+            shared_ram_budget_->tighten_limit(ram_budget_override, os_pin_cap);
+        } else {
+            shared_ram_budget_->tighten_limit(ram_budget, os_pin_cap);
         }
     }
-    const uint64_t eff_ram_budget = std::min(ram_budget, shared_ram_budget_->remaining_bytes());
+    const uint64_t eff_ram_budget = std::min(ram_budget, shared_ram_budget_->remaining_usable_bytes());
 
     // Profile precedence: explicit CLI --profile > explicit MAYA_Q4_EXPERT_PROFILE env > auto-discovered sidecar.
     std::string prof;
@@ -2702,7 +3084,7 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
         policy_.plan(vram_for_experts, eff_ram_budget, hot_scores);
     }
     (void) compute_ring_plan(vram_budget);
-    if (allow_pageable_ram_ && !has_ram_cap_) {
+    if (track_process_pageable_ram) {
         account_pageable_ram_tier_locked();
     }
     if (pageable_plan_lk.owns_lock()) {
@@ -2723,8 +3105,9 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
         uint64_t                         chunk_granularity;
         bool                             pageable = false;
         std::shared_ptr<SharedRamBudget> ram_budget;
-        const q4::os::cpu_list          *numa_cpus    = nullptr;
-        uint8_t                         *cur_ptr      = nullptr;
+        const q4::os::cpu_list          *numa_cpus            = nullptr;
+        uint64_t                         numa_interleave_mask = 0u;
+        uint8_t                         *cur_ptr              = nullptr;
         uint8_t                         *cur_dev_ptr  = nullptr;
         uint64_t                         cur_used     = 0;
         uint64_t                         cur_size     = 0;
@@ -2765,14 +3148,17 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
                 }
             }
             uint64_t reserved_b = 0;
-            if (!pageable && kind == q4_mem::host_mapped && ram_budget) {
+            if (kind == q4_mem::host_mapped && ram_budget) {
                 while (true) {
-                    const uint64_t avail_b = ram_budget->remaining_bytes();
+                    const uint64_t avail_b =
+                        pageable ? ram_budget->remaining_usable_bytes() : ram_budget->remaining_bytes();
                     if (avail_b < need) return {nullptr, -1};
                     uint64_t try_csz = csz;
                     if (try_csz > avail_b) try_csz = (avail_b / need) * need;
                     if (try_csz < need) return {nullptr, -1};
-                    if (ram_budget->try_reserve(try_csz)) {
+                    const bool ok = pageable ? ram_budget->try_reserve_pageable(try_csz)
+                                             : ram_budget->try_reserve(try_csz);
+                    if (ok) {
                         csz        = try_csz;
                         reserved_b = try_csz;
                         break;
@@ -2784,7 +3170,8 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
 #if defined(__linux__)
                 q4::os::affinity_guard aff_guard;
                 const bool             pin_numa =
-                    (numa_cpus != nullptr && !numa_cpus->empty() && kind == q4_mem::host_mapped);
+                    (numa_cpus != nullptr && !numa_cpus->empty() && kind == q4_mem::host_mapped &&
+                     numa_interleave_mask == 0u);
                 if (pin_numa) {
                     (void) q4::os::set_thread_affinity(*numa_cpus);
                 }
@@ -2792,7 +3179,23 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
                 if (pageable) {
                     p = ::operator new(static_cast<size_t>(csz), std::align_val_t{kAlign});
 #if defined(__linux__)
-                    if (pin_numa && p != nullptr) {
+                    if (p != nullptr && numa_interleave_mask != 0u && csz >= 8192u) {
+#    ifdef SYS_mbind
+                        const uintptr_t p_lo = (reinterpret_cast<uintptr_t>(p) + 4095u) & ~static_cast<uintptr_t>(4095u);
+                        const uintptr_t p_hi = (reinterpret_cast<uintptr_t>(p) + static_cast<uintptr_t>(csz)) &
+                                               ~static_cast<uintptr_t>(4095u);
+                        if (p_hi > p_lo) {
+                            unsigned long mask = static_cast<unsigned long>(numa_interleave_mask);
+                            (void) ::syscall(SYS_mbind, reinterpret_cast<void *>(p_lo),
+                                             static_cast<unsigned long>(p_hi - p_lo), 3UL /*MPOL_INTERLEAVE*/, &mask,
+                                             64UL, 0UL);
+                        }
+#    endif
+                        volatile uint8_t *vp = static_cast<volatile uint8_t *>(p);
+                        for (uint64_t off = 0; off < csz; off += 4096u) {
+                            vp[off] = 0u;
+                        }
+                    } else if (pin_numa && p != nullptr) {
                         volatile uint8_t *vp = static_cast<volatile uint8_t *>(p);
                         for (uint64_t off = 0; off < csz; off += 4096u) {
                             vp[off] = 0u;
@@ -2803,23 +3206,33 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
                     p = self->alloc_tracked(static_cast<size_t>(csz), kind);
                 }
             } catch (...) {
-                if (reserved_b > 0u && ram_budget) ram_budget->release(reserved_b);
+                if (reserved_b > 0u && ram_budget) {
+                    if (pageable) ram_budget->release_pageable(reserved_b);
+                    else ram_budget->release(reserved_b);
+                }
                 throw;
             }
             if (!p) {
-                if (reserved_b > 0u && ram_budget) ram_budget->release(reserved_b);
+                if (reserved_b > 0u && ram_budget) {
+                    if (pageable) ram_budget->release_pageable(reserved_b);
+                    else ram_budget->release(reserved_b);
+                }
                 return {nullptr, -1};
             }
             try {
                 cur_chunk_id = self->register_chunk_locked(
-                    AllocChunk{p, csz, kind, pageable, /*live_refs=*/0u, reserved_b, /*temp_borrow=*/false});
+                    AllocChunk{p, csz, kind, pageable, /*live_refs=*/0u, reserved_b, /*temp_borrow=*/false,
+                               /*ram_is_pageable_budget=*/pageable});
             } catch (...) {
                 if (pageable) {
                     ::operator delete(p, std::align_val_t{kAlign});
                 } else {
                     self->free_tracked(p, kind);
                 }
-                if (reserved_b > 0u && ram_budget) ram_budget->release(reserved_b);
+                if (reserved_b > 0u && ram_budget) {
+                    if (pageable) ram_budget->release_pageable(reserved_b);
+                    else ram_budget->release(reserved_b);
+                }
                 throw;
             }
             cur_ptr     = static_cast<uint8_t *>(p);
@@ -2837,7 +3250,11 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
     // On multi-socket Linux hosts, distribute RAM expert slabs across all active NUMA nodes
     // (restricted to this process's allowed CPU affinity) so Socket 0 & Socket 1 memory
     // controllers share CPU-lane read bandwidth evenly instead of landing 100% on Node 0.
+    // On Linux CUDA with >= 2 active NUMA nodes, interleave 4 KiB pages within every RAM slab
+    // (via MPOL_INTERLEAVE in q4g_ctx + pageable SYS_mbind) so even a single spilled expert
+    // draws bandwidth from all memory controllers simultaneously.
     std::vector<q4::os::cpu_list> ram_numa_cpus;
+    uint64_t                      ram_numa_interleave_mask = 0u;
 #if defined(__linux__)
     {
         q4::os::cpu_list allowed;
@@ -2851,21 +3268,38 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
             }
             if (!filtered.empty()) {
                 ram_numa_cpus.push_back(std::move(filtered));
+                if (nd.id >= 0 && nd.id < 64) {
+                    ram_numa_interleave_mask |= (1ULL << static_cast<unsigned>(nd.id));
+                }
             }
         }
     }
+    if (ram_numa_cpus.size() < 2u) {
+        ram_numa_interleave_mask = 0u;
+    } else if (const char *env = std::getenv("MAYA_NUMA_INTERLEAVE_PINNED"); env && env[0]) {
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) {
+            ram_numa_interleave_mask = 0u;
+        }
+    }
 #endif
-    const size_t n_ram_numa = (ram_numa_cpus.size() >= 2u) ? ram_numa_cpus.size() : 1u;
+    const bool   use_interleave_pinned = (ram_numa_interleave_mask != 0u && di.backend == "cuda");
+    const size_t n_ram_numa            = (!use_interleave_pinned && ram_numa_cpus.size() >= 2u)
+                                             ? ram_numa_cpus.size()
+                                             : 1u;
 
     // Keep VRAM slabs bounded in granularity so cold-expert demotions (#2162) can reclaim
     // real VRAM chunks back to the driver without excessive cudaMalloc calls.
-    const uint64_t vram_chunk_gran = (total_expert_bytes < (16ull << 20)) ? kAlign : (64ull << 20);
+    uint64_t vram_chunk_gran = (total_expert_bytes < (16ull << 20)) ? kAlign : (64ull << 20);
+#if defined(_WIN32)
+    if (is_win_hip_discrete_ && total_expert_bytes >= (16ull << 20)) {
+        const uint64_t vram_ref_bytes = (vram_budget > 0u) ? vram_budget : di.mem_total;
+        vram_chunk_gran = win_hip_vram_chunk_gran(vram_ref_bytes, max_chunk, groups_.size());
+    }
+#endif
     const uint64_t ram_chunk_gran  = (n_ram_numa >= 2u) ? (128ull << 20) : (256ull << 20);
-    const bool sycl_pageable_overflow = allow_pageable_ram_ && !has_ram_cap_;
-    const bool use_pageable_overflow =
-        !di.integrated && !disable_ram_tier && !has_ram_cap_ &&
-        (allow_pageable_ram_ || (ram_pin_cap < eff_ram_budget));
-    SlabAlloc vram_slab{this, q4_mem::device, max_chunk, vram_chunk_gran, false, nullptr, nullptr};
+    const bool sycl_pageable_overflow = allow_pageable_ram_ && di.backend == "sycl" && !has_ram_cap_ && !win_hip_pageable;
+    const bool use_pageable_overflow  = !di.integrated && !disable_ram_tier && eff_ram_budget > 0u;
+    SlabAlloc vram_slab{this, q4_mem::device, max_chunk, vram_chunk_gran, false, nullptr, nullptr, 0u};
     std::vector<SlabAlloc> ram_slabs;
     std::vector<SlabAlloc> pageable_ram_slabs;
     ram_slabs.reserve(n_ram_numa);
@@ -2873,9 +3307,12 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
     for (size_t ni = 0; ni < n_ram_numa; ++ni) {
         const q4::os::cpu_list *ncpus = (n_ram_numa >= 2u) ? &ram_numa_cpus[ni] : nullptr;
         ram_slabs.push_back(SlabAlloc{this, q4_mem::host_mapped, max_chunk, ram_chunk_gran, false,
-                                      sycl_pageable_overflow ? nullptr : shared_ram_budget_, ncpus});
+                                      sycl_pageable_overflow ? nullptr : shared_ram_budget_, ncpus,
+                                      use_interleave_pinned ? ram_numa_interleave_mask : 0u});
         pageable_ram_slabs.push_back(
-            SlabAlloc{this, q4_mem::host_mapped, max_chunk, ram_chunk_gran, true, nullptr, ncpus});
+            SlabAlloc{this, q4_mem::host_mapped, max_chunk, ram_chunk_gran, true,
+                      sycl_pageable_overflow ? nullptr : shared_ram_budget_, ncpus,
+                      ram_numa_interleave_mask});
     }
     bool ram_pin_exhausted   = ram_pin_exhausted_;
     uint64_t ram_pinned_used = pinned_ram_bytes_;
@@ -2886,10 +3323,12 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
             const int v = std::atoi(env);
             if (v >= 1) return std::min(v, 32);
         }
+        const int phys = q4::physical_core_count();
+        if (phys > 1) return std::min(phys, 16);
         const unsigned hw = std::thread::hardware_concurrency();
-        return hw > 1u ? static_cast<int>(std::min<unsigned>(hw, 8u)) : 1;
+        return hw > 1u ? static_cast<int>(std::min<unsigned>(hw, 16u)) : 1;
     }();
-    ExpertWorkerPool preload_pool(preload_threads);
+    ExpertWorkerPool preload_pool(preload_threads, /*numa_pin=*/(ram_numa_cpus.size() >= 2u));
 
     auto parallel_memcpy = [&preload_pool](void *dst, const void *src, size_t nbytes) {
         if (preload_pool.size() <= 1 || nbytes < (4ull << 20)) {
@@ -2954,9 +3393,17 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
         ~PinnedStager() { cleanup(); }
 
         void upload_contig(const q4_launch &launch, void *dst_dev, const uint8_t *src, size_t nbytes,
-                           ExpertWorkerPool &wpool) {
+                           ExpertWorkerPool &wpool, bool win_hip_drop = false) {
             if (!buf[0] || !buf[1] || nbytes < (16ull << 20)) {
                 ops.copy(launch, dst_dev, src, nbytes);
+#if defined(_WIN32)
+                if (win_hip_drop && nbytes >= (16ull << 20)) {
+                    ops.sync(launch);
+                    drop_mmap_pages(src, nbytes);
+                }
+#else
+                (void) win_hip_drop;
+#endif
                 return;
             }
             advise_seq_read(src, nbytes);
@@ -2986,7 +3433,7 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
         }
     };
 
-    PinnedStager stager(ops, dev, total_expert_bytes >= (64ull << 20), shared_ram_budget_);
+    PinnedStager stager(ops, dev, (total_expert_bytes >= (64ull << 20)) && !win_hip_pageable, shared_ram_budget_);
 
     for (uint32_t g = 0; g < groups_.size(); ++g) {
         auto &gr = groups_[g];
@@ -3026,7 +3473,7 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
                     free_tracked(p, q4_mem::device);
                     throw;
                 }
-                stager.upload_contig(launch, p, tr.spec.tensor->data, nbytes, preload_pool);
+                stager.upload_contig(launch, p, tr.spec.tensor->data, nbytes, preload_pool, is_win_hip_discrete_);
                 tr.contiguous_vram     = true;
                 tr.wdesc.data          = static_cast<const uint8_t *>(p);
                 tr.wdesc.experts       = nullptr;
@@ -3097,12 +3544,17 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
                 }
             }
             if (!placed && use_pageable_overflow) {
-                // #147 (Arc SYCL): overflow beyond host pin cap into pageable aligned host RAM instead of dropping
-                // straight to SSD Disk tier. Device pointer stays nullptr so GPU kernels never dereference
-                // unpinned RAM directly (DMA staging / disk-ring / CPU lane read host pointers).
+                // #2465 (@DarkSkar) / #147: overflow beyond host pin cap (or pin failure) into aligned
+                // pageable host RAM inside ExpertTier::Ram instead of dropping straight to SSD Disk tier.
+                // Device pointer stays nullptr so GPU kernels never dereference unpinned RAM directly
+                // (CpuRamExpertLane executes natively on T=1 decode; prefill stages through 2-bank pinned DMA).
                 try {
-                    const auto [ptr, cid] = pg_slab.take(gr.expert_bytes, rem_b);
+                    uint64_t pg_slab_charged = 0u;
+                    const auto [ptr, cid] = pg_slab.take(gr.expert_bytes, rem_b, UINT64_MAX, &pg_slab_charged);
                     if (ptr != nullptr) {
+                        if (pg_slab_charged > 0u) {
+                            pageable_ram_bytes_ += pg_slab_charged;
+                        }
                         gr.ram_slot_ptrs[s]     = ptr;
                         gr.ram_slot_dev_ptrs[s] = nullptr;
                         gr.ram_slot_kind[s]     = RamStorageKind::Pageable;
@@ -3202,7 +3654,7 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
                 }
             }
             if (dev_idx > 0u) ops.sync(launch);
-            if (all_in_mem) {
+            if (all_in_mem || is_win_hip_discrete_) {
                 drop_mmap_pages(tr.spec.tensor->data, tbytes);
             }
             tensor_off += tr.spec.aligned_bytes;
@@ -3261,8 +3713,15 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
             if (!integrated_) {
                 const q4_dev_info live_di = ops.info(dev);
                 const uint64_t eff_free   = sub_sat(live_di.mem_free, effective_bank_reserve_locked(0u));
+                const bool has_transient_dma_borrow =
+                    (dma_stage_vram_[0] != nullptr && dma_stage_bank_bytes_ >= gr.expert_bytes);
                 if (eff_free < gr.expert_bytes) {
-                    ring_slots = 0u;
+                    // Respect strict 0-headroom reserve floor when no ring slots were budgeted.
+                    // If ring slots were budgeted above reserve (planned_ring_slots[g] > 0) and slab
+                    // alignment ate the margin, retain 1 staging slot unless dma_stage_vram_[0] covers it (#2524).
+                    ring_slots = (planned_ring_slots[g] > 0u && !has_transient_dma_borrow && live_di.mem_free >= gr.expert_bytes)
+                                     ? 1u
+                                     : 0u;
                 } else if (eff_free < static_cast<uint64_t>(ring_slots) * gr.expert_bytes) {
                     const uint64_t per_group_cap =
                         eff_free / std::max<size_t>(groups_.size() - g, 1u);
@@ -3301,7 +3760,21 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
     }
 
     ops.sync(launch);
-    if (allow_pageable_ram_ && !has_ram_cap_) {
+    // Pre-allocate a small control-plane selection mask buffer for bounded multi-wave disk staging
+    // whenever any group has active Disk staging capacity so runtime prefill at mem_free == reserve needs zero allocs (#2524).
+    if (policy_.stats().disk_experts > 0u) {
+        bool has_disk_stage_cap = (dma_stage_vram_[0] != nullptr);
+        for (const auto &gr : groups_) {
+            if (gr.disk_ring_slots > 0u) {
+                has_disk_stage_cap = true;
+                break;
+            }
+        }
+        if (has_disk_stage_cap) {
+            (void) ensure_disk_sel_buffers_locked(ops, 32768u * sizeof(int32_t));
+        }
+    }
+    if (allow_pageable_ram_ && !win_hip_pageable && !has_ram_cap_) {
         account_pageable_ram_tier_locked();
     }
     finalized_       = true;
@@ -3597,6 +4070,17 @@ bool ExpertPool::is_ram_resident(uint32_t group, uint32_t expert) const {
            gr.ram_slot_ptrs[static_cast<size_t>(s)] != nullptr;
 }
 
+bool ExpertPool::is_ram_pinned(uint32_t group, uint32_t expert) const {
+    std::lock_guard<std::mutex> lk(pool_mtx_);
+    if (policy_.tier(group, expert) != ExpertTier::Ram) return false;
+    if (!finalized_ || group >= groups_.size()) return false;
+    const auto &gr = groups_[group];
+    const int32_t s = policy_.slot(group, expert);
+    if (s < 0 || static_cast<size_t>(s) >= gr.ram_slot_kind.size()) return false;
+    const RamStorageKind k = gr.ram_slot_kind[static_cast<size_t>(s)];
+    return k == RamStorageKind::HostMapped || k == RamStorageKind::HostPinned;
+}
+
 void ExpertPool::ensure_access_cache_locked() const {
     const uint64_t pgen = policy_.residency_generation();
     if (access_cache_built_epoch_ == access_cache_epoch_ &&
@@ -3877,6 +4361,232 @@ uint64_t ExpertPool::pinned_ram_bytes_peak() const {
     return pinned_ram_peak_bytes_;
 }
 
+uint64_t ExpertPool::pageable_ram_bytes_allocated() const {
+    std::lock_guard<std::mutex> lk(pool_mtx_);
+    return pageable_ram_bytes_;
+}
+
+uint64_t ExpertPool::usable_ram_budget_bytes() const {
+    std::lock_guard<std::mutex> lk(pool_mtx_);
+    return usable_ram_budget_bytes_;
+}
+
+uint64_t ExpertPool::pin_budget_bytes() const {
+    std::lock_guard<std::mutex> lk(pool_mtx_);
+    return pin_budget_bytes_;
+}
+
+uint64_t ExpertPool::compute_usable_ram_budget(const q4::os::memory_info &mi, bool honor_wsl2_cap) noexcept {
+    // Decouple usable pageable host RAM (ram_avail - bounded OS safety margin) from the stricter
+    // OS locked/pinned cap (which reserves max(4 GiB, total/8), e.g. 16 GiB on 128 GiB PCs ->
+    // 85.6 GB pin cap on 127 GB Windows 11, causing false SSD spill in #2465 @DarkSkar).
+    uint64_t usable_ram_cap = q4::os::ram_tier_budget_for(mi, honor_wsl2_cap).bytes;
+    if (mi.ram_total > 0u) {
+        const uint64_t total_ram = (mi.cgroup_limit > 0u) ? std::min(mi.ram_total, mi.cgroup_limit) : mi.ram_total;
+        uint64_t       avail_ram = mi.ram_available_known ? mi.ram_available : mi.ram_total;
+        if (mi.cgroup_limit > 0u) {
+            const uint64_t cg_free = sub_sat(mi.cgroup_limit, mi.cgroup_used);
+            avail_ram              = std::min(avail_ram, cg_free);
+        }
+        const uint64_t os_safety_margin = std::min<uint64_t>(4ull << 30, total_ram / 8u);
+        uint64_t       u                = sub_sat(avail_ram, os_safety_margin);
+        if (mi.commit.known && mi.commit.enforced) {
+            const uint64_t commit_margin = 2ull << 30;
+            const uint64_t commit_room   = sub_sat(mi.commit.available, commit_margin);
+            u                            = std::min(u, commit_room);
+        }
+        u -= (u % (1ull << 20));
+        usable_ram_cap = std::max(usable_ram_cap, u);
+    }
+    return usable_ram_cap;
+}
+
+size_t ExpertPool::in_flight_async_swaps() const {
+    std::lock_guard<std::mutex> lk(pool_mtx_);
+    return async_flights_.size();
+}
+
+bool ExpertPool::ensure_dma_stage_vram_banks_locked(q4_dev_ops &ops, size_t min_sel_bytes, size_t min_ptr_bytes,
+                                                    bool pre_reserve_mode) {
+    if (dma_stage_vram_[0] != nullptr) return true;
+    if (!finalized_ || integrated_ || dma_stage_disabled_.load(std::memory_order_acquire) ||
+        dma_stage_quarantined_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    uint64_t max_eb              = 0;
+    uint32_t n_ram_groups        = 0;
+    uint64_t single_ram_bytes    = 0;
+    uint64_t max_group_ptr_bytes = static_cast<uint64_t>(min_ptr_bytes);
+    for (const auto &g_it : groups_) {
+        if (g_it.expert_bytes > max_eb) max_eb = g_it.expert_bytes;
+        const uint64_t gp = static_cast<uint64_t>(g_it.tensors.size()) *
+                            static_cast<uint64_t>(g_it.n_expert) * sizeof(const uint8_t *);
+        if (gp > max_group_ptr_bytes) max_group_ptr_bytes = gp;
+        if (!g_it.ram_slot_ptrs.empty()) {
+            ++n_ram_groups;
+            single_ram_bytes = static_cast<uint64_t>(g_it.n_expert) * g_it.expert_bytes;
+        }
+    }
+    if (max_eb == 0u || n_ram_groups == 0u) return false;
+    const q4_dev_info di       = ops.info(dev_);
+    const bool single_ram_group = (n_ram_groups == 1u);
+    const uint64_t local_reserve = single_ram_group
+                                       ? ((di.mem_free < (512ull << 20)) ? (32ull << 20) : (160ull << 20))
+                                       : ((di.mem_free < (1536ull << 20)) ? (256ull << 20) : (128ull << 20));
+    const uint64_t reserve   = effective_bank_reserve_locked(local_reserve);
+    const uint64_t aux_init  = static_cast<uint64_t>(kDmaBanks) * align_up(max_group_ptr_bytes) +
+                               static_cast<uint64_t>(kDmaBanks + 1u) * align_up(static_cast<uint64_t>(min_sel_bytes));
+    const uint64_t raw_avail = (di.mem_free > reserve) ? (di.mem_free - reserve) : 0ull;
+    const uint64_t page_pad  = (raw_avail >= (32ull << 20)) ? (8ull << 20) : 0ull;
+    const uint64_t aux_pad   = add_sat(aux_init, page_pad);
+    uint64_t avail           = (raw_avail > aux_pad) ? (raw_avail - aux_pad) : 0ull;
+    if (device_ledger_remaining_fn_) {
+        const uint64_t ledger_rem = device_ledger_remaining_fn_();
+        if (ledger_rem != UINT64_MAX) {
+            constexpr uint64_t kLedgerSafetyMargin = 96ull << 20;
+            const uint64_t ledger_raw   = sub_sat(ledger_rem, kLedgerSafetyMargin);
+            const uint64_t ledger_avail = sub_sat(ledger_raw, aux_pad);
+            avail = std::min(avail, ledger_avail);
+        }
+    }
+    // Size multi-RAM-group banks cleanly so prefill overlaps PCIe H2D DMA behind VRAM compute
+    // without saturating staging banks early. On >=24 GiB discrete CUDA GPUs (e.g. V100 32 GiB),
+    // 160 MiB/bank (320 MiB total = ~44-48 GLM-5.3 experts) keeps the Copy Engine continuously busy
+    // throughout the ~34 ms VRAM MoE window while cutting per-layer wave launches ~2.5x.
+    uint64_t want = (di.mem_free < (1024ull << 20)) ? (48ull << 20) : (64ull << 20);
+    if (!single_ram_group && di.backend == "cuda" && !di.integrated && di.mem_total >= (24ull << 30) &&
+        avail >= (320ull << 20)) {
+        want = 160ull << 20;
+    } else if (!single_ram_group && !pre_reserve_mode && di.mem_free >= (1536ull << 20)) {
+        want = (di.mem_free >= (3072ull << 20)) ? (96ull << 20) : (64ull << 20);
+    }
+    if (const char *env_mb = std::getenv("MAYA_Q4_DMA_BANK_MIB"); env_mb && env_mb[0]) {
+        const long long mb = std::atoll(env_mb);
+        if (mb >= 16 && mb <= 512) {
+            want = static_cast<uint64_t>(mb) << 20;
+        }
+    }
+    if (di.backend == "sycl" && !di.integrated) {
+        if (di.mem_free >= (1024ull << 20)) {
+            want = std::max<uint64_t>(want, 96ull << 20);
+        } else if (di.mem_free >= (500ull << 20)) {
+            want = std::max<uint64_t>(want, 64ull << 20);
+        }
+    }
+    if (single_ram_group && avail > (64ull << 20)) {
+        const uint64_t single_cap = (di.mem_free < (1536ull << 20)) ? (112ull << 20) : (256ull << 20);
+        want = std::min<uint64_t>(single_cap, avail / 2ull);
+        if (single_ram_bytes > 0u) {
+            const uint64_t half_layer = (single_ram_bytes + 1ull) / 2ull;
+            if (half_layer < want) want = half_layer;
+        }
+    }
+    if (want * 2ull > avail) want = avail / 2ull;
+    want = (want / kAlign) * kAlign;
+    if (want < max_eb * 2ull) {
+        if (!pre_reserve_mode) {
+            dma_stage_disabled_.store(true, std::memory_order_release);
+            if (const char *st = std::getenv("MAYA_Q4_W31A_STATS"); st && std::atoi(st) != 0) {
+                std::fprintf(stderr, "w31a_dma_stage: dev=%d DISABLED free=%.1fMiB want=%.1fMiB max_eb=%.1fMiB\n",
+                             dev_, static_cast<double>(di.mem_free) / (1024.0 * 1024.0),
+                             static_cast<double>(want) / (1024.0 * 1024.0),
+                             static_cast<double>(max_eb) / (1024.0 * 1024.0));
+            }
+        }
+        return false;
+    }
+    ScopedTrackedAlloc nb0(nullptr, [this](void *&p) { free_tracked(p, q4_mem::device); });
+    ScopedTrackedAlloc nb1(nullptr, [this](void *&p) { free_tracked(p, q4_mem::device); });
+    try {
+        nb0.ptr = alloc_tracked(static_cast<size_t>(want), q4_mem::device);
+        nb1.ptr = alloc_tracked(static_cast<size_t>(want), q4_mem::device);
+        if (!nb0.ptr || !nb1.ptr) {
+            dma_stage_bank_bytes_ = 0;
+            if (!pre_reserve_mode) dma_stage_disabled_.store(true, std::memory_order_release);
+            return false;
+        }
+        dma_stage_vram_[0]    = nb0.release();
+        dma_stage_vram_[1]    = nb1.release();
+        dma_stage_bank_bytes_ = want;
+        ++dma_stage_bank_gen_;
+        invalidate_dma_stage_cache_locked();
+        if (const char *st = std::getenv("MAYA_Q4_W31A_STATS"); st && std::atoi(st) != 0) {
+            std::fprintf(stderr,
+                         "w31a_dma_stage: dev=%d %sbank=%.1fMiB (2x=%.1fMiB) free_before=%.1fMiB single_ram=%d\n",
+                         dev_, pre_reserve_mode ? "pre_reserve " : "",
+                         static_cast<double>(want) / (1024.0 * 1024.0),
+                         static_cast<double>(want * 2ull) / (1024.0 * 1024.0),
+                         static_cast<double>(di.mem_free) / (1024.0 * 1024.0),
+                         single_ram_group ? 1 : 0);
+        }
+        return true;
+    } catch (...) {
+        dma_stage_bank_bytes_ = 0;
+        if (!pre_reserve_mode) dma_stage_disabled_.store(true, std::memory_order_release);
+        return false;
+    }
+}
+
+bool ExpertPool::ensure_dma_host_stage_locked(q4_dev_ops &ops, size_t need_bank_bytes) {
+    (void) ops;
+    if (need_bank_bytes == 0u) return false;
+    if (dma_host_stage_[0] != nullptr && dma_host_stage_[1] != nullptr &&
+        dma_host_stage_bytes_ >= static_cast<uint64_t>(need_bank_bytes)) {
+        return true;
+    }
+    ScopedTrackedAlloc nh0(try_alloc_aux_pinned_locked(need_bank_bytes),
+                           [this](void *&p) { free_tracked(p, q4_mem::host_pinned); });
+    if (!nh0.ptr) return false;
+    ScopedTrackedAlloc nh1(try_alloc_aux_pinned_locked(need_bank_bytes),
+                           [this](void *&p) { free_tracked(p, q4_mem::host_pinned); });
+    if (!nh1.ptr) return false;
+    void *old0 = dma_host_stage_[0];
+    void *old1 = dma_host_stage_[1];
+    dma_host_stage_[0]    = nh0.release();
+    dma_host_stage_[1]    = nh1.release();
+    dma_host_stage_bytes_ = static_cast<uint64_t>(need_bank_bytes);
+    if (old0) free_tracked(old0, q4_mem::host_pinned);
+    if (old1) free_tracked(old1, q4_mem::host_pinned);
+    return true;
+}
+
+bool ExpertPool::pre_reserve_dma_stage_banks(q4_dev_ops &ops, const q4_launch &launch) {
+    (void) launch;
+    ScopedDmaLease              dlk(this, dma_lease_mtx_);
+    std::lock_guard<std::mutex> lk(pool_mtx_);
+    if (!finalized_ || integrated_ || is_quarantined_locked() || policy_.stats().ram_experts == 0u) {
+        return false;
+    }
+    constexpr size_t kMinSelBytes = 4096u * sizeof(int32_t);
+    const bool ok = ensure_dma_stage_vram_banks_locked(ops, kMinSelBytes, 0u, /*pre_reserve_mode=*/true);
+    // Pre-warm async swap spare slabs for each distinct RAM-group expert_bytes at model load
+    // so lazy cudaHostRegister / NUMA-touch never inserts ~35 ms stalls mid-prefill.
+    const char *lru_env  = std::getenv("MAYA_Q4_DMA_EXPERT_LRU");
+    const char *swap_env = std::getenv("MAYA_Q4_LIVE_EXPERT_SWAPS");
+    const bool swaps_on =
+        !(lru_env && (std::strcmp(lru_env, "0") == 0 || std::strcmp(lru_env, "off") == 0)) &&
+        !(swap_env && (std::strcmp(swap_env, "0") == 0 || std::strcmp(swap_env, "off") == 0));
+    if (swaps_on) {
+        size_t max_tbl_bytes = 0u;
+        std::vector<uint64_t> seen_eb;
+        for (const auto &g_it : groups_) {
+            if (g_it.vram_slot_ptrs.empty() || g_it.ram_slot_ptrs.empty() || g_it.expert_bytes == 0u) continue;
+            const size_t tb = g_it.tensors.size() * static_cast<size_t>(g_it.n_expert) * sizeof(const uint8_t *);
+            if (tb > max_tbl_bytes) max_tbl_bytes = tb;
+            const uint64_t eb = align_up(g_it.expert_bytes);
+            if (std::find(seen_eb.begin(), seen_eb.end(), eb) == seen_eb.end()) {
+                seen_eb.push_back(eb);
+            }
+        }
+        if (max_tbl_bytes > 0u) {
+            for (uint64_t eb : seen_eb) {
+                (void) ensure_async_swap_resources_locked(ops, eb, max_tbl_bytes);
+            }
+        }
+    }
+    return ok;
+}
+
 bool ExpertPool::needs_source_mmap() const {
     std::lock_guard<std::mutex> lk(pool_mtx_);
     if (groups_.empty()) return false;
@@ -3927,6 +4637,16 @@ bool ExpertPool::run_gpu_dma_staged(
     const int32_t *d_sel, size_t n_sel, uint32_t T_rows,
     const std::function<void(const int32_t *d_sel_use, const std::vector<q4_wdesc> &wdescs, bool accumulate)> &run_batch,
     bool *used_multi_bank_out, bool allow_rebalance) {
+    return run_gpu_dma_split(ops, launch, group, d_sel, n_sel, T_rows, /*cpu_only_mask=*/nullptr,
+                             run_batch, used_multi_bank_out, allow_rebalance);
+}
+
+bool ExpertPool::run_gpu_dma_split(
+    q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
+    const int32_t *d_sel, size_t n_sel, uint32_t T_rows,
+    const uint8_t *cpu_only_mask,
+    const std::function<void(const int32_t *d_sel_use, const std::vector<q4_wdesc> &wdescs, bool accumulate)> &run_batch,
+    bool *used_multi_bank_out, bool allow_rebalance, const int32_t *h_sel_pre) {
     if (used_multi_bank_out != nullptr) *used_multi_bank_out = false;
     // Hold an exclusive staging lease from bank setup through callback execution and final
     // completion-event publication, while releasing pool_mtx_ across user callbacks.
@@ -3998,6 +4718,10 @@ bool ExpertPool::run_gpu_dma_staged(
                 try { ops.event_free(dma_comp_ev_[kb]); } catch (...) { drain_ok = false; }
                 dma_comp_ev_[kb] = -1;
             }
+            if (dma_copy_ev_[kb] >= 0) {
+                try { ops.event_free(dma_copy_ev_[kb]); } catch (...) { drain_ok = false; }
+                dma_copy_ev_[kb] = -1;
+            }
         }
         if (dma_stage_copy_ev_ >= 0) {
             try { ops.event_free(dma_stage_copy_ev_); } catch (...) { drain_ok = false; }
@@ -4012,105 +4736,14 @@ bool ExpertPool::run_gpu_dma_staged(
         }
     };
 
+    // Ensure any pending async promotion for this group is committed before DMA split inspects slots.
+    if (!async_flights_.empty()) {
+        (void) poll_async_swaps_locked(ops, launch, group, /*wait_target=*/true);
+    }
+
     // Lazily allocate 2 VRAM staging banks (jointly bounded with metadata by live free VRAM and reserve floor).
     if (dma_stage_vram_[0] == nullptr) {
-        uint64_t max_eb = 0;
-        uint32_t n_ram_groups = 0;
-        uint64_t single_ram_bytes = 0;
-        uint64_t max_group_ptr_bytes = ptr_bytes;
-        for (const auto &g_it : groups_) {
-            if (g_it.expert_bytes > max_eb) max_eb = g_it.expert_bytes;
-            const uint64_t gp = static_cast<uint64_t>(g_it.tensors.size()) *
-                                static_cast<uint64_t>(g_it.n_expert) * sizeof(const uint8_t *);
-            if (gp > max_group_ptr_bytes) max_group_ptr_bytes = gp;
-            if (!g_it.ram_slot_ptrs.empty()) {
-                ++n_ram_groups;
-                single_ram_bytes = static_cast<uint64_t>(g_it.n_expert) * g_it.expert_bytes;
-            }
-        }
-        const q4_dev_info di = ops.info(dev_);
-        const bool single_ram_group = (n_ram_groups == 1u);
-        const uint64_t local_reserve = single_ram_group
-                                           ? ((di.mem_free < (512ull << 20)) ? (32ull << 20) : (160ull << 20))
-                                           : ((di.mem_free < (1536ull << 20)) ? (256ull << 20) : (128ull << 20));
-        const uint64_t reserve   = effective_bank_reserve_locked(local_reserve);
-        const uint64_t aux_init  = static_cast<uint64_t>(kDmaBanks) * align_up(max_group_ptr_bytes) +
-                                   static_cast<uint64_t>(kDmaBanks + 1u) * align_up(sel_bytes);
-        const uint64_t raw_avail = (di.mem_free > reserve) ? (di.mem_free - reserve) : 0ull;
-        // Reserve an 8 MiB GPU page-granularity cushion when ample headroom exists so 2 MiB
-        // driver allocation rounding on the two staging banks never drops live mem_free below
-        // effective_bank_reserve_locked(0) and starves the immediately-following dma_d_ptrs_ alloc.
-        const uint64_t page_pad  = (raw_avail >= (32ull << 20)) ? (8ull << 20) : 0ull;
-        const uint64_t aux_pad   = add_sat(aux_init, page_pad);
-        uint64_t avail           = (raw_avail > aux_pad) ? (raw_avail - aux_pad) : 0ull;
-        if (device_ledger_remaining_fn_) {
-            const uint64_t ledger_rem = device_ledger_remaining_fn_();
-            if (ledger_rem != UINT64_MAX) {
-                constexpr uint64_t kLedgerSafetyMargin = 96ull << 20;
-                const uint64_t ledger_raw   = sub_sat(ledger_rem, kLedgerSafetyMargin);
-                const uint64_t ledger_avail = sub_sat(ledger_raw, aux_pad);
-                avail = std::min(avail, ledger_avail);
-            }
-        }
-        uint64_t want = (di.mem_free < (1024ull << 20)) ? (48ull << 20) : (64ull << 20);
-        if (!single_ram_group && di.mem_free >= (1536ull << 20)) {
-            want = (di.mem_free >= (3072ull << 20)) ? (128ull << 20) : (96ull << 20);
-        }
-        if (di.backend == "sycl" && !di.integrated) {
-            if (di.mem_free >= (1024ull << 20)) {
-                want = std::max<uint64_t>(want, 96ull << 20);
-            } else if (di.mem_free >= (500ull << 20)) {
-                want = std::max<uint64_t>(want, 64ull << 20);
-            }
-        }
-        if (single_ram_group && avail > (64ull << 20)) {
-            // On tight discrete GPUs (<1.5 GiB free before first p512 scratch/TP comm growth),
-            // cap single-RAM-group banks at 112 MiB (2x=224 MiB, 24+ LRU slots) so a short warmup
-            // never exhausts ledger headroom needed when a subsequent p512 prompt grows scratch.
-            const uint64_t single_cap = (di.mem_free < (1536ull << 20)) ? (112ull << 20) : (256ull << 20);
-            want = std::min<uint64_t>(single_cap, avail / 2ull);
-            if (single_ram_bytes > 0u) {
-                const uint64_t half_layer = (single_ram_bytes + 1ull) / 2ull;
-                if (half_layer < want) want = half_layer;
-            }
-        }
-        if (want * 2ull > avail) want = avail / 2ull;
-        want = (want / kAlign) * kAlign;
-        if (want < max_eb * 2ull) {
-            dma_stage_disabled_.store(true, std::memory_order_release);
-            if (const char *st = std::getenv("MAYA_Q4_W31A_STATS"); st && std::atoi(st) != 0) {
-                std::fprintf(stderr, "w31a_dma_stage: dev=%d DISABLED free=%.1fMiB want=%.1fMiB max_eb=%.1fMiB\n",
-                             dev_, static_cast<double>(di.mem_free) / (1024.0 * 1024.0),
-                             static_cast<double>(want) / (1024.0 * 1024.0),
-                             static_cast<double>(max_eb) / (1024.0 * 1024.0));
-            }
-            return false;
-        }
-        ScopedTrackedAlloc nb0(nullptr, [this](void *&p) { free_tracked(p, q4_mem::device); });
-        ScopedTrackedAlloc nb1(nullptr, [this](void *&p) { free_tracked(p, q4_mem::device); });
-        try {
-            nb0.ptr = alloc_tracked(static_cast<size_t>(want), q4_mem::device);
-            nb1.ptr = alloc_tracked(static_cast<size_t>(want), q4_mem::device);
-            if (!nb0.ptr || !nb1.ptr) {
-                dma_stage_bank_bytes_ = 0;
-                dma_stage_disabled_.store(true, std::memory_order_release);
-                return false;
-            }
-            dma_stage_vram_[0]    = nb0.release();
-            dma_stage_vram_[1]    = nb1.release();
-            dma_stage_bank_bytes_ = want;
-            ++dma_stage_bank_gen_;
-            invalidate_dma_stage_cache_locked();
-            if (const char *st = std::getenv("MAYA_Q4_W31A_STATS"); st && std::atoi(st) != 0) {
-                std::fprintf(stderr, "w31a_dma_stage: dev=%d bank=%.1fMiB (2x=%.1fMiB) free_before=%.1fMiB single_ram=%d\n",
-                             dev_, static_cast<double>(want) / (1024.0 * 1024.0),
-                             static_cast<double>(want * 2ull) / (1024.0 * 1024.0),
-                             static_cast<double>(di.mem_free) / (1024.0 * 1024.0),
-                             single_ram_group ? 1 : 0);
-            }
-        } catch (...) {
-            dma_stage_bank_bytes_ = 0;
-            dma_stage_disabled_.store(true, std::memory_order_release);
+        if (!ensure_dma_stage_vram_banks_locked(ops, sel_bytes, ptr_bytes, /*pre_reserve_mode=*/false)) {
             return false;
         }
     }
@@ -4172,6 +4805,10 @@ bool ExpertPool::run_gpu_dma_staged(
                             if (dma_comp_ev_[kb] >= 0) {
                                 try { ops.event_free(dma_comp_ev_[kb]); } catch (...) {}
                                 dma_comp_ev_[kb] = -1;
+                            }
+                            if (dma_copy_ev_[kb] >= 0) {
+                                try { ops.event_free(dma_copy_ev_[kb]); } catch (...) {}
+                                dma_copy_ev_[kb] = -1;
                             }
                         }
                         if (dma_stage_copy_ev_ >= 0) {
@@ -4246,12 +4883,15 @@ bool ExpertPool::run_gpu_dma_staged(
             }
             if (!nd[b].ptr) return false;
         }
-        try {
-            ops.sync(launch);
-            ops.sync(l_copy);
-        } catch (...) {
-            quarantine_on_error();
-            throw;
+        if (dma_h_ptrs_[0] != nullptr || dma_d_ptrs_[0] != nullptr ||
+            dma_h_ptrs_[1] != nullptr || dma_d_ptrs_[1] != nullptr) {
+            try {
+                ops.sync(launch);
+                ops.sync(l_copy);
+            } catch (...) {
+                quarantine_on_error();
+                throw;
+            }
         }
         for (uint32_t b = 0; b < kDmaBanks; ++b) {
             void *oh       = dma_h_ptrs_[b];
@@ -4264,30 +4904,44 @@ bool ExpertPool::run_gpu_dma_staged(
         dma_ptrs_bytes_ = ptr_bytes;
     }
 
-    // Read routing indices to pinned host memory (only 40 B on decode, ~20 KB on p512).
+    // Read routing indices to pinned host memory (only 40 B on decode, ~20 KB on p512),
+    // or reuse caller-provided host indices (h_sel_pre) to avoid a redundant D2H sync.
     // P0.4: Do NOT clear pending decode cache flags on launch sync alone; copies live on l_copy,
     // so pending slots stay pending until ops.sync(l_copy) proves copy-queue completion!
-    int32_t *h_sel = static_cast<int32_t *>(dma_h_sel_);
-    try {
-        ops.copy(launch, h_sel, d_sel, sel_bytes);
-        ops.sync(launch);
-    } catch (...) {
-        quarantine_on_error();
-        throw;
+    const int32_t *h_sel = h_sel_pre;
+    if (h_sel == nullptr) {
+        int32_t *h_sel_mut = static_cast<int32_t *>(dma_h_sel_);
+        try {
+            ops.copy(launch, h_sel_mut, d_sel, sel_bytes);
+            ops.sync(launch);
+        } catch (...) {
+            quarantine_on_error();
+            throw;
+        }
+        h_sel = h_sel_mut;
     }
 
     // Collect unique active RAM/Disk experts and validate EVERY selected ID, slot, and host backing upfront.
-    // Intentional negative masks (< 0) are skipped; out-of-bounds positive IDs (>= n_expert) are rejected (P0.3).
+    // Intentional negative masks (< 0) and CPU-assigned split picks (cpu_only_mask[i] != 0) are skipped;
+    // out-of-bounds positive IDs (>= n_expert) are rejected (P0.3).
+    auto is_cpu_masked = [&](size_t idx) noexcept -> bool {
+        return cpu_only_mask != nullptr && cpu_only_mask[idx] != 0u;
+    };
     std::vector<uint8_t> seen(gr.n_expert, 0u);
     std::vector<uint32_t> ram_list;
     ram_list.reserve(std::min<size_t>(n_sel, gr.n_expert));
-    bool any_vram = false;
-    bool any_disk = false;
+    bool any_vram       = false;
+    bool any_disk       = false;
+    bool any_cpu_masked = false;
     for (size_t i = 0; i < n_sel; ++i) {
         const int32_t e = h_sel[i];
         if (e < 0) continue;
         if (static_cast<uint32_t>(e) >= gr.n_expert) {
             throw std::out_of_range("ExpertPool::run_gpu_dma_staged: expert id out of range");
+        }
+        if (is_cpu_masked(i)) {
+            any_cpu_masked = true;
+            continue;
         }
         const uint32_t eu = static_cast<uint32_t>(e);
         const ExpertTier tier = policy_.tier(group, eu);
@@ -4315,9 +4969,98 @@ bool ExpertPool::run_gpu_dma_staged(
         }
     }
 
+    auto ensure_vram_sel_bufs = [&]() -> bool {
+        if (dma_vram_sel_bytes_ >= sel_bytes && dma_h_vram_sel_ != nullptr && dma_d_vram_sel_ != nullptr) {
+            return true;
+        }
+        const q4_dev_info di_s  = ops.info(dev_);
+        const uint64_t    res_s = effective_bank_reserve_locked(0u);
+        if (di_s.mem_free < res_s || (di_s.mem_free - res_s) < align_up(sel_bytes)) {
+            return false;
+        }
+        ScopedTrackedAlloc nh(try_alloc_aux_pinned_locked(sel_bytes),
+                              [this](void *&p) { free_tracked(p, q4_mem::host_pinned); });
+        if (!nh.ptr) return false;
+        ScopedTrackedAlloc nd(nullptr, [this](void *&p) { free_tracked(p, q4_mem::device); });
+        try {
+            nd.ptr = alloc_tracked(sel_bytes, q4_mem::device);
+        } catch (...) {
+            return false;
+        }
+        if (!nd.ptr) return false;
+        try {
+            ops.sync(launch);
+        } catch (...) {
+            quarantine_on_error();
+            throw;
+        }
+        void *oh            = dma_h_vram_sel_;
+        void *od            = dma_d_vram_sel_;
+        dma_h_vram_sel_     = nh.release();
+        dma_d_vram_sel_     = nd.release();
+        dma_vram_sel_bytes_ = sel_bytes;
+        free_tracked(oh, q4_mem::host_pinned);
+        free_tracked(od, q4_mem::device);
+        return true;
+    };
+
+    auto ensure_mask_sel_bufs = [&]() -> bool {
+        if (dma_mask_sel_bytes_ >= sel_bytes && dma_h_mask_sel_[0] != nullptr && dma_d_mask_sel_[0] != nullptr &&
+            dma_h_mask_sel_[1] != nullptr && dma_d_mask_sel_[1] != nullptr) {
+            return true;
+        }
+        const q4_dev_info di_s  = ops.info(dev_);
+        const uint64_t    res_s = effective_bank_reserve_locked(0u);
+        const uint64_t    req_s = static_cast<uint64_t>(kDmaBanks) * align_up(sel_bytes);
+        if (di_s.mem_free < res_s || (di_s.mem_free - res_s) < req_s) {
+            return false;
+        }
+        ScopedTrackedAlloc nh[kDmaBanks] = {
+            ScopedTrackedAlloc(nullptr, [this](void *&p) { free_tracked(p, q4_mem::host_pinned); }),
+            ScopedTrackedAlloc(nullptr, [this](void *&p) { free_tracked(p, q4_mem::host_pinned); }),
+        };
+        ScopedTrackedAlloc nd[kDmaBanks] = {
+            ScopedTrackedAlloc(nullptr, [this](void *&p) { free_tracked(p, q4_mem::device); }),
+            ScopedTrackedAlloc(nullptr, [this](void *&p) { free_tracked(p, q4_mem::device); }),
+        };
+        for (uint32_t b = 0; b < kDmaBanks; ++b) {
+            nh[b].ptr = try_alloc_aux_pinned_locked(sel_bytes);
+            if (!nh[b].ptr) return false;
+            try {
+                nd[b].ptr = alloc_tracked(sel_bytes, q4_mem::device);
+            } catch (...) {
+                return false;
+            }
+            if (!nd[b].ptr) return false;
+        }
+        if (dma_h_mask_sel_[0] != nullptr || dma_d_mask_sel_[0] != nullptr ||
+            dma_h_mask_sel_[1] != nullptr || dma_d_mask_sel_[1] != nullptr) {
+            try {
+                ops.sync(launch);
+                ops.sync(l_copy);
+            } catch (...) {
+                quarantine_on_error();
+                throw;
+            }
+        }
+        for (uint32_t b = 0; b < kDmaBanks; ++b) {
+            void *oh           = dma_h_mask_sel_[b];
+            void *od           = dma_d_mask_sel_[b];
+            dma_h_mask_sel_[b] = nh[b].release();
+            dma_d_mask_sel_[b] = nd[b].release();
+            free_tracked(oh, q4_mem::host_pinned);
+            free_tracked(od, q4_mem::device);
+        }
+        dma_mask_sel_bytes_ = sel_bytes;
+        return true;
+    };
+
     static const bool dma_lru_enabled = []() {
         const char *e = std::getenv("MAYA_Q4_DMA_EXPERT_LRU");
-        return !(e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0));
+        if (e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0)) return false;
+        const char *s = std::getenv("MAYA_Q4_LIVE_EXPERT_SWAPS");
+        if (s && (std::strcmp(s, "0") == 0 || std::strcmp(s, "off") == 0)) return false;
+        return true;
     }();
     auto maybe_promote_after_dma = [&](bool had_ram_misses) {
         if (!allow_rebalance || !dma_lru_enabled || gr.vram_slot_ptrs.empty() || gr.ram_slot_ptrs.empty() ||
@@ -4334,32 +5077,49 @@ bool ExpertPool::run_gpu_dma_staged(
             const char *e = std::getenv("MAYA_Q4_DECODE_EXPERT_PROMO");
             return !(e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0));
         }();
-        if (T_rows >= 32u) {
-            const bool warm_promo = (policy_.stats().promotions < static_cast<uint64_t>(groups_.size()) * 32ull);
-            const uint32_t cap_sw = static_cast<uint32_t>(std::min<size_t>(gr.vram_slot_ptrs.size(), 256u));
-            const uint32_t ms     = warm_promo ? std::max<uint32_t>(10u, cap_sw) : 4u;
-            const uint64_t ml     = warm_promo ? 1u : 3u;
-            (void) rebalance_locked(ops, launch, group, h_sel, n_sel, ms, ml);
-        } else if (decode_promo_enabled && groups_.size() > 1u) {
-            const bool warm_dec = (policy_.stats().promotions < static_cast<uint64_t>(groups_.size()) * 24ull);
-            (void) rebalance_locked(ops, launch, group, h_sel, n_sel,
-                                    warm_dec ? 2u : 1u, warm_dec ? 2u : 4u);
+        if (T_rows >= 32u || decode_promo_enabled) {
+            // Non-stalling 3-phase asynchronous promotion on q4_queue_copy (zero host syncs!).
+            // Large prefill chunks (T >= 64) warm up to 8 top-heat experts/layer/chunk so decode
+            // begins near steady-state VRAM hit rate; T=1..32 decode stays strictly capped at <= 2.
+            const uint32_t max_sw = (T_rows >= 64u) ? 8u : 2u;
+            (void) queue_async_swaps_locked(ops, launch, group, h_sel, n_sel, max_sw,
+                                            /*min_heat_margin=*/2.0, /*record_picks_now=*/true);
         } else {
             policy_.record_picks(group, h_sel, n_sel);
         }
     };
 
-    // Fast path 1: 0 RAM/Disk experts active -> run VRAM-only directly with zero DMA.
+    // Fast path 1: 0 RAM/Disk experts active on GPU -> run VRAM-only directly with zero DMA.
     if (ram_list.empty()) {
         std::vector<q4_wdesc> wv(n_t);
         for (size_t t = 0; t < n_t; ++t) wv[t] = gr.tensors[t].wdesc_vram;
+        const int32_t *sel_use = d_sel;
+        if (any_cpu_masked) {
+            if (!ensure_vram_sel_bufs()) return false;
+            int32_t *hv = static_cast<int32_t *>(dma_h_vram_sel_);
+            for (size_t i = 0; i < n_sel; ++i) {
+                hv[i] = (is_cpu_masked(i) || h_sel[i] < 0) ? -1 : h_sel[i];
+            }
+            ops.copy(launch, dma_d_vram_sel_, dma_h_vram_sel_, sel_bytes);
+            sel_use = static_cast<const int32_t *>(dma_d_vram_sel_);
+        }
         try {
-            invoke_batch(d_sel, wv, /*accumulate=*/false);
+            invoke_batch(sel_use, wv, /*accumulate=*/false);
         } catch (...) {
             quarantine_on_error();
             throw;
         }
-        maybe_promote_after_dma(false);
+        bool any_cpu_ram_pick = false;
+        if (any_cpu_masked) {
+            for (size_t i = 0; i < n_sel; ++i) {
+                if (h_sel[i] >= 0 && static_cast<uint32_t>(h_sel[i]) < gr.n_expert &&
+                    policy_.tier(group, static_cast<uint32_t>(h_sel[i])) == ExpertTier::Ram) {
+                    any_cpu_ram_pick = true;
+                    break;
+                }
+            }
+        }
+        maybe_promote_after_dma(any_cpu_ram_pick);
         return true;
     }
 
@@ -4368,7 +5128,8 @@ bool ExpertPool::run_gpu_dma_staged(
         return false;
     }
 
-    auto stage_one_expert_dma = [&](uint32_t eu, uint8_t *dst_e, bool throw_on_bad_slot) -> bool {
+    auto stage_one_expert_dma = [&](uint32_t eu, uint8_t *dst_e, uint32_t bank_idx, size_t slot_in_bank,
+                                    bool throw_on_bad_slot) -> bool {
         if (policy_.tier(group, eu) == ExpertTier::Ram) {
             const int32_t rslot = policy_.slot(group, eu);
             if (rslot < 0 || static_cast<uint32_t>(rslot) >= gr.ram_slot_ptrs.size() ||
@@ -4378,8 +5139,20 @@ bool ExpertPool::run_gpu_dma_staged(
                 }
                 return false;
             }
-            ops.copy(l_copy, dst_e, gr.ram_slot_ptrs[static_cast<uint32_t>(rslot)],
-                     static_cast<size_t>(gr.expert_bytes));
+            const uint32_t rs  = static_cast<uint32_t>(rslot);
+            const bool is_pg   = (rs < gr.ram_slot_kind.size() && gr.ram_slot_kind[rs] == RamStorageKind::Pageable);
+            if (is_pg && bank_idx < kDmaBanks &&
+                (slot_in_bank + 1u) * static_cast<size_t>(gr.expert_bytes) <= static_cast<size_t>(dma_stage_bank_bytes_) &&
+                ensure_dma_host_stage_locked(ops, static_cast<size_t>(dma_stage_bank_bytes_))) {
+                // #2465 Pageable-RAM sub-tier prefill staging: memcpy pageable -> pinned bank -> async H2D
+                // so Copy Engine DMA overlaps compute without implicit driver host sync.
+                uint8_t *h_stage = static_cast<uint8_t *>(dma_host_stage_[bank_idx]) +
+                                   static_cast<uint64_t>(slot_in_bank) * gr.expert_bytes;
+                std::memcpy(h_stage, gr.ram_slot_ptrs[rs], static_cast<size_t>(gr.expert_bytes));
+                ops.copy(l_copy, dst_e, h_stage, static_cast<size_t>(gr.expert_bytes));
+            } else {
+                ops.copy(l_copy, dst_e, gr.ram_slot_ptrs[rs], static_cast<size_t>(gr.expert_bytes));
+            }
             return true;
         }
         uint64_t off_d = 0;
@@ -4400,6 +5173,23 @@ bool ExpertPool::run_gpu_dma_staged(
             }
         }
         ~ScopedEvent() noexcept { reset(); }
+    };
+
+    auto wait_bank_copy_ev = [&](uint32_t b) {
+        if (dma_copy_ev_[b] < 0) return;
+        uint32_t spins = 0u;
+        while (!ops.event_done(dma_copy_ev_[b])) {
+            if (++spins < 64u) {
+                cpu_relax();
+            } else if (spins < 100000u) {
+                std::this_thread::yield();
+            } else {
+                ops.sync(l_copy);
+                break;
+            }
+        }
+        ops.event_free(dma_copy_ev_[b]);
+        dma_copy_ev_[b] = -1;
     };
 
     // Fast path 2: Resident staging-bank LRU cache for decode/verify (T_rows <= 16) when active RAM experts
@@ -4463,9 +5253,19 @@ bool ExpertPool::run_gpu_dma_staged(
             ++pending_misses;
         }
 
+        if (any_cpu_masked && !ensure_mask_sel_bufs()) {
+            return false;
+        }
+
+        const uint32_t b = dma_stage_cur_;
+        bank_used[b]     = true;
+
         ScopedEvent ev_dma{ops};
         try {
-            if (need_verify_pending) {
+            // Ensure prior l_copy reads of pinned dma_h_ptrs_[b] / dma_h_mask_sel_[b] and any
+            // pending cache-slot writes have finished before mutating host buffers or reusing slots.
+            wait_bank_copy_ev(b);
+            if (need_verify_pending || dma_stage_copy_ev_ >= 0) {
                 bool copy_done = false;
                 if (dma_stage_copy_ev_ >= 0) {
                     copy_done = ops.event_done(dma_stage_copy_ev_);
@@ -4486,7 +5286,7 @@ bool ExpertPool::run_gpu_dma_staged(
                 }
             }
             for (uint32_t kb = 0; kb < kDmaBanks; ++kb) {
-                if (bank_dirty[kb] && dma_comp_ev_[kb] >= 0) {
+                if ((bank_dirty[kb] || kb == b) && dma_comp_ev_[kb] >= 0) {
                     ops.event_wait(l_copy, dma_comp_ev_[kb]);
                     ops.event_free(dma_comp_ev_[kb]);
                     dma_comp_ev_[kb] = -1;
@@ -4502,8 +5302,7 @@ bool ExpertPool::run_gpu_dma_staged(
                 }
             }
 
-            const uint32_t b = dma_stage_cur_;
-            dma_stage_cur_   = (b + 1u) % kDmaBanks;
+            dma_stage_cur_         = (b + 1u) % kDmaBanks;
             const uint8_t **hp_all = static_cast<const uint8_t **>(dma_h_ptrs_[b]);
             for (size_t t = 0; t < n_t; ++t) {
                 std::memcpy(hp_all + t * gr.n_expert, gr.tensors[t].d_vram_ptrs.data(),
@@ -4517,7 +5316,7 @@ bool ExpertPool::run_gpu_dma_staged(
                 uint8_t *dst_e = static_cast<uint8_t *>(dma_stage_vram_[tb_idx]) +
                                  static_cast<uint64_t>(tb_slot) * gr.expert_bytes;
                 if (slot_dirty[s]) {
-                    if (!stage_one_expert_dma(eu, dst_e, /*throw_on_bad_slot=*/false)) {
+                    if (!stage_one_expert_dma(eu, dst_e, tb_idx, tb_slot, /*throw_on_bad_slot=*/false)) {
                         quarantine_on_error();
                         return false;
                     }
@@ -4529,18 +5328,23 @@ bool ExpertPool::run_gpu_dma_staged(
                 }
             }
             ops.copy(l_copy, dma_d_ptrs_[b], dma_h_ptrs_[b], ptr_bytes);
+            const int32_t *sel_use = d_sel;
+            if (any_cpu_masked) {
+                int32_t *hm = static_cast<int32_t *>(dma_h_mask_sel_[b]);
+                for (size_t i = 0; i < n_sel; ++i) {
+                    hm[i] = (is_cpu_masked(i) || h_sel[i] < 0) ? -1 : h_sel[i];
+                }
+                ops.copy(l_copy, dma_d_mask_sel_[b], dma_h_mask_sel_[b], sel_bytes);
+                sel_use = static_cast<const int32_t *>(dma_d_mask_sel_[b]);
+            }
             ev_dma.ev = ops.event_record(l_copy);
             ops.event_wait(launch, ev_dma.ev);
-            if (bank_dirty[0] || bank_dirty[1]) {
-                if (dma_stage_copy_ev_ >= 0) {
-                    ops.event_free(dma_stage_copy_ev_);
-                    dma_stage_copy_ev_ = -1;
-                }
-                dma_stage_copy_ev_ = ev_dma.ev;
-                ev_dma.ev          = -1;
-            } else {
-                ev_dma.reset();
+            if (dma_stage_copy_ev_ >= 0) {
+                ops.event_free(dma_stage_copy_ev_);
+                dma_stage_copy_ev_ = -1;
             }
+            dma_stage_copy_ev_ = ev_dma.ev;
+            ev_dma.ev          = -1;
 
             // Commit decode cache identities tagged with bank_gen and pending verification until
             // next host sync proves completion.
@@ -4562,7 +5366,7 @@ bool ExpertPool::run_gpu_dma_staged(
                 ws[t].experts       = dp_all + t * gr.n_expert;
                 ws[t].expert_stride = 0;
             }
-            invoke_batch(d_sel, ws, /*accumulate=*/false);
+            invoke_batch(sel_use, ws, /*accumulate=*/false);
             for (uint32_t kb = 0; kb < kDmaBanks; ++kb) {
                 if (bank_used[kb]) {
                     if (dma_comp_ev_[kb] >= 0) {
@@ -4577,7 +5381,7 @@ bool ExpertPool::run_gpu_dma_staged(
             quarantine_on_error();
             throw;
         }
-        maybe_promote_after_dma(bank_dirty[0] || bank_dirty[1]);
+        maybe_promote_after_dma(true);
         return true;
     }
 
@@ -4587,6 +5391,7 @@ bool ExpertPool::run_gpu_dma_staged(
         dma_stage_cur_   = (b + 1u) % kDmaBanks;
         ScopedEvent ev_dma{ops};
         try {
+            wait_bank_copy_ev(b);
             if (dma_comp_ev_[b] >= 0) {
                 ops.event_wait(l_copy, dma_comp_ev_[b]);
                 ops.event_free(dma_comp_ev_[b]);
@@ -4601,7 +5406,7 @@ bool ExpertPool::run_gpu_dma_staged(
                 const uint32_t eu = ram_list[idx];
                 uint8_t *dst_e    = static_cast<uint8_t *>(dma_stage_vram_[b]) +
                                     static_cast<uint64_t>(idx) * gr.expert_bytes;
-                if (!stage_one_expert_dma(eu, dst_e, /*throw_on_bad_slot=*/false)) {
+                if (!stage_one_expert_dma(eu, dst_e, b, idx, /*throw_on_bad_slot=*/false)) {
                     quarantine_on_error();
                     return false;
                 }
@@ -4611,7 +5416,19 @@ bool ExpertPool::run_gpu_dma_staged(
                     off += gr.tensors[t].spec.aligned_bytes;
                 }
             }
+            if (any_cpu_masked && !ensure_mask_sel_bufs()) {
+                return false;
+            }
             ops.copy(l_copy, dma_d_ptrs_[b], dma_h_ptrs_[b], ptr_bytes);
+            const int32_t *sel_use = d_sel;
+            if (any_cpu_masked) {
+                int32_t *hm = static_cast<int32_t *>(dma_h_mask_sel_[b]);
+                for (size_t i = 0; i < n_sel; ++i) {
+                    hm[i] = (is_cpu_masked(i) || h_sel[i] < 0) ? -1 : h_sel[i];
+                }
+                ops.copy(l_copy, dma_d_mask_sel_[b], dma_h_mask_sel_[b], sel_bytes);
+                sel_use = static_cast<const int32_t *>(dma_d_mask_sel_[b]);
+            }
             ev_dma.ev = ops.event_record(l_copy);
             ops.event_wait(launch, ev_dma.ev);
             ev_dma.reset();
@@ -4624,7 +5441,7 @@ bool ExpertPool::run_gpu_dma_staged(
                 ws[t].experts       = dp_all + t * gr.n_expert;
                 ws[t].expert_stride = 0;
             }
-            invoke_batch(d_sel, ws, /*accumulate=*/false);
+            invoke_batch(sel_use, ws, /*accumulate=*/false);
             dma_comp_ev_[b] = ops.event_record(launch);
         } catch (...) {
             ev_dma.reset();
@@ -4696,12 +5513,15 @@ bool ExpertPool::run_gpu_dma_staged(
             }
             if (!nd[b].ptr) return false;
         }
-        try {
-            ops.sync(launch);
-            ops.sync(l_copy);
-        } catch (...) {
-            quarantine_on_error();
-            throw;
+        if (dma_h_mask_sel_[0] != nullptr || dma_d_mask_sel_[0] != nullptr ||
+            dma_h_mask_sel_[1] != nullptr || dma_d_mask_sel_[1] != nullptr) {
+            try {
+                ops.sync(launch);
+                ops.sync(l_copy);
+            } catch (...) {
+                quarantine_on_error();
+                throw;
+            }
         }
         for (uint32_t b = 0; b < kDmaBanks; ++b) {
             void *oh           = dma_h_mask_sel_[b];
@@ -4720,15 +5540,14 @@ bool ExpertPool::run_gpu_dma_staged(
         exp_to_bank[ram_list[i]] = static_cast<int32_t>(i / bank_cap);
     }
 
-    ScopedEvent ev_dma[kDmaBanks] = {ScopedEvent{ops}, ScopedEvent{ops}};
     auto enqueue_bank = [&](size_t bi, uint32_t b) {
+        // Wait ONLY for Bank `b`'s OWN prior copy event (so host may safely refill dma_h_ptrs_[b],
+        // dma_h_mask_sel_[b], and dma_host_stage_[b]) WITHOUT stalling on Bank `b^1`'s in-flight DMA!
+        wait_bank_copy_ev(b);
         if (dma_comp_ev_[b] >= 0) {
             ops.event_wait(l_copy, dma_comp_ev_[b]);
             ops.event_free(dma_comp_ev_[b]);
             dma_comp_ev_[b] = -1;
-        }
-        if (bi >= kDmaBanks) {
-            ops.sync(l_copy);
         }
         const size_t lo        = bi * bank_cap;
         const size_t hi        = std::min(ram_list.size(), lo + bank_cap);
@@ -4739,7 +5558,7 @@ bool ExpertPool::run_gpu_dma_staged(
             const uint32_t eu    = ram_list[i];
             const size_t   slot  = i - lo;
             uint8_t *dst_e = bank_base + static_cast<uint64_t>(slot) * gr.expert_bytes;
-            (void) stage_one_expert_dma(eu, dst_e, /*throw_on_bad_slot=*/true);
+            (void) stage_one_expert_dma(eu, dst_e, b, slot, /*throw_on_bad_slot=*/true);
             uint64_t off = 0;
             for (size_t t = 0; t < n_t; ++t) {
                 hp_all[t * gr.n_expert + eu] = dst_e + off;
@@ -4751,25 +5570,27 @@ bool ExpertPool::run_gpu_dma_staged(
         const int32_t bi_i = static_cast<int32_t>(bi);
         for (size_t i = 0; i < n_sel; ++i) {
             const int32_t e = h_sel[i];
-            hm[i] = (e >= 0 && static_cast<uint32_t>(e) < gr.n_expert && exp_to_bank[static_cast<uint32_t>(e)] == bi_i)
+            hm[i] = (!is_cpu_masked(i) && e >= 0 && static_cast<uint32_t>(e) < gr.n_expert &&
+                     exp_to_bank[static_cast<uint32_t>(e)] == bi_i)
                         ? e
                         : -1;
         }
         ops.copy(l_copy, dma_d_mask_sel_[b], dma_h_mask_sel_[b], sel_bytes);
-        ev_dma[b].reset();
-        ev_dma[b].ev = ops.event_record(l_copy);
+        dma_copy_ev_[b] = ops.event_record(l_copy);
     };
 
     try {
-        // Kick off Bank 0 DMA immediately while compute runs all VRAM-resident experts.
-        enqueue_bank(0u, 0u);
         if (used_multi_bank_out != nullptr) *used_multi_bank_out = true;
 
+        // Launch ALL VRAM-resident experts FIRST so the tiny 64 KB dma_d_vram_sel_ H2D copy on
+        // `launch` NEVER queues behind multi-megabyte Bank 0/1 H2D transfers on single-H2D-engine
+        // GPUs (like V100). Immediately after VRAM compute is queued, saturate `l_copy` with BOTH
+        // Bank 0 and Bank 1 back-to-back so PCIe DMA overlaps the entire VRAM compute window.
         if (any_vram) {
             int32_t *hv = static_cast<int32_t *>(dma_h_vram_sel_);
             for (size_t i = 0; i < n_sel; ++i) {
                 const int32_t e = h_sel[i];
-                hv[i] = (e >= 0 && static_cast<uint32_t>(e) < gr.n_expert &&
+                hv[i] = (!is_cpu_masked(i) && e >= 0 && static_cast<uint32_t>(e) < gr.n_expert &&
                          policy_.tier(group, static_cast<uint32_t>(e)) == ExpertTier::Vram)
                             ? e
                             : -1;
@@ -4780,15 +5601,15 @@ bool ExpertPool::run_gpu_dma_staged(
             invoke_batch(static_cast<const int32_t *>(dma_d_vram_sel_), wv, /*accumulate=*/false);
         }
 
+        enqueue_bank(0u, 0u);
+        if (n_banks > 1u) {
+            enqueue_bank(1u, 1u);
+        }
+
         for (size_t bi = 0; bi < n_banks; ++bi) {
-            const uint32_t b  = static_cast<uint32_t>(bi & 1u);
-            const uint32_t nb = b ^ 1u;
-            if (ev_dma[b].ev >= 0) {
-                ops.event_wait(launch, ev_dma[b].ev);
-                ev_dma[b].reset();
-            }
-            if (bi + 1u < n_banks) {
-                enqueue_bank(bi + 1u, nb);
+            const uint32_t b = static_cast<uint32_t>(bi & 1u);
+            if (dma_copy_ev_[b] >= 0) {
+                ops.event_wait(launch, dma_copy_ev_[b]);
             }
             std::vector<q4_wdesc> ws(n_t);
             const uint8_t *const *dp_all = static_cast<const uint8_t *const *>(dma_d_ptrs_[b]);
@@ -4800,10 +5621,20 @@ bool ExpertPool::run_gpu_dma_staged(
             }
             invoke_batch(static_cast<const int32_t *>(dma_d_mask_sel_[b]), ws, /*accumulate=*/(any_vram || bi > 0u));
             dma_comp_ev_[b] = ops.event_record(launch);
+            if (bi + 2u < n_banks) {
+                enqueue_bank(bi + 2u, b);
+            }
         }
-        ops.sync(l_copy);
+        // Keep dma_copy_ev_[0..1] live across layers so the host NEVER stalls on ops.sync(l_copy)
+        // between banks or layers; the next bank reuse waits strictly on its own dma_copy_ev_[b].
+        if (cpu_only_mask != nullptr) {
+            if (dma_stage_copy_ev_ >= 0) {
+                ops.event_free(dma_stage_copy_ev_);
+                dma_stage_copy_ev_ = -1;
+            }
+            dma_stage_copy_ev_ = ops.event_record(l_copy);
+        }
     } catch (...) {
-        for (uint32_t kb = 0; kb < kDmaBanks; ++kb) ev_dma[kb].reset();
         quarantine_on_error();
         throw;
     }
@@ -4811,9 +5642,454 @@ bool ExpertPool::run_gpu_dma_staged(
     return true;
 }
 
+maya::policy::CpuVsPcieSplitCosts ExpertPool::pcie_split_costs() const {
+    std::lock_guard<std::mutex> lk(pool_mtx_);
+    return pcie_split_costs_;
+}
+
+void ExpertPool::set_pcie_split_costs_for_test(const maya::policy::CpuVsPcieSplitCosts &costs) {
+    std::lock_guard<std::mutex> lk(pool_mtx_);
+    pcie_split_costs_ = costs;
+}
+
+void ExpertPool::calibrate_pcie_split(q4_dev_ops &ops, const q4_launch &launch, CpuRamExpertLane &cpu_lane) {
+    // Serialize host CPU/PCIe calibration across multi-GPU init threads so concurrent stages
+    // do not contend for the CPU worker pool and skew cpu_expert_ms / cpu_overhead_ms.
+    static std::mutex cal_mtx;
+    std::lock_guard<std::mutex> cal_lk(cal_mtx);
+    ScopedDmaLease dlk(this, dma_lease_mtx_);
+    maya::policy::CpuVsPcieSplitCosts measured{};
+    uint32_t rep_g = UINT32_MAX;
+    uint64_t rep_eb = 0u;
+    std::vector<uint32_t> ram_eids;
+    std::vector<const uint8_t *> ram_ptrs;
+    bool has_any_disk = false;
+    uint32_t n_t = 0u;
+    std::vector<TensorSpec> specs;
+
+    {
+        std::lock_guard<std::mutex> lk(pool_mtx_);
+        if (!finalized_ || integrated_ || groups_.empty()) {
+            pcie_split_costs_ = measured;
+            return;
+        }
+        has_any_disk = !policy_.all_gpu_accessible(0u);
+        for (uint32_t g = 0u; g < groups_.size(); ++g) {
+            if (!policy_.all_gpu_accessible(g)) has_any_disk = true;
+            const auto &gr = groups_[g];
+            if (rep_g == UINT32_MAX && !gr.ram_slot_ptrs.empty() && gr.expert_bytes > 0u && !gr.tensors.empty()) {
+                for (uint32_t e = 0u; e < gr.n_expert && ram_eids.size() < 4u; ++e) {
+                    if (policy_.tier(g, e) == ExpertTier::Ram) {
+                        const int32_t rs = policy_.slot(g, e);
+                        if (rs >= 0 && static_cast<uint32_t>(rs) < gr.ram_slot_ptrs.size() &&
+                            gr.ram_slot_ptrs[static_cast<uint32_t>(rs)] != nullptr) {
+                            ram_eids.push_back(e);
+                            ram_ptrs.push_back(gr.ram_slot_ptrs[static_cast<uint32_t>(rs)]);
+                        }
+                    }
+                }
+                if (!ram_eids.empty()) {
+                    rep_g  = g;
+                    rep_eb = gr.expert_bytes;
+                    n_t    = static_cast<uint32_t>(gr.tensors.size());
+                    specs.reserve(n_t);
+                    for (const auto &tr : gr.tensors) specs.push_back(tr.spec);
+                }
+            }
+        }
+    }
+
+    if (rep_g == UINT32_MAX || ram_eids.empty() || rep_eb == 0u) {
+        std::lock_guard<std::mutex> lk(pool_mtx_);
+        pcie_split_costs_ = measured;
+        return;
+    }
+
+    auto median_ms = [](std::vector<double> &v) -> double {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2u];
+    };
+
+    const size_t k_hi = ram_eids.size();
+    q4_launch l_copy  = launch;
+    l_copy.queue      = q4_queue_copy;
+
+    // 1. Measure PCIe H2D copy time (p, op) on q4_queue_copy during init calibration.
+    void *stage_buf     = nullptr;
+    size_t stage_slots  = 0u;
+    bool own_stage_buf  = false;
+    {
+        std::lock_guard<std::mutex> lk(pool_mtx_);
+        if (dma_stage_vram_[0] != nullptr && dma_stage_bank_bytes_ >= rep_eb) {
+            stage_buf   = dma_stage_vram_[0];
+            stage_slots = std::min<size_t>(k_hi, static_cast<size_t>(dma_stage_bank_bytes_ / rep_eb));
+        } else {
+            const uint32_t fit = max_affordable_ring_slots_locked(ops, rep_g, /*accounting_for_old_ring=*/false);
+            stage_slots = std::min<size_t>(k_hi, static_cast<size_t>(fit));
+            if (stage_slots > 0u) {
+                try {
+                    stage_buf     = alloc_tracked(stage_slots * static_cast<size_t>(rep_eb), q4_mem::device);
+                    own_stage_buf = (stage_buf != nullptr);
+                } catch (...) {
+                    stage_buf   = nullptr;
+                    stage_slots = 0u;
+                }
+            }
+        }
+    }
+    struct FreeStageGuard {
+        ExpertPool *self;
+        void       *ptr;
+        bool        own;
+        ~FreeStageGuard() noexcept {
+            if (own && ptr != nullptr) {
+                std::lock_guard<std::mutex> lk(self->pool_mtx_);
+                void *p = ptr;
+                self->free_tracked(p, q4_mem::device);
+            }
+        }
+    } stage_guard{this, stage_buf, own_stage_buf};
+
+    if (stage_buf == nullptr || stage_slots == 0u) {
+        std::lock_guard<std::mutex> lk(pool_mtx_);
+        pcie_split_costs_ = measured;
+        return;
+    }
+
+    auto time_pcie_k = [&](size_t k) -> double {
+        constexpr int kRounds = 5;
+        std::vector<double> samples;
+        samples.reserve(kRounds);
+        auto run_once = [&]() {
+            for (size_t i = 0u; i < k; ++i) {
+                uint8_t *dst = static_cast<uint8_t *>(stage_buf) +
+                               (i % stage_slots) * static_cast<size_t>(rep_eb);
+                ops.copy(l_copy, dst, ram_ptrs[i], static_cast<size_t>(rep_eb));
+            }
+            ops.sync(l_copy);
+        };
+        run_once();
+        for (int r = 0; r < kRounds; ++r) {
+            const auto t0 = std::chrono::steady_clock::now();
+            run_once();
+            const auto t1 = std::chrono::steady_clock::now();
+            samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        return median_ms(samples);
+    };
+
+    double p1_measured = 0.0;
+    try {
+        const double p1 = time_pcie_k(1u);
+        p1_measured     = p1;
+        if (k_hi >= 2u) {
+            const double pk = time_pcie_k(k_hi);
+            const double slope = (pk - p1) / static_cast<double>(k_hi - 1u);
+            measured.pcie_expert_ms   = std::max(1e-4, slope > 0.0 ? slope : p1);
+            measured.pcie_overhead_ms = std::max(0.0, p1 - measured.pcie_expert_ms);
+        } else {
+            measured.pcie_expert_ms   = std::max(1e-4, p1);
+            measured.pcie_overhead_ms = 0.0;
+        }
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(pool_mtx_);
+        pcie_split_costs_ = maya::policy::CpuVsPcieSplitCosts{};
+        return;
+    }
+
+    // 2. Measure CPU SIMD expert cost (c, oc) via CpuRamExpertLane::eval_cpu_experts_host.
+    bool cpu_timed = false;
+    HybridMoEArgs hargs{};
+    hargs.group           = rep_g;
+    hargs.T               = 1;
+    hargs.allow_rebalance = false;
+    bool shape_ok = false;
+    if (n_t >= 3u && specs[0].n_in > 0 && specs[0].n_out > 0 &&
+        specs[1].n_in == specs[0].n_in && specs[1].n_out == specs[0].n_out &&
+        specs[2].n_in == specs[0].n_out && specs[2].n_out == specs[0].n_in) {
+        hargs.gate_idx  = 0u;
+        hargs.up_idx    = 1u;
+        hargs.down_idx  = 2u;
+        hargs.merged_gu = false;
+        hargs.act       = MoEActKind::SwiGLU;
+        hargs.E         = specs[0].n_in;
+        hargs.NFF       = specs[0].n_out;
+        shape_ok        = true;
+    } else if (n_t == 2u && specs[0].n_in > 0 && specs[1].n_in > 0 &&
+               specs[0].n_out == 2 * specs[1].n_in && specs[1].n_out == specs[0].n_in) {
+        hargs.gate_idx  = 0u;
+        hargs.down_idx  = 1u;
+        hargs.merged_gu = true;
+        hargs.act       = MoEActKind::SwiGLU;
+        hargs.E         = specs[0].n_in;
+        hargs.NFF       = specs[1].n_in;
+        shape_ok        = true;
+    } else if (n_t == 2u && specs[0].n_in > 0 && specs[0].n_out > 0 &&
+               specs[1].n_in == specs[0].n_out && specs[1].n_out == specs[0].n_in) {
+        hargs.up_idx    = 0u;
+        hargs.down_idx  = 1u;
+        hargs.merged_gu = false;
+        hargs.act       = MoEActKind::Relu2Clamped;
+        hargs.E         = specs[0].n_in;
+        hargs.NFF       = specs[0].n_out;
+        shape_ok        = true;
+    }
+
+    double conc_probe_ms = 0.0;
+    double solo_ck_ms    = 0.0;
+    double cont_oh_ms    = 0.0;
+    if (shape_ok) {
+        try {
+            std::vector<float> hx(static_cast<size_t>(hargs.E), 0.125f);
+            std::vector<float> ho(static_cast<size_t>(hargs.E), 0.0f);
+            std::vector<int32_t> sel_vec(k_hi);
+            std::vector<float>   wt_vec(k_hi, 1.0f / static_cast<float>(k_hi));
+            for (size_t i = 0u; i < k_hi; ++i) sel_vec[i] = static_cast<int32_t>(ram_eids[i]);
+            auto time_cpu_k = [&](size_t k) -> double {
+                HybridMoEArgs a = hargs;
+                a.k_used        = static_cast<int32_t>(k);
+                a.h_sel         = sel_vec.data();
+                a.h_wts         = wt_vec.data();
+                constexpr int kRounds = 5;
+                std::vector<double> samples;
+                samples.reserve(kRounds);
+                // Warm up worker pool threads and AVX-512 turbo clocks before sampling.
+                (void) cpu_lane.eval_cpu_experts_host(*this, a, hx.data(), ho.data());
+                (void) cpu_lane.eval_cpu_experts_host(*this, a, hx.data(), ho.data());
+                for (int r = 0; r < kRounds; ++r) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    (void) cpu_lane.eval_cpu_experts_host(*this, a, hx.data(), ho.data());
+                    const auto t1 = std::chrono::steady_clock::now();
+                    samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+                }
+                return median_ms(samples);
+            };
+            const double c1 = time_cpu_k(1u);
+            if (k_hi >= 2u) {
+                const double ck    = time_cpu_k(k_hi);
+                solo_ck_ms         = ck;
+                const double slope = (ck - c1) / static_cast<double>(k_hi - 1u);
+                measured.cpu_expert_ms   = std::max(1e-4, slope > 0.0 ? slope : c1);
+                measured.cpu_overhead_ms = std::max(0.0, c1 - measured.cpu_expert_ms);
+
+                // Measure live concurrent 1-PCIe H2D + (k_hi - 1) CPU DDR4 execution to capture
+                // shared host memory-controller contention and split overhead with zero constants.
+                const double t_cpu_rem = (k_hi == 2u) ? c1 : time_cpu_k(k_hi - 1u);
+                HybridMoEArgs a_rem = hargs;
+                a_rem.k_used        = static_cast<int32_t>(k_hi - 1u);
+                a_rem.h_sel         = sel_vec.data() + 1u;
+                a_rem.h_wts         = wt_vec.data() + 1u;
+                constexpr int kConcRounds = 5;
+                std::vector<double> conc_samples;
+                conc_samples.reserve(kConcRounds);
+                auto run_conc = [&]() {
+                    ops.copy(l_copy, stage_buf, ram_ptrs[0], static_cast<size_t>(rep_eb));
+                    (void) cpu_lane.eval_cpu_experts_host(*this, a_rem, hx.data(), ho.data());
+                    ops.sync(l_copy);
+                };
+                run_conc();
+                for (int r = 0; r < kConcRounds; ++r) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    run_conc();
+                    const auto t1 = std::chrono::steady_clock::now();
+                    conc_samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+                }
+                conc_probe_ms = median_ms(conc_samples);
+                cont_oh_ms    = std::max(0.0, conc_probe_ms - std::max(t_cpu_rem, p1_measured));
+            } else {
+                measured.cpu_expert_ms   = std::max(1e-4, c1);
+                measured.cpu_overhead_ms = 0.0;
+            }
+            cpu_timed = true;
+        } catch (...) {
+            cpu_timed = false;
+        }
+    }
+
+    if (!cpu_timed) {
+        // Conservative fallback when group tensor layout does not match standard MoE FFN triple.
+        measured.cpu_expert_ms   = std::max(1e-4, measured.pcie_expert_ms * 1.5);
+        measured.cpu_overhead_ms = 0.0;
+    }
+
+    // 3. Conservative GPU compute cost estimate per staged expert (scales with expert transfer size / PCIe time,
+    // independent of how fast the host CPU is).
+    measured.gpu_expert_ms = std::max(1e-5, measured.pcie_expert_ms * 0.25);
+    measured.disk_read_ms  = has_any_disk ? std::max(measured.pcie_expert_ms * 1.5, 0.25) : 0.0;
+    if (cpu_timed && k_hi >= 2u) {
+        measured.pcie_overhead_ms += cont_oh_ms;
+        // At T=1 decode (zero token weight reuse), if parallel DDR4 CPU computes an expert as fast
+        // as or faster than PCIe H2D can copy it, OR concurrent 1-PCIe + (k_hi - 1)-CPU + GPU compute
+        // does not beat pure CPU, mark T=1 low-reuse decode contended so T=1 stays on CpuRamExpertLane
+        // while prefill (T > 16) keeps using 2-bank async PCIe DMA.
+        if (measured.cpu_expert_ms <= measured.pcie_expert_ms ||
+            (conc_probe_ms + measured.gpu_expert_ms) >= solo_ck_ms * 0.95) {
+            measured.t1_pcie_contended = true;
+        }
+    }
+    measured.calibrated    = true;
+
+    if (const char *tr = std::getenv("MAYA_Q4_TRACE_PCIE_SPLIT"); tr && tr[0] && std::atoi(tr) != 0) {
+        std::fprintf(stderr,
+                     "maya-core: pcie_split_cal: cpu_expert_ms=%.4f cpu_oh_ms=%.4f pcie_expert_ms=%.4f "
+                     "pcie_oh_ms=%.4f gpu_expert_ms=%.4f disk_read_ms=%.4f conc_ms=%.4f ck_ms=%.4f "
+                     "cont_oh_ms=%.4f t1_contended=%d (rep_g=%u eb=%llu B k_hi=%zu)\n",
+                     measured.cpu_expert_ms, measured.cpu_overhead_ms, measured.pcie_expert_ms,
+                     measured.pcie_overhead_ms, measured.gpu_expert_ms, measured.disk_read_ms,
+                     conc_probe_ms, solo_ck_ms, cont_oh_ms, measured.t1_pcie_contended ? 1 : 0,
+                     rep_g, static_cast<unsigned long long>(rep_eb), k_hi);
+    }
+
+    std::lock_guard<std::mutex> lk(pool_mtx_);
+    pcie_split_costs_ = measured;
+}
+
+bool ExpertPool::plan_cpu_vs_pcie_split(uint32_t group, const int32_t *h_sel, size_t n_sel, uint32_t T_rows,
+                                        std::vector<uint8_t> &cpu_only_mask_out) const {
+    std::lock_guard<std::mutex> lk(pool_mtx_);
+    if (!finalized_ || group >= groups_.size() || !h_sel || n_sel == 0u ||
+        integrated_ || !pcie_split_costs_.calibrated ||
+        dma_stage_disabled_.load(std::memory_order_acquire) ||
+        dma_stage_quarantined_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (T_rows <= 1u && pcie_split_costs_.t1_pcie_contended) {
+        const char *t1_env = std::getenv("MAYA_Q4_PCIE_SPLIT_T1");
+        if (!t1_env || !t1_env[0] || std::atoi(t1_env) <= 0) {
+            return false;
+        }
+    }
+    const auto &gr = groups_[group];
+    if (gr.tensors.empty() || gr.expert_bytes == 0u) {
+        return false;
+    }
+    cpu_only_mask_out.assign(n_sel, uint8_t{0});
+
+    // Baseline: on discrete GPUs, RAM-tier picks default to CPU lane (1), VRAM/Disk/masked to GPU (0).
+    std::vector<uint32_t> unique_ram;
+    unique_ram.reserve(std::min<size_t>(n_sel, gr.n_expert));
+    std::vector<uint8_t> seen_ram(gr.n_expert, 0u);
+    size_t total_ram_hits = 0u;
+    for (size_t i = 0u; i < n_sel; ++i) {
+        const int32_t e = h_sel[i];
+        if (e < 0 || static_cast<uint32_t>(e) >= gr.n_expert) continue;
+        const uint32_t eu = static_cast<uint32_t>(e);
+        if (!integrated_ && policy_.tier(group, eu) == ExpertTier::Ram) {
+            const int32_t rs = policy_.slot(group, eu);
+            if (rs >= 0 && static_cast<uint32_t>(rs) < gr.ram_slot_ptrs.size() &&
+                gr.ram_slot_ptrs[static_cast<uint32_t>(rs)] != nullptr) {
+                cpu_only_mask_out[i] = 1u;
+                ++total_ram_hits;
+                if (!seen_ram[eu]) {
+                    seen_ram[eu] = 1u;
+                    unique_ram.push_back(eu);
+                }
+            }
+        }
+    }
+
+    if (integrated_ || unique_ram.empty() || !pcie_split_costs_.calibrated ||
+        dma_stage_disabled_.load(std::memory_order_acquire) ||
+        dma_stage_quarantined_.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    const bool repeatable = q4::cpu::cpu_repeatable_mode_enabled();
+    if (repeatable) {
+        return false;
+    }
+    if (const char *env = std::getenv("MAYA_Q4_CPU_RAM_LANE"); env && std::strcmp(env, "1") == 0) {
+        return false;
+    }
+
+    maya::policy::CpuVsPcieSplitCosts eff_costs = pcie_split_costs_;
+    const bool low_reuse_decode = (T_rows <= 16u && total_ram_hits <= unique_ram.size());
+    bool t1_force_on = false;
+    if (T_rows <= 16u) {
+        if (const char *t1_env = std::getenv("MAYA_Q4_PCIE_SPLIT_T1"); t1_env && t1_env[0]) {
+            const int v = std::atoi(t1_env);
+            if (v == 0) {
+                return false;
+            }
+            if (v > 0) {
+                eff_costs.t1_pcie_contended = false;
+                t1_force_on                 = true;
+            }
+        } else if (eff_costs.t1_pcie_contended &&
+                   (low_reuse_decode ||
+                    (T_rows <= 8u && eff_costs.cpu_expert_ms <= eff_costs.pcie_expert_ms))) {
+            // When 40-core AVX-512 DDR4 CPU beats PCIe H2D on single-scan decode/MTP verify
+            // (T <= 8 where multi-token CPU microkernels scan each expert's weights once),
+            // keep T <= 8 verify on CpuRamExpertLane rather than stalling on slow PCIe H2D.
+            return false;
+        }
+        // Blueprint Wave 2: at T == 1 decode, gate PCIe DMA split to
+        // (k_ram >= 4) && (pcie_expert_ms + gpu_expert_ms < cpu_expert_ms)
+        // so low-k / PCIe-bound T=1 decode stays on the zero-overhead CPU DDR4 lane.
+        if (T_rows == 1u && !t1_force_on) {
+            if (unique_ram.size() < 4u ||
+                (eff_costs.pcie_expert_ms + eff_costs.gpu_expert_ms) >= eff_costs.cpu_expert_ms) {
+                return false;
+            }
+        }
+    }
+
+    uint32_t max_stage_slots = 0u;
+    if (dma_stage_bank_bytes_ >= gr.expert_bytes) {
+        max_stage_slots = static_cast<uint32_t>((static_cast<uint64_t>(kDmaBanks) * dma_stage_bank_bytes_) / gr.expert_bytes);
+    } else {
+        max_stage_slots = static_cast<uint32_t>(std::max<uint64_t>(2ull, (128ull << 20) / gr.expert_bytes));
+    }
+
+    const auto split = maya::policy::compute_cpu_vs_pcie_split(
+        eff_costs, static_cast<uint32_t>(unique_ram.size()), /*cold_disk_mask=*/0u,
+        max_stage_slots, T_rows, integrated_, repeatable);
+
+    if (T_rows > 16u) {
+        if (!split.use_gpu_prefill) {
+            return false;
+        }
+        std::fill(cpu_only_mask_out.begin(), cpu_only_mask_out.end(), uint8_t{0});
+        return true;
+    }
+
+    if (split.pcie_count == 0u || split.pcie_mask == 0u) {
+        return false;
+    }
+
+    std::vector<uint8_t> gpu_ram_pick(gr.n_expert, 0u);
+    const size_t lim = std::min<size_t>(unique_ram.size(), 16u);
+    bool any_staged  = false;
+    for (size_t j = 0u; j < lim; ++j) {
+        if (((split.pcie_mask >> j) & 1u) != 0u) {
+            gpu_ram_pick[unique_ram[j]] = 1u;
+            any_staged                  = true;
+        }
+    }
+    if (!any_staged) {
+        return false;
+    }
+    for (size_t i = 0u; i < n_sel; ++i) {
+        const int32_t e = h_sel[i];
+        if (e >= 0 && static_cast<uint32_t>(e) < gr.n_expert && gpu_ram_pick[static_cast<uint32_t>(e)] != 0u) {
+            cpu_only_mask_out[i] = 0u;
+        }
+    }
+    return true;
+}
+
 bool ExpertPool::run_gpu_disk_staged(
     q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
     const int32_t *d_sel, size_t n_sel, uint32_t T_rows,
+    const std::function<void(const int32_t *d_sel_use, const std::vector<q4_wdesc> &wdescs, bool accumulate)> &run_batch) {
+    return run_gpu_disk_staged_masked(ops, launch, group, d_sel, n_sel, T_rows, /*cpu_only_mask=*/nullptr, run_batch);
+}
+
+bool ExpertPool::run_gpu_disk_staged_masked(
+    q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
+    const int32_t *d_sel, size_t n_sel, uint32_t T_rows,
+    const uint8_t *cpu_only_mask,
     const std::function<void(const int32_t *d_sel_use, const std::vector<q4_wdesc> &wdescs, bool accumulate)> &run_batch) {
     std::unique_lock<std::mutex> lk(pool_mtx_);
     throw_if_poisoned();
@@ -4849,10 +6125,19 @@ bool ExpertPool::run_gpu_disk_staged(
     std::vector<q4_wdesc> full_ws(n_t);
     for (size_t t = 0; t < n_t; ++t) full_ws[t] = gr.tensors[t].wdesc;
 
-    // Collect distinct Disk-tier experts in deterministic first-appearance order.
+    // Collect distinct Disk-tier experts in deterministic first-appearance order,
+    // skipping CPU-owned RAM picks (cpu_only_mask[i] != 0) and negative masks cleanly.
+    auto is_cpu_masked = [&](size_t idx) noexcept -> bool {
+        return cpu_only_mask != nullptr && cpu_only_mask[idx] != 0u;
+    };
     std::vector<uint8_t> seen(gr.n_expert, 0u);
     std::vector<uint32_t> disk_list;
+    bool any_cpu_masked = false;
     for (size_t i = 0; i < n_sel; ++i) {
+        if (is_cpu_masked(i)) {
+            any_cpu_masked = true;
+            continue;
+        }
         const int32_t e = h_sel[i];
         if (e < 0 || static_cast<uint32_t>(e) >= gr.n_expert) continue;
         const uint32_t eu = static_cast<uint32_t>(e);
@@ -4864,9 +6149,34 @@ bool ExpertPool::run_gpu_disk_staged(
         }
     }
 
+    auto build_masked_fast_sel = [&](const int32_t *&sel_out) -> bool {
+        if (!any_cpu_masked) {
+            sel_out = d_sel;
+            return true;
+        }
+        if (!ensure_disk_sel_buffers_locked(ops, sel_bytes)) return false;
+        std::vector<int32_t> h_mask_fb;
+        int32_t *h_mask = (dma_h_vram_sel_ != nullptr) ? static_cast<int32_t *>(dma_h_vram_sel_) : nullptr;
+        if (!h_mask) {
+            h_mask_fb.resize(n_sel);
+            h_mask = h_mask_fb.data();
+        }
+        for (size_t i = 0; i < n_sel; ++i) {
+            h_mask[i] = (is_cpu_masked(i) || h_sel[i] < 0) ? -1 : h_sel[i];
+        }
+        ops.copy(launch, dma_d_vram_sel_, h_mask, sel_bytes);
+        if (!h_mask_fb.empty()) {
+            ops.sync(launch);
+        }
+        sel_out = static_cast<const int32_t *>(dma_d_vram_sel_);
+        return true;
+    };
+
     // Fast path A: no disk experts selected -> run directly with zero staging.
     if (disk_list.empty()) {
-        invoke_batch(d_sel, full_ws, /*accumulate=*/false);
+        const int32_t *sel_use = d_sel;
+        if (!build_masked_fast_sel(sel_use)) return false;
+        invoke_batch(sel_use, full_ws, /*accumulate=*/false);
         return true;
     }
 
@@ -4898,8 +6208,9 @@ bool ExpertPool::run_gpu_disk_staged(
         std::vector<uint8_t> row_started(rows, 0u);
         auto skip_invalid = [&](size_t r) {
             while (row_pos[r] < K) {
-                const int32_t e = h_sel[r * K + row_pos[r]];
-                if (e >= 0 && static_cast<uint32_t>(e) < gr.n_expert &&
+                const size_t  idx = r * K + row_pos[r];
+                const int32_t e   = h_sel[idx];
+                if (!is_cpu_masked(idx) && e >= 0 && static_cast<uint32_t>(e) < gr.n_expert &&
                     policy_.tier(group, static_cast<uint32_t>(e)) != ExpertTier::Unowned) {
                     break;
                 }
@@ -4933,7 +6244,7 @@ bool ExpertPool::run_gpu_disk_staged(
 
             if (!can_advance) {
                 batch.clear();
-                std::fill(in_b.begin(), in_b.end(), 0u);
+                std::fill(in_b.begin(), in_b.end(), uint8_t{0});
                 auto try_add = [&](uint32_t eu) {
                     if (batch.size() >= cap || in_b[eu]) return;
                     if (policy_.tier(group, eu) == ExpertTier::Disk) {
@@ -4949,8 +6260,9 @@ bool ExpertPool::run_gpu_disk_staged(
                 for (size_t d = 1; d < K && batch.size() < cap; ++d) {
                     for (size_t r = 0; r < rows && batch.size() < cap; ++r) {
                         if (row_pos[r] + d < K) {
-                            const int32_t e = h_sel[r * K + row_pos[r] + d];
-                            if (e >= 0 && static_cast<uint32_t>(e) < gr.n_expert) {
+                            const size_t  idx = r * K + row_pos[r] + d;
+                            const int32_t e   = h_sel[idx];
+                            if (!is_cpu_masked(idx) && e >= 0 && static_cast<uint32_t>(e) < gr.n_expert) {
                                 try_add(static_cast<uint32_t>(e));
                             }
                         }
@@ -4968,14 +6280,16 @@ bool ExpertPool::run_gpu_disk_staged(
                 if (!row_started[r]) {
                     size_t k = row_pos[r];
                     while (k < K) {
-                        const int32_t e = h_sel[base + k];
-                        if (e < 0 || static_cast<uint32_t>(e) >= gr.n_expert) {
+                        const size_t  idx = base + k;
+                        const int32_t e   = h_sel[idx];
+                        if (is_cpu_masked(idx) || e < 0 || static_cast<uint32_t>(e) >= gr.n_expert ||
+                            policy_.tier(group, static_cast<uint32_t>(e)) == ExpertTier::Unowned) {
                             ++k;
                             continue;
                         }
                         if (!is_accessible(static_cast<uint32_t>(e))) break;
-                        h_mask[base + k] = e;
-                        any_emitted      = true;
+                        h_mask[idx] = e;
+                        any_emitted = true;
                         ++k;
                     }
                     if (k > row_pos[r]) {
@@ -4984,11 +6298,12 @@ bool ExpertPool::run_gpu_disk_staged(
                         skip_invalid(r);
                     }
                 } else {
-                    const int32_t e = h_sel[base + row_pos[r]];
-                    if (e >= 0 && static_cast<uint32_t>(e) < gr.n_expert &&
+                    const size_t  idx = base + row_pos[r];
+                    const int32_t e   = h_sel[idx];
+                    if (!is_cpu_masked(idx) && e >= 0 && static_cast<uint32_t>(e) < gr.n_expert &&
                         is_accessible(static_cast<uint32_t>(e))) {
-                        h_mask[base + row_pos[r]] = e;
-                        any_emitted               = true;
+                        h_mask[idx] = e;
+                        any_emitted = true;
                         ++row_pos[r];
                         skip_invalid(r);
                     }
@@ -5043,6 +6358,11 @@ bool ExpertPool::run_gpu_disk_staged(
         auto stage_transient_batch = [&](const uint32_t *batch_ptr, size_t batch_n) {
             clear_transient();
             run_device_swap_fence(ops, launch, [&](const q4_launch &l_copy) {
+                if (dma_copy_ev_[0] >= 0) {
+                    ops.event_wait(l_copy, dma_copy_ev_[0]);
+                    ops.event_free(dma_copy_ev_[0]);
+                    dma_copy_ev_[0] = -1;
+                }
                 if (dma_comp_ev_[0] >= 0) {
                     ops.event_wait(l_copy, dma_comp_ev_[0]);
                     ops.event_free(dma_comp_ev_[0]);
@@ -5070,8 +6390,13 @@ bool ExpertPool::run_gpu_disk_staged(
         };
 
         if (disk_list.size() <= static_cast<size_t>(transient_cap)) {
+            const int32_t *sel_use = d_sel;
+            if (!build_masked_fast_sel(sel_use)) {
+                clear_transient();
+                return false;
+            }
             stage_transient_batch(disk_list.data(), disk_list.size());
-            invoke_batch(d_sel, full_ws, /*accumulate=*/false);
+            invoke_batch(sel_use, full_ws, /*accumulate=*/false);
             clear_transient();
             return true;
         }
@@ -5138,8 +6463,10 @@ bool ExpertPool::run_gpu_disk_staged(
     // Fast path B: all distinct disk selections fit in the pre-budgeted ring at once -> single pass,
     // exact original top-k accumulation order, zero ring growth!
     if (disk_list.size() <= static_cast<size_t>(gr.disk_ring_slots)) {
+        const int32_t *sel_use = d_sel;
+        if (!build_masked_fast_sel(sel_use)) return false;
         stage_batch_into_ring(disk_list.data(), disk_list.size());
-        invoke_batch(d_sel, full_ws, /*accumulate=*/false);
+        invoke_batch(sel_use, full_ws, /*accumulate=*/false);
         return true;
     }
 
@@ -5148,18 +6475,52 @@ bool ExpertPool::run_gpu_disk_staged(
     return run_ordered_overflow(static_cast<size_t>(gr.disk_ring_slots), stage_batch_into_ring);
 }
 
+uint32_t ExpertPool::max_affordable_ring_slots_locked(q4_dev_ops &ops, uint32_t group,
+                                                      bool accounting_for_old_ring) const {
+    if (group >= groups_.size()) return 0u;
+    const auto &gr = groups_[group];
+    if (gr.expert_bytes == 0u || gr.owned_experts == 0u) return 0u;
+    const q4_dev_info di      = ops.info(dev_);
+    const uint64_t    reserve = effective_bank_reserve_locked(0u);
+    uint64_t          avail   = di.mem_free;
+    if (!integrated_ && reserve > 0u) {
+        avail = (di.mem_free > reserve) ? (di.mem_free - reserve) : 0ull;
+    }
+    if (device_ledger_remaining_fn_) {
+        const uint64_t ledger_rem = device_ledger_remaining_fn_();
+        if (ledger_rem != UINT64_MAX) {
+            avail = std::min(avail, ledger_rem);
+        }
+    }
+    // During replacement, the existing live ring stays allocated until atomic publication completes,
+    // so avail strictly reflects live headroom without adding gr.disk_ring_bytes back.
+    (void) accounting_for_old_ring;
+    const uint64_t fit = avail / gr.expert_bytes;
+    return static_cast<uint32_t>(std::min<uint64_t>(gr.owned_experts, fit));
+}
+
 void ExpertPool::prepare_disk_experts(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
                                       const int32_t *sel, size_t count) {
+    (void) prepare_disk_experts_impl(ops, launch, group, sel, count, /*allow_bounded_fallback=*/false);
+}
+
+bool ExpertPool::prepare_disk_experts_or_fit(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
+                                             const int32_t *sel, size_t count) {
+    return prepare_disk_experts_impl(ops, launch, group, sel, count, /*allow_bounded_fallback=*/true);
+}
+
+bool ExpertPool::prepare_disk_experts_impl(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
+                                           const int32_t *sel, size_t count, bool allow_bounded_fallback) {
     ScopedDmaLease              dlk(this, dma_lease_mtx_);
     std::lock_guard<std::mutex> lk(pool_mtx_);
     throw_if_poisoned();
     if (corrupted_.load(std::memory_order_acquire) || is_quarantined_locked()) {
         throw std::runtime_error("ExpertPool::prepare_disk_experts: pool quarantined or corrupted after prior failed mutation");
     }
-    if (!finalized_ || group >= groups_.size() || !sel || count == 0) return;
+    if (!finalized_ || group >= groups_.size() || !sel || count == 0) return true;
     ensure_not_quarantined_locked(static_cast<int32_t>(group));
     auto &gr = groups_[group];
-    if (gr.tensors.empty() || gr.expert_bytes == 0u) return;
+    if (gr.tensors.empty() || gr.expert_bytes == 0u) return true;
 
     // Validate ENTIRE submitted selection upfront: negative masks skipped, positive >= n_expert rejected (P0.3).
     std::vector<uint8_t> keep(gr.n_expert, 0u);
@@ -5195,33 +6556,50 @@ void ExpertPool::prepare_disk_experts(q4_dev_ops &ops, const q4_launch &launch, 
             need_unique.push_back(e);
         }
     }
-    if (need_unique.empty()) return;
+    if (need_unique.empty()) return true;
     if (need_disk_source && !has_disk_source_locked(gr)) {
         throw std::runtime_error(
             "ExpertPool::prepare_disk_experts: selected Disk-tier expert has no available GGUF source mmap");
     }
 
     // P0.3 + P1.1: Keep any existing disk_ring_ptr alive until replacement vectors, plan, copies, AND
-    // GPU pointer tables succeed! Also respect the effective reserve floor when sizing/growing rings.
+    // GPU pointer tables succeed! Also respect the effective reserve floor and device ledger headroom.
     ScopedTrackedAlloc pending_ring(nullptr, [this](void *&p) { free_tracked(p, q4_mem::device); });
     bool               replacing_ring   = false;
     bool               leased_ring      = false;
     uint32_t           target_slots     = gr.disk_ring_slots;
     uint64_t           target_bytes     = gr.disk_ring_bytes;
     void              *target_ring_ptr  = gr.disk_ring_ptr;
+    const bool         enforce_budget   = !integrated_ && (effective_bank_reserve_locked(0u) > 0u || static_cast<bool>(device_ledger_remaining_fn_));
 
     if (gr.disk_ring_ptr == nullptr) {
+        const bool has_transient_dma_borrow =
+            (dma_stage_vram_[0] != nullptr && dma_stage_bank_bytes_ >= gr.expert_bytes);
         uint32_t init_slots = std::min<uint32_t>(
             gr.owned_experts, std::max<uint32_t>(32u, static_cast<uint32_t>(need_unique.size())));
-        const q4_dev_info di      = ops.info(dev_);
-        const uint64_t    reserve = effective_bank_reserve_locked(0u);
-        if (!integrated_ && reserve > 0u) {
-            const uint64_t avail    = (di.mem_free > reserve) ? (di.mem_free - reserve) : 0ull;
-            const uint64_t min_need = static_cast<uint64_t>(need_unique.size()) * gr.expert_bytes;
-            if (avail < min_need) {
+        if (enforce_budget) {
+            const uint32_t fit_slots = max_affordable_ring_slots_locked(ops, group, /*accounting_for_old_ring=*/false);
+            if (fit_slots == 0u) {
+                if (allow_bounded_fallback && has_transient_dma_borrow) {
+                    return false;
+                }
                 throw std::runtime_error("ExpertPool::prepare_disk_experts: disk staging ring exceeds VRAM reserve floor");
             }
-            const uint32_t fit_slots = static_cast<uint32_t>(avail / gr.expert_bytes);
+            if (fit_slots < static_cast<uint32_t>(need_unique.size())) {
+                if (allow_bounded_fallback) {
+                    if (has_transient_dma_borrow) {
+                        return false;
+                    }
+                    uint32_t try_slots = std::min<uint32_t>(fit_slots, 32u);
+                    while (try_slots >= 1u) {
+                        if (ensure_group_disk_ring_locked(ops, gr, try_slots)) {
+                            return false;
+                        }
+                        try_slots /= 2u;
+                    }
+                }
+                throw std::runtime_error("ExpertPool::prepare_disk_experts: disk staging ring exceeds VRAM reserve floor");
+            }
             if (fit_slots < init_slots) {
                 init_slots = std::max<uint32_t>(static_cast<uint32_t>(need_unique.size()), fit_slots);
             }
@@ -5234,6 +6612,15 @@ void ExpertPool::prepare_disk_experts(q4_dev_ops &ops, const q4_launch &launch, 
                 init_slots       = static_cast<uint32_t>(need_unique.size());
                 init_bytes       = static_cast<uint64_t>(init_slots) * gr.expert_bytes;
                 pending_ring.ptr = alloc_tracked(static_cast<size_t>(init_bytes), q4_mem::device);
+            } else if (allow_bounded_fallback) {
+                uint32_t try_slots = std::max<uint32_t>(1u, init_slots / 2u);
+                while (try_slots >= 1u) {
+                    if (ensure_group_disk_ring_locked(ops, gr, try_slots)) {
+                        return false;
+                    }
+                    try_slots /= 2u;
+                }
+                throw;
             } else {
                 throw;
             }
@@ -5272,24 +6659,48 @@ void ExpertPool::prepare_disk_experts(q4_dev_ops &ops, const q4_launch &launch, 
                 target_bytes    = static_cast<uint64_t>(target_slots) * gr.expert_bytes;
                 target_ring_ptr = arena;
             } else {
-                const q4_dev_info di      = ops.info(dev_);
-                const uint64_t    reserve = effective_bank_reserve_locked(0u);
-                if (!integrated_ && reserve > 0u) {
-                    const uint64_t avail    = (di.mem_free > reserve) ? (di.mem_free - reserve) : 0ull;
-                    const uint64_t min_need = static_cast<uint64_t>(need_slots) * gr.expert_bytes;
-                    if (avail < min_need) {
+                if (enforce_budget) {
+                    const uint32_t fit_slots = max_affordable_ring_slots_locked(ops, group, /*accounting_for_old_ring=*/true);
+                    const bool has_transient_dma_borrow =
+                        (dma_stage_vram_[0] != nullptr && dma_stage_bank_bytes_ >= gr.expert_bytes);
+                    if (fit_slots < need_slots) {
+                        if (allow_bounded_fallback && (gr.disk_ring_slots >= 1u || has_transient_dma_borrow)) {
+                            return false;
+                        }
                         throw std::runtime_error(
                             "ExpertPool::prepare_disk_experts: disk staging ring growth exceeds VRAM reserve floor");
                     }
-                    const uint32_t fit_slots = static_cast<uint32_t>(avail / gr.expert_bytes);
                     if (fit_slots < new_slots) {
                         new_slots = std::max<uint32_t>(need_slots, fit_slots);
                     }
                 }
-                const uint64_t new_bytes = static_cast<uint64_t>(new_slots) * gr.expert_bytes;
+                uint64_t new_bytes = static_cast<uint64_t>(new_slots) * gr.expert_bytes;
                 // Allocate replacement ring while keeping OLD ring & published GPU tables 100% live!
-                pending_ring.ptr = alloc_tracked(static_cast<size_t>(new_bytes), q4_mem::device);
+                try {
+                    pending_ring.ptr = alloc_tracked(static_cast<size_t>(new_bytes), q4_mem::device);
+                } catch (...) {
+                    if (new_slots > need_slots) {
+                        uint32_t backoff = need_slots;
+                        try {
+                            new_slots        = backoff;
+                            new_bytes        = static_cast<uint64_t>(new_slots) * gr.expert_bytes;
+                            pending_ring.ptr = alloc_tracked(static_cast<size_t>(new_bytes), q4_mem::device);
+                        } catch (...) {
+                            if (allow_bounded_fallback && gr.disk_ring_slots >= 1u) {
+                                return false;
+                            }
+                            throw;
+                        }
+                    } else if (allow_bounded_fallback && gr.disk_ring_slots >= 1u) {
+                        return false;
+                    } else {
+                        throw;
+                    }
+                }
                 if (!pending_ring.ptr) {
+                    if (allow_bounded_fallback && gr.disk_ring_slots >= 1u) {
+                        return false;
+                    }
                     throw std::runtime_error("ExpertPool::prepare_disk_experts: disk ring replacement allocation returned null");
                 }
                 target_slots    = new_slots;
@@ -5602,6 +7013,30 @@ void ExpertPool::prepare_disk_experts(q4_dev_ops &ops, const q4_launch &launch, 
     if (old_ring != nullptr) {
         free_tracked(old_ring, q4_mem::device);
     }
+    // Trim cold Disk-tier GGUF mmap slices from the active Windows working set (VirtualUnlock)
+    // once H2D staging has completed so 200+ GiB MoE models never exhaust physical host RAM on Windows HIP.
+    bool should_trim_disk_mmap = false;
+#if defined(_WIN32)
+    if (is_win_hip_discrete_) {
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (::GlobalMemoryStatusEx(&ms)) {
+            should_trim_disk_mmap = should_trim_disk_mmap_for_ram(ms.ullTotalPhys, ms.ullAvailPhys);
+        }
+    }
+#endif
+    if (should_trim_disk_mmap) {
+        for (const StageOp &op : plan) {
+            if (policy_.tier(group, op.e) != ExpertTier::Disk) continue;
+            for (const auto &tr : gr.tensors) {
+                if (tr.spec.tensor && tr.spec.tensor->data && tr.spec.slice_bytes >= 4096ull) {
+                    const uint8_t *esrc =
+                        tr.spec.tensor->data + static_cast<uint64_t>(op.e) * tr.spec.slice_bytes;
+                    drop_mmap_pages(esrc, tr.spec.slice_bytes, 4096ull);
+                }
+            }
+        }
+    }
 
     // Fail closed before dispatch if any selected owned expert still lacks a validated device pointer.
     for (size_t i = 0; i < count; ++i) {
@@ -5615,6 +7050,7 @@ void ExpertPool::prepare_disk_experts(q4_dev_ops &ops, const q4_launch &launch, 
             }
         }
     }
+    return true;
 }
 
 void *ExpertPool::lease_stage_arena_locked(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
@@ -5747,7 +7183,556 @@ uint32_t ExpertPool::note_and_rebalance(q4_dev_ops &ops, const q4_launch &launch
                                         uint64_t min_lead) {
     ScopedDmaLease              dlk(this, dma_lease_mtx_);
     std::lock_guard<std::mutex> lk(pool_mtx_);
+    if (!async_flights_.empty()) {
+        drain_async_swaps_locked(ops, launch);
+    }
     return rebalance_locked(ops, launch, group, sel, count, max_swaps, min_lead);
+}
+
+bool ExpertPool::ensure_async_swap_resources_locked(q4_dev_ops &ops, uint64_t expert_bytes, size_t max_tbl_bytes) {
+    if (integrated_ || expert_bytes == 0u || max_tbl_bytes == 0u) return false;
+    const uint64_t eb = align_up(expert_bytes);
+
+    // 1. Allocate/grow pinned pointer-table staging ring (3 tables per tensor per group).
+    const uint64_t need_tbl = align_up(static_cast<uint64_t>(max_tbl_bytes) * 3ull);
+    if (async_tbl_ring_.empty() || async_tbl_slot_bytes_ < need_tbl) {
+        for (auto &rs : async_tbl_ring_) {
+            if (rs.ev_used >= 0) {
+                try {
+                    if (!ops.event_done(rs.ev_used)) q4_dev_wait(ops, rs.ev_used);
+                    ops.event_free(rs.ev_used);
+                } catch (...) {}
+                rs.ev_used = -1;
+            }
+            if (rs.h_ptr != nullptr) {
+                free_tracked(rs.h_ptr, q4_mem::host_pinned);
+                rs.h_ptr = nullptr;
+            }
+        }
+        async_tbl_ring_.clear();
+        async_tbl_slot_bytes_ = 0;
+        async_tbl_cursor_     = 0;
+
+        std::vector<AsyncPtrTableRingSlot> ring(kAsyncTblRing);
+        bool ok = true;
+        for (uint32_t i = 0; i < kAsyncTblRing; ++i) {
+            ring[i].h_ptr = try_alloc_aux_pinned_locked(static_cast<size_t>(need_tbl));
+            if (!ring[i].h_ptr) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            for (auto &rs : ring) {
+                if (rs.h_ptr != nullptr) free_tracked(rs.h_ptr, q4_mem::host_pinned);
+            }
+            return false;
+        }
+        async_tbl_ring_       = std::move(ring);
+        async_tbl_slot_bytes_ = need_tbl;
+    }
+
+    // 2. Ensure per-eb contiguous pinned spare RAM slots (enables 5 ns zero-copy pointer swap +
+    //    coalesced D2H with exact slot_bytes == gr.expert_bytes across mixed-quant layers!).
+    uint32_t existing_for_eb = 0u;
+    for (const auto &sp : async_spare_slots_) {
+        if (sp.slot_bytes == eb) ++existing_for_eb;
+    }
+    if (existing_for_eb < 2u) {
+        // Keep spare pool bounded to <= 8 slots per distinct eb (<= 128 MiB/bucket) so prefill chunks
+        // can warm hot experts in flight across layers, with 4-slot and 2-slot fallbacks under tight RAM.
+        uint32_t n_slots = 8u;
+        constexpr uint64_t kMaxBucketBytes = 128ull << 20;
+        if (eb * static_cast<uint64_t>(n_slots) > kMaxBucketBytes) {
+            n_slots = static_cast<uint32_t>(std::max<uint64_t>(2ull, kMaxBucketBytes / eb));
+        }
+        n_slots = std::min<uint32_t>(n_slots, 8u);
+
+        const uint64_t total_b = eb * static_cast<uint64_t>(n_slots);
+        void *slab_p = nullptr;
+        uint64_t reserved_b = 0;
+        q4_mem   slab_kind  = q4_mem::host_mapped;
+        bool     slab_ok    = false;
+        if (shared_ram_budget_) {
+            if (shared_ram_budget_->try_reserve(total_b)) {
+                reserved_b = total_b;
+            }
+        }
+        if (!shared_ram_budget_ || reserved_b == total_b) {
+            try {
+                slab_p  = alloc_tracked(static_cast<size_t>(total_b), q4_mem::host_mapped);
+                slab_ok = (slab_p != nullptr);
+            } catch (...) {
+                slab_p  = nullptr;
+                slab_ok = false;
+            }
+            if (!slab_ok && reserved_b > 0u && shared_ram_budget_) {
+                shared_ram_budget_->release(reserved_b);
+                reserved_b = 0;
+            }
+        }
+        if (!slab_ok) {
+            // Try smaller 2-slot fallback if full 4-slot slab could not be reserved from expert budget.
+            n_slots = 2u;
+            const uint64_t fb_b = eb * 2ull;
+            if (!shared_ram_budget_ || shared_ram_budget_->try_reserve(fb_b)) {
+                reserved_b = shared_ram_budget_ ? fb_b : 0u;
+                try {
+                    slab_p  = alloc_tracked(static_cast<size_t>(fb_b), q4_mem::host_mapped);
+                    slab_ok = (slab_p != nullptr);
+                } catch (...) {
+                    slab_p  = nullptr;
+                    slab_ok = false;
+                }
+                if (!slab_ok && reserved_b > 0u && shared_ram_budget_) {
+                    shared_ram_budget_->release(reserved_b);
+                    reserved_b = 0;
+                }
+            }
+        }
+        if (!slab_ok) {
+            // When expert RAM cap is 100% full (e.g. exact-fit --ram-gb), allocate 2-slot async
+            // swap scratch from auxiliary pinned memory (still strictly bounded by OS pin cap!).
+            n_slots    = 2u;
+            reserved_b = 0;
+            slab_kind  = q4_mem::host_pinned;
+            const uint64_t fb_b = eb * 2ull;
+            try {
+                slab_p  = alloc_tracked(static_cast<size_t>(fb_b), q4_mem::host_pinned);
+                slab_ok = (slab_p != nullptr);
+            } catch (...) {
+                slab_p  = nullptr;
+                slab_ok = false;
+            }
+        }
+        if (!slab_ok || slab_p == nullptr) return false;
+
+        const uint64_t alloc_b = eb * static_cast<uint64_t>(n_slots);
+        uint8_t *base_hp       = static_cast<uint8_t *>(slab_p);
+        uint8_t *base_dp =
+            (slab_kind == q4_mem::host_mapped) ? resolve_mapped_dev_ptr_locked(ops, base_hp) : nullptr;
+        int32_t  cid           = -1;
+        try {
+            cid = register_chunk_locked(
+                AllocChunk{slab_p, alloc_b, slab_kind, /*pageable=*/false, /*live_refs=*/1u,
+                           reserved_b, /*temp_borrow=*/false, /*ram_is_pageable_budget=*/false});
+        } catch (...) {
+            free_tracked(slab_p, slab_kind);
+            if (reserved_b > 0u && shared_ram_budget_) shared_ram_budget_->release(reserved_b);
+            throw;
+        }
+        pinned_ram_bytes_ += alloc_b;
+        if (pinned_ram_bytes_ > pinned_ram_peak_bytes_) {
+            pinned_ram_peak_bytes_ = pinned_ram_bytes_;
+        }
+        const RamStorageKind sk =
+            (base_dp != nullptr) ? RamStorageKind::HostMapped : RamStorageKind::HostPinned;
+        async_spare_slots_.reserve(async_spare_slots_.size() + n_slots);
+        for (uint32_t i = 0; i < n_slots; ++i) {
+            AsyncSpareSlot s{};
+            s.host_ptr   = base_hp + static_cast<uint64_t>(i) * eb;
+            s.dev_ptr    = (base_dp != nullptr) ? (base_dp + static_cast<uint64_t>(i) * eb) : nullptr;
+            s.slot_bytes = eb;
+            s.kind       = sk;
+            s.chunk_id   = cid;
+            s.in_use     = false;
+            async_spare_slots_.push_back(s);
+        }
+        if (eb > async_spare_eb_) async_spare_eb_ = eb;
+    }
+    return !async_spare_slots_.empty() && !async_tbl_ring_.empty();
+}
+
+uint32_t ExpertPool::commit_async_flight_locked(q4_dev_ops &ops, const q4_launch &launch, AsyncSwapFlight &flight) {
+    if (flight.ev_done >= 0) {
+        try { ops.event_free(flight.ev_done); } catch (...) {}
+        flight.ev_done = -1;
+    }
+    if (flight.group >= groups_.size() || flight.items.empty()) {
+        for (const auto &it : flight.items) {
+            if (it.spare_idx >= 0 && static_cast<size_t>(it.spare_idx) < async_spare_slots_.size()) {
+                async_spare_slots_[static_cast<size_t>(it.spare_idx)].in_use = false;
+            }
+            if (it.bounce_idx >= 0 && static_cast<size_t>(it.bounce_idx) < async_spare_slots_.size()) {
+                async_spare_slots_[static_cast<size_t>(it.bounce_idx)].in_use = false;
+            }
+        }
+        flight.items.clear();
+        return 0u;
+    }
+
+    auto &gr            = groups_[flight.group];
+    const size_t   n_t  = gr.tensors.size();
+    const uint64_t eb   = gr.expert_bytes;
+    const uint64_t gen0 = residency_gen_.load(std::memory_order_acquire);
+    uint32_t       done = 0u;
+
+    // Phase 1 (Switch completed): O(1) host pointer swap + policy commit (ZERO host memcpy for pinned slots!).
+    for (const auto &it : flight.items) {
+        auto &spare = async_spare_slots_[static_cast<size_t>(it.spare_idx)];
+        const uint32_t rslot = static_cast<uint32_t>(it.hot_ram_slot);
+        uint8_t *cold_ram_hp = nullptr;
+        uint8_t *cold_ram_dp = nullptr;
+
+        if (it.hot_kind == RamStorageKind::Pageable) {
+            // Copy evicted cold expert from pinned spare into pageable RAM slot so pinned/pageable invariants hold.
+            std::memcpy(it.hot_ram_ptr, spare.host_ptr, static_cast<size_t>(eb));
+            cold_ram_hp = it.hot_ram_ptr;
+            cold_ram_dp = nullptr;
+        } else {
+            // Pinned RAM slot: 5 ns zero-copy pointer exchange!
+            std::swap(gr.ram_slot_ptrs[rslot], spare.host_ptr);
+            std::swap(gr.ram_slot_dev_ptrs[rslot], spare.dev_ptr);
+            std::swap(gr.ram_slot_kind[rslot], spare.kind);
+            std::swap(gr.ram_slot_chunk[rslot], spare.chunk_id);
+            cold_ram_hp = gr.ram_slot_ptrs[rslot];
+            cold_ram_dp = gr.ram_slot_dev_ptrs[rslot];
+        }
+        spare.in_use = false;
+        if (it.bounce_idx >= 0 && static_cast<size_t>(it.bounce_idx) < async_spare_slots_.size()) {
+            async_spare_slots_[static_cast<size_t>(it.bounce_idx)].in_use = false;
+        }
+
+        if (policy_.apply_swap(it.sw)) {
+            detach_ring_owner_locked(gr, it.sw.hot_expert);
+            detach_ring_owner_locked(gr, it.sw.cold_expert);
+            uint64_t off = 0;
+            for (auto &tr : gr.tensors) {
+                const uint8_t *cold_dev = (cold_ram_dp != nullptr) ? (cold_ram_dp + off) : nullptr;
+                tr.h_ptrs[it.sw.hot_expert]  = it.vram_ptr + off;
+                tr.d_ptrs[it.sw.hot_expert]  = it.vram_ptr + off;
+                tr.h_ptrs[it.sw.cold_expert] = cold_ram_hp + off;
+                tr.d_ptrs[it.sw.cold_expert] = cold_dev;
+                if (tr.d_vram_ptr_table != nullptr && tr.d_vram_ptrs.size() == gr.n_expert) {
+                    tr.d_vram_ptrs[it.sw.hot_expert]  = it.vram_ptr + off;
+                    tr.d_vram_ptrs[it.sw.cold_expert] = nullptr;
+                }
+                if (tr.d_gpu_visible_ptr_table != nullptr && tr.d_gpu_visible_ptrs.size() == gr.n_expert) {
+                    tr.d_gpu_visible_ptrs[it.sw.hot_expert]  = it.vram_ptr + off;
+                    tr.d_gpu_visible_ptrs[it.sw.cold_expert] = integrated_ ? cold_dev : nullptr;
+                }
+                off += tr.spec.aligned_bytes;
+            }
+            for (auto &ds : dma_stage_slots_) {
+                if (ds.group == flight.group &&
+                    (ds.expert == it.sw.hot_expert || ds.expert == it.sw.cold_expert)) {
+                    ds = DmaStageSlot{};
+                }
+            }
+            ++done;
+        }
+    }
+    flight.items.clear();
+
+    if (done == 0u) return 0u;
+
+    // Phase 2 (Flush pointer table): non-blocking async H2D from pinned ring directly on `launch`
+    // (strictly ordered before the next kernel on `launch`, ZERO ops.sync()!).
+    const size_t tbl_bytes = static_cast<size_t>(gr.n_expert) * sizeof(const uint8_t *);
+    const size_t need_ring = n_t * tbl_bytes * 3u;
+    if (!async_tbl_ring_.empty() && async_tbl_slot_bytes_ >= static_cast<uint64_t>(need_ring)) {
+        auto &rslot = async_tbl_ring_[async_tbl_cursor_++ % static_cast<uint32_t>(async_tbl_ring_.size())];
+        if (rslot.ev_used >= 0) {
+            if (!ops.event_done(rslot.ev_used)) {
+                q4_dev_wait(ops, rslot.ev_used);
+            }
+            ops.event_free(rslot.ev_used);
+            rslot.ev_used = -1;
+        }
+        uint8_t *dst_h = static_cast<uint8_t *>(rslot.h_ptr);
+        size_t   off_h = 0u;
+        for (size_t t = 0; t < n_t; ++t) {
+            auto &tr = gr.tensors[t];
+            if (tr.d_ptr_table != nullptr) {
+                std::memcpy(dst_h + off_h, tr.d_ptrs.data(), tbl_bytes);
+                ops.copy(launch, tr.d_ptr_table, dst_h + off_h, tbl_bytes);
+                off_h += tbl_bytes;
+                if (tr.d_vram_ptr_table != nullptr && tr.d_vram_ptrs.size() == gr.n_expert) {
+                    std::memcpy(dst_h + off_h, tr.d_vram_ptrs.data(), tbl_bytes);
+                    ops.copy(launch, tr.d_vram_ptr_table, dst_h + off_h, tbl_bytes);
+                    off_h += tbl_bytes;
+                }
+                if (tr.d_gpu_visible_ptr_table != nullptr && tr.d_gpu_visible_ptrs.size() == gr.n_expert) {
+                    std::memcpy(dst_h + off_h, tr.d_gpu_visible_ptrs.data(), tbl_bytes);
+                    ops.copy(launch, tr.d_gpu_visible_ptr_table, dst_h + off_h, tbl_bytes);
+                    off_h += tbl_bytes;
+                }
+            }
+        }
+        rslot.ev_used = ops.event_record(launch);
+    } else {
+        sync_ptr_tables(ops, launch, gr, /*do_sync=*/true);
+    }
+
+    invalidate_access_cache_locked();
+    residency_gen_.store(std::max(policy_.residency_generation(), gen0 + 1u), std::memory_order_release);
+    return done;
+}
+
+uint32_t ExpertPool::poll_async_swaps_locked(q4_dev_ops &ops, const q4_launch &launch, uint32_t target_group,
+                                             bool wait_target) {
+    if (async_flights_.empty()) return 0u;
+    uint32_t committed = 0u;
+    size_t   keep_n    = 0u;
+    for (size_t i = 0; i < async_flights_.size(); ++i) {
+        auto &fl = async_flights_[i];
+        const bool is_target = (target_group != UINT32_MAX && fl.group == target_group);
+        bool ready = (fl.ev_done < 0) || ops.event_done(fl.ev_done);
+        if (!ready && is_target && wait_target) {
+            q4_dev_wait(ops, fl.ev_done);
+            ready = true;
+        }
+        if (ready) {
+            committed += commit_async_flight_locked(ops, launch, fl);
+        } else {
+            if (keep_n != i) async_flights_[keep_n] = std::move(fl);
+            ++keep_n;
+        }
+    }
+    async_flights_.resize(keep_n);
+    return committed;
+}
+
+void ExpertPool::drain_async_swaps_locked(q4_dev_ops &ops, const q4_launch &launch) {
+    if (async_flights_.empty()) return;
+    for (auto &fl : async_flights_) {
+        if (fl.ev_done >= 0 && !ops.event_done(fl.ev_done)) {
+            q4_dev_wait(ops, fl.ev_done);
+        }
+        (void) commit_async_flight_locked(ops, launch, fl);
+    }
+    async_flights_.clear();
+}
+
+uint32_t ExpertPool::queue_async_swaps_locked(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
+                                              const int32_t *sel, size_t count, uint32_t max_swaps,
+                                              double min_heat_margin, bool record_picks_now) {
+    throw_if_poisoned();
+    if (corrupted_.load(std::memory_order_acquire) || is_quarantined_locked()) {
+        throw std::runtime_error("ExpertPool::note_and_queue_async_swaps: pool quarantined or corrupted");
+    }
+    if (!finalized_ || group >= groups_.size() || !sel || count == 0u) return 0u;
+    ensure_not_quarantined_locked(static_cast<int32_t>(group));
+
+    // Phase 1+2 opportunistic retirement: commit ANY completed flights across all groups right now
+    // so spare pinned slots recycle continuously without ever stalling decode.
+    uint32_t committed = poll_async_swaps_locked(ops, launch, UINT32_MAX, /*wait_target=*/false);
+
+    auto &gr = groups_[group];
+    for (size_t i = 0; i < count; ++i) {
+        if (sel[i] >= static_cast<int32_t>(gr.n_expert)) {
+            throw std::out_of_range("ExpertPool::note_and_queue_async_swaps: expert id out of range");
+        }
+    }
+    if (record_picks_now) {
+        policy_.record_picks(group, sel, count);
+    }
+    if (max_swaps == 0u || integrated_ || gr.vram_slot_ptrs.empty() || gr.ram_slot_ptrs.empty() ||
+        gr.expert_bytes == 0u || vision_borrow_active_.load(std::memory_order_acquire)) {
+        return committed;
+    }
+
+    // At most 1 in-flight batch per group at a time.
+    for (const auto &fl : async_flights_) {
+        if (fl.group == group) return committed;
+    }
+
+    uint64_t hyst_skips = 0;
+    const uint32_t cap_sw = (count > 64u) ? 8u : 2u;
+    const auto swaps = policy_.propose_swaps_lazy_decay(
+        group, sel, count, std::min<uint32_t>(max_swaps, cap_sw), min_heat_margin, &hyst_skips, nullptr);
+    if (hyst_skips > 0) policy_.note_hysteresis_skips(hyst_skips);
+    if (swaps.empty()) return committed;
+
+    const size_t group_tbl_bytes =
+        gr.tensors.size() * static_cast<size_t>(gr.n_expert) * sizeof(const uint8_t *);
+    if (!ensure_async_swap_resources_locked(ops, gr.expert_bytes, group_tbl_bytes)) {
+        return committed;
+    }
+
+    // Gather free spare pinned slots matching exact expert_bytes (enforces 100% safe 5 ns swap
+    // across mixed-quant layers like GLM-5.3 IQ2_XXS vs IQ2_S vs IQ3_XXS).
+    const uint64_t need_eb = align_up(gr.expert_bytes);
+    std::vector<int32_t> free_spares;
+    free_spares.reserve(async_spare_slots_.size());
+    for (size_t i = 0; i < async_spare_slots_.size(); ++i) {
+        if (!async_spare_slots_[i].in_use && async_spare_slots_[i].slot_bytes == need_eb) {
+            free_spares.push_back(static_cast<int32_t>(i));
+        }
+    }
+    if (free_spares.empty()) return committed;
+
+    std::vector<AsyncSwapItem> items;
+    items.reserve(swaps.size());
+    size_t sp_cursor = 0u;
+    for (const ExpertSwap &sw : swaps) {
+        const int32_t hot_rslot  = policy_.slot(group, sw.hot_expert);
+        const int32_t cold_vslot = policy_.slot(group, sw.cold_expert);
+        if (hot_rslot < 0 || cold_vslot < 0) continue;
+        if (static_cast<size_t>(hot_rslot) >= gr.ram_slot_ptrs.size() ||
+            static_cast<size_t>(cold_vslot) >= gr.vram_slot_ptrs.size()) {
+            continue;
+        }
+        uint8_t *ram_hp = gr.ram_slot_ptrs[static_cast<size_t>(hot_rslot)];
+        uint8_t *vram_p = gr.vram_slot_ptrs[static_cast<size_t>(cold_vslot)];
+        if (!ram_hp || !vram_p) continue;
+        const RamStorageKind rk = (static_cast<size_t>(hot_rslot) < gr.ram_slot_kind.size())
+                                      ? gr.ram_slot_kind[static_cast<size_t>(hot_rslot)]
+                                      : RamStorageKind::HostMapped;
+        const size_t need_sp = (rk == RamStorageKind::Pageable) ? 2u : 1u;
+        if (sp_cursor + need_sp > free_spares.size()) break;
+
+        AsyncSwapItem it{};
+        it.sw             = sw;
+        it.hot_ram_slot   = hot_rslot;
+        it.cold_vram_slot = cold_vslot;
+        it.spare_idx      = free_spares[sp_cursor++];
+        it.bounce_idx     = (rk == RamStorageKind::Pageable) ? free_spares[sp_cursor++] : -1;
+        it.vram_ptr       = vram_p;
+        it.hot_ram_ptr    = ram_hp;
+        it.hot_ram_dev    = (static_cast<size_t>(hot_rslot) < gr.ram_slot_dev_ptrs.size())
+                                ? gr.ram_slot_dev_ptrs[static_cast<size_t>(hot_rslot)]
+                                : nullptr;
+        it.hot_kind       = rk;
+        it.hot_ram_chunk  = (static_cast<size_t>(hot_rslot) < gr.ram_slot_chunk.size())
+                                ? gr.ram_slot_chunk[static_cast<size_t>(hot_rslot)]
+                                : -1;
+        items.push_back(it);
+    }
+    if (items.empty()) return committed;
+
+    // Sort by VRAM slot ascending so contiguous same-chunk runs coalesce into fewer DMA transfers.
+    if (items.size() > 1u) {
+        std::sort(items.begin(), items.end(), [](const AsyncSwapItem &a, const AsyncSwapItem &b) {
+            return a.cold_vram_slot < b.cold_vram_slot;
+        });
+    }
+
+    // Phase 3 (Queue coalesced async D2H + H2D on q4_queue_copy): ZERO ops.sync()!
+    const uint64_t eb = gr.expert_bytes;
+    q4_launch l_copy  = launch;
+    l_copy.queue      = q4_queue_copy;
+
+    // Prepare pinned H2D source pointers (copying pageable source into pinned bounce slot if needed).
+    std::vector<uint8_t *> h2d_src(items.size(), nullptr);
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].hot_kind == RamStorageKind::Pageable) {
+            uint8_t *bp = async_spare_slots_[static_cast<size_t>(items[i].bounce_idx)].host_ptr;
+            std::memcpy(bp, items[i].hot_ram_ptr, static_cast<size_t>(eb));
+            h2d_src[i] = bp;
+        } else {
+            h2d_src[i] = items[i].hot_ram_ptr;
+        }
+    }
+
+    int ev_go = -1;
+    AsyncSwapFlight fl{};
+    fl.group = group;
+    try {
+        // Fence copy stream after compute stream finishes reading this layer's VRAM slots (device-side wait).
+        ev_go = ops.event_record(launch);
+        ops.event_wait(l_copy, ev_go);
+        ops.event_free(ev_go);
+        ev_go = -1;
+
+        auto vram_chunk_of = [&](size_t idx) -> int32_t {
+            const size_t vs = static_cast<size_t>(items[idx].cold_vram_slot);
+            return (vs < gr.vram_slot_chunk.size()) ? gr.vram_slot_chunk[vs] : -1;
+        };
+        auto h2d_chunk_of = [&](size_t idx) -> int32_t {
+            return (items[idx].hot_kind == RamStorageKind::Pageable)
+                       ? async_spare_slots_[static_cast<size_t>(items[idx].bounce_idx)].chunk_id
+                       : items[idx].hot_ram_chunk;
+        };
+
+        // D2H: cold VRAM -> pinned spare slot (coalesce contiguous same-chunk runs).
+        for (size_t i = 0; i < items.size();) {
+            const int32_t vc0 = vram_chunk_of(i);
+            const int32_t sc0 = async_spare_slots_[static_cast<size_t>(items[i].spare_idx)].chunk_id;
+            uint8_t *const sp0 = async_spare_slots_[static_cast<size_t>(items[i].spare_idx)].host_ptr;
+            size_t run = 1u;
+            while (i + run < items.size()) {
+                const size_t j = i + run;
+                const int32_t vcj = vram_chunk_of(j);
+                const int32_t scj = async_spare_slots_[static_cast<size_t>(items[j].spare_idx)].chunk_id;
+                if (vc0 >= 0 && vcj == vc0 && sc0 >= 0 && scj == sc0 &&
+                    items[j].vram_ptr == items[i].vram_ptr + static_cast<uint64_t>(run) * eb &&
+                    async_spare_slots_[static_cast<size_t>(items[j].spare_idx)].host_ptr ==
+                        sp0 + static_cast<uint64_t>(run) * eb) {
+                    ++run;
+                } else {
+                    break;
+                }
+            }
+            ops.copy(l_copy, sp0, items[i].vram_ptr, static_cast<size_t>(eb * static_cast<uint64_t>(run)));
+            i += run;
+        }
+
+        // H2D: hot RAM (or pinned bounce) -> VRAM slot (coalesce contiguous same-chunk runs).
+        for (size_t i = 0; i < items.size();) {
+            const int32_t vc0 = vram_chunk_of(i);
+            const int32_t hc0 = h2d_chunk_of(i);
+            size_t run = 1u;
+            while (i + run < items.size()) {
+                const size_t j = i + run;
+                const int32_t vcj = vram_chunk_of(j);
+                const int32_t hcj = h2d_chunk_of(j);
+                if (vc0 >= 0 && vcj == vc0 && hc0 >= 0 && hcj == hc0 &&
+                    items[j].vram_ptr == items[i].vram_ptr + static_cast<uint64_t>(run) * eb &&
+                    h2d_src[j] == h2d_src[i] + static_cast<uint64_t>(run) * eb) {
+                    ++run;
+                } else {
+                    break;
+                }
+            }
+            ops.copy(l_copy, items[i].vram_ptr, h2d_src[i], static_cast<size_t>(eb * static_cast<uint64_t>(run)));
+            i += run;
+        }
+
+        fl.ev_done = ops.event_record(l_copy);
+        fl.items   = std::move(items);
+        for (const auto &it : fl.items) {
+            async_spare_slots_[static_cast<size_t>(it.spare_idx)].in_use = true;
+            if (it.bounce_idx >= 0) {
+                async_spare_slots_[static_cast<size_t>(it.bounce_idx)].in_use = true;
+            }
+        }
+        async_flights_.push_back(std::move(fl));
+        ++total_swap_fences_;
+        ++per_device_fences_[dev_];
+    } catch (...) {
+        if (ev_go >= 0) {
+            try { ops.event_free(ev_go); } catch (...) {}
+        }
+        if (fl.ev_done >= 0) {
+            try { ops.event_free(fl.ev_done); } catch (...) {}
+        }
+        try { ops.sync(l_copy); } catch (...) { quarantine_all_locked(); }
+        throw;
+    }
+    return committed;
+}
+
+uint32_t ExpertPool::poll_async_swaps(q4_dev_ops &ops, const q4_launch &launch, uint32_t target_group) {
+    ScopedDmaLease              dlk(this, dma_lease_mtx_);
+    std::lock_guard<std::mutex> lk(pool_mtx_);
+    if (!finalized_ || async_flights_.empty()) return 0u;
+    return poll_async_swaps_locked(ops, launch, target_group, /*wait_target=*/(target_group != UINT32_MAX));
+}
+
+uint32_t ExpertPool::note_and_queue_async_swaps(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
+                                                const int32_t *sel, size_t count, uint32_t max_swaps,
+                                                double min_heat_margin, bool record_picks_now) {
+    ScopedDmaLease              dlk(this, dma_lease_mtx_);
+    std::lock_guard<std::mutex> lk(pool_mtx_);
+    return queue_async_swaps_locked(ops, launch, group, sel, count, max_swaps, min_heat_margin, record_picks_now);
+}
+
+void ExpertPool::drain_async_swaps(q4_dev_ops &ops, const q4_launch &launch) {
+    ScopedDmaLease              dlk(this, dma_lease_mtx_);
+    std::lock_guard<std::mutex> lk(pool_mtx_);
+    if (!finalized_ || async_flights_.empty()) return;
+    drain_async_swaps_locked(ops, launch);
 }
 
 uint32_t ExpertPool::rebalance_locked(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
@@ -6163,48 +8148,75 @@ ExpertPool::RamSlotAllocResult ExpertPool::alloc_ram_slot_locked(q4_dev_ops &ops
     if (integrated_) return RamSlotAllocResult{};
     const uint64_t need = align_up(expert_bytes);
     if (need == 0u) return RamSlotAllocResult{};
-    const bool can_pageable = allow_pageable_ram_ && !has_ram_cap_;
+    const bool can_pageable = allow_pageable_ram_ && (!has_ram_cap_ || ram_cap_bytes_ > 0u);
 
-    uint64_t reserved_b = 0;
-    void    *p          = nullptr;
-    bool     pageable   = false;
+    uint64_t reserved_b             = 0;
+    bool     reserved_pageable_flag = false;
+    void    *p                      = nullptr;
+    bool     pageable               = false;
 
-    if (can_pageable) {
-        // P1.9 (Arc SYCL): Enforce remaining pinned headroom consistently across initial finalize and late spills!
-        const uint64_t pin_rem = (ram_pin_cap_ > pinned_ram_bytes_) ? (ram_pin_cap_ - pinned_ram_bytes_) : 0ull;
-        if (!ram_pin_exhausted_ && pin_rem >= need) {
+    const uint64_t pin_rem = (ram_pin_cap_ > pinned_ram_bytes_) ? (ram_pin_cap_ - pinned_ram_bytes_) : 0ull;
+    if (!ram_pin_exhausted_ && pin_rem >= need) {
+        bool pin_budget_ok = true;
+        if (shared_ram_budget_) {
+            if (!shared_ram_budget_->try_reserve(need)) {
+                pin_budget_ok = false;
+            } else {
+                reserved_b = need;
+            }
+        } else if (has_ram_cap_) {
+            if (policy_.stats().ram_bytes + need > ram_cap_bytes_) {
+                pin_budget_ok = false;
+            }
+        }
+        if (pin_budget_ok) {
             try {
                 p = alloc_tracked(static_cast<size_t>(need), q4_mem::host_mapped);
             } catch (...) {
                 ram_pin_exhausted_ = true;
                 p                  = nullptr;
             }
-        }
-        if (p == nullptr) {
-            p        = ::operator new(static_cast<size_t>(need), std::align_val_t{kAlign});
-            pageable = true;
-        }
-    } else {
-        if (shared_ram_budget_) {
-            if (!shared_ram_budget_->try_reserve(need)) {
-                return RamSlotAllocResult{};
+            if (!p && reserved_b > 0u && shared_ram_budget_) {
+                shared_ram_budget_->release(reserved_b);
+                reserved_b = 0;
             }
-            reserved_b = need;
+        }
+    }
+
+    if (p == nullptr && can_pageable) {
+        // #2465 (@DarkSkar): Fall back to 64B/256B-aligned pageable RAM within usable host RAM budget
+        // whenever pin cap is reached or host_mapped allocation fails.
+        bool pg_budget_ok = true;
+        if (shared_ram_budget_) {
+            if (!shared_ram_budget_->try_reserve_pageable(need)) {
+                pg_budget_ok = false;
+            } else {
+                reserved_b             = need;
+                reserved_pageable_flag = true;
+            }
         } else if (has_ram_cap_) {
             if (policy_.stats().ram_bytes + need > ram_cap_bytes_) {
-                return RamSlotAllocResult{};
+                pg_budget_ok = false;
             }
         }
-        try {
-            p = alloc_tracked(static_cast<size_t>(need), q4_mem::host_mapped);
-        } catch (...) {
-            if (reserved_b > 0u && shared_ram_budget_) shared_ram_budget_->release(reserved_b);
-            return RamSlotAllocResult{};
+        if (pg_budget_ok) {
+            try {
+                p        = ::operator new(static_cast<size_t>(need), std::align_val_t{kAlign});
+                pageable = (p != nullptr);
+            } catch (...) {
+                p        = nullptr;
+                pageable = false;
+            }
+            if (!p && reserved_b > 0u && shared_ram_budget_) {
+                shared_ram_budget_->release_pageable(reserved_b);
+                reserved_b             = 0;
+                reserved_pageable_flag = false;
+            }
         }
-        if (!p) {
-            if (reserved_b > 0u && shared_ram_budget_) shared_ram_budget_->release(reserved_b);
-            return RamSlotAllocResult{};
-        }
+    }
+
+    if (!p) {
+        return RamSlotAllocResult{};
     }
 
     uint8_t *hp = static_cast<uint8_t *>(p);
@@ -6218,17 +8230,21 @@ ExpertPool::RamSlotAllocResult ExpertPool::alloc_ram_slot_locked(q4_dev_ops &ops
     int32_t cid = -1;
     try {
         cid = register_chunk_locked(
-            AllocChunk{p, need, q4_mem::host_mapped, pageable, /*live_refs=*/0u, reserved_b, /*temp_borrow=*/false});
+            AllocChunk{p, need, q4_mem::host_mapped, pageable, /*live_refs=*/0u, reserved_b, /*temp_borrow=*/false,
+                       reserved_pageable_flag});
     } catch (...) {
         if (pageable) {
             ::operator delete(p, std::align_val_t{kAlign});
+            if (reserved_b > 0u && shared_ram_budget_) shared_ram_budget_->release_pageable(reserved_b);
         } else {
             free_tracked(p, q4_mem::host_mapped);
             if (reserved_b > 0u && shared_ram_budget_) shared_ram_budget_->release(reserved_b);
         }
         throw;
     }
-    if (!pageable) {
+    if (pageable) {
+        pageable_ram_bytes_ += need;
+    } else {
         pinned_ram_bytes_ += need;
         if (pinned_ram_bytes_ > pinned_ram_peak_bytes_) {
             pinned_ram_peak_bytes_ = pinned_ram_bytes_;
@@ -6351,6 +8367,11 @@ uint64_t ExpertPool::reclaim_unused_ram_chunks_locked() noexcept {
             }
         }
     }
+    for (const auto &sp : async_spare_slots_) {
+        if (sp.chunk_id >= 0 && static_cast<size_t>(sp.chunk_id) < chunks_.size()) {
+            ++chunks_[static_cast<size_t>(sp.chunk_id)].live_refs;
+        }
+    }
     uint64_t freed = 0;
     for (size_t i = 0; i < chunks_.size(); ++i) {
         auto &ch = chunks_[i];
@@ -6359,17 +8380,23 @@ uint64_t ExpertPool::reclaim_unused_ram_chunks_locked() noexcept {
             if (ch.pageable) {
                 ::operator delete(ch.ptr, std::align_val_t{kAlign});
                 ch.ptr = nullptr;
+                pageable_ram_bytes_ = sub_sat(pageable_ram_bytes_, b);
             } else {
                 free_tracked(ch.ptr, ch.kind);
                 pinned_ram_bytes_ = sub_sat(pinned_ram_bytes_, b);
             }
             if (ch.ram_reserved > 0u && shared_ram_budget_) {
-                shared_ram_budget_->release(ch.ram_reserved);
+                if (ch.ram_is_pageable_budget) {
+                    shared_ram_budget_->release_pageable(ch.ram_reserved);
+                } else {
+                    shared_ram_budget_->release(ch.ram_reserved);
+                }
             }
-            ch.bytes        = 0;
-            ch.ram_reserved = 0;
-            ch.temp_borrow  = false;
-            freed          += b;
+            ch.bytes                  = 0;
+            ch.ram_reserved           = 0;
+            ch.temp_borrow            = false;
+            ch.ram_is_pageable_budget = false;
+            freed                    += b;
         }
     }
     if (freed > 0) {
@@ -6688,6 +8715,9 @@ uint32_t ExpertPool::demote_cold_vram_experts(q4_dev_ops &ops, const q4_launch &
     invalidate_access_cache_locked();
     if (vision_borrow_active_.load(std::memory_order_acquire)) {
         throw std::runtime_error("ExpertPool::demote_cold_vram_experts: blocked while a VisionVramLease is active");
+    }
+    if (!async_flights_.empty()) {
+        drain_async_swaps_locked(ops, launch);
     }
 
     // Chunk-coherent victim selection: emptying whole VRAM chunks immediately returns real
@@ -7457,6 +9487,9 @@ ExpertPool::VisionVramLease ExpertPool::borrow_vram_for_vision(q4_dev_ops &ops, 
         throw std::runtime_error("ExpertPool::borrow_vram_for_vision: another VisionVramLease is already active");
     }
     if (!finalized_ || shortfall_bytes == 0u || groups_.empty() || integrated_) return lease;
+    if (!async_flights_.empty()) {
+        drain_async_swaps_locked(ops, launch);
+    }
 
     const bool had_persistent_lease = static_cast<bool>(persistent_mmap_lease_);
 
@@ -8447,7 +10480,12 @@ uint32_t ExpertPool::restore_vram_after_vision(q4_dev_ops &ops, const q4_launch 
         }
         if (info_ok) {
             const uint64_t max_chunk       = (di.max_alloc > 0u) ? (std::min<uint64_t>)(di.max_alloc, 4ull << 30) : (4ull << 30);
-            const uint64_t vram_chunk_gran = (total_expert_bytes < (16ull << 20)) ? kAlign : (64ull << 20);
+            uint64_t vram_chunk_gran = (total_expert_bytes < (16ull << 20)) ? kAlign : (64ull << 20);
+#if defined(_WIN32)
+            if (!di.integrated && di.backend == "hip" && total_expert_bytes >= (16ull << 20)) {
+                vram_chunk_gran = win_hip_vram_chunk_gran(di.mem_total, max_chunk, groups_.size());
+            }
+#endif
 
             std::unordered_map<uint64_t, uint64_t> rem_bytes_by_size;
             for (size_t ii : rem_indices) {
@@ -8861,6 +10899,9 @@ void ExpertPool::reset_cold(q4_dev_ops &ops, const q4_launch &launch) {
         extra_ram_hits_.store(0u, std::memory_order_relaxed);
         extra_disk_hits_.store(0u, std::memory_order_relaxed);
         return;
+    }
+    if (!async_flights_.empty()) {
+        drain_async_swaps_locked(ops, launch);
     }
     bool any_disk_staged = false;
     for (const auto &gr : groups_) {
@@ -9453,6 +11494,43 @@ void ExpertPool::release_locked() noexcept {
         quarantined_ptr_bufs_.clear();
     }
 
+    if (ops_ != nullptr && (!async_flights_.empty() || !async_tbl_ring_.empty())) {
+        q4_launch l_comp{};
+        l_comp.dev   = dev_;
+        l_comp.queue = q4_queue_compute;
+        q4_launch l_copy = l_comp;
+        l_copy.queue     = q4_queue_copy;
+        try { ops_->sync(l_comp); } catch (...) { drain_ok = false; }
+        try { ops_->sync(l_copy); } catch (...) { drain_ok = false; }
+        for (auto &fl : async_flights_) {
+            if (fl.ev_done >= 0 && drain_ok) {
+                try { ops_->event_free(fl.ev_done); } catch (...) {}
+            }
+            fl.ev_done = -1;
+        }
+        async_flights_.clear();
+        for (auto &rs : async_tbl_ring_) {
+            if (rs.ev_used >= 0 && drain_ok) {
+                try { ops_->event_free(rs.ev_used); } catch (...) {}
+            }
+            rs.ev_used = -1;
+            if (rs.h_ptr != nullptr) {
+                free_tracked(rs.h_ptr, q4_mem::host_pinned);
+                rs.h_ptr = nullptr;
+            }
+        }
+        async_tbl_ring_.clear();
+        async_tbl_slot_bytes_ = 0;
+        async_tbl_cursor_     = 0;
+    } else {
+        async_flights_.clear();
+        async_tbl_ring_.clear();
+        async_tbl_slot_bytes_ = 0;
+        async_tbl_cursor_     = 0;
+    }
+    async_spare_slots_.clear();
+    async_spare_eb_ = 0;
+
     if (ops_ != nullptr) {
         for (auto &gr : groups_) {
             for (auto &tr : gr.tensors) {
@@ -9520,23 +11598,39 @@ void ExpertPool::release_locked() noexcept {
                 ch.bytes = 0;
             }
             if (ch.ram_reserved > 0u && shared_ram_budget_) {
-                shared_ram_budget_->release(ch.ram_reserved);
-                ch.ram_reserved = 0;
+                if (ch.ram_is_pageable_budget) {
+                    shared_ram_budget_->release_pageable(ch.ram_reserved);
+                } else {
+                    shared_ram_budget_->release(ch.ram_reserved);
+                }
+                ch.ram_reserved           = 0;
+                ch.ram_is_pageable_budget = false;
             }
         }
         chunks_.clear();
-        pinned_ram_bytes_      = 0;
-        pinned_ram_peak_bytes_ = 0;
+        pinned_ram_bytes_       = 0;
+        pinned_ram_peak_bytes_  = 0;
+        pageable_ram_bytes_     = 0;
+        usable_ram_budget_bytes_ = 0;
+        pin_budget_bytes_       = 0;
     } else {
         for (auto &ch : chunks_) {
             if (ch.ram_reserved > 0u && shared_ram_budget_) {
-                shared_ram_budget_->release(ch.ram_reserved);
-                ch.ram_reserved = 0;
+                if (ch.ram_is_pageable_budget) {
+                    shared_ram_budget_->release_pageable(ch.ram_reserved);
+                } else {
+                    shared_ram_budget_->release(ch.ram_reserved);
+                }
+                ch.ram_reserved           = 0;
+                ch.ram_is_pageable_budget = false;
             }
         }
         chunks_.clear();
-        pinned_ram_bytes_      = 0;
-        pinned_ram_peak_bytes_ = 0;
+        pinned_ram_bytes_       = 0;
+        pinned_ram_peak_bytes_  = 0;
+        pageable_ram_bytes_     = 0;
+        usable_ram_budget_bytes_ = 0;
+        pin_budget_bytes_       = 0;
     }
     if (ops_ != nullptr && stage_arena_ptr_ != nullptr) {
         free_tracked(stage_arena_ptr_, q4_mem::device);
@@ -9559,9 +11653,19 @@ void ExpertPool::release_locked() noexcept {
                 }
                 dma_comp_ev_[b] = -1;
             }
+            if (dma_copy_ev_[b] >= 0) {
+                if (drain_ok) {
+                    try { ops_->event_free(dma_copy_ev_[b]); } catch (...) {}
+                }
+                dma_copy_ev_[b] = -1;
+            }
             if (dma_stage_vram_[b] != nullptr) {
                 free_tracked(dma_stage_vram_[b], q4_mem::device);
                 dma_stage_vram_[b] = nullptr;
+            }
+            if (dma_host_stage_[b] != nullptr) {
+                free_tracked(dma_host_stage_[b], q4_mem::host_pinned);
+                dma_host_stage_[b] = nullptr;
             }
             if (dma_h_mask_sel_[b] != nullptr) {
                 free_tracked(dma_h_mask_sel_[b], q4_mem::host_pinned);
@@ -9603,6 +11707,7 @@ void ExpertPool::release_locked() noexcept {
     invalidate_dma_stage_cache_locked();
     ++dma_stage_bank_gen_;
     dma_stage_bank_bytes_      = 0;
+    dma_host_stage_bytes_      = 0;
     dma_stage_cur_             = 0;
     dma_stage_disabled_.store(false, std::memory_order_release);
     dma_stage_grown_           = false;
@@ -9690,6 +11795,7 @@ void ExpertPool::release_locked() noexcept {
     quarantine_reason_.clear();
     vision_borrow_active_.store(false, std::memory_order_release);
     poisoned_.store(false, std::memory_order_release);
+    pcie_split_costs_ = maya::policy::CpuVsPcieSplitCosts{};
 }
 
 }  // namespace maya::exec

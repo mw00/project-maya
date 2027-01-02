@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // q4g_gemvf.cu - the CUDA / HIP / emulation entry points and launchers of the fast GEMV family (gpu/q4k_gemvf.h). The
@@ -54,6 +56,41 @@ template <int NT, int P, int TC, int G>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvf_direct_q6k_r2_entry(const q4a_mm a) {
     q4k_gemvf_direct_q6k_r2<NT, P, TC, G>(q4_item(), a, 0);
 }
+
+template <int NT, int P, int TC, int G>
+__global__ void Q4_CUDA_LB(NT, 4) q4k_gemvf_direct_q6k_r2_lds_entry(const q4a_mm a) {
+    q4k_gemvf_direct_q6k_r2_lds<NT, P, TC, G>(q4_item(), a, 0);
+}
+
+namespace {
+struct q4g_gemvf_caps_t {
+    int n_cu      = 0;
+    int warp_size = 32;
+};
+
+q4g_gemvf_caps_t q4g_gemvf_dev_caps() {
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0 || dev >= 64) {
+        return {};
+    }
+    static q4g_gemvf_caps_t cache[64] = {};
+    if (cache[dev].n_cu > 0) {
+        return cache[dev];
+    }
+    q4g_device_prop_t p{};
+    q4g_gemvf_caps_t  c{};
+    if (Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success)) {
+        c.n_cu      = p.multiProcessorCount > 0 ? p.multiProcessorCount : 40;
+        c.warp_size = p.warpSize > 0 ? p.warpSize : 32;
+    } else {
+        (void) Q4G(GetLastError)();
+        c.n_cu      = 40;
+        c.warp_size = 32;
+    }
+    cache[dev] = c;
+    return c;
+}
+}  // namespace
 
 #if defined(Q4_GPU_CUDA)
 template <int NT, int TC = 1>
@@ -240,11 +277,10 @@ void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g, int 
 #else
         const bool     use_g2 = (a.w.n_out < 1024 && a.w.n_in >= 1024);
 #endif
-        const int      tc     = q4_gemv_tc(a.T);
-#if defined(Q4_GPU_HIP)
+        const int tc = q4_gemv_tc(a.T);
         if (a.w.type == q4::T_Q6_K && a.w.n_out >= 512) {
-            const bool g2_q6k = (a.w.n_in <= 2048) ? (a.w.n_out <= 8192 && a.w.n_in >= 512)
-                                                   : (a.w.n_out <= 16384 && a.w.n_in >= 512);
+            const q4g_gemvf_caps_t dc     = q4g_gemvf_dev_caps();
+            const bool             g2_q6k = q4f_q6k_use_g2(a.w.n_out, a.w.n_in, scale_cu, dc.n_cu, dc.warp_size);
             if (tc == 1) {
                 if (a.w.n_in <= 16384) {
                     const unsigned grid = g2_q6k ? (unsigned) ((a.w.n_out + 7) / 8) : (unsigned) ((a.w.n_out + 15) / 16);
@@ -262,28 +298,26 @@ void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g, int 
                 Q4G_CHECK(Q4G(GetLastError)());
                 return;
             } else {
-                const bool g2_r2 = g2_q6k;
-                const unsigned grid = g2_r2 ? (unsigned) ((a.w.n_out + 3) / 4) : (unsigned) ((a.w.n_out + 7) / 8);
-                void (*k2)(const q4a_mm) = nullptr;
+                const unsigned grid = g2_q6k ? (unsigned) ((a.w.n_out + 7) / 8) : (unsigned) ((a.w.n_out + 15) / 16);
+                void (*kl)(const q4a_mm) = nullptr;
                 if (tc == 2) {
-                    k2 = g2_r2
-                        ? (prec == 2 ? &q4k_gemvf_direct_q6k_r2_entry<64, 2, 2, 2> : &q4k_gemvf_direct_q6k_r2_entry<64, 1, 2, 2>)
-                        : (prec == 2 ? &q4k_gemvf_direct_q6k_r2_entry<64, 2, 2, 1> : &q4k_gemvf_direct_q6k_r2_entry<64, 1, 2, 1>);
+                    kl = g2_q6k
+                        ? (prec == 2 ? &q4k_gemvf_direct_q6k_r2_lds_entry<128, 2, 2, 2> : &q4k_gemvf_direct_q6k_r2_lds_entry<128, 1, 2, 2>)
+                        : (prec == 2 ? &q4k_gemvf_direct_q6k_r2_lds_entry<128, 2, 2, 1> : &q4k_gemvf_direct_q6k_r2_lds_entry<128, 1, 2, 1>);
                 } else if (tc == 4) {
-                    k2 = g2_r2
-                        ? (prec == 2 ? &q4k_gemvf_direct_q6k_r2_entry<64, 2, 4, 2> : &q4k_gemvf_direct_q6k_r2_entry<64, 1, 4, 2>)
-                        : (prec == 2 ? &q4k_gemvf_direct_q6k_r2_entry<64, 2, 4, 1> : &q4k_gemvf_direct_q6k_r2_entry<64, 1, 4, 1>);
+                    kl = g2_q6k
+                        ? (prec == 2 ? &q4k_gemvf_direct_q6k_r2_lds_entry<128, 2, 4, 2> : &q4k_gemvf_direct_q6k_r2_lds_entry<128, 1, 4, 2>)
+                        : (prec == 2 ? &q4k_gemvf_direct_q6k_r2_lds_entry<128, 2, 4, 1> : &q4k_gemvf_direct_q6k_r2_lds_entry<128, 1, 4, 1>);
                 } else {
-                    k2 = g2_r2
-                        ? (prec == 2 ? &q4k_gemvf_direct_q6k_r2_entry<64, 2, 8, 2> : &q4k_gemvf_direct_q6k_r2_entry<64, 1, 8, 2>)
-                        : (prec == 2 ? &q4k_gemvf_direct_q6k_r2_entry<64, 2, 8, 1> : &q4k_gemvf_direct_q6k_r2_entry<64, 1, 8, 1>);
+                    kl = g2_q6k
+                        ? (prec == 2 ? &q4k_gemvf_direct_q6k_r2_lds_entry<128, 2, 8, 2> : &q4k_gemvf_direct_q6k_r2_lds_entry<128, 1, 8, 2>)
+                        : (prec == 2 ? &q4k_gemvf_direct_q6k_r2_lds_entry<128, 2, 8, 1> : &q4k_gemvf_direct_q6k_r2_lds_entry<128, 1, 8, 1>);
                 }
-                Q4_LAUNCH(k2, dim3(grid), dim3(64u), 0u, s, a);
+                Q4_LAUNCH(kl, dim3(grid), dim3(128u), 0u, s, a);
                 Q4G_CHECK(Q4G(GetLastError)());
                 return;
             }
         }
-#endif
 #if defined(Q4_GPU_CUDA)
         if (q4g_q8_p1_w32_ok(a, prec)) {
             const unsigned grid = (unsigned) ((a.w.n_out + 3) / 4);
@@ -482,12 +516,30 @@ void q4g_gemv_fast_check() {
     q4g_check_kernel(&q4k_gemvf_direct_q6k_r4_entry<64, 2, 1>, 64, "q4k_gemvf_direct_q6k_r4<64, 2, 1>");
     q4g_check_kernel(&q4k_gemvf_direct_q6k_r4_entry<64, 1, 2>, 64, "q4k_gemvf_direct_q6k_r4<64, 1, 2>");
     q4g_check_kernel(&q4k_gemvf_direct_q6k_r4_entry<64, 2, 2>, 64, "q4k_gemvf_direct_q6k_r4<64, 2, 2>");
-    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_entry<64, 1, 2, 1>, 64, "q4k_gemvf_direct_q6k_r2<64, 1, 2, 1>");
-    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_entry<64, 2, 2, 1>, 64, "q4k_gemvf_direct_q6k_r2<64, 2, 2, 1>");
-    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_entry<64, 1, 4, 1>, 64, "q4k_gemvf_direct_q6k_r2<64, 1, 4, 1>");
-    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_entry<64, 2, 4, 1>, 64, "q4k_gemvf_direct_q6k_r2<64, 2, 4, 1>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_entry<64, 1, 1, 1>, 64, "q4k_gemvf_direct_q6k_r2<64, 1, 1, 1>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_entry<64, 2, 1, 1>, 64, "q4k_gemvf_direct_q6k_r2<64, 2, 1, 1>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_entry<64, 1, 1, 2>, 64, "q4k_gemvf_direct_q6k_r2<64, 1, 1, 2>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_entry<64, 2, 1, 2>, 64, "q4k_gemvf_direct_q6k_r2<64, 2, 1, 2>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_lds_entry<128, 1, 2, 1>, 128, "q4k_gemvf_direct_q6k_r2_lds<128, 1, 2, 1>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_lds_entry<128, 2, 2, 1>, 128, "q4k_gemvf_direct_q6k_r2_lds<128, 2, 2, 1>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_lds_entry<128, 1, 4, 1>, 128, "q4k_gemvf_direct_q6k_r2_lds<128, 1, 4, 1>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_lds_entry<128, 2, 4, 1>, 128, "q4k_gemvf_direct_q6k_r2_lds<128, 2, 4, 1>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_lds_entry<128, 1, 8, 1>, 128, "q4k_gemvf_direct_q6k_r2_lds<128, 1, 8, 1>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_lds_entry<128, 2, 8, 1>, 128, "q4k_gemvf_direct_q6k_r2_lds<128, 2, 8, 1>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_lds_entry<128, 1, 2, 2>, 128, "q4k_gemvf_direct_q6k_r2_lds<128, 1, 2, 2>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_lds_entry<128, 2, 2, 2>, 128, "q4k_gemvf_direct_q6k_r2_lds<128, 2, 2, 2>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_lds_entry<128, 1, 4, 2>, 128, "q4k_gemvf_direct_q6k_r2_lds<128, 1, 4, 2>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_lds_entry<128, 2, 4, 2>, 128, "q4k_gemvf_direct_q6k_r2_lds<128, 2, 4, 2>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_lds_entry<128, 1, 8, 2>, 128, "q4k_gemvf_direct_q6k_r2_lds<128, 1, 8, 2>");
+    q4g_check_kernel(&q4k_gemvf_direct_q6k_r2_lds_entry<128, 2, 8, 2>, 128, "q4k_gemvf_direct_q6k_r2_lds<128, 2, 8, 2>");
     q4g_check_kernel(&q4k_gemvf_direct_q8_r2_entry<64, 1, 1>, 64, "q4k_gemvf_direct_q8_r2<64, 1, 1>");
     q4g_check_kernel(&q4k_gemvf_direct_q8_r2_entry<64, 2, 1>, 64, "q4k_gemvf_direct_q8_r2<64, 2, 1>");
+    q4g_check_kernel(&q4k_gemvf_direct_q8_r2_entry<64, 1, 2>, 64, "q4k_gemvf_direct_q8_r2<64, 1, 2>");
+    q4g_check_kernel(&q4k_gemvf_direct_q8_r2_entry<64, 2, 2>, 64, "q4k_gemvf_direct_q8_r2<64, 2, 2>");
+    q4g_check_kernel(&q4k_gemvf_direct_q8_r2_entry<64, 1, 4>, 64, "q4k_gemvf_direct_q8_r2<64, 1, 4>");
+    q4g_check_kernel(&q4k_gemvf_direct_q8_r2_entry<64, 2, 4>, 64, "q4k_gemvf_direct_q8_r2<64, 2, 4>");
+    q4g_check_kernel(&q4k_gemvf_direct_q8_r2_entry<64, 1, 8>, 64, "q4k_gemvf_direct_q8_r2<64, 1, 8>");
+    q4g_check_kernel(&q4k_gemvf_direct_q8_r2_entry<64, 2, 8>, 64, "q4k_gemvf_direct_q8_r2<64, 2, 8>");
     q4g_check_kernel(&q4k_gemvf_direct_q8_r2_multi_entry<64, 1>, 64, "q4k_gemvf_direct_q8_r2_multi<64, 1>");
     q4g_check_kernel(&q4k_gemvf_direct_q8_r2_multi_entry<64, 2>, 64, "q4k_gemvf_direct_q8_r2_multi<64, 2>");
 #endif

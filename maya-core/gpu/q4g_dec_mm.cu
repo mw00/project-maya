@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // gpu/q4g_dec_mm.cu - CUDA / HIP / emulation entry points and launchers for coalesced T = 1..8 exact FP32 dense
@@ -204,21 +205,57 @@ template <int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_q4_0_w1_h
 }
 
 namespace {
-bool q4g_dec_hip_is_gfx1151() {
+struct q4g_dec_hip_caps_t {
+    int  n_cu         = 0;
+    int  warp_size    = 32;
+    bool tiled_q8_ok  = false;
+    bool is_gfx1151   = false;
+};
+
+q4g_dec_hip_caps_t q4g_dec_hip_caps() {
     int dev = 0;
     if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0 || dev >= 64) {
-        return false;
+        return {};
     }
-    static int8_t cache[64] = {};
-    if (cache[dev] != 0) {
-        return cache[dev] == 2;
+    static q4g_dec_hip_caps_t cache[64] = {};
+    if (cache[dev].n_cu > 0) {
+        return cache[dev];
     }
-    q4g_device_prop_t p{};
-    const bool        ok = Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) &&
-                    (std::strncmp(p.gcnArchName, "gfx1151", 7) == 0 ||
-                     std::strncmp(p.gcnArchName, "gfx1100", 7) == 0);
-    cache[dev] = ok ? 2 : 1;
-    return ok;
+    q4g_device_prop_t  p{};
+    q4g_dec_hip_caps_t c{};
+    if (Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success)) {
+        c.n_cu      = p.multiProcessorCount > 0 ? p.multiProcessorCount : 40;
+        c.warp_size = p.warpSize > 0 ? p.warpSize : 32;
+        c.is_gfx1151 =
+            std::strncmp(p.gcnArchName, "gfx1151", 7) == 0 ||
+            std::strncmp(p.gcnArchName, "gfx1100", 7) == 0;
+        c.tiled_q8_ok =
+            std::strncmp(p.gcnArchName, "gfx11", 5) == 0 ||
+            std::strncmp(p.gcnArchName, "gfx12", 5) == 0 ||
+            std::strncmp(p.gcnArchName, "gfx90a", 6) == 0 ||
+            std::strncmp(p.gcnArchName, "gfx94", 5) == 0 ||
+            std::strncmp(p.gcnArchName, "gfx95", 5) == 0;
+    } else {
+        (void) Q4G(GetLastError)();
+        c.n_cu = 40;
+    }
+    cache[dev] = c;
+    return c;
+}
+
+bool q4g_dec_hip_is_gfx1151() {
+    return q4g_dec_hip_caps().is_gfx1151;
+}
+
+inline int q4g_dec_hip_q8_rpw(int tot_out, int tc, int scale_cu, const q4g_dec_hip_caps_t & caps) {
+    const int eff_cu  = (scale_cu > 0) ? scale_cu : caps.n_cu;
+    const int ctas_r4 = (tot_out + 31) / 32;
+    // At TC=8, RPW=2 uses <= 60 VGPRs (32 waves/CU on RDNA3) vs 81 VGPRs for RPW=4, so prefer RPW=2 unless
+    // tot_out is very tall (>= 6 CTAs/CU). At TC<=4 both fit peak occupancy; use RPW=4 once >= 2-3 CTAs/CU.
+    const int min_r4  = (tc >= 8) ? (eff_cu * (caps.warp_size >= 64 ? 4 : 6))
+                      : (tc >= 4) ? (eff_cu * (caps.warp_size >= 64 ? 2 : 3))
+                                  : (eff_cu * 2);
+    return (ctas_r4 >= min_r4) ? 4 : 2;
 }
 }  // namespace
 
@@ -1362,38 +1399,30 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu) {
             Q4G_CHECK(Q4G(GetLastError)());
             return;
         }
-        if (q4g_dec_hip_is_gfx1151() && a.w.n_out >= 256 && (a.w.n_in / 32) >= 16) {
-            if (tc == 8 && a.w.n_out >= 1024) {
-                const size_t tlds = (size_t) 8u * 512u * sizeof(float);
-                {
-                    const unsigned grid = (unsigned) ((a.w.n_out + 15) / 16);
-                    auto * const   kt   = &q4k_dec_q8_0_w1_hip_tiled_entry<8, 2>;
-                    Q4_LAUNCH(kt, dim3(grid), dim3((unsigned) q4k_dec_nt), tlds, s, a);
-                }
-                Q4G_CHECK(Q4G(GetLastError)());
-                return;
-            }
-            if (tc == 4 && a.w.n_out >= 1024) {
-                const size_t   tlds = (size_t) 4u * 512u * sizeof(float);
-                const unsigned grid = (unsigned) ((a.w.n_out + 15) / 16);
-                auto * const   kt   = &q4k_dec_q8_0_w1_hip_tiled_entry<4, 2>;
-                Q4_LAUNCH(kt, dim3(grid), dim3((unsigned) q4k_dec_nt), tlds, s, a);
-                Q4G_CHECK(Q4G(GetLastError)());
-                return;
-            }
-            if ((tc == 1 || tc == 2) && a.w.n_out >= 1024) {
+        const q4g_dec_hip_caps_t hcaps = q4g_dec_hip_caps();
+        if (hcaps.tiled_q8_ok && a.w.n_out >= 256 && (a.w.n_in / 32) >= 16) {
+            if (a.w.n_out >= 1024) {
                 const size_t tlds = (size_t) tc * 512u * sizeof(float);
-                if (a.w.n_out >= 2048) {
-                    const unsigned grid = (unsigned) ((a.w.n_out + 31) / 32);
-                    auto * const   kt   = (tc == 1) ? &q4k_dec_q8_0_w1_hip_tiled_entry<1, 4>
-                                                    : &q4k_dec_q8_0_w1_hip_tiled_entry<2, 4>;
-                    Q4_LAUNCH(kt, dim3(grid), dim3((unsigned) q4k_dec_nt), tlds, s, a);
+                const int    rpw  = q4g_dec_hip_q8_rpw(a.w.n_out, tc, scale_cu, hcaps);
+                const unsigned grid = (rpw == 4) ? (unsigned) ((a.w.n_out + 31) / 32)
+                                                 : (unsigned) ((a.w.n_out + 15) / 16);
+                void (*kt)(const q4a_mm) = nullptr;
+                if (rpw == 4) {
+                    switch (tc) {
+                        case 1: kt = &q4k_dec_q8_0_w1_hip_tiled_entry<1, 4>; break;
+                        case 2: kt = &q4k_dec_q8_0_w1_hip_tiled_entry<2, 4>; break;
+                        case 4: kt = &q4k_dec_q8_0_w1_hip_tiled_entry<4, 4>; break;
+                        default: kt = &q4k_dec_q8_0_w1_hip_tiled_entry<8, 4>; break;
+                    }
                 } else {
-                    const unsigned grid = (unsigned) ((a.w.n_out + 15) / 16);
-                    auto * const   kt   = (tc == 1) ? &q4k_dec_q8_0_w1_hip_tiled_entry<1, 2>
-                                                    : &q4k_dec_q8_0_w1_hip_tiled_entry<2, 2>;
-                    Q4_LAUNCH(kt, dim3(grid), dim3((unsigned) q4k_dec_nt), tlds, s, a);
+                    switch (tc) {
+                        case 1: kt = &q4k_dec_q8_0_w1_hip_tiled_entry<1, 2>; break;
+                        case 2: kt = &q4k_dec_q8_0_w1_hip_tiled_entry<2, 2>; break;
+                        case 4: kt = &q4k_dec_q8_0_w1_hip_tiled_entry<4, 2>; break;
+                        default: kt = &q4k_dec_q8_0_w1_hip_tiled_entry<8, 2>; break;
+                    }
                 }
+                Q4_LAUNCH(kt, dim3(grid), dim3((unsigned) q4k_dec_nt), tlds, s, a);
                 Q4G_CHECK(Q4G(GetLastError)());
                 return;
             }
@@ -1585,47 +1614,33 @@ void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n, int scale_cu) {
         Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), qlds, s, b[0], b[1], b[2], s0, s1);
     } else if (ty == q4::T_Q8_0) {
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
-        if (q4g_dec_hip_is_gfx1151() && tot_out >= 128 && (a[0].w.n_in / 32) >= 16) {
-            if ((tc == 1 || tc == 2) && tot_out >= 2048) {
+        const q4g_dec_hip_caps_t hcaps = q4g_dec_hip_caps();
+        if (hcaps.tiled_q8_ok && tot_out >= 128 && (a[0].w.n_in / 32) >= 16) {
+            if (tot_out >= 2048) {
                 const size_t tlds = (size_t) tc * 512u * sizeof(float);
-                if (tot_out >= 4096) {
-                    const int s0 = (b[0].w.n_out + 31) / 32;
-                    const int s1 = (b[1].w.n_out + 31) / 32;
-                    const int s2 = n == 3 ? (b[2].w.n_out + 31) / 32 : 0;
-                    auto * kt = (tc == 1) ? &q4k_dec_q8_0_w1_hip_tiled_multi_entry<1, 4>
-                                          : &q4k_dec_q8_0_w1_hip_tiled_multi_entry<2, 4>;
-                    Q4_LAUNCH(kt, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), tlds, s, b[0], b[1],
-                              b[2], s0, s1);
+                const int    rpw  = q4g_dec_hip_q8_rpw(tot_out, tc, scale_cu, hcaps);
+                const int    rpb  = 8 * rpw;
+                const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
+                const int    s1   = (b[1].w.n_out + rpb - 1) / rpb;
+                const int    s2   = n == 3 ? (b[2].w.n_out + rpb - 1) / rpb : 0;
+                void (*kt)(const q4a_mm, const q4a_mm, const q4a_mm, int, int) = nullptr;
+                if (rpw == 4) {
+                    switch (tc) {
+                        case 1: kt = &q4k_dec_q8_0_w1_hip_tiled_multi_entry<1, 4>; break;
+                        case 2: kt = &q4k_dec_q8_0_w1_hip_tiled_multi_entry<2, 4>; break;
+                        case 4: kt = &q4k_dec_q8_0_w1_hip_tiled_multi_entry<4, 4>; break;
+                        default: kt = &q4k_dec_q8_0_w1_hip_tiled_multi_entry<8, 4>; break;
+                    }
                 } else {
-                    const int s0 = (b[0].w.n_out + 15) / 16;
-                    const int s1 = (b[1].w.n_out + 15) / 16;
-                    const int s2 = n == 3 ? (b[2].w.n_out + 15) / 16 : 0;
-                    auto * kt = (tc == 1) ? &q4k_dec_q8_0_w1_hip_tiled_multi_entry<1, 2>
-                                          : &q4k_dec_q8_0_w1_hip_tiled_multi_entry<2, 2>;
-                    Q4_LAUNCH(kt, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), tlds, s, b[0], b[1],
-                              b[2], s0, s1);
+                    switch (tc) {
+                        case 1: kt = &q4k_dec_q8_0_w1_hip_tiled_multi_entry<1, 2>; break;
+                        case 2: kt = &q4k_dec_q8_0_w1_hip_tiled_multi_entry<2, 2>; break;
+                        case 4: kt = &q4k_dec_q8_0_w1_hip_tiled_multi_entry<4, 2>; break;
+                        default: kt = &q4k_dec_q8_0_w1_hip_tiled_multi_entry<8, 2>; break;
+                    }
                 }
-                Q4G_CHECK(Q4G(GetLastError)());
-                return;
-            }
-            if ((tc == 8 || tc == 4) && tot_out >= 2048) {
-                const size_t tlds = (size_t) tc * 512u * sizeof(float);
-                if (tc == 8 && tot_out >= 4096) {
-                    const int    s0 = (b[0].w.n_out + 31) / 32;
-                    const int    s1 = (b[1].w.n_out + 31) / 32;
-                    const int    s2 = n == 3 ? (b[2].w.n_out + 31) / 32 : 0;
-                    auto * const kt = &q4k_dec_q8_0_w1_hip_tiled_multi_entry<8, 4>;
-                    Q4_LAUNCH(kt, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), tlds, s, b[0], b[1],
-                              b[2], s0, s1);
-                } else {
-                    const int s0 = (b[0].w.n_out + 15) / 16;
-                    const int s1 = (b[1].w.n_out + 15) / 16;
-                    const int s2 = n == 3 ? (b[2].w.n_out + 15) / 16 : 0;
-                    auto * kw    = (tc == 8) ? &q4k_dec_q8_0_w1_hip_tiled_multi_entry<8, 2>
-                                             : &q4k_dec_q8_0_w1_hip_tiled_multi_entry<4, 2>;
-                    Q4_LAUNCH(kw, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), tlds, s, b[0], b[1],
-                              b[2], s0, s1);
-                }
+                Q4_LAUNCH(kt, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), tlds, s, b[0], b[1], b[2],
+                          s0, s1);
                 Q4G_CHECK(Q4G(GetLastError)());
                 return;
             }
@@ -2396,6 +2411,26 @@ void q4g_dec_mm_check() {
     q4g_check_kernel(&q4k_dec_q8_0_w1_hip_entry<2>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip<2>");
     q4g_check_kernel(&q4k_dec_q8_0_w1_hip_entry<4>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip<4>");
     q4g_check_kernel(&q4k_dec_q8_0_w1_hip_entry<8>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip<8>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_multi_entry<1>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_multi<1>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_multi_entry<2>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_multi<2>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_multi_entry<4>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_multi<4>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_multi_entry<8>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_multi<8>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_entry<1, 2>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled<1, 2>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_entry<2, 2>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled<2, 2>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_entry<4, 2>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled<4, 2>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_entry<8, 2>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled<8, 2>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_entry<1, 4>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled<1, 4>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_entry<2, 4>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled<2, 4>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_entry<4, 4>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled<4, 4>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_entry<8, 4>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled<8, 4>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_multi_entry<1, 2>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled_multi<1, 2>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_multi_entry<2, 2>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled_multi<2, 2>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_multi_entry<4, 2>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled_multi<4, 2>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_multi_entry<8, 2>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled_multi<8, 2>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_multi_entry<1, 4>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled_multi<1, 4>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_multi_entry<2, 4>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled_multi<2, 4>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_multi_entry<4, 4>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled_multi<4, 4>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_tiled_multi_entry<8, 4>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip_tiled_multi<8, 4>");
     q4g_check_kernel(&q4k_dec_q8_0_smallk_hip_entry<1>, q4k_dec_nt, "q4k_dec_q8_0_smallk_hip<1>");
     q4g_check_kernel(&q4k_dec_q8_0_smallk_hip_entry<2>, q4k_dec_nt, "q4k_dec_q8_0_smallk_hip<2>");
     q4g_check_kernel(&q4k_dec_q8_0_smallk_hip_entry<4>, q4k_dec_nt, "q4k_dec_q8_0_smallk_hip<4>");

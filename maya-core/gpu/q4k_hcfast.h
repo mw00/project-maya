@@ -1,4 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
 // Project Maya - Maya-Core
+// Spec: docs/maya-core/spec/backend-table.md
 //
 // gpu/q4k_hcfast.h - fast decode kernels for RMSNorm, fused HC combine + RMSNorm, and Q4_K HC up-mix.
 // All reductions use q4_sum16 + a 16-float scratch so they run at sub-group widths 16, 32 and 64.
@@ -2474,28 +2476,40 @@ void q4g_hc_combine_norm_bf16_only(q4g_stream_t s, const q4a_hc_combine & c, con
                                    int32_t ldk);
 void q4g_bf16_to_f32_rows(q4g_stream_t s, const uint16_t * src, int32_t lds16, float * dst, int32_t T, int32_t cols);
 #endif
-// Fast single-row BF16 prompt dot product (N == 1, K % 4 == 0, epi == none): 16 lanes per token (16 tokens per
+// Fast single-row BF16 / F32 prompt dot product (N == 1, K % 4 == 0, epi == none): 16 lanes per token (16 tokens per
 // 256-thread block), coalesced float4 x loads, zero barriers and zero LDS, portable across sub-group widths 16/32/64.
-template <int NT>
+template <int NT, bool IS_F32 = false>
 Q4_DEV void q4k_bf16_row1_pf(const q4_item & it, const q4a_mm & a) {
     static_assert(NT == 256, "q4k_bf16_row1_pf: NT is 256");
     const int32_t t = it.bx() * 16 + q4_group16(it);
     const int32_t l = q4_lane16(it);
     float         acc = 0.0f;
     if (t < a.T) {
-        const int32_t    k4  = a.w.n_in >> 2;
-        const float *    xr  = a.x + (int64_t) t * a.ldx;
-        const uint16_t * wr  = reinterpret_cast<const uint16_t *>(a.w.data);
-        const bool       xa16 = ((uintptr_t) xr & 15u) == 0u;
-        for (int32_t i = l; i < k4; i += 16) {
-            const int32_t k = i << 2;
-            float         x0, x1, x2, x3;
-            q4h_ld4_v2(xr + k, xa16, x0, x1, x2, x3);
-            const float w0 = q4_as_f32((uint32_t) wr[k + 0] << 16);
-            const float w1 = q4_as_f32((uint32_t) wr[k + 1] << 16);
-            const float w2 = q4_as_f32((uint32_t) wr[k + 2] << 16);
-            const float w3 = q4_as_f32((uint32_t) wr[k + 3] << 16);
-            acc            = q4_fma(x0, w0, q4_fma(x1, w1, q4_fma(x2, w2, q4_fma(x3, w3, acc))));
+        const int32_t k4   = a.w.n_in >> 2;
+        const float * xr   = a.x + (int64_t) t * a.ldx;
+        const bool    xa16 = ((uintptr_t) xr & 15u) == 0u;
+        if constexpr (IS_F32) {
+            const float * wr   = reinterpret_cast<const float *>(a.w.data);
+            const bool    wa16 = ((uintptr_t) wr & 15u) == 0u;
+            for (int32_t i = l; i < k4; i += 16) {
+                const int32_t k = i << 2;
+                float         x0, x1, x2, x3, w0, w1, w2, w3;
+                q4h_ld4_v2(xr + k, xa16, x0, x1, x2, x3);
+                q4h_ld4_v2(wr + k, wa16, w0, w1, w2, w3);
+                acc = q4_fma(x0, w0, q4_fma(x1, w1, q4_fma(x2, w2, q4_fma(x3, w3, acc))));
+            }
+        } else {
+            const uint16_t * wr = reinterpret_cast<const uint16_t *>(a.w.data);
+            for (int32_t i = l; i < k4; i += 16) {
+                const int32_t k = i << 2;
+                float         x0, x1, x2, x3;
+                q4h_ld4_v2(xr + k, xa16, x0, x1, x2, x3);
+                const float w0 = q4_as_f32((uint32_t) wr[k + 0] << 16);
+                const float w1 = q4_as_f32((uint32_t) wr[k + 1] << 16);
+                const float w2 = q4_as_f32((uint32_t) wr[k + 2] << 16);
+                const float w3 = q4_as_f32((uint32_t) wr[k + 3] << 16);
+                acc            = q4_fma(x0, w0, q4_fma(x1, w1, q4_fma(x2, w2, q4_fma(x3, w3, acc))));
+            }
         }
     }
     const float sum = q4_sum16(it, acc);
@@ -2505,4 +2519,5 @@ Q4_DEV void q4k_bf16_row1_pf(const q4_item & it, const q4a_mm & a) {
 }
 
 void q4g_bf16_row1_pf(q4g_stream_t s, const q4a_mm & a);
+void q4g_f32_row1_pf(q4g_stream_t s, const q4a_mm & a);
 void q4g_hcfast_check();

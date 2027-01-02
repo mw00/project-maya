@@ -48,6 +48,9 @@ public:
     void reset();
     // Limit execution to the first max_layers layers (0 = all layers).
     void set_max_layers(uint32_t max_layers);
+    // Select KV quantization format for models that support quantized CPU KV (e.g. nemochonk q8).
+    void set_kv_format(maya_kv_format format);
+    maya_kv_format kv_format() const;
     // Attach an optional bounded direct-I/O side-table reader (non-owning).
     // Side layers gather rows for the current token ids through this reader.
     void attach_side_table(maya::side::Reader *reader);

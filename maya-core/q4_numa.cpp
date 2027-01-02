@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/modules.md
 // Project Maya - Maya-Core
 //
 // NUMA placement of the CPU lane (see q4_numa.h): the switch, the threads' CPUs, and the placing of the weight pages.
@@ -341,6 +343,7 @@ bool interleave_file(const std::string & path, std::string * why, uint64_t * byt
         return true;  // one node: every page is on it already
     }
 #if !defined(__linux__) || !defined(SYS_get_mempolicy) || !defined(SYS_move_pages)
+    (void) path;
     if (why) {
         *why = "the weight pages of a mapped file cannot be placed on this system (the threads are pinned)";
     }

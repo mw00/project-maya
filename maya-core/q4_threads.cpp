@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // Thread pool of the CPU reference engine (see q4_threads.h): the physical-core thread count, the per-node pinning of
@@ -32,7 +34,7 @@
 namespace q4 {
 
 int physical_core_count() {
-    const int logical = (int) std::max(1u, std::thread::hardware_concurrency());
+    const int logical = std::max(1, os::cpu_count_online());
 #if defined(_WIN32)
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
@@ -45,7 +47,7 @@ int physical_core_count() {
         return logical;
     }
     // As in os::cpu_count(), a process mask describes all allowed CPUs
-    // only on single-group hosts. Count each usable SMT pair once.
+    // only on single-group hosts. Count each usable SMT pair once across all groups.
     DWORD_PTR allowed = 0, system_mask = 0;
     const bool restricted = GetActiveProcessorGroupCount() == 1 &&
                             GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system_mask) &&
@@ -56,23 +58,21 @@ int physical_core_count() {
         if (rec->Size == 0) {
             break;
         }
-        if (!restricted || (rec->Processor.GroupMask[0].Mask & allowed) != 0) {
-            ++cores;
+        if (rec->Relationship == RelationProcessorCore && rec->Processor.GroupCount > 0) {
+            if (!restricted || (rec->Processor.GroupMask[0].Mask & allowed) != 0) {
+                ++cores;
+            }
         }
         off += rec->Size;
     }
     return cores > 0 ? std::min(cores, logical) : logical;
 #elif defined(__linux__)
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    if (sched_getaffinity(0, sizeof set, &set) != 0) {
+    os::cpu_list allowed;
+    if (!os::thread_affinity(allowed) || allowed.empty()) {
         return logical;
     }
     std::set<std::pair<int, int>> cores;
-    for (int c = 0; c < CPU_SETSIZE; ++c) {
-        if (!CPU_ISSET(c, &set)) {
-            continue;
-        }
+    for (int c : allowed) {
         const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
         std::ifstream     fc(base + "core_id"), fp(base + "physical_package_id");
         int               core = -1, pkg = -1;
@@ -84,7 +84,7 @@ int physical_core_count() {
     // A CPU whose topology cannot be read must not turn the count into the hyperthreads: the distinct (package, core)
     // pairs of the CPUs that could be read are the floor, which undercounts at worst. Only a machine with no readable
     // topology at all (a container without /sys) falls back to the logical CPUs.
-    return cores.empty() ? logical : (int) cores.size();
+    return cores.empty() ? (int) allowed.size() : (int) cores.size();
 #else
     return logical;
 #endif

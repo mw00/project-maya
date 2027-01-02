@@ -37,6 +37,7 @@
 #include "q4_kv_config.h"
 #include "q4_model.h"
 #include "q4_modes.h"
+#include "q4_prefix_sharing_policy.h"
 #include "q4_convo.h"
 #include "q4_serve.h"
 #include "cpu/cpu_schedule_policy.h"
@@ -315,7 +316,7 @@ struct args {
     uint64_t                 vram_reserve_mib_bytes = 0;
     bool                     ram_gb_given = false;
     uint64_t                 ram_gb_bytes = 0;
-    bool                     prefix_sharing = false;
+    maya::policy::PrefixSharingPolicy prefix_sharing;
     bool                     engram_ram = false;
     uint32_t                 prefix_block_tokens = 16;
     std::string              kv_cold_dir;
@@ -1132,12 +1133,8 @@ std::string parse_args(int argc, char ** argv, args & a) {
             }
             a.glm_only.push_back(f + " " + v);
         } else if (f == "--prefix-sharing") {
-            if (!vals.empty()) {
-                if (v == "on" || v == "1" || v == "true") a.prefix_sharing = true;
-                else if (v == "off" || v == "0" || v == "false") a.prefix_sharing = false;
-                else return "--prefix-sharing needs on or off";
-            } else {
-                a.prefix_sharing = true;
+            if (!a.prefix_sharing.set_cli(vals.empty() ? nullptr : v.c_str())) {
+                return "--prefix-sharing needs on or off";
             }
         } else if (f == "--prefix-block-tokens") {
             if (!to_int(v, 16, 256, n)) {
@@ -2052,10 +2049,12 @@ int run(int argc, char ** argv) {
     }
     if (a.licence) {
         std::cout.write(reinterpret_cast<const char *>(q4_licence_data), (std::streamsize) q4_licence_size);
-        if (q4_licence_size > 0 && q4_licence_data[q4_licence_size - 1] != '\n') {
-            std::cout.put('\n');
+        if constexpr (q4_licence_size > 0) {
+            if (q4_licence_data[q4_licence_size - 1] != '\n') {
+                std::cout.put('\n');
+            }
         }
-        if (q4_notice_size > 0) {
+        if constexpr (q4_notice_size > 0) {
             std::cout << "\n--- NOTICE ---\n";
             std::cout.write(reinterpret_cast<const char *>(q4_notice_data), (std::streamsize) q4_notice_size);
             if (q4_notice_data[q4_notice_size - 1] != '\n') {
@@ -3065,12 +3064,7 @@ int run(int argc, char ** argv) {
                 mopt.kv_resident = static_cast<uint32_t>(a.kv_resident);
             }
             // Wire --prefix-sharing and --kv-cold-dir (with env fallbacks MAYA_PREFIX_SHARING / MAYA_KV_COLD_DIR).
-            bool want_prefix_sharing = a.prefix_sharing;
-            if (!want_prefix_sharing) {
-                const int ps_env = maya::policy::parse_tri_flag(std::getenv("MAYA_PREFIX_SHARING"));
-                if (ps_env == 1) want_prefix_sharing = true;
-            }
-            mopt.prefix_sharing      = want_prefix_sharing;
+            mopt.prefix_sharing      = a.prefix_sharing.resolve(std::getenv("MAYA_PREFIX_SHARING"));
             mopt.engram_ram          = a.engram_ram;
             mopt.prefix_block_tokens = a.prefix_block_tokens;
             mopt.kv_cold_dir         = a.kv_cold_dir;
@@ -3080,11 +3074,16 @@ int run(int argc, char ** argv) {
                 }
             }
             mopt.kv_warm_cache_bytes = a.kv_warm_cache_bytes;
-            mopt.n_ctx        = a.max_context;
+            const auto mod_defaults = maya::policy::resolve_model_runtime_defaults(
+                mod_info.module_id, a.backend, a.repeatable, a.max_context, mod_info.n_ctx_train, a.quant_opt);
+            const int64_t mod_resolved_ctx =
+                a.max_context > 0 ? a.max_context : mod_defaults.default_context;
+            mopt.n_ctx        = mod_resolved_ctx;
             mopt.prefill_chunk = a.prefill_chunk;
             mopt.n_seq_max    = std::max(1, a.parallel);
             mopt.n_threads    = threads;
             mopt.repeatable   = a.repeatable;
+            mopt.indexer_quant = mod_defaults.indexer_quant;
             // Preserve typed K/V/tail/q8/q4_0/kvarn/nvfp4/rq4/seal4 without collapsing to f16.
             if (a.kv_explicit || a.kv_override.has_value()) {
                 const q4::kv_format k_fmt = a.kv_override ? a.kv_override->k
@@ -3097,14 +3096,15 @@ int run(int argc, char ** argv) {
                 mopt.kv_tail_tokens = a.kv_override ? a.kv_override->tail : a.kv_options.tail.value_or(0);
             } else if (a.backend != "cpu" &&
                        (mod_info.module_id == "glm53" || mod_info.module_id == "hy4" ||
-                        mod_info.module_id == "ds4" || mod_info.module_id == "ik2")) {
-                // Default GPU KV cache to f16 (matching --help and planner) when --kv is omitted,
-                // while keeping f32 under --repeatable. Mark kv_is_default so ds4 preserves its
-                // automatic small-VRAM mla_fp4 promotion (!ds4_kv_fmt_explicit_ && !repeatable_).
-                const std::string def_kv = a.repeatable ? "f32" : a.kv_k_resolved;
+                        mod_info.module_id == "ds4" || mod_info.module_id == "ik2" ||
+                        mod_info.module_id == "nemochonk")) {
+                // Apply V1.2.48-parity per-model GPU KV defaults when --kv is omitted (ik2=fp8,
+                // hy4=q8 at >=128K else f16, nemochonk=q8 at >=512K else f16, glm53=f16+int8 indexer,
+                // ds4=f16 with kv_is_default=true preserving small-VRAM mla_fp4 promotion; f32 when --repeatable).
+                const std::string def_kv = a.repeatable ? "f32" : mod_defaults.kv_format;
                 mopt.kv_type             = def_kv;
                 mopt.kv_k_type           = def_kv;
-                mopt.kv_v_type           = a.repeatable ? "f32" : a.kv_v_resolved;
+                mopt.kv_v_type           = def_kv;
                 mopt.kv_tail_tokens      = a.repeatable ? 0 : a.kv_tail_resolved;
                 mopt.kv_is_default       = true;
             }
@@ -3113,9 +3113,6 @@ int run(int argc, char ** argv) {
             // P1-04 / P1-05 / P1-07 + #1692: Unified capability-based drafting calibration (choose_drafting +
             // real factory + draft-ids workload + ONE shared resolve_final_drafting_policy) across single-slot
             // and --parallel > 1 for all capable drafters (built-in MTP, DFly2, DSpark, DFlash2, lookup).
-            const int64_t mod_resolved_ctx =
-                mopt.n_ctx > 0 ? mopt.n_ctx
-                               : std::max<int64_t>(16, std::min<int64_t>(32768, mod_info.n_ctx_train > 0 ? mod_info.n_ctx_train : 32768));
             const bool mod_cal_ctx_safe = maya::policy::draft_cal_persist_ctx_safe(mod_resolved_ctx, a.kv_resident > 0);
             const std::string candidate_mtp_path = !a.mtp.empty() ? a.mtp
                           : !a.dfly2_file.empty() ? a.dfly2_file
@@ -3165,8 +3162,11 @@ int run(int argc, char ** argv) {
                     mrq.mode = a.drafting;
                     // P1-07: Preserve forced remeasurement (--recalibrate) and auto calibration when draft-ids
                     // are supplied even if a draft asset (--mtp/--dfly2/--dspark) was provided!
+                    // #2531: Keep mrq.mode == "auto" on multi-GPU staged DS4 so choose_drafting() applies
+                    // evaluate_staged_verify_window_draft_guard() (verify_window < 2 -> mtp = false).
+                    const bool staged_ds4_multi = (mod_info.module_id == "ds4" && mopt.devices.size() > 1u);
                     if (mrq.mode == "auto" && !a.recalibrate && ids_path.empty() &&
-                        has_ext_source && a.parallel == 1) {
+                        has_ext_source && a.parallel == 1 && !staged_ds4_multi) {
                         mrq.mode = "mtp";
                     }
                 }
@@ -3243,10 +3243,16 @@ int run(int argc, char ** argv) {
                 mod_planned_exec = build_planned_execution_plan(
                     a, mcki, mod_resolved_ctx, mod_sel_devs.size(), mopt.layer_counts,
                     mod_planned_kv_res, mod_planned_ubatch);
-                if (!mod_planned_exec.kv_explicit && mopt.kv_type.empty() && a.backend != "cpu") {
-                    // Module selects its native default KV precision when --kv is omitted (e.g. f32 MLA KV).
-                    mod_planned_exec.kv_k_type.clear();
-                    mod_planned_exec.kv_v_type.clear();
+                if (!mod_planned_exec.kv_explicit && a.backend != "cpu") {
+                    if (mopt.kv_type.empty()) {
+                        // Module selects its native default KV precision when --kv is omitted (e.g. f32 MLA KV).
+                        mod_planned_exec.kv_k_type.clear();
+                        mod_planned_exec.kv_v_type.clear();
+                    } else {
+                        // Align planned KV types with model-specific V1 GPU KV defaults (e.g. ik2=fp8, hy4/nc=q8).
+                        mod_planned_exec.kv_k_type = mopt.kv_k_type;
+                        mod_planned_exec.kv_v_type = mopt.kv_v_type;
+                    }
                 }
                 has_mod_planned_exec = true;
                 // R4-P1-02 + P1-05: Build a clean plain 'off' baseline when try_mtp==false (NEVER copy require_mtp or mtp_path!).
@@ -3285,6 +3291,20 @@ int run(int argc, char ** argv) {
             } else {
                 // R6-P1-01 + P1-05: Resolve non-serve source availability explicitly (honoring --drafting off and --require-mtp)!
                 mod_dc = resolve_non_serve_drafting(a, mod_has_mtp);
+                // #2531: Under --drafting auto (without --require-mtp) on multi-GPU staged DS4,
+                // keep mtp=false when verify_window=0 on the staged pipeline; explicit modes stay enabled.
+                if (mod_dc.mtp && a.drafting == "auto" && !a.require_mtp &&
+                    mod_info.module_id == "ds4" && mopt.devices.size() > 1u) {
+                    const auto sguard = maya::policy::evaluate_staged_verify_window_draft_guard(
+                        "auto", false, /*verify_window=*/0, static_cast<int32_t>(mopt.devices.size()));
+                    if (!sguard.allow_mtp) {
+                        mod_dc.mtp = false;
+                        if (!mod_dc.lookup && !mod_dc.trained) {
+                            mod_dc.window = 0;
+                        }
+                        mod_dc.why = "--drafting auto: " + sguard.reason;
+                    }
+                }
             }
 
             {
@@ -3776,6 +3796,19 @@ int run(int argc, char ** argv) {
     } else if (hp.n_ctx_train > 0 && ctx > (int64_t) hp.n_ctx_train) {
         say(strf("maya-core: WARNING - --max-context %lld is above the trained context %u: positions past it may "
                  "not work", (long long) ctx, hp.n_ctx_train));
+    }
+
+    // V1.2.48 Qwen4-35B-A3B GPU default: int8 (q8) KV cache when --kv is omitted on non-repeatable GPU
+    // (tools/qwen4moe_setup.py DEFAULT_KV = "q8"; frees ~45% KV VRAM; f16 stays opt-in via --kv f16).
+    if (gpu != nullptr && !a.repeatable && !a.kv_explicit && !a.kv_override.has_value() &&
+        (hp.head_dim % 32u) == 0u) {
+        const auto q4_def = maya::policy::resolve_model_runtime_defaults(
+            "qwen4moe", a.backend, a.repeatable, ctx, hp.n_ctx_train, a.quant_opt);
+        if (q4_def.kv_format == "q8") {
+            a.kv            = "q8";
+            a.kv_k_resolved = "q8";
+            a.kv_v_resolved = "q8";
+        }
     }
 
     if (a.kv_override && (hp.head_dim != 256 || a.kv_override->tail > ctx)) {

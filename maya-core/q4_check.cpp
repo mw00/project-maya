@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/contract-gates.md
 // Spec: docs/maya-core/SPEC.md
 // Project Maya - Maya-Core
 //
@@ -19,6 +20,7 @@
 #include "q4_check.h"
 
 #include "q4_gguf.h"
+#include "q4_mmproj.h"
 
 #include <algorithm>
 #include <atomic>
@@ -5986,7 +5988,7 @@ bool is_approved_companion_dir_for_role(const std::string & dir_name, const std:
     const std::string low = fold_ascii_lower(dir_name);
     if (role == "mtp") return low == "mtp";
     if (role == "ple" || role == "engram") return low == "engram" || low == "ple";
-    if (role == "mmproj") return low == "mmproj";
+    if (role == "mmproj") return low == "mmproj" || low == "vision";
     if (role == "drafter" || role == "drafter_aux") {
         return low == "drafter" || low == "draft" || low == "dflash" ||
                low == "dfly2" || low == "dspark" || low == "eagle";
@@ -6036,6 +6038,20 @@ bool validate_local_member_location(const std::string & norm_rel,
     if (segs.size() == 1u) return true;
     // 3. Inside an approved sibling directory matching THIS companion's role (depth 2: <role_dir>/<file>)
     if (segs.size() == 2u && is_approved_companion_dir_for_role(segs[0], role)) return true;
+    // 4. Inside an approved companion subdirectory inside primary directory (e.g. Q4/vision/vision.json)
+    if (!prim_subdir.empty()) {
+        const auto p_segs = split_norm_segments(prim_subdir);
+        if (segs.size() == p_segs.size() + 2u) {
+            bool prefix_ok = true;
+            for (size_t i = 0; i < p_segs.size(); ++i) {
+                if (segs[i] != p_segs[i]) {
+                    prefix_ok = false;
+                    break;
+                }
+            }
+            if (prefix_ok && is_approved_companion_dir_for_role(segs[p_segs.size()], role)) return true;
+        }
+    }
     err_out = "companion '" + norm_rel + "' for role '" + role +
               "' is outside approved package locations (same directory, package root, or matching sibling directory)";
     return false;
@@ -6798,7 +6814,8 @@ bool probe_optional_rooted_file(const verified_os_handle & root_handle,
 
 bool is_companion_like_basename(const std::string & filename) {
     const std::string low = fold_ascii_lower(filename);
-    return starts_with(low, "mmproj") || starts_with(low, "mtp-") || low == "mtp.gguf" ||
+    return starts_with(low, "mmproj") || low == "vision.json" || low == "vision.bin" ||
+           starts_with(low, "mtp-") || low == "mtp.gguf" ||
            starts_with(low, "ple-") || starts_with(low, "drafter") || starts_with(low, "draft") ||
            starts_with(low, "dspark") || starts_with(low, "dflash") || starts_with(low, "dfly2");
 }
@@ -6838,6 +6855,140 @@ bool has_parent_traversal_or_control(const std::string & raw_p, std::string & er
     return false;
 }
 
+std::string resolve_mmproj_dir_to_vision_json(const std::string & raw_p) {
+    if (raw_p.empty()) return raw_p;
+    std::string trimmed = raw_p;
+    while (trimmed.size() > 1u &&
+           (trimmed.back() == '/' || trimmed.back() == '\\') &&
+           trimmed[trimmed.size() - 2u] != ':') {
+        trimmed.pop_back();
+    }
+    std::error_code ec;
+    const std::filesystem::path p = std::filesystem::u8path(trimmed);
+    const auto st                 = std::filesystem::symlink_status(p, ec);
+    if (!ec && std::filesystem::exists(st) && std::filesystem::is_directory(st) &&
+        !std::filesystem::is_symlink(st)) {
+        return path_u8(p / "vision.json");
+    }
+    return raw_p;
+}
+
+// Validates a rooted MoonViT mmproj companion (vision.json or vision.bin + sibling vision.json).
+// Sets handled_out = true when leaf_low ends with .json or .bin (so callers skip GGUF sniffing).
+bool validate_rooted_moonvit_mmproj(const verified_shard_member & vm,
+                                    const verified_os_handle & dir_handle,
+                                    const std::filesystem::path & dir_path,
+                                    const std::string & rel_prefix,
+                                    const std::string & leaf_low,
+                                    const std::string & display_name,
+                                    const char * msg_prefix,
+                                    bool & handled_out,
+                                    std::string & err_out) {
+    handled_out = false;
+    err_out.clear();
+    if (ends_with(leaf_low, ".json")) {
+        handled_out = true;
+        if (leaf_low != "vision.json") {
+            err_out = std::string(msg_prefix) + " JSON companion must be named vision.json: " + display_name;
+            return false;
+        }
+        std::string body, rerr;
+        if (!read_verified_member_bytes(vm, body, rerr, 8u * 1024u * 1024u)) {
+            err_out = std::string(msg_prefix) + " vision.json unreadable: " + rerr;
+            return false;
+        }
+        const std::string bin_rel = rel_prefix.empty() ? std::string("vision.bin") : (rel_prefix + "vision.bin");
+        file_identity bin_fid;
+        std::string bin_sha, berr;
+#if defined(_WIN32)
+        HANDLE bin_h = INVALID_HANDLE_VALUE;
+        const bool bin_ok = open_rooted_verify_win(
+            reinterpret_cast<HANDLE>(dir_handle.native_handle()),
+            dir_path, bin_rel, /*compute_hash=*/false, bin_fid, bin_sha, &bin_h, berr);
+        if (bin_h != INVALID_HANDLE_VALUE) CloseHandle(bin_h);
+#else
+        (void) dir_path;
+        int bin_fd = -1;
+        const bool bin_ok = open_rooted_verify_posix(
+            static_cast<int>(dir_handle.native_handle()),
+            bin_rel, /*compute_hash=*/false, bin_fid, bin_sha, &bin_fd, berr);
+        if (bin_fd >= 0) ::close(bin_fd);
+#endif
+        if (!bin_ok || !bin_fid.valid || bin_fid.size == 0u) {
+            err_out = std::string(msg_prefix) + " vision.json requires a valid non-empty sibling vision.bin: " +
+                      (berr.empty() ? bin_rel : berr);
+            return false;
+        }
+        std::string verr;
+        if (!validate_vision_json_manifest(body, bin_fid.size, verr)) {
+            err_out = std::string(msg_prefix) + " vision.json invalid: " + verr;
+            return false;
+        }
+        return true;
+    }
+    if (ends_with(leaf_low, ".bin")) {
+        handled_out = true;
+        if (leaf_low != "vision.bin") {
+            err_out = std::string(msg_prefix) + " binary companion must be named vision.bin: " + display_name;
+            return false;
+        }
+        if (vm.size == 0u) {
+            err_out = std::string(msg_prefix) + " vision.bin is empty: " + display_name;
+            return false;
+        }
+        const std::string json_rel = rel_prefix.empty() ? std::string("vision.json") : (rel_prefix + "vision.json");
+        file_identity json_fid;
+        std::string json_sha, jerr;
+        std::shared_ptr<verified_os_handle> jh;
+#if defined(_WIN32)
+        HANDLE json_h = INVALID_HANDLE_VALUE;
+        const bool json_ok = open_rooted_verify_win(
+            reinterpret_cast<HANDLE>(dir_handle.native_handle()),
+            dir_path, json_rel, /*compute_hash=*/false, json_fid, json_sha, &json_h, jerr);
+        if (json_ok && json_h != INVALID_HANDLE_VALUE) {
+            jh = verified_os_handle_factory::wrap(reinterpret_cast<intptr_t>(json_h));
+        } else if (json_h != INVALID_HANDLE_VALUE) {
+            CloseHandle(json_h);
+        }
+#else
+        (void) dir_path;
+        int json_fd = -1;
+        const bool json_ok = open_rooted_verify_posix(
+            static_cast<int>(dir_handle.native_handle()),
+            json_rel, /*compute_hash=*/false, json_fid, json_sha, &json_fd, jerr);
+        if (json_ok && json_fd >= 0) {
+            jh = verified_os_handle_factory::wrap(static_cast<intptr_t>(json_fd));
+        } else if (json_fd >= 0) {
+            ::close(json_fd);
+        }
+#endif
+        if (!json_ok || !json_fid.valid || !jh || !jh->valid() || json_fid.size == 0u) {
+            err_out = std::string(msg_prefix) + " vision.bin requires a valid non-empty sibling vision.json: " +
+                      (jerr.empty() ? json_rel : jerr);
+            return false;
+        }
+        constexpr uint64_t kMaxVisionJsonBytes = 8ull * 1024ull * 1024ull;
+        if (json_fid.size > kMaxVisionJsonBytes) {
+            err_out = std::string(msg_prefix) + " sibling vision.json exceeds size limit: " + json_rel;
+            return false;
+        }
+        std::vector<uint8_t> raw_json;
+        std::string rerr;
+        if (!read_verified_handle_range(*jh, json_fid.size, 0u, json_fid.size, raw_json, rerr)) {
+            err_out = std::string(msg_prefix) + " sibling vision.json unreadable: " + rerr;
+            return false;
+        }
+        const std::string body(reinterpret_cast<const char *>(raw_json.data()), raw_json.size());
+        std::string verr;
+        if (!validate_vision_json_manifest(body, vm.size, verr)) {
+            err_out = std::string(msg_prefix) + " vision.json invalid: " + verr;
+            return false;
+        }
+        return true;
+    }
+    return true;
+}
+
 bool validate_external_companion_format(const verified_shard_member & vm, std::string & err_out) {
     err_out.clear();
     if (!vm.handle || !vm.handle->valid()) {
@@ -6863,6 +7014,23 @@ bool validate_external_companion_format(const verified_shard_member & vm, std::s
         return true;
     }
     if (vm.role == "mmproj") {
+        if (ends_with(low_leaf, ".json") || ends_with(low_leaf, ".bin")) {
+            if (!vm.external_root_handle || !vm.external_root_handle->valid() || vm.external_root.empty()) {
+                err_out = "external mmproj companion lacks pinned parent directory handle: " + vm.external_leaf;
+                return false;
+            }
+            bool handled = false;
+            const std::filesystem::path ext_root_fs =
+#if defined(_WIN32)
+                std::filesystem::path(widen(vm.external_root));
+#else
+                std::filesystem::u8path(vm.external_root);
+#endif
+            const bool ok = validate_rooted_moonvit_mmproj(
+                vm, *vm.external_root_handle, ext_root_fs, /*rel_prefix=*/"", low_leaf, vm.external_leaf,
+                "external mmproj", handled, err_out);
+            if (handled) return ok;
+        }
         std::string merr;
         if (!verified_member_has_gguf_magic(vm, merr)) {
             err_out = merr.empty()
@@ -6961,13 +7129,14 @@ bool pin_external_companion_file(const std::string & raw_p,
         err_out = "role '" + role + "' is not permitted outside verified model root";
         return false;
     }
-    if (has_parent_traversal_or_control(raw_p, err_out)) {
+    const std::string eff_raw_p = (role == "mmproj") ? resolve_mmproj_dir_to_vision_json(raw_p) : raw_p;
+    if (has_parent_traversal_or_control(eff_raw_p, err_out)) {
         return false;
     }
     std::error_code ec;
-    const std::filesystem::path abs_p = std::filesystem::absolute(std::filesystem::u8path(raw_p), ec);
+    const std::filesystem::path abs_p = std::filesystem::absolute(std::filesystem::u8path(eff_raw_p), ec);
     if (ec || abs_p.empty()) {
-        err_out = "cannot resolve external companion path: " + raw_p;
+        err_out = "cannot resolve external companion path: " + eff_raw_p;
         return false;
     }
     const std::filesystem::path ext_dir = abs_p.parent_path();
@@ -7078,13 +7247,15 @@ verified_shard_set verify_local_model_files(const std::string & primary_path,
         return res;
     }
 
+    const std::string eff_mmproj_path = resolve_mmproj_dir_to_vision_json(mmproj_path);
+
     // N-P1-01: Resolve one approved package root supporting sibling MTP/, Q8_0/, engram/, drafter/
     // before opening any part, then validate EVERY candidate's own role and location individually!
     std::vector<std::pair<std::string, std::string>> role_companions;
     for (const auto & ep : extra_paths) role_companions.emplace_back(ep, "model");
     if (!ple_path.empty()) role_companions.emplace_back(ple_path, "ple");
     if (!mtp_path.empty()) role_companions.emplace_back(mtp_path, "mtp");
-    if (!mmproj_path.empty()) role_companions.emplace_back(mmproj_path, "mmproj");
+    if (!eff_mmproj_path.empty()) role_companions.emplace_back(eff_mmproj_path, "mmproj");
     if (!drafter_path.empty()) role_companions.emplace_back(drafter_path, "drafter");
     const bool check_auto_sibs = auto_pair_companions && (ple_path.empty() || mtp_path.empty());
     const std::filesystem::path root_dir =
@@ -7497,7 +7668,7 @@ verified_shard_set verify_local_model_files(const std::string & primary_path,
 
     if (!add_file_path(ple_path, "ple")) return res;
     if (!add_file_path(mtp_path, "mtp")) return res;
-    if (!add_file_path(mmproj_path, "mmproj")) return res;
+    if (!add_file_path(eff_mmproj_path, "mmproj")) return res;
     if (!add_file_path(drafter_path, "drafter")) return res;
     // P1-01: For non-GGUF DSpark XS2 drafters (.json / .bin pair), pin the paired sibling
     // file strictly inside the verified root as "drafter_aux" so downstream loaders NEVER reopen by path!
@@ -7876,6 +8047,19 @@ verified_shard_set verify_local_model_files(const std::string & primary_path,
         vm.sha256        = actual_sha;
         vm.identity      = fid;
         vm.handle        = std::move(mh);
+        if (vm.role == "mmproj") {
+            const size_t sl = vm.rel_path.rfind('/');
+            const std::string leaf_low =
+                fold_ascii_lower(sl == std::string::npos ? vm.rel_path : vm.rel_path.substr(sl + 1u));
+            const std::string rel_prefix = (sl == std::string::npos) ? std::string() : vm.rel_path.substr(0, sl + 1u);
+            bool handled = false;
+            std::string merr;
+            if (!validate_rooted_moonvit_mmproj(
+                    vm, *res.root_handle, root_dir, rel_prefix, leaf_low, vm.rel_path, "mmproj", handled, merr)) {
+                res.error = merr;
+                return res;
+            }
+        }
         res.members.push_back(std::move(vm));
     }
 
@@ -7931,10 +8115,11 @@ verified_shard_set verify_local_container_files(const std::string & container_pa
     }
     const bool is_dir = std::filesystem::is_directory(st);
     const std::filesystem::path base_dir = is_dir ? abs_p : abs_p.parent_path();
+    const std::string eff_mmproj_path = resolve_mmproj_dir_to_vision_json(mmproj_path);
     std::vector<std::pair<std::string, std::string>> role_companions;
     if (!ple_path.empty()) role_companions.emplace_back(ple_path, "ple");
     if (!mtp_path.empty()) role_companions.emplace_back(mtp_path, "mtp");
-    if (!mmproj_path.empty()) role_companions.emplace_back(mmproj_path, "mmproj");
+    if (!eff_mmproj_path.empty()) role_companions.emplace_back(eff_mmproj_path, "mmproj");
     if (!drafter_path.empty()) role_companions.emplace_back(drafter_path, "drafter");
     const std::filesystem::path root_dir =
         resolve_local_package_root(base_dir, role_companions, /*check_auto_sibling_dirs=*/false);
@@ -8033,7 +8218,7 @@ verified_shard_set verify_local_container_files(const std::string & container_pa
     // exclude those explicitly assigned members from the backbone list, and reject conflicting role assignments!
     if (!add_abs(ple_path, "ple")) return res;
     if (!add_abs(mtp_path, "mtp")) return res;
-    if (!add_abs(mmproj_path, "mmproj")) return res;
+    if (!add_abs(eff_mmproj_path, "mmproj")) return res;
     if (!add_abs(drafter_path, "drafter")) return res;
     if (!drafter_path.empty()) {
         const std::string dlow = fold_ascii_lower(drafter_path);
@@ -8246,6 +8431,19 @@ verified_shard_set verify_local_container_files(const std::string & container_pa
         vm.sha256   = actual_sha;
         vm.identity = fid;
         vm.handle   = std::move(mh);
+        if (vm.role == "mmproj") {
+            const size_t sl = vm.rel_path.rfind('/');
+            const std::string leaf_low =
+                fold_ascii_lower(sl == std::string::npos ? vm.rel_path : vm.rel_path.substr(sl + 1u));
+            const std::string rel_prefix = (sl == std::string::npos) ? std::string() : vm.rel_path.substr(0, sl + 1u);
+            bool handled = false;
+            std::string merr;
+            if (!validate_rooted_moonvit_mmproj(
+                    vm, *res.root_handle, root_dir, rel_prefix, leaf_low, vm.rel_path, "mmproj", handled, merr)) {
+                res.error = merr;
+                return res;
+            }
+        }
         res.members.push_back(std::move(vm));
     }
 

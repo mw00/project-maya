@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/gguf-quant-blocks.md
 // Project Maya - Maya-Core
 //
 // gpu/q4g_fitq.cu - CUDA, HIP, and CPU-emulation launchers for FITQ 1.0 kernels:
@@ -34,7 +35,7 @@
 
 namespace {
 
-inline int32_t q4g_fitq_cdiv128(int32_t v) {
+[[maybe_unused]] inline int32_t q4g_fitq_cdiv128(int32_t v) {
     return static_cast<int32_t>(q4_fitq_cdiv_i64(v, 128));
 }
 
@@ -2486,8 +2487,11 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
         int32_t * w_i8_buf    = nullptr;
         constexpr int32_t hip_dense_tn = 128;  // N-tile width of dense128x128 (at least one full output tile)
+        // Use hardware scheduling units (WGPs on RDNA, CUs on CDNA) so >80-CU discrete RDNA GPUs (e.g. 96 CU / 48 WGP)
+        // unlock dense128x128 whenever the grid saturates all scheduling units.
+        const int32_t hip_occ_units = (hw_sched_cu > 0) ? hw_sched_cu : eff_cu;
         const bool hip_dense_occ =
-            ((int64_t) (N / 128) * q4_fitq_cdiv_i64(a.T, 128) >= (int64_t) eff_cu);
+            ((int64_t) (N / 128) * q4_fitq_cdiv_i64(a.T, 128) >= (int64_t) hip_occ_units);
         if (use_hip_fused && a.T >= hip_dense_tn && hip_dense_occ && (K & 63) == 0 &&
             hip_smem_lim >= q4k_fitq_mma_amd_dense128x128_lds()) {
             const uint64_t need_w = q4g_fitq_align4((uint64_t) N * (uint64_t) (K / 4));
@@ -2538,7 +2542,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
                 rot_in == K &&
                 ((K == 2048 && (tn == 1 || (tn <= 4 && hip_large_discrete_rdna))) ||
                  (K == 4096 && tn == 1 && hip_large_discrete_rdna))) {
-                constexpr int32_t max_fused_wgs = 64;
+                const int32_t     max_fused_wgs = (hw_sched_cu > 64) ? hw_sched_cu : 64;
                 const int32_t     tc            = (tn <= 1) ? 1 : (tn <= 2 ? 2 : 4);
                 const int32_t     n_slabs       = N / 128;
                 const bool        has_sk        = (sk_view.acc_i32 != nullptr && sk_view.done_cnt != nullptr &&
@@ -3443,8 +3447,8 @@ void q4g_fitq_moe_up_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, ui
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
         if (rot_out == 128 && (w.n_out & 127) == 0 && (K & 15) == 0 &&
             q4g_fitq_amd_can_fuse_rot(K, rot_in, tn, is_shared)) {
-            constexpr int32_t max_fused_wgs = 64;
             const int32_t     sched_cu      = (caps != nullptr && caps->sched_units() > 0) ? caps->sched_units() : 32;
+            const int32_t     max_fused_wgs = (sched_cu > 64) ? sched_cu : 64;
             const size_t      hip_smem_lim  = q4g_fitq_amd_smem_lim(caps);
             const int32_t     n_slabs       = w.n_out / 128;
             const int32_t     tot_slabs     = n_slabs * slots;
@@ -4013,7 +4017,7 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
                 hip_done      = true;
                 hip_comb_done = can_fuse_comb;
             } else if (q4g_fitq_amd_can_fuse_rot(K, rot_in, tn, false)) {
-                constexpr int32_t max_fused_wgs = 64;
+                const int32_t     max_fused_wgs = (sched_cu > 64) ? sched_cu : 64;
                 const int32_t     max_sl =
                     (sk_view.acc_i32 != nullptr && sk_view.max_tc >= 1) ? sk_view.cap_slabs : 65536;
                 const int32_t     ks_plan = q4k_fitq_amd_plan_ks(E, slots, K, 1, caps, max_sl);
@@ -5106,16 +5110,31 @@ bool q4g_fitq_imma_tile128_ok(const q4a_moe & a, const q4_gpu_caps * caps) {
         (int64_t) a.T * (int64_t) a.k_il > 65535 || a.n_ff != 512 || a.down.fitq_rot_in != 512) {
         return false;
     }
-    if ((int64_t) a.T * (int64_t) a.k_il < 48ll * (int64_t) a.n_expert) {
+    const int64_t slots = (int64_t) a.T * (int64_t) a.k_il;
+    if (slots < 48ll * (int64_t) a.n_expert) {
         return false;
     }
     const int32_t N       = a.gate_up.n_out;
     const int32_t K       = a.gate_up.n_in;
     const int32_t rot_out = a.gate_up.fitq_rot_out > 1 ? a.gate_up.fitq_rot_out : 1;
     const int32_t d_rot   = a.down.fitq_rot_out > 1 ? a.down.fitq_rot_out : 1;
-    return static_cast<int64_t>(N) == 2ll * static_cast<int64_t>(a.n_ff) && (N & 127) == 0 && (K & 63) == 0 &&
-           (a.down.n_in & 63) == 0 && (a.down.n_out & 127) == 0 && rot_out <= 128 &&
-           ((rot_out & (rot_out - 1)) == 0) && d_rot <= 128 && ((d_rot & (d_rot - 1)) == 0);
+    if (!(static_cast<int64_t>(N) == 2ll * static_cast<int64_t>(a.n_ff) && (N & 127) == 0 && (K & 63) == 0 &&
+          (a.down.n_in & 63) == 0 && (a.down.n_out & 127) == 0 && rot_out <= 128 &&
+          ((rot_out & (rot_out - 1)) == 0) && d_rot <= 128 && ((d_rot & (d_rot - 1)) == 0))) {
+        return false;
+    }
+    // On >80-SM GPUs (scale_enabled && n_cu > 80), keep BN=128 only when tile128 launches enough CTAs to
+    // saturate all SMs (always true for Qwen4-35B-A3B with 256 experts -> >= 2048 CTAs; prevents underfill
+    // on low-expert MoEs when MAYA_Q4_GPU_N_SM_OVERRIDE=82/108/170 or on RTX 4090/5090).
+    if (caps->high_cu()) {
+        const int64_t n_m_gu    = static_cast<int64_t>(N) / 128ll;
+        const int64_t est_tiles = std::min<int64_t>(static_cast<int64_t>(a.n_tiles),
+                                                    static_cast<int64_t>(a.n_expert) + slots / 128ll);
+        if (n_m_gu * est_tiles < static_cast<int64_t>(caps->n_cu)) {
+            return false;
+        }
+    }
+    return true;
 #else
     (void) a;
     (void) caps;

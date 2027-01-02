@@ -84,8 +84,7 @@ def _advanced(ask, choose, say, settings, server, saved, paths):
     while True:
         raw = ask("Expert RAM limit in GiB (0 for disk only)", str(current.get("ram_gb", "auto")))
         if raw.lower() == "auto":
-            if "ram_gb" in current:
-                settings["ram_gb"] = None
+            settings["ram_gb"] = None
             break
         try:
             cli.validate_engine_flag_value("ram_gb", raw, require_nonempty=True)
@@ -177,6 +176,7 @@ def select_options(opts: BootstrapOptions, ui=None, launch_options=None) -> Boot
                                                        quant_id=opts.quant_id)
     local = opts.model_dir
     reuse = None
+    chose_download = False
     quant = opts.quant_id
     vision, drafter = opts.include_vision, opts.include_drafter
     if local is None and not opts.download_weights:
@@ -200,6 +200,8 @@ def select_options(opts: BootstrapOptions, ui=None, launch_options=None) -> Boot
                             say("Enter an existing file or folder.")
                 except Back:
                     continue
+            elif source == "download":
+                chose_download = True
             break
     if reuse:
         say(f"  {entry.display_name} / {quant or 'saved weights'}")
@@ -218,6 +220,10 @@ def select_options(opts: BootstrapOptions, ui=None, launch_options=None) -> Boot
             name = {"glm53": "DFlash2 (CC BY-NC-ND 4.0, non-commercial use only)",
                     "hy4": "DFly2", "ds4": "DSpark", "ik2": "DSpark"}.get(model, entry.drafter_kind.upper())
             drafter = yes(f"Include {name}?", model != "glm53")
+        if chose_download:
+            raw_dir = ask("Download folder", str(paths.models_dir)).strip("\"'")
+            if raw_dir:
+                paths = replace(paths, models_dir=Path(raw_dir).expanduser().resolve())
         plan = plan_download(model, quant, vision=vision, drafter=drafter)
         say(f"  {plan.size / 1e9:.2f} GB including companions in {paths.models_dir}")
     else:

@@ -616,9 +616,27 @@ void parse_safetensors_header(const shard_mapping & shard, uint32_t part_idx,
     }
 }
 
+std::string read_env_str(const char * name) {
+    if (!name || !*name) return {};
+#ifdef _WIN32
+    char buf[256];
+    const DWORD n = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+    if (n == 0u) return {};
+    if (n < static_cast<DWORD>(sizeof(buf))) return std::string(buf, static_cast<size_t>(n));
+    std::string out(static_cast<size_t>(n), '\0');
+    const DWORD n2 = GetEnvironmentVariableA(name, &out[0], n);
+    out.resize(static_cast<size_t>(n2));
+    return out;
+#else
+    const char * v = std::getenv(name);
+    return (v && *v) ? std::string(v) : std::string();
+#endif
+}
+
 struct exl3_view_backing final : exl3_backing {
     std::vector<std::unique_ptr<shard_mapping>> shards;
     std::deque<exl3_tensor_desc>                descs;
+    exl3_companions_desc                        companions;
 
     void release_shard_range_cache(uint32_t part, uint64_t off, uint64_t len) noexcept override {
         if (part >= shards.size() || !shards[part] || len == 0u) return;
@@ -674,6 +692,18 @@ uint32_t j_u32(const jval & obj, const char * key, uint32_t def = 0u) {
     const jval * v = obj.get(key);
     if (!v || !v->is_num()) return def;
     return v->d < 0.0 ? def : static_cast<uint32_t>(v->is_int ? v->i : static_cast<int64_t>(v->d));
+}
+
+uint64_t j_u64(const jval & obj, const char * key, uint64_t def = 0u) {
+    const jval * v = obj.get(key);
+    if (!v || !v->is_num()) return def;
+    return v->d < 0.0 ? def : static_cast<uint64_t>(v->is_int ? v->i : static_cast<int64_t>(v->d));
+}
+
+int32_t j_i32(const jval & obj, const char * key, int32_t def = -1) {
+    const jval * v = obj.get(key);
+    if (!v || !v->is_num()) return def;
+    return static_cast<int32_t>(v->is_int ? v->i : static_cast<int64_t>(v->d));
 }
 
 float j_f32(const jval & obj, const char * key, float def = 0.0f) {
@@ -823,13 +853,90 @@ struct exl3_view_builder {
     static std::unique_ptr<gguf_model_file> build(
         const std::string & dir,
         const std::function<bool(const std::string &, std::string &, size_t)> & read_file_fn,
-        const std::function<std::unique_ptr<shard_mapping>(const std::string &)> & open_shard_fn);
+        const std::function<std::unique_ptr<shard_mapping>(const std::string &)> & open_shard_fn,
+        const std::function<std::unique_ptr<shard_mapping>(const std::string &)> & try_open_optional_shard_fn);
+
+    static bool inspect_companions(const gguf_model_file & model, exl3_companions_desc & out) {
+        out = {};
+        if (!model.exl3_) return false;
+        const auto * bk = dynamic_cast<const exl3_view_backing *>(model.exl3_.get());
+        if (!bk) return false;
+        out = bk->companions;
+        return true;
+    }
 };
+
+bool exl3_parse_mtp_quant(const char * spec, bool allow_off, exl3_mtp_quant_policy & out,
+                          std::string * err_out) {
+    out = {};
+    out.requested = false;
+    out.ggml_type = T_EXL3;
+    out.tag       = "exl3";
+    if (err_out) err_out->clear();
+    if (spec == nullptr || *spec == '\0') return true;
+    std::string s(spec);
+    for (char & c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "none" || s == "off" || s == "0" || s == "exl3") {
+        if (allow_off) return true;
+        if (err_out) {
+            *err_out = "DS4_MTP_QUANT=" + s +
+                       " not supported when explicit quant required (use mxfp4, q2_k, iq2_xxs, iq2_xs, iq2_s, "
+                       "iq3_xxs, iq3_s, q3_k, or iq4_xs)";
+        }
+        return false;
+    }
+    if (s == "mxfp4" || s == "4") {
+        out = {true, T_MXFP4, "mxfp4"};
+        return true;
+    }
+    if (s == "q2_k" || s == "q2") {
+        out = {true, T_Q2_K, "q2_k"};
+        return true;
+    }
+    if (s == "iq2_xxs" || s == "iq2") {
+        out = {true, T_IQ2_XXS, "iq2_xxs"};
+        return true;
+    }
+    if (s == "iq2_xs") {
+        out = {true, T_IQ2_XS, "iq2_xs"};
+        return true;
+    }
+    if (s == "iq2_s") {
+        out = {true, T_IQ2_S, "iq2_s"};
+        return true;
+    }
+    if (s == "iq3_xxs") {
+        out = {true, T_IQ3_XXS, "iq3_xxs"};
+        return true;
+    }
+    if (s == "iq3_s") {
+        out = {true, T_IQ3_S, "iq3_s"};
+        return true;
+    }
+    if (s == "q3_k" || s == "q3") {
+        out = {true, T_Q3_K, "q3_k"};
+        return true;
+    }
+    if (s == "iq4_xs") {
+        out = {true, T_IQ4_XS, "iq4_xs"};
+        return true;
+    }
+    if (err_out) {
+        *err_out = "DS4_MTP_QUANT=" + s +
+                   " not supported (use mxfp4, q2_k, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, q3_k, or iq4_xs)";
+    }
+    return false;
+}
+
+bool exl3_inspect_companions(const gguf_model_file & model, exl3_companions_desc & out) {
+    return exl3_view_builder::inspect_companions(model, out);
+}
 
 std::unique_ptr<gguf_model_file> exl3_view_builder::build(
     const std::string & dir,
     const std::function<bool(const std::string &, std::string &, size_t)> & read_file_fn,
-    const std::function<std::unique_ptr<shard_mapping>(const std::string &)> & open_shard_fn) {
+    const std::function<std::unique_ptr<shard_mapping>(const std::string &)> & open_shard_fn,
+    const std::function<std::unique_ptr<shard_mapping>(const std::string &)> & try_open_optional_shard_fn) {
     std::string cfg_txt;
     if (!read_file_fn("config.json", cfg_txt, 8ull << 20)) {
         throw error(dir + ": cannot read config.json");
@@ -893,18 +1000,53 @@ std::unique_ptr<gguf_model_file> exl3_view_builder::build(
     exl3_view_backing & bk = *bk_ptr;
     exl3_view_builder vb{*f, bk};
 
-    // 2. Lazily map all shards and parse only their JSON headers.
+    // 2. Lazily map all backbone shards and parse only their JSON headers.
     std::unordered_map<std::string, st_entry> st_map;
     st_map.reserve(shard_names.size() * 4096u);
-    bk.shards.reserve(shard_names.size());
+    bk.shards.reserve(shard_names.size() + 2u);
+    std::vector<std::string> shard_rel_names;
+    shard_rel_names.reserve(shard_names.size() + 2u);
+    std::map<std::string, bool> loaded_shard_set;
     for (size_t i = 0; i < shard_names.size(); ++i) {
         auto sm = open_shard_fn(shard_names[i]);
         f->file_bytes_ += sm->size();
         f->part_paths_.push_back(sm->path());
         parse_safetensors_header(*sm, static_cast<uint32_t>(i), st_map);
         bk.shards.push_back(std::move(sm));
+        shard_rel_names.push_back(shard_names[i]);
+        loaded_shard_set[shard_names[i]] = true;
     }
-    f->n_backbone_files_ = f->part_paths_.size();
+    const size_t backbone_shard_count = bk.shards.size();
+    f->n_backbone_files_              = f->part_paths_.size();
+
+    // 2b. Discover and lazily map sibling Engram-BF16 shards (model-00047/00048-of-00048.safetensors,
+    //     either directly in the checkpoint root or under Engram-BF16/, matching the 1214 pins).
+    if (try_open_optional_shard_fn) {
+        static constexpr const char * k_engram_pair[2][2] = {
+            {"model-00047-of-00048.safetensors", "Engram-BF16/model-00047-of-00048.safetensors"},
+            {"model-00048-of-00048.safetensors", "Engram-BF16/model-00048-of-00048.safetensors"},
+        };
+        for (int sidx = 0; sidx < 2; ++sidx) {
+            if (loaded_shard_set.count(k_engram_pair[sidx][0]) ||
+                loaded_shard_set.count(k_engram_pair[sidx][1])) {
+                continue;
+            }
+            for (int variant = 0; variant < 2; ++variant) {
+                const std::string rel = k_engram_pair[sidx][variant];
+                auto sm = try_open_optional_shard_fn(rel);
+                if (!sm) continue;
+                const uint32_t part_idx = static_cast<uint32_t>(bk.shards.size());
+                f->file_bytes_ += sm->size();
+                f->part_paths_.push_back(sm->path());
+                parse_safetensors_header(*sm, part_idx, st_map);
+                bk.shards.push_back(std::move(sm));
+                shard_rel_names.push_back(rel);
+                bk.companions.engram.sibling_shards.push_back(rel);
+                loaded_shard_set[rel] = true;
+                break;
+            }
+        }
+    }
 
     // 3. Synthesize deepseek41 GGUF metadata KVs from config.json.
     const std::string p = "deepseek41.";
@@ -951,10 +1093,18 @@ std::unique_ptr<gguf_model_file> exl3_view_builder::build(
     vb.add_u32(p + "hyper_connection.count", hc_mult);
     vb.add_u32(p + "hyper_connection.sinkhorn_iterations", j_u32(tc, "hc_sinkhorn_iters", 20u));
     vb.add_f32(p + "hyper_connection.epsilon", j_f32(tc, "hc_eps", 1e-6f));
-    vb.add_u32(p + "engram.max_ngram_size", j_u32(tc, "engram_max_ngram_size", 4u));
-    vb.add_u32(p + "engram.head_count", j_u32(tc, "engram_n_heads", 8u));
-    vb.add_u32(p + "engram.head_dim", j_u32(tc, "engram_head_dim", 256u));
-    vb.add_u32(p + "engram.pad_token_id", j_u32(tc, "engram_pad_token_id", 2u));
+    const auto eg_lids = j_u32_arr(tc, "engram_layer_ids");
+    const bool has_exl3_engram = !eg_lids.empty() || !bk.companions.engram.sibling_shards.empty() ||
+                                 tc.get("engram_max_ngram_size") != nullptr ||
+                                 tc.get("engram_n_heads") != nullptr ||
+                                 tc.get("engram_head_dim") != nullptr ||
+                                 tc.get("engram_pad_token_id") != nullptr;
+    if (has_exl3_engram) {
+        vb.add_u32(p + "engram.max_ngram_size", j_u32(tc, "engram_max_ngram_size", 4u));
+        vb.add_u32(p + "engram.head_count", j_u32(tc, "engram_n_heads", 8u));
+        vb.add_u32(p + "engram.head_dim", j_u32(tc, "engram_head_dim", 256u));
+        vb.add_u32(p + "engram.pad_token_id", j_u32(tc, "engram_pad_token_id", 2u));
+    }
     vb.add_f32(p + "attention.layer_norm_rms_epsilon", j_f32(tc, "rms_norm_eps", 1e-20f));
     vb.add_f32(p + "rope.freq_base", j_f32(tc, "rope_theta", 10000.0f));
     vb.add_f32(p + "attention.compress_rope_freq_base", j_f32(tc, "compress_rope_theta", 160000.0f));
@@ -978,7 +1128,6 @@ std::unique_ptr<gguf_model_file> exl3_view_builder::build(
     if (compress_ratios.size() > n_layer) compress_ratios.resize(n_layer);
     const auto kv_srcs  = j_u32_arr(tc, "kv_source_layer_ids");
     const auto idx_srcs = j_u32_arr(tc, "index_source_layer_ids");
-    const auto eg_lids  = j_u32_arr(tc, "engram_layer_ids");
     if (!compress_ratios.empty()) vb.add_u32_arr(p + "attention.compress_ratios", compress_ratios);
     if (!kv_srcs.empty())         vb.add_u32_arr(p + "attention.kv_source_layers", kv_srcs);
     if (!idx_srcs.empty())        vb.add_u32_arr(p + "attention.indexer.source_layers", idx_srcs);
@@ -1271,8 +1420,22 @@ std::unique_ptr<gguf_model_file> exl3_view_builder::build(
             add_exl3_single(lp + "attn.indexer.wq_b", gp + "indexer.attn_q_b.weight", q_lora, ih * id, true);
         }
         if (has_id(eg_lids, il)) {
-            add_plain(lp + "engram.wkv.weight", gp + "engram_kv.weight", false);
-            add_plain(lp + "engram.q_weight", gp + "engram_gate.weight", false);
+            if (const st_entry * wkv_tr = find_st(lp + "engram.wkv.trellis");
+                wkv_tr && wkv_tr->shape.size() == 3u && wkv_tr->shape[0] > 0 && wkv_tr->shape[1] > 0) {
+                add_exl3_single(lp + "engram.wkv", gp + "engram_kv.weight",
+                                static_cast<uint32_t>(wkv_tr->shape[0] * 16),
+                                static_cast<uint32_t>(wkv_tr->shape[1] * 16), false);
+            } else {
+                add_plain(lp + "engram.wkv.weight", gp + "engram_kv.weight", false);
+            }
+            if (find_st(lp + "engram.gate.weight") != nullptr) {
+                add_plain(lp + "engram.gate.weight", gp + "engram_gate.weight", false);
+            } else {
+                add_plain(lp + "engram.q_weight", gp + "engram_gate.weight", false);
+            }
+            if (find_st(lp + "engram.embed.weight") != nullptr) {
+                add_plain(lp + "engram.embed.weight", gp + "engram_embd.weight", false);
+            }
         }
 
         // MoE router + shared experts + 3D routed experts stack.
@@ -1327,8 +1490,329 @@ std::unique_ptr<gguf_model_file> exl3_view_builder::build(
         add_exl3_experts("w2", gp + "ffn_down_exps.weight", n_ff, n_embd);
     }
 
-    f->notes_.push_back("loaded multi-shard HF safetensors EXL3 directory (" + std::to_string(shard_names.size()) +
-                        " shards, " + std::to_string(f->tensors_.size()) + " bound logical tensors)");
+    // 7. Bind companion metadata & zero-copy descriptors outside gguf_model_file::tensors_
+    //    (keeping inspect_model() unmapped_tensors == 0 while exposing full Engram-BF16,
+    //     in-shard mtp.* + DS4_MTP_QUANT, and vision.*/aligner.* bindings).
+    auto make_plain_view = [&](const std::string & st_name, exl3_plain_tensor & out, bool required) -> bool {
+        const st_entry * e = find_st(st_name);
+        if (!e) {
+            if (required) throw error("exl3 loader: missing required companion tensor " + st_name);
+            return false;
+        }
+        if (e->ggml_type >= T_COUNT) {
+            throw error("exl3 loader: unsupported dtype for companion tensor " + st_name);
+        }
+        out.name      = st_name;
+        out.ggml_type = e->ggml_type;
+        out.part      = e->part;
+        out.file_off  = e->file_off;
+        out.nbytes    = e->nbytes;
+        out.data      = e->data;
+        out.shape     = e->shape;
+        return true;
+    };
+
+    auto make_matrix_ref = [&](const std::string & base, uint32_t k, uint32_t n, exl3_matrix_ref & out,
+                               bool required) -> bool {
+        out = {};
+        exl3_piece pc{};
+        if (parse_exl3_piece(base, k, n, pc)) {
+            exl3_tensor_desc desc{};
+            desc.n_in     = k;
+            desc.n_out    = n;
+            desc.n_slices = 1u;
+            desc.k2       = pc.k2;
+            desc.codebook = pc.codebook;
+            desc.pieces.push_back(pc);
+            bk.descs.push_back(std::move(desc));
+            out.exl3 = &bk.descs.back();
+            return true;
+        }
+        if (make_plain_view(base + ".weight", out.plain, false)) {
+            return true;
+        }
+        if (required) throw error("exl3 loader: missing companion matrix " + base);
+        return false;
+    };
+
+    // 7a. Engram-BF16 companion table descriptors (sibling 47/48 or in-shard).
+    for (uint32_t il : eg_lids) {
+        const std::string lp = "layers." + std::to_string(il) + ".";
+        exl3_engram_layer_binding eb{};
+        eb.layer_id = il;
+        const bool has_emb = make_plain_view(lp + "engram.embed.weight", eb.embed_weight, false);
+        (void) make_plain_view(lp + "engram.embed.scale", eb.embed_scale, false);
+        (void) make_plain_view(lp + "engram.q_weight", eb.q_weight, false);
+        (void) make_plain_view(lp + "engram.k_weight", eb.k_weight, false);
+        (void) make_plain_view(lp + "engram.gate.weight", eb.gate_weight, false);
+        if (has_emb) {
+            eb.shard_part         = eb.embed_weight.part;
+            eb.from_sibling_shard = (eb.shard_part >= static_cast<uint32_t>(backbone_shard_count));
+            if (eb.shard_part < shard_rel_names.size()) {
+                eb.shard_rel_path = shard_rel_names[eb.shard_part];
+            }
+            bk.companions.engram.layers.push_back(std::move(eb));
+        }
+    }
+    vb.add_u32("exl3.engram.sibling_shard_count",
+               static_cast<uint32_t>(bk.companions.engram.sibling_shards.size()));
+    vb.add_u32("exl3.engram.bound_count", static_cast<uint32_t>(bk.companions.engram.layers.size()));
+
+    // 7b. In-shard MTP (DSpark) drafter layers + DS4_MTP_QUANT policy.
+    {
+        const std::string mtp_q_env = read_env_str("DS4_MTP_QUANT");
+        std::string qerr;
+        if (!exl3_parse_mtp_quant(mtp_q_env.empty() ? nullptr : mtp_q_env.c_str(), /*allow_off=*/true,
+                                  bk.companions.mtp.quant_policy, &qerr)) {
+            throw error("exl3 loader: " + qerr);
+        }
+        uint32_t n_mtp = 0u;
+        while (find_st("mtp." + std::to_string(n_mtp) + ".attn.wq_a.trellis") != nullptr ||
+               find_st("mtp." + std::to_string(n_mtp) + ".attn.wq_a.weight") != nullptr) {
+            ++n_mtp;
+        }
+        bk.companions.mtp.n_layers = n_mtp;
+        if (n_mtp > 0u) {
+            // mtp.0.main_proj can have input dim n_embd or 2*n_embd depending on checkpoint revision.
+            uint32_t mp_k = n_embd;
+            if (const st_entry * mptr = find_st("mtp.0.main_proj.trellis");
+                mptr && mptr->shape.size() == 3u && mptr->shape[0] > 0) {
+                mp_k = static_cast<uint32_t>(mptr->shape[0] * 16);
+            }
+            (void) make_matrix_ref("mtp.0.main_proj", mp_k, n_embd, bk.companions.mtp.main_proj, false);
+            (void) make_plain_view("mtp.0.main_norm.weight", bk.companions.mtp.main_norm, false);
+            const std::string zpre = "mtp." + std::to_string(n_mtp - 1u) + ".";
+            (void) make_plain_view(zpre + "norm.weight", bk.companions.mtp.final_norm, false);
+            (void) make_plain_view(zpre + "markov_head.embed.weight", bk.companions.mtp.markov_embed, false);
+            (void) make_plain_view(zpre + "markov_head.head.weight", bk.companions.mtp.markov_head, false);
+            (void) make_plain_view(zpre + "confidence_head.proj.weight", bk.companions.mtp.confidence_weight, false);
+            (void) make_plain_view(zpre + "confidence_head.proj.bias", bk.companions.mtp.confidence_bias, false);
+
+            bk.companions.mtp.layers.reserve(n_mtp);
+            for (uint32_t mi = 0; mi < n_mtp; ++mi) {
+                const std::string mp = "mtp." + std::to_string(mi) + ".";
+                exl3_mtp_layer_desc ml{};
+                ml.index = mi;
+                (void) make_plain_view(mp + "attn_norm.weight", ml.attn_norm, true);
+                (void) make_plain_view(mp + "ffn_norm.weight", ml.ffn_norm, true);
+                if (hc_mult > 1u) {
+                    (void) make_plain_view(mp + "hc_attn_fn", ml.hc_attn_fn, false);
+                    (void) make_plain_view(mp + "hc_attn_base", ml.hc_attn_base, false);
+                    (void) make_plain_view(mp + "hc_attn_scale", ml.hc_attn_scale, false);
+                    (void) make_plain_view(mp + "hc_ffn_fn", ml.hc_ffn_fn, false);
+                    (void) make_plain_view(mp + "hc_ffn_base", ml.hc_ffn_base, false);
+                    (void) make_plain_view(mp + "hc_ffn_scale", ml.hc_ffn_scale, false);
+                }
+                (void) make_matrix_ref(mp + "attn.wq_a", n_embd, q_lora, ml.attn_q_a, true);
+                (void) make_plain_view(mp + "attn.q_norm.weight", ml.attn_q_a_norm, true);
+                (void) make_matrix_ref(mp + "attn.wq_b", q_lora, qb_out, ml.attn_q_b, true);
+                (void) make_matrix_ref(mp + "attn.wkv", n_embd, head_dim, ml.attn_kv, true);
+                (void) make_plain_view(mp + "attn.kv_norm.weight", ml.attn_kv_a_norm, true);
+                (void) make_plain_view(mp + "attn.attn_sink", ml.attn_sinks, false);
+                if (o_lora > 0u && o_groups > 0u) {
+                    exl3_tensor_desc oa_desc{};
+                    oa_desc.n_in     = oa_per;
+                    oa_desc.n_out    = o_lora;
+                    oa_desc.n_slices = o_groups;
+                    oa_desc.pieces.resize(o_groups);
+                    bool ok_oa = true;
+                    for (uint32_t gi = 0; gi < o_groups; ++gi) {
+                        if (!parse_exl3_piece(mp + "attn.wo_a.slice." + std::to_string(gi),
+                                              oa_per, o_lora, oa_desc.pieces[gi])) {
+                            ok_oa = false;
+                            break;
+                        }
+                    }
+                    if (ok_oa) {
+                        oa_desc.k2       = oa_desc.pieces[0].k2;
+                        oa_desc.codebook = oa_desc.pieces[0].codebook;
+                        bk.descs.push_back(std::move(oa_desc));
+                        ml.attn_output_a.exl3 = &bk.descs.back();
+                        (void) make_matrix_ref(mp + "attn.wo_b", oa_tot, n_embd, ml.attn_output_b, true);
+                    } else {
+                        (void) make_matrix_ref(mp + "attn.wo", n_head * head_dim, n_embd, ml.attn_output, true);
+                    }
+                } else {
+                    (void) make_matrix_ref(mp + "attn.wo", n_head * head_dim, n_embd, ml.attn_output, true);
+                }
+
+                (void) make_plain_view(mp + "ffn.gate.weight", ml.ffn_gate_inp, false);
+                (void) make_plain_view(mp + "ffn.gate.bias", ml.exp_probs_b, false);
+                (void) make_plain_view(mp + "ffn.gate.bias_vl", ml.exp_probs_b_vl, false);
+                (void) make_matrix_ref(mp + "ffn.shared_experts.w1", n_embd, n_ff, ml.ffn_gate_shexp, false);
+                (void) make_matrix_ref(mp + "ffn.shared_experts.w3", n_embd, n_ff, ml.ffn_up_shexp, false);
+                (void) make_matrix_ref(mp + "ffn.shared_experts.w2", n_ff, n_embd, ml.ffn_down_shexp, false);
+
+                uint32_t m_exp = 0u;
+                while (find_st(mp + "ffn.experts." + std::to_string(m_exp) + ".w1.trellis") != nullptr ||
+                       find_st(mp + "ffn.experts." + std::to_string(m_exp) + ".w1.weight") != nullptr) {
+                    ++m_exp;
+                }
+                ml.n_routed_experts = m_exp;
+                if (m_exp > 0u) {
+                    const bool exl3_exp = find_st(mp + "ffn.experts.0.w1.trellis") != nullptr;
+                    if (exl3_exp) {
+                        auto bind_mtp_exps = [&](const char * w_suf, uint32_t k, uint32_t n) -> const exl3_tensor_desc * {
+                            exl3_tensor_desc ed{};
+                            ed.n_in     = k;
+                            ed.n_out    = n;
+                            ed.n_slices = m_exp;
+                            ed.pieces.resize(m_exp);
+                            uint32_t common_k2 = 0u;
+                            bool     mixed_k2  = false;
+                            for (uint32_t e = 0; e < m_exp; ++e) {
+                                const std::string eb = mp + "ffn.experts." + std::to_string(e) + "." + w_suf;
+                                if (!parse_exl3_piece(eb, k, n, ed.pieces[e])) {
+                                    throw error("exl3 loader: missing MTP routed expert EXL3 tensor " + eb);
+                                }
+                                if (e == 0u) common_k2 = ed.pieces[e].k2;
+                                else if (ed.pieces[e].k2 != common_k2) mixed_k2 = true;
+                            }
+                            ed.k2       = mixed_k2 ? 0u : common_k2;
+                            ed.codebook = ed.pieces[0].codebook;
+                            bk.descs.push_back(std::move(ed));
+                            return &bk.descs.back();
+                        };
+                        ml.ffn_gate_exps = bind_mtp_exps("w1", n_embd, n_ff);
+                        ml.ffn_up_exps   = bind_mtp_exps("w3", n_embd, n_ff);
+                        ml.ffn_down_exps = bind_mtp_exps("w2", n_ff, n_embd);
+                    } else {
+                        ml.ffn_gate_exps_plain.resize(m_exp);
+                        ml.ffn_up_exps_plain.resize(m_exp);
+                        ml.ffn_down_exps_plain.resize(m_exp);
+                        for (uint32_t e = 0; e < m_exp; ++e) {
+                            const std::string eb = mp + "ffn.experts." + std::to_string(e) + ".";
+                            (void) make_plain_view(eb + "w1.weight", ml.ffn_gate_exps_plain[e], true);
+                            (void) make_plain_view(eb + "w3.weight", ml.ffn_up_exps_plain[e], true);
+                            (void) make_plain_view(eb + "w2.weight", ml.ffn_down_exps_plain[e], true);
+                        }
+                    }
+                }
+                bk.companions.mtp.layers.push_back(std::move(ml));
+            }
+        }
+        vb.add_u32("exl3.mtp.layer_count", n_mtp);
+        vb.add_str("exl3.mtp.quant", bk.companions.mtp.quant_policy.tag);
+        vb.add_u32("exl3.mtp.quant_type", bk.companions.mtp.quant_policy.ggml_type);
+        if (!bk.companions.mtp.layers.empty()) {
+            vb.add_u32("exl3.mtp.expert_count", bk.companions.mtp.layers[0].n_routed_experts);
+        }
+    }
+
+    // 7c. In-shard Vision encoder & Aligner (vision.* / aligner.* / image_*).
+    {
+        const jval * vcfg_ptr = cfg.get("vision_config");
+        const jval & vc       = (vcfg_ptr && vcfg_ptr->is_obj()) ? *vcfg_ptr : cfg;
+        uint32_t     v_layers = (vcfg_ptr && vcfg_ptr->is_obj()) ? j_u32(vc, "num_hidden_layers", 0u) : 0u;
+        if (v_layers == 0u && find_st("vision.patch_embed.proj.weight") != nullptr) {
+            while (find_st("vision.blocks." + std::to_string(v_layers) + ".norm1.weight") != nullptr) {
+                ++v_layers;
+            }
+        }
+        if (v_layers > 0u && find_st("vision.patch_embed.proj.weight") != nullptr) {
+            auto & vbnd            = bk.companions.vision;
+            vbnd.n_layers          = v_layers;
+            vbnd.hidden_size       = j_u32(vc, "hidden_size", 1024u);
+            vbnd.num_heads         = j_u32(vc, "num_attention_heads", 16u);
+            vbnd.intermediate_size = j_u32(vc, "intermediate_size", 2816u);
+            vbnd.patch_size        = j_u32(vc, "patch_size", 14u);
+            vbnd.downsample_ratio  = j_u32(vc, "downsample_ratio", 3u);
+            vbnd.max_image_tokens  = j_u32(vc, "max_image_tokens", 1024u);
+            vbnd.rope_theta        = j_f32(vc, "rope_theta", 10000.0f);
+            vbnd.min_pixels        = j_u64(vc, "min_pixels", 0u);
+            vbnd.max_wh_ratio      = j_u32(vc, "max_wh_ratio", 0u);
+            vbnd.out_dim           = n_embd;
+            int32_t img_tok        = j_i32(cfg, "image_token_id", -1);
+            if (img_tok < 0) img_tok = j_i32(tc, "image_token_id", -1);
+            if (img_tok < 0) img_tok = j_i32(vc, "image_token_id", -1);
+            vbnd.image_token_id = img_tok;
+
+            const int64_t vd = static_cast<int64_t>(vbnd.hidden_size);
+            const int64_t vi = static_cast<int64_t>(vbnd.intermediate_size);
+            const int64_t vp = static_cast<int64_t>(vbnd.patch_size);
+            const int64_t vm = static_cast<int64_t>(vbnd.downsample_ratio);
+            const int64_t vo = static_cast<int64_t>(vbnd.out_dim);
+
+            auto check_shape = [](const exl3_plain_tensor & t, const std::vector<int64_t> & expect) {
+                if (t.shape != expect) {
+                    throw error("exl3 loader: vision tensor shape mismatch for " + t.name);
+                }
+            };
+
+            (void) make_plain_view("vision.patch_embed.proj.weight", vbnd.patch_embed_weight, true);
+            const std::vector<int64_t> pe_flat{vd, 3 * vp * vp};
+            const std::vector<int64_t> pe_conv{vd, 3, vp, vp};
+            if (vbnd.patch_embed_weight.shape != pe_flat && vbnd.patch_embed_weight.shape != pe_conv) {
+                throw error("exl3 loader: vision.patch_embed.proj.weight shape mismatch");
+            }
+            (void) make_plain_view("vision.patch_embed.proj.bias", vbnd.patch_embed_bias, true);
+            check_shape(vbnd.patch_embed_bias, {vd});
+            (void) make_plain_view("vision.norm.weight", vbnd.norm_weight, true);
+            check_shape(vbnd.norm_weight, {vd});
+            (void) make_plain_view("aligner.w1.weight", vbnd.aligner_w1_weight, true);
+            check_shape(vbnd.aligner_w1_weight, {vo, vd * vm * vm});
+            (void) make_plain_view("aligner.w1.bias", vbnd.aligner_w1_bias, true);
+            check_shape(vbnd.aligner_w1_bias, {vo});
+            (void) make_plain_view("aligner.w2.weight", vbnd.aligner_w2_weight, true);
+            check_shape(vbnd.aligner_w2_weight, {vo, vo});
+            (void) make_plain_view("aligner.w2.bias", vbnd.aligner_w2_bias, true);
+            check_shape(vbnd.aligner_w2_bias, {vo});
+            (void) make_plain_view("image_start", vbnd.image_start, false);
+            (void) make_plain_view("image_newline", vbnd.image_newline, false);
+            (void) make_plain_view("image_end", vbnd.image_end, false);
+
+            vbnd.blocks.reserve(v_layers);
+            for (uint32_t vl = 0; vl < v_layers; ++vl) {
+                const std::string vpfx = "vision.blocks." + std::to_string(vl) + ".";
+                exl3_vision_block_desc blk{};
+                blk.index = vl;
+                (void) make_plain_view(vpfx + "norm1.weight", blk.norm1, true);
+                check_shape(blk.norm1, {vd});
+                (void) make_plain_view(vpfx + "norm2.weight", blk.norm2, true);
+                check_shape(blk.norm2, {vd});
+                (void) make_plain_view(vpfx + "attn.wqkv.weight", blk.attn_qkv_weight, true);
+                check_shape(blk.attn_qkv_weight, {3 * vd, vd});
+                (void) make_plain_view(vpfx + "attn.wqkv.bias", blk.attn_qkv_bias, true);
+                check_shape(blk.attn_qkv_bias, {3 * vd});
+                (void) make_plain_view(vpfx + "attn.wo.weight", blk.attn_out_weight, true);
+                check_shape(blk.attn_out_weight, {vd, vd});
+                (void) make_plain_view(vpfx + "attn.wo.bias", blk.attn_out_bias, true);
+                check_shape(blk.attn_out_bias, {vd});
+                if (make_plain_view(vpfx + "mlp.w1.weight", blk.mlp_w1_weight, false)) {
+                    check_shape(blk.mlp_w1_weight, {2 * vi, vd});
+                } else {
+                    (void) make_plain_view(vpfx + "mlp.gate.weight", blk.mlp_gate_weight, true);
+                    check_shape(blk.mlp_gate_weight, {vi, vd});
+                    (void) make_plain_view(vpfx + "mlp.up.weight", blk.mlp_up_weight, true);
+                    check_shape(blk.mlp_up_weight, {vi, vd});
+                }
+                if (!make_plain_view(vpfx + "mlp.w2.weight", blk.mlp_w2_weight, false)) {
+                    (void) make_plain_view(vpfx + "mlp.down.weight", blk.mlp_w2_weight, true);
+                }
+                check_shape(blk.mlp_w2_weight, {vd, vi});
+                vbnd.blocks.push_back(std::move(blk));
+            }
+            vb.add_u32("exl3.vision.layer_count", vbnd.n_layers);
+            vb.add_u32("exl3.vision.hidden_size", vbnd.hidden_size);
+            vb.add_u32("exl3.vision.head_count", vbnd.num_heads);
+            vb.add_u32("exl3.vision.intermediate_size", vbnd.intermediate_size);
+            vb.add_u32("exl3.vision.patch_size", vbnd.patch_size);
+            vb.add_u32("exl3.vision.downsample_ratio", vbnd.downsample_ratio);
+            vb.add_u32("exl3.vision.max_image_tokens", vbnd.max_image_tokens);
+            vb.add_f32("exl3.vision.rope_theta", vbnd.rope_theta);
+            if (vbnd.image_token_id >= 0) {
+                vb.add_u32("exl3.vision.image_token_id", static_cast<uint32_t>(vbnd.image_token_id));
+            }
+        } else {
+            vb.add_u32("exl3.vision.layer_count", 0u);
+        }
+    }
+
+    f->notes_.push_back("loaded multi-shard HF safetensors EXL3 directory (" + std::to_string(bk.shards.size()) +
+                        " shards, " + std::to_string(f->tensors_.size()) + " bound logical tensors, " +
+                        std::to_string(bk.companions.engram.layers.size()) + " engram tables, " +
+                        std::to_string(bk.companions.mtp.n_layers) + " mtp layers, " +
+                        std::to_string(bk.companions.vision.n_layers) + " vision blocks)");
     f->exl3_ = std::move(bk_ptr);
     return f;
 }
@@ -1345,6 +1829,12 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open_exl3_safetensors(const st
         },
         [&dir](const std::string & name) -> std::unique_ptr<shard_mapping> {
             return shard_mapping::open(join_p(dir, name));
+        },
+        [&dir](const std::string & name) -> std::unique_ptr<shard_mapping> {
+            std::error_code ec;
+            const std::string full = join_p(dir, name);
+            if (!fs::is_regular_file(fs::u8path(full), ec) || ec) return nullptr;
+            return shard_mapping::open(full);
         });
 }
 
@@ -1374,12 +1864,16 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open_exl3_safetensors_verified
         prefix.empty() ? verified->verified_root
                        : (verified->verified_root + "/" + prefix.substr(0, prefix.size() - 1u));
 
-    auto find_verified = [&](const std::string & name) -> const check::verified_shard_member * {
+    auto find_verified = [&](const std::string & name, bool allow_companion_roles) -> const check::verified_shard_member * {
         std::string norm_sub, nerr;
         if (!check::normalize_relative_path(name, norm_sub, &nerr)) return nullptr;
         const std::string target_rel = prefix + norm_sub;
         for (const auto & mem : verified->members) {
-            if ((mem.role == "model" || mem.role == "metadata") && mem.rel_path == target_rel) return &mem;
+            const bool ok_role = (mem.role == "model" || mem.role == "metadata") ||
+                                 (allow_companion_roles &&
+                                  (mem.role == "engram" || mem.role == "ple" || mem.role == "side_table" ||
+                                   mem.role == "companion"));
+            if (ok_role && mem.rel_path == target_rel) return &mem;
         }
         return nullptr;
     };
@@ -1387,10 +1881,30 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open_exl3_safetensors_verified
     backing_immutability weakest_backing = backing_immutability::readonly_store_immutable;
     bool any_mapped_shard = false;
 
+    auto open_verified_member = [&](const check::verified_shard_member & mem) -> std::unique_ptr<shard_mapping> {
+        if (!mem.handle || !mem.handle->valid()) {
+            throw error("open_exl3_safetensors_verified: invalid verified handle for " + mem.rel_path);
+        }
+        const backing_immutability sb =
+            probe_verified_handle_durable_immutability(mem.handle->native_handle());
+        any_mapped_shard = true;
+        if (sb == backing_immutability::writable_external_backing) {
+            weakest_backing = backing_immutability::writable_external_backing;
+            if (require_lifetime_immutability) {
+                throw error("open_exl3_safetensors_verified: shard mapped from writable external backing "
+                            "(lifetime immutability unavailable): " + mem.rel_path);
+            }
+        }
+        return shard_mapping::from_verified_handle(
+            verified->verified_root + "/" + mem.rel_path,
+            mem.handle->duplicate_native_handle(),
+            mem.identity.dev_or_vol, mem.identity.ino_or_idx, mem.identity.size);
+    };
+
     auto f = exl3_view_builder::build(
         display_dir,
         [&](const std::string & name, std::string & out, size_t max_bytes) -> bool {
-            const auto * mem = find_verified(name);
+            const auto * mem = find_verified(name, false);
             if (!mem) return false;
             std::string rerr;
             if (!check::read_verified_member_bytes(*mem, out, rerr, max_bytes)) {
@@ -1399,24 +1913,16 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open_exl3_safetensors_verified
             return true;
         },
         [&](const std::string & name) -> std::unique_ptr<shard_mapping> {
-            const auto * mem = find_verified(name);
-            if (!mem || !mem->handle || !mem->handle->valid()) {
+            const auto * mem = find_verified(name, false);
+            if (!mem) {
                 throw error("open_exl3_safetensors_verified: shard missing from verified set: " + name);
             }
-            const backing_immutability sb =
-                probe_verified_handle_durable_immutability(mem->handle->native_handle());
-            any_mapped_shard = true;
-            if (sb == backing_immutability::writable_external_backing) {
-                weakest_backing = backing_immutability::writable_external_backing;
-                if (require_lifetime_immutability) {
-                    throw error("open_exl3_safetensors_verified: shard mapped from writable external backing "
-                                "(lifetime immutability unavailable): " + mem->rel_path);
-                }
-            }
-            return shard_mapping::from_verified_handle(
-                verified->verified_root + "/" + mem->rel_path,
-                mem->handle->duplicate_native_handle(),
-                mem->identity.dev_or_vol, mem->identity.ino_or_idx, mem->identity.size);
+            return open_verified_member(*mem);
+        },
+        [&](const std::string & name) -> std::unique_ptr<shard_mapping> {
+            const auto * mem = find_verified(name, true);
+            if (!mem) return nullptr;
+            return open_verified_member(*mem);
         });
     f->set_verified_proof(verified);
     f->set_container_immutability(any_mapped_shard ? weakest_backing

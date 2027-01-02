@@ -285,7 +285,7 @@ public:
         std::string nc_resolved_kv_fmt;
         if (bundle_.info.module_id == "nemochonk") {
             const auto kv_res = maya::policy::resolve_nemochonk_kv_format(
-                opt.kv_type, opt.kv_k_type, opt.kv_v_type, opt.repeatable);
+                opt.kv_type, opt.kv_k_type, opt.kv_v_type, opt.repeatable, 256ull, 256ull, 128ull, opt.n_ctx);
             if (!kv_res.ok) {
                 throw q4::error(kv_res.error);
             }
@@ -337,10 +337,19 @@ public:
             const bool sycl_full_wsl_pin =
                 (opt.backend_name == "sycl" && std::getenv("MAYA_SYCL_WSL_FULL_PIN") != nullptr);
             const uint64_t os_pin_cap = q4::os::pin_budget_for(os_mi, !sycl_full_wsl_pin).bytes;
+#if defined(_WIN32)
+            const bool win_hip_pageable = (opt.backend_name == "hip");
+            const uint64_t shared_ram_limit = maya::policy::resolve_ram_expert_budget(
+                win_hip_pageable ? q4::os::ram_tier_budget_for(os_mi, true).bytes : os_pin_cap,
+                opt.has_ram_cap, opt.ram_cap_bytes, std::getenv("MAYA_Q4_RAM_PIN_CAP_MIB"), -1, UINT64_MAX);
+            shared_ram_budget_ = std::make_shared<maya::exec::SharedRamBudget>(
+                shared_ram_limit, win_hip_pageable ? std::max(os_pin_cap, shared_ram_limit) : os_pin_cap);
+#else
             const uint64_t shared_ram_limit = maya::policy::resolve_ram_expert_budget(
                 os_pin_cap, opt.has_ram_cap, opt.ram_cap_bytes, std::getenv("MAYA_Q4_RAM_PIN_CAP_MIB"),
                 -1, UINT64_MAX);
             shared_ram_budget_ = std::make_shared<maya::exec::SharedRamBudget>(shared_ram_limit, os_pin_cap);
+#endif
             if (!opt.gpu_ops) {
                 throw q4::error("module " + bundle_.info.module_id + ": backend \"" + opt.backend_name +
                                 "\" is not available");
@@ -529,6 +538,13 @@ public:
                         probe->supports_lm_head_on_lead() && (bundle_.info.module_id != "ik2");
                     topo_in.allow_lm_head_on_lead = !effective_mtp && can_stage_head;
                     topo_in.ik2_has_attn_res      = ik2_has_attn_res;
+                    if (bundle_.info.module_id == "ds4" && !opt.mtp_path.empty()) {
+                        const auto ds = maya::draft::probe_external_drafter(opt.mtp_path);
+                        if (ds.kind == maya::draft::ExternalDrafterKind::DSparkXs2 ||
+                            ds.kind == maya::draft::ExternalDrafterKind::DSparkGguf) {
+                            topo_in.head_extra_bytes = ds.weight_bytes;
+                        }
+                    }
                     // Pre-allocation TP eligibility predicate (R1): vetoes ineligible TP degrees
                     // before any communicator or TP stage resources are allocated.
                     // P0-01: keep !effective_mtp veto for NemoChonk TP (covering both opt.mtp and
@@ -1040,6 +1056,14 @@ public:
                                     st->set_split_summary(split_summary_);
                                 }
                                 st->set_stage_roles(g.layer_begin, g.layer_end, is_first_grp, is_last_grp, holds_head);
+                                if (holds_head && !opt.mtp_path.empty()) {
+                                    const auto dsum = maya::draft::probe_external_drafter(opt.mtp_path);
+                                    if (dsum.kind == maya::draft::ExternalDrafterKind::DSparkXs2 ||
+                                        dsum.kind == maya::draft::ExternalDrafterKind::DSparkGguf) {
+                                        st->set_mtp_enabled(opt.mtp);
+                                        st->attach_dspark(opt.mtp_path);
+                                    }
+                                }
                                 stages_.push_back(std::move(st));
                                 stage_devs_.push_back(dev_i);
                                 stage_begins_.push_back(g.layer_begin);
@@ -1128,6 +1152,13 @@ public:
                                         st->set_mtp_enabled(true);
                                     } else {
                                         st->attach_mtp(opt.mtp_path);
+                                    }
+                                } else if (bundle_.info.module_id == "ds4") {
+                                    const auto dsum = maya::draft::probe_external_drafter(opt.mtp_path);
+                                    if (dsum.kind == maya::draft::ExternalDrafterKind::DSparkXs2 ||
+                                        dsum.kind == maya::draft::ExternalDrafterKind::DSparkGguf) {
+                                        st->set_mtp_enabled(opt.mtp);
+                                        st->attach_dspark(opt.mtp_path);
                                     }
                                 } else if (bundle_.info.module_id == "ik2") {
                                     throw std::runtime_error(
@@ -1393,6 +1424,9 @@ public:
                     bundle_.module, bundle_.instance.get(), *bundle_.source, *bundle_.binder,
                     bundle_.info.n_layer, bundle_.geom);
                 if (opt.max_layers > 0) cpu_->set_max_layers(opt.max_layers);
+                if (bundle_.info.module_id == "nemochonk" && nc_resolved_kv_fmt == "q8") {
+                    cpu_->set_kv_format(MAYA_KV_Q8);
+                }
                 bundle_.info.execution_mode = "cpu";
                 if (opt.prefix_sharing) {
                     maya::kv::PrefixBlockPoolConfig pcfg{};
@@ -1451,55 +1485,113 @@ public:
                 throw q4::error("module " + bundle_.info.module_id +
                                 " is text-only (vision=false): --mmproj is refused");
             }
-            std::unique_ptr<q4::gguf_model_file> mf;
-            try {
-                mf = q4::gguf_model_file::open(opt.mmproj_path);
-            } catch (const std::exception &e) {
-                throw q4::error("--mmproj: cannot open " + opt.mmproj_path + ": " + e.what());
+            auto ends_with_ci = [](const std::string &s, const char *suf) -> bool {
+                const size_t sl = std::strlen(suf);
+                if (s.size() < sl) return false;
+                for (size_t i = 0; i < sl; ++i) {
+                    const unsigned char a = static_cast<unsigned char>(s[s.size() - sl + i]);
+                    const unsigned char b = static_cast<unsigned char>(suf[i]);
+                    if (std::tolower(a) != std::tolower(b)) return false;
+                }
+                return true;
+            };
+            std::string trimmed_mm = opt.mmproj_path;
+            while (trimmed_mm.size() > 1u &&
+                   (trimmed_mm.back() == '/' || trimmed_mm.back() == '\\') &&
+                   trimmed_mm[trimmed_mm.size() - 2u] != ':') {
+                trimmed_mm.pop_back();
             }
-            std::string arch;
-            bool has_vis = false;
-            if (!mf->get("general.architecture", arch) || arch != "clip") {
-                throw q4::error("--mmproj: " + opt.mmproj_path + " is not a CLIP vision projector (arch=\"" + arch + "\")");
+            std::error_code mm_ec;
+            const std::filesystem::path mm_fs = std::filesystem::u8path(trimmed_mm);
+            const auto mm_st                  = std::filesystem::symlink_status(mm_fs, mm_ec);
+            const bool mm_is_json             = ends_with_ci(trimmed_mm, ".json");
+            const bool mm_is_dir              = (!mm_ec && std::filesystem::exists(mm_st) &&
+                                                 std::filesystem::is_directory(mm_st) &&
+                                                 !std::filesystem::is_symlink(mm_st));
+            bool mm_is_bin_with_json = false;
+            if (!mm_is_json && !mm_is_dir && ends_with_ci(trimmed_mm, ".bin")) {
+                std::error_code jec;
+                const auto jst = std::filesystem::symlink_status(mm_fs.parent_path() / "vision.json", jec);
+                if (!jec && (std::filesystem::exists(jst) || std::filesystem::is_symlink(jst))) {
+                    mm_is_bin_with_json = true;
+                }
             }
-            if (!mf->get("clip.has_vision_encoder", has_vis) || !has_vis) {
-                throw q4::error("--mmproj: " + opt.mmproj_path + " has no vision encoder");
-            }
-            std::string proj;
-            if (!mf->get("clip.vision.projector_type", proj)) mf->get("clip.projector_type", proj);
-            uint32_t proj_dim = 0, patch = 14, merge = 2, img_sz = 0;
-            mf->get("clip.vision.projection_dim", proj_dim);
-            mf->get("clip.vision.patch_size", patch);
-            mf->get("clip.vision.spatial_merge_size", merge);
-            mf->get("clip.vision.image_size", img_sz);
-            if (proj_dim > 0 && bundle_.info.n_embd > 0 && proj_dim != bundle_.info.n_embd) {
-                throw q4::error(strf("--mmproj: projection_dim %u does not match %s n_embd %u", proj_dim,
-                                     bundle_.info.module_id.c_str(), bundle_.info.n_embd));
-            }
-            if (patch == 0) patch = 14;
-            if (merge == 0) merge = 2;
-            const int32_t factor = static_cast<int32_t>(patch * merge);
-            bundle_.info.mmproj_loaded = true;
-            bundle_.info.mmproj_projector = proj.empty() ? "clip" : proj;
-            bundle_.info.vision_patch = static_cast<int32_t>(patch);
-            bundle_.info.vision_merge = static_cast<int32_t>(merge);
-            bundle_.info.vision_min_pixels = 8 * factor * factor;
-            bundle_.info.vision_max_pixels =
-                img_sz > 0 ? static_cast<int32_t>(img_sz * img_sz) : (4096 * factor * factor);
-            try {
+            if (mm_is_json || mm_is_dir || mm_is_bin_with_json) {
                 q4::mmproj_options mo{};
                 mo.n_embd_text = bundle_.info.n_embd;
-                mmproj_ = q4::mmproj::load(opt.mmproj_path, mo);
+                try {
+                    mmproj_ = q4::mmproj::load(opt.mmproj_path, mo);
+                } catch (const std::exception &e) {
+                    throw q4::error("--mmproj: cannot open " + opt.mmproj_path + ": " + e.what());
+                }
+                const auto &hp = mmproj_->hp();
+                if (hp.n_out > 0u && bundle_.info.n_embd > 0u && hp.n_out != bundle_.info.n_embd) {
+                    throw q4::error(strf("--mmproj: projection_dim %u does not match %s n_embd %u", hp.n_out,
+                                         bundle_.info.module_id.c_str(), bundle_.info.n_embd));
+                }
+                const uint32_t patch = hp.patch_size > 0u ? hp.patch_size : 14u;
+                const uint32_t merge = hp.n_merge > 0u ? hp.n_merge : 2u;
+                const int32_t factor = static_cast<int32_t>(patch * merge);
+                bundle_.info.mmproj_loaded     = true;
+                bundle_.info.mmproj_projector  = hp.projector.empty() ? "moonvit" : hp.projector;
+                bundle_.info.vision_patch      = static_cast<int32_t>(patch);
+                bundle_.info.vision_merge      = static_cast<int32_t>(merge);
+                bundle_.info.vision_min_pixels = hp.image_min_pixels > 0 ? hp.image_min_pixels : (8 * factor * factor);
+                bundle_.info.vision_max_pixels =
+                    hp.image_max_pixels > 0 ? hp.image_max_pixels : (4096 * factor * factor);
                 bundle_.info.mmproj = mmproj_;
                 bundle_.info.mmproj_error.clear();
-            } catch (const std::exception &e) {
-                mmproj_.reset();
-                bundle_.info.mmproj.reset();
-                bundle_.info.mmproj_error = e.what();
-                // Real multi-tensor projectors must surface load failures instead of silently passing.
-                // 1-tensor header fixtures (metadata-only tests) keep mmproj_loaded=true with mmproj_error set.
-                if (mf->tensors().size() > 1u) {
-                    bundle_.info.mmproj_loaded = false;
+            } else {
+                std::unique_ptr<q4::gguf_model_file> mf;
+                try {
+                    mf = q4::gguf_model_file::open(opt.mmproj_path);
+                } catch (const std::exception &e) {
+                    throw q4::error("--mmproj: cannot open " + opt.mmproj_path + ": " + e.what());
+                }
+                std::string arch;
+                bool has_vis = false;
+                if (!mf->get("general.architecture", arch) || arch != "clip") {
+                    throw q4::error("--mmproj: " + opt.mmproj_path + " is not a CLIP vision projector (arch=\"" + arch + "\")");
+                }
+                if (!mf->get("clip.has_vision_encoder", has_vis) || !has_vis) {
+                    throw q4::error("--mmproj: " + opt.mmproj_path + " has no vision encoder");
+                }
+                std::string proj;
+                if (!mf->get("clip.vision.projector_type", proj)) mf->get("clip.projector_type", proj);
+                uint32_t proj_dim = 0, patch = 14, merge = 2, img_sz = 0;
+                mf->get("clip.vision.projection_dim", proj_dim);
+                mf->get("clip.vision.patch_size", patch);
+                mf->get("clip.vision.spatial_merge_size", merge);
+                mf->get("clip.vision.image_size", img_sz);
+                if (proj_dim > 0 && bundle_.info.n_embd > 0 && proj_dim != bundle_.info.n_embd) {
+                    throw q4::error(strf("--mmproj: projection_dim %u does not match %s n_embd %u", proj_dim,
+                                         bundle_.info.module_id.c_str(), bundle_.info.n_embd));
+                }
+                if (patch == 0) patch = 14;
+                if (merge == 0) merge = 2;
+                const int32_t factor = static_cast<int32_t>(patch * merge);
+                bundle_.info.mmproj_loaded = true;
+                bundle_.info.mmproj_projector = proj.empty() ? "clip" : proj;
+                bundle_.info.vision_patch = static_cast<int32_t>(patch);
+                bundle_.info.vision_merge = static_cast<int32_t>(merge);
+                bundle_.info.vision_min_pixels = 8 * factor * factor;
+                bundle_.info.vision_max_pixels =
+                    img_sz > 0 ? static_cast<int32_t>(img_sz * img_sz) : (4096 * factor * factor);
+                try {
+                    q4::mmproj_options mo{};
+                    mo.n_embd_text = bundle_.info.n_embd;
+                    mmproj_ = q4::mmproj::load(opt.mmproj_path, mo);
+                    bundle_.info.mmproj = mmproj_;
+                    bundle_.info.mmproj_error.clear();
+                } catch (const std::exception &e) {
+                    mmproj_.reset();
+                    bundle_.info.mmproj.reset();
+                    bundle_.info.mmproj_error = e.what();
+                    // Real multi-tensor projectors must surface load failures instead of silently passing.
+                    // 1-tensor header fixtures (metadata-only tests) keep mmproj_loaded=true with mmproj_error set.
+                    if (mf->tensors().size() > 1u) {
+                        bundle_.info.mmproj_loaded = false;
+                    }
                 }
             }
         }
@@ -1573,7 +1665,8 @@ public:
         info_.n_threads = std::max(1, opt.n_threads);
         seqs_.assign(static_cast<size_t>(info_.n_seq_max), seq_slot{});
         info_.kv_type = gpu_ ? maya::kv::GpuStore::format_name(gpu_->kv_format())
-                             : (!stages_.empty() ? maya::kv::GpuStore::format_name(stages_.front()->kv_format()) : "f32");
+                             : (!stages_.empty() ? maya::kv::GpuStore::format_name(stages_.front()->kv_format())
+                                                 : (cpu_ ? maya::kv::GpuStore::format_name(cpu_->kv_format()) : "f32"));
         info_.gpus = hy4_expert_helper_active_ ? 2 : (!stages_.empty() ? static_cast<int>(stages_.size()) : (use_gpu ? 1 : 0));
         info_.experts_total =
             gpu_ ? gpu_->trunk_expert_count()
@@ -1681,8 +1774,23 @@ public:
     }
 
     ~plugin_backend() override {
+#if defined(_WIN32)
+        q4_dev_ops * ka_ops = shared_ops_ ? shared_ops_.get()
+                                          : (gpu_ ? &gpu_->ledger_dev_ops() : nullptr);
+        win_d0_ka_.release(ka_ops);
+#endif
         maya::exec::retire_local_unusable_owner_token(unusable_owner_token_);
     }
+
+#if defined(_WIN32)
+    void win_idle_keepalive() override {
+        q4_dev_ops * ka_ops = shared_ops_ ? shared_ops_.get()
+                                          : (gpu_ ? &gpu_->ledger_dev_ops() : nullptr);
+        if (ka_ops != nullptr) {
+            (void) win_d0_ka_.pulse(*ka_ops);
+        }
+    }
+#endif
 
     const q4::backend_info &info() const override {
         sync_hy4_helper_state();
@@ -2256,6 +2364,21 @@ public:
                 }
                 arm_cancel_snapshot();
                 int64_t take = want_all ? 1 : std::min<int64_t>(step_cap, in.n - done);
+                uint32_t pipe_chunk = 0u;
+                if (!stages_.empty() && stages_.size() == 2u && !want_all && !opt.cancel &&
+                    next_snap >= opt.snap_at.size() && !glm53_tp_active_ && !ds4_tp_active_ &&
+                    !nc_tp_active_ && !hy4_tp_active_ && !lm_head_on_lead_ &&
+                    stages_.front()->is_glm53_real()) {
+                    int64_t eff_pc = std::min<int64_t>(step_cap, 2048);
+                    if (const char *pe = std::getenv("MAYA_Q4_PIPELINE_CHUNK")) {
+                        const int v = std::atoi(pe);
+                        if (v >= 256 && v <= 2048) eff_pc = v;
+                    }
+                    if (eff_pc >= 256 && (in.n - done) > eff_pc) {
+                        take       = in.n - done;
+                        pipe_chunk = static_cast<uint32_t>(eff_pc);
+                    }
+                }
                 if (next_snap < opt.snap_at.size()) {
                     const int64_t to_snap = opt.snap_at[next_snap] - (base_len + done);
                     if (to_snap > 0 && to_snap < take) take = to_snap;
@@ -2280,7 +2403,7 @@ public:
                         std::vector<float> row;
                         const bool need_row = (want_all && opt.logits_out != nullptr) || (want_last && is_final);
                         run_multigpu_step(ubuf.data(), static_cast<uint32_t>(take), /*want_argmax=*/false,
-                                          /*want_logits=*/need_row, nullptr, need_row ? &row : nullptr);
+                                          /*want_logits=*/need_row, nullptr, need_row ? &row : nullptr, pipe_chunk);
                         if (want_all && opt.logits_out) {
                             opt.logits_out->insert(opt.logits_out->end(), row.begin(), row.end());
                             if (opt.argmax_out) {
@@ -3768,6 +3891,53 @@ private:
             } else {
                 for (auto &st : stages_) st->preload_weights();
             }
+            if (bundle_.info.module_id == "hy4" && !hy4_tp_active_ && !hy4_expert_helper_active_ &&
+                stages_.size() >= 2u && shared_ops_) {
+                const char *lend_env = std::getenv("MAYA_HY4_LEND");
+                const char *lend_old = std::getenv("HY4_LEND");
+                const char *eff_env  = (lend_env != nullptr) ? lend_env : lend_old;
+                const bool  peer_lend_off =
+                    (eff_env && (std::strcmp(eff_env, "0") == 0 || std::strcmp(eff_env, "off") == 0));
+                const bool peer_lend_force =
+                    (eff_env && !peer_lend_off && std::atoi(eff_env) != 0);
+                if (!peer_lend_off) {
+                    // Cross-card Hy4 expert VRAM lending: if a pipeline stage spills routed experts to
+                    // CPU RAM while a sibling GPU has spare free VRAM, lend whole-layer cold experts to
+                    // the peer GPU while preserving >= max(1 GiB, 10% total) headroom on the lender.
+                    // Auto-enables when RAM overflow exceeds 20% of stage experts (or unconditionally
+                    // when MAYA_HY4_LEND=1) so low-spill stages do not add unnecessary P2P hops.
+                    const uint32_t lend_plan_t = 512u;
+                    for (size_t s = 0; s < stages_.size(); ++s) {
+                        if (!stages_[s] || !stages_[s]->hy4_has_ram_experts() ||
+                            stages_[s]->hy4_expert_helper_active()) {
+                            continue;
+                        }
+                        const uint64_t ram_e  = stages_[s]->hy4_ram_expert_count();
+                        const uint64_t vram_e = stages_[s]->hy4_vram_expert_count();
+                        if (!peer_lend_force && (ram_e * 4ull <= vram_e)) {
+                            continue;
+                        }
+                        int      best_peer_dev  = -1;
+                        uint64_t best_peer_free = 0ull;
+                        uint64_t best_peer_tot  = 0ull;
+                        for (size_t p = 0; p < stages_.size(); ++p) {
+                            if (p == s || stage_devs_[p] == stage_devs_[s]) continue;
+                            if (stages_[p] && stages_[p]->hy4_has_ram_experts()) continue;
+                            const q4_dev_info pdi     = shared_ops_->info(stage_devs_[p]);
+                            const uint64_t    reserve = std::max<uint64_t>(1024ull << 20, pdi.mem_total / 10u);
+                            if (pdi.mem_free > reserve + (256ull << 20) && pdi.mem_free > best_peer_free) {
+                                best_peer_dev  = stage_devs_[p];
+                                best_peer_free = pdi.mem_free;
+                                best_peer_tot  = pdi.mem_total;
+                            }
+                        }
+                        if (best_peer_dev >= 0) {
+                            const uint64_t reserve = std::max<uint64_t>(1024ull << 20, best_peer_tot / 10u);
+                            (void) stages_[s]->hy4_lend_cold_experts_to_peer(best_peer_dev, reserve, lend_plan_t);
+                        }
+                    }
+                }
+            }
             if (ds4_tp_active_) {
                 for (const auto &g : ds4_tp_groups_) {
                     if (g.rank_count >= 2u) {
@@ -4006,7 +4176,7 @@ private:
     }
 
     void run_multigpu_step(const uint32_t *tokens, uint32_t count, bool want_argmax, bool want_logits,
-                           uint32_t *argmax_out, std::vector<float> *logits_out) {
+                           uint32_t *argmax_out, std::vector<float> *logits_out, uint32_t pipeline_chunk = 0u) {
         ensure_cold_uploaded_and_maybe_unmap();
         const uint64_t tp_coord_gen = tp_graph_coord_ ? tp_graph_coord_->generation() : 0u;
         if (ds4_tp_active_) {
@@ -4062,6 +4232,7 @@ private:
         exec_opt.lm_head_on_lead      = lm_head_on_lead_;
         exec_opt.ds4_cand_stage       = ds4_cand_stage_;
         exec_opt.sync_yoco_kv         = true;
+        exec_opt.pipeline_chunk       = pipeline_chunk;
 
         maya::e2e::run_multistage_step(*shared_ops_, raw_stages, stage_devs_, tokens, count, want_argmax, want_logits,
                                        argmax_out, logits_out, exec_opt);
@@ -4373,6 +4544,9 @@ private:
     bool active_model_slot_valid_ = false;
     mutable std::vector<std::vector<uint8_t>> fixed_stage_scratch_;
     uint64_t unusable_owner_token_ = maya::exec::allocate_owner_lifetime_token();
+#if defined(_WIN32)
+    q4_win_hip_d0_keepalive win_d0_ka_;
+#endif
 };
 
 }  // namespace

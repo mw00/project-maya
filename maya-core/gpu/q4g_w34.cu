@@ -1448,8 +1448,9 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hy4_moe_gu_clamp_q4_0
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hy4_moe_gu_clamp_q4_0_preq_entry(const q4a_hy4 a) {
     q4k_hy4_moe_gu_clamp_q4_0_preq_body<NT>(q4_item(), a);
 }
-template <int NT, uint32_t TYPE> __global__ void Q4_CUDA_LB(NT, 2) q4k_hy4_moe_gu_clamp_iq_fast_entry(const q4a_hy4 a) {
-    q4k_hy4_moe_gu_clamp_iq_fast_body<NT, TYPE>(q4_item(), a);
+template <int NT, uint32_t TYPE, bool GROUPED = true, int MAX_NB = 256>
+__global__ void Q4_CUDA_LB(NT, GROUPED ? 2 : 4) q4k_hy4_moe_gu_clamp_iq_fast_entry(const q4a_hy4 a) {
+    q4k_hy4_moe_gu_clamp_iq_fast_body<NT, TYPE, GROUPED, MAX_NB>(q4_item(), a);
 }
 template <int NT, int LANES> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hy4_head_mm_q8_0_fast_entry(const q4a_hy4 a) {
     q4k_hy4_head_mm_q8_0_fast_body<NT, LANES>(q4_item(), a);
@@ -1465,6 +1466,10 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hy4_head_mm_kquant_prefill_entry(const 
 }
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hy4_ix_score_fast_entry(const q4a_hy4 a) {
     q4k_hy4_ix_score_fast_body<NT>(q4_item(), a);
+}
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hy4_ix_select_fast_entry(const q4a_hy4 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hy4_ix_select_fast_body<NT>(q4_item(), lds, a);
 }
 __global__ void Q4_LAUNCH_BOUNDS(32) q4k_hy4_moe_route_warp32_entry(const q4a_hy4 a) {
     q4k_hy4_moe_route_warp32_body(q4_item(), a);
@@ -1510,6 +1515,11 @@ template <int NT>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hy4_mla_prefill_volta_tc_entry(const q4a_hy4 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_hy4_mla_prefill_volta_tc_body<NT>(q4_item(), lds, a);
+}
+template <int NT>
+__global__ void Q4_CUDA_LB(NT, 1) q4k_hy4_mla_decode_tc_p1_entry(const q4a_hy4 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hy4_mla_decode_tc_p1_body<NT>(q4_item(), lds, a);
 }
 #if defined(Q4_GPU_CUDA)
 #if !defined(Q4_GPU_EMU)
@@ -1580,6 +1590,47 @@ bool q4g_hy4_mla_volta_tc_ready() {
         }
     }
 
+    if (live_gen != 0u && dev < 64) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        configured[dev].ctx_gen = live_gen;
+        configured[dev].fn      = fn_ptr;
+        configured[dev].state   = ok ? 2 : 1;
+    }
+    return ok;
+}
+bool q4g_hy4_mla_decode_tc_ready() {
+    static const bool enabled = []() -> bool {
+        const char * e = std::getenv("MAYA_HY4_ATTN_TC");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    if (!enabled) return false;
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) return false;
+    const void * const fn_ptr   = (const void *) &q4k_hy4_mla_decode_tc_p1_entry<q4k_hy4_nt>;
+    const size_t       tc_lds   = q4k_hy4_mla_decode_tc_lds();
+    const uint64_t     live_gen = q4g_peer_context_generation();
+    struct tc_cache_slot {
+        uint64_t     ctx_gen = 0u;
+        const void * fn      = nullptr;
+        int          state   = 0;
+    };
+    static std::mutex    cache_mu;
+    static tc_cache_slot configured[64];
+    if (live_gen != 0u && dev < 64) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        if (configured[dev].ctx_gen == live_gen && configured[dev].fn == fn_ptr && configured[dev].state != 0) {
+            return configured[dev].state == 2;
+        }
+    }
+    bool ok = q4g_cuda_kernel_capable_range_dev(dev, fn_ptr, 70, 0, tc_lds, q4k_hy4_nt);
+    if (ok) {
+        const q4g_error_t se = Q4G(FuncSetAttribute)(
+            fn_ptr, Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) tc_lds);
+        if (se != Q4G(Success)) {
+            ok = false;
+            (void) Q4G(GetLastError)();
+        }
+    }
     if (live_gen != 0u && dev < 64) {
         std::lock_guard<std::mutex> lk(cache_mu);
         configured[dev].ctx_gen = live_gen;
@@ -1963,6 +2014,13 @@ void q4g_hy4_ext(q4g_stream_t s, const q4a_hy4 & a, bool fast_mode, bool prompt_
             if (a.KPOOL < 2 || a.top_pools < 0 || a.ldk <= 0 || !a.sel_idx || !a.sel_nk) {
                 throw q4::error("hy4_ext: ix_select invalid args");
             }
+#if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
+            if (a.top_pools > 0 && a.top_pools <= 512) {
+                Q4_LAUNCH((&q4k_hy4_ix_select_fast_entry<NT>), dim3((unsigned) a.T), dim3(NT),
+                          q4k_hy4_ix_select_fast_lds(), s, a);
+                break;
+            }
+#endif
             const size_t lds = (size_t) NT * (sizeof(float) + sizeof(int32_t));
             Q4_LAUNCH((&q4k_hy4_ix_select_entry<NT>), dim3((unsigned) a.T), dim3(NT), lds, s, a);
             break;
@@ -2019,13 +2077,12 @@ void q4g_hy4_ext(q4g_stream_t s, const q4a_hy4 & a, bool fast_mode, bool prompt_
             }
 #endif
 #if defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA) || defined(Q4_GPU_EMU)
-            // B09: Restrict Split-K fast path strictly to verified/sized scratch capacity >= T * H * eff_splits * 516
-            // floats AND 16-byte alignment on BOTH scratch and output and decode-sized T <= 16. Unknown capacity
-            // (scratch_bytes == 0) or undersized/unaligned buffers fall through cleanly to decode_fast (zero scratch).
-            const bool splitk_shape_ok = (fast_mode && a.KL == 512 && a.ROT >= 0 && a.ROT <= 64 && a.T <= 16 &&
-                                          (a.kv_fmt == 0 || a.kv_fmt == 1 || a.kv_fmt == 3) &&
-                                          (a.H == 4 || a.H == 8));
-            const uint64_t eff_splits = (a.H == 4) ? 32ull : 24ull;
+            // B09: Restrict Split-K / HMMA TC fast path strictly to verified/sized scratch capacity
+            // >= T * H * eff_splits * 516 floats AND 16-byte alignment on BOTH scratch and output and T <= 16.
+            const int      ns_ctas         = q4k_hy4_mla_splitk_ns_ctas(a.H, a.T);
+            const bool     splitk_shape_ok = (fast_mode && a.KL == 512 && a.ROT >= 0 && a.ROT <= 64 && a.T <= 16 &&
+                                              (a.kv_fmt == 0 || a.kv_fmt == 1 || a.kv_fmt == 3) && ns_ctas > 0);
+            const uint64_t eff_splits      = splitk_shape_ok ? q4k_hy4_mla_splitk_eff_splits(a.H, a.T) : 0ull;
             const uint64_t need_splitk_bytes =
                 splitk_shape_ok ? ((uint64_t) a.T * (uint64_t) a.H * eff_splits * 516ull * sizeof(float)) : UINT64_MAX;
             const bool splitk_aligned16 = (a.scratch != nullptr) &&
@@ -2034,12 +2091,22 @@ void q4g_hy4_ext(q4g_stream_t s, const q4a_hy4 & a, bool fast_mode, bool prompt_
             const bool splitk_sized = (scratch_bytes > 0u) && (static_cast<uint64_t>(scratch_bytes) >= need_splitk_bytes);
             if (splitk_shape_ok && splitk_aligned16 && splitk_sized) {
                 q4g_hy4_splitk_counter().fetch_add(1u, std::memory_order_relaxed);
-                const int    ns_ctas = (a.H == 4) ? 16 : 24;
-                q4a_hy4      sk      = a;
-                sk.slot              = ns_ctas;
-                const size_t p1_lds  = (a.H == 4) ? (4u * 576u * sizeof(float)) : (2u * 576u * sizeof(float));
+                q4a_hy4 sk = a;
+                sk.slot    = ns_ctas;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+                if (a.ROT == 64 && a.H >= 16 && (a.H % 16) == 0 && q4g_hy4_mla_decode_tc_ready()) {
+                    Q4_LAUNCH((&q4k_hy4_mla_decode_tc_p1_entry<NT>),
+                              dim3((unsigned) ns_ctas, (unsigned) (a.H / 16), (unsigned) a.T), dim3(NT),
+                              q4k_hy4_mla_decode_tc_lds(), s, sk);
+                    Q4_LAUNCH((&q4k_hy4_mla_decode_splitk_p2_entry<32>),
+                              dim3(4u, (unsigned) a.H, (unsigned) a.T), dim3(32u), 0u, s, sk);
+                    break;
+                }
+#endif
+                const size_t   p1_lds = (a.H == 4) ? (4u * 576u * sizeof(float)) : (2u * 576u * sizeof(float));
+                const unsigned gz     = (a.H == 4) ? 1u : (unsigned) (a.H / 8);
                 Q4_LAUNCH((&q4k_hy4_mla_decode_splitk_p1_entry<NT>),
-                          dim3((unsigned) ns_ctas, (unsigned) a.T), dim3(NT), p1_lds, s, sk);
+                          dim3((unsigned) ns_ctas, (unsigned) a.T, gz), dim3(NT), p1_lds, s, sk);
 #if defined(Q4_GPU_EMU)
                 Q4_LAUNCH((&q4k_hy4_mla_decode_splitk_p2_entry<64>),
                           dim3(4u, (unsigned) a.H, (unsigned) a.T), dim3(64u), 0u, s, sk);
@@ -2120,22 +2187,29 @@ void q4g_hy4_ext(q4g_stream_t s, const q4a_hy4 & a, bool fast_mode, bool prompt_
             if (fast_mode && a.mode == 1 && (a.w_g.n_in & 31) == 0 && a.w_g.n_in <= 4096) {
                 void (*kf)(const q4a_hy4) = nullptr;
                 const bool k256           = ((a.w_g.n_in & 255) == 0);
+                const bool t1_nb64        = (a.T == 1 && a.w_g.n_in <= 2048);
+                const bool t1_nb128       = (a.T == 1 && a.w_g.n_in > 2048);
+#define Q4HY4_IQ_FAST_PICK(T)                                                                               \
+    (t1_nb64 ? &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_##T, false, 64>                                \
+             : (t1_nb128 ? &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_##T, false, 128>                   \
+                         : &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_##T, true, 256>))
                 switch (a.w_g.type) {
                     case q4::T_Q4_0:
                         kf = (a.x2 != nullptr) ? &q4k_hy4_moe_gu_clamp_q4_0_preq_entry<NT>
                                                : &q4k_hy4_moe_gu_clamp_q4_0_fast_entry<NT>;
                         break;
-                    case q4::T_Q8_0:    kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_Q8_0>; break;
-                    case q4::T_Q4_K:    if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_Q4_K>; break;
-                    case q4::T_Q6_K:    if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_Q6_K>; break;
-                    case q4::T_IQ4_XS:  if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_IQ4_XS>; break;
-                    case q4::T_IQ1_S:   if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_IQ1_S>; break;
-                    case q4::T_IQ2_XXS: if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_IQ2_XXS>; break;
-                    case q4::T_IQ2_S:   if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_IQ2_S>; break;
-                    case q4::T_IQ3_XXS: if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_IQ3_XXS>; break;
-                    case q4::T_IQ3_S:   if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_IQ3_S>; break;
+                    case q4::T_Q8_0:    kf = Q4HY4_IQ_FAST_PICK(Q8_0); break;
+                    case q4::T_Q4_K:    if (k256) kf = Q4HY4_IQ_FAST_PICK(Q4_K); break;
+                    case q4::T_Q6_K:    if (k256) kf = Q4HY4_IQ_FAST_PICK(Q6_K); break;
+                    case q4::T_IQ4_XS:  if (k256) kf = Q4HY4_IQ_FAST_PICK(IQ4_XS); break;
+                    case q4::T_IQ1_S:   if (k256) kf = Q4HY4_IQ_FAST_PICK(IQ1_S); break;
+                    case q4::T_IQ2_XXS: if (k256) kf = Q4HY4_IQ_FAST_PICK(IQ2_XXS); break;
+                    case q4::T_IQ2_S:   if (k256) kf = Q4HY4_IQ_FAST_PICK(IQ2_S); break;
+                    case q4::T_IQ3_XXS: if (k256) kf = Q4HY4_IQ_FAST_PICK(IQ3_XXS); break;
+                    case q4::T_IQ3_S:   if (k256) kf = Q4HY4_IQ_FAST_PICK(IQ3_S); break;
                     default: break;
                 }
+#undef Q4HY4_IQ_FAST_PICK
                 if (kf != nullptr) {
                     const unsigned gx = (unsigned) ((a.w_g.n_out + 31) / 32);
                     Q4_LAUNCH(kf, dim3(gx, (unsigned) a.top_k, (unsigned) a.T), dim3(NT), 0u, s, a);

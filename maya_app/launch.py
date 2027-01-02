@@ -164,7 +164,7 @@ def _normalize_bind_host(host: str) -> str:
     raise ValueError(
         f"unsupported launch bind host {host!r}: maya launch supports loopback "
         "(127.0.0.1, localhost, ::1) and wildcard (0.0.0.0, ::) binds; "
-        f"use 'maya serve --host {h} --api-key <key>' to bind a specific interface, "
+        f"use 'maya serve --host {h}' to bind a specific interface, "
         "or pass --host 0.0.0.0 or --host 127.0.0.1"
     )
 
@@ -1097,6 +1097,127 @@ def _reverify_model_shards_on_reuse(cfg_doc: Mapping[str, Any], paths: MayaPaths
     return True
 
 
+def _resolve_model_arg_as_path(
+    model_id: Optional[str],
+    model_dir: Optional[Path],
+) -> Tuple[Optional[str], Optional[Path]]:
+    """Interpret ``--model <existing-path>`` as ``model_dir`` when it is not a catalog model ID."""
+    if model_id and model_dir is None:
+        from . import registry as _reg
+
+        raw = str(model_id).strip()
+        if raw:
+            canon = _reg.normalize_model_key(raw)
+            if canon not in _reg.IN_SCOPE_MODEL_IDS and canon not in _reg.OUT_OF_SCOPE_MODEL_IDS:
+                try:
+                    cand = Path(raw).expanduser()
+                    if cand.exists():
+                        return None, cand.resolve()
+                except OSError:
+                    pass
+    return model_id, model_dir
+
+
+def _doc_matches_model_dir(doc: Mapping[str, Any], req_dir_res: Path) -> bool:
+    """Return True if a saved config's ``model_path`` or declared ``shards`` match ``req_dir_res``."""
+    mp_s = str(doc.get("model_path") or "").strip()
+    if not mp_s:
+        return False
+    try:
+        mp_res = Path(mp_s).resolve()
+    except OSError:
+        return False
+    if mp_res == req_dir_res or req_dir_res in mp_res.parents or req_dir_res in Path(mp_s).absolute().parents:
+        return True
+    raw_shards = doc.get("shards")
+    if isinstance(raw_shards, list):
+        for sh in raw_shards:
+            if not isinstance(sh, str) or not sh.strip():
+                continue
+            try:
+                sh_res = Path(sh).resolve()
+            except OSError:
+                continue
+            if sh_res == req_dir_res or req_dir_res in sh_res.parents:
+                return True
+    return False
+
+
+def _saved_quant_matches_filename(
+    mp_s: str,
+    quant_id: str,
+    *,
+    selected_entry: Optional[Any],
+) -> bool:
+    """Verify saved ``quant`` against ``model_path``, allowing custom non-catalog GGUF tags (e.g. ``UD-Q2_K_XL``)."""
+    from .install.bootstrap import BootstrapRunner as _BR
+
+    if _BR._filename_matches_exact_quant(mp_s, quant_id, selected_entry=selected_entry):
+        return True
+    q_clean = str(quant_id or "").strip().lower()
+    if not q_clean:
+        return False
+    catalog_qids = (
+        {q.quant_id.lower() for q in selected_entry.quants}
+        if selected_entry is not None
+        else set()
+    )
+    if q_clean in catalog_qids:
+        return False
+    name = Path(str(mp_s).replace("\\", "/")).name.lower()
+    stem = name
+    for ext in (".gguf_file", ".gguf", ".fitq.bin", ".fitq", ".safetensors"):
+        if stem.endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    stem = re.sub(r"-\d{5}-of-\d{5}$", "", stem)
+    q_tokens = [tok for tok in re.split(r"[^a-z0-9]+", q_clean) if tok]
+    s_tokens = [tok for tok in re.split(r"[^a-z0-9]+", stem) if tok]
+    if not q_tokens or len(q_tokens) > len(s_tokens):
+        return False
+    for idx in range(len(s_tokens) - len(q_tokens) + 1):
+        if s_tokens[idx : idx + len(q_tokens)] == q_tokens:
+            return True
+    return False
+
+
+def _has_matching_saved_config_fast(
+    paths: MayaPaths,
+    *,
+    model_id: Optional[str] = None,
+    model_dir: Optional[Path] = None,
+) -> bool:
+    """Fast non-hashing check used only to decide whether interactive launch skips the setup wizard."""
+    from . import registry as _reg
+
+    configs = paths.managed_configs_dir
+    if not paths.active_release_file.is_file() or not configs.is_dir() or configs.is_symlink():
+        return False
+    req_canon = _reg.normalize_model_key(model_id) if model_id else ""
+    if model_dir is None:
+        if not req_canon:
+            return any(configs.glob("*.json"))
+        return (configs / f"{req_canon}.json").is_file() or (configs / f"maya-{req_canon}.json").is_file()
+    try:
+        req_dir_res = model_dir.resolve()
+    except OSError:
+        return False
+    for cand in sorted(configs.glob("*.json")):
+        if cand.is_symlink() or not cand.is_file():
+            continue
+        try:
+            doc = strict_json_loads(cand.read_bytes())
+        except Exception:
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+        if req_canon and _reg.normalize_model_key(str(doc.get("model_id") or "")) != req_canon:
+            continue
+        if _doc_matches_model_dir(doc, req_dir_res):
+            return True
+    return False
+
+
 def _load_saved_model_selection(
     paths: MayaPaths,
     *,
@@ -1127,14 +1248,7 @@ def _load_saved_model_selection(
             if doc_mid != req_canon:
                 return False
         if req_dir_res is not None:
-            mp_s = str(doc.get("model_path") or "").strip()
-            if not mp_s:
-                return False
-            try:
-                mp_res = Path(mp_s).resolve()
-            except OSError:
-                return False
-            if mp_res != req_dir_res and req_dir_res not in mp_res.parents and req_dir_res not in Path(mp_s).absolute().parents:
+            if not _doc_matches_model_dir(doc, req_dir_res):
                 return False
         doc_entry = _resolve_catalog_entry_for_identity(doc, requested_model_id)
         if requested_quant_id:
@@ -1149,7 +1263,7 @@ def _load_saved_model_selection(
         else:
             cfg_q = str(doc.get("quant") or "").strip().lower()
             mp_s = str(doc.get("model_path") or "").strip()
-            if cfg_q and mp_s and not _BR._filename_matches_exact_quant(mp_s, cfg_q, selected_entry=doc_entry):
+            if cfg_q and mp_s and not _saved_quant_matches_filename(mp_s, cfg_q, selected_entry=doc_entry):
                 return False
         return True
 
@@ -1263,13 +1377,14 @@ def _load_saved_model_selection(
         if sel_qid_raw:
             if doc_qid_raw and doc_qid_raw != sel_qid_raw:
                 return None, {}, "broken"
-            if not _BR._filename_matches_exact_quant(doc_mp_str, sel_qid_raw, selected_entry=sel_entry):
+            if not _saved_quant_matches_filename(doc_mp_str, sel_qid_raw, selected_entry=sel_entry):
                 return None, {}, "broken"
-        if doc_qid_raw and not _BR._filename_matches_exact_quant(doc_mp_str, doc_qid_raw, selected_entry=sel_entry):
+        if doc_qid_raw and not _saved_quant_matches_filename(doc_mp_str, doc_qid_raw, selected_entry=sel_entry):
             return None, {}, "broken"
-        if not _doc_matches_request(doc):
+        if _doc_matches_request(doc):
+            return cand.name, doc, "ok"
+        if req_dir_res is None:
             return None, {}, "none"
-        return cand.name, doc, "ok"
 
     if not models_cfg_dir.is_dir() or models_cfg_dir.is_symlink():
         return None, {}, "none"
@@ -1470,6 +1585,7 @@ def _start_real_http_controller(
     backend_override: Optional[str] = None,
     gpus_override: Optional[Sequence[int]] = None,
     model_settings: Optional[Mapping[str, Any]] = None,
+    tokenizer_path: Optional[Union[str, os.PathLike[str]]] = None,
     allow_cpu: bool = False,
     mcp_config: Optional[Any] = None,
     api_key: Optional[str] = None,
@@ -1586,6 +1702,67 @@ def _start_real_http_controller(
             bind_probed_devices(device, verified.packs, verified.probe_output)
             opts.update(device)
             eff_saved_doc.update(device)
+        # Apply V1.2.48-parity per-model/quant defaults and quick host calibration store (calibration.json)
+        # without ever overriding explicit CLI flags or user_overrides.
+        try:
+            from .install import calibration as _cal
+            from . import registry as _reg
+
+            launch_mid = _reg.normalize_model_key(
+                str(opts.get("model") or opts.get("model_id") or eff_saved_doc.get("model_id") or "")
+            )
+            if launch_mid in _reg.IN_SCOPE_MODEL_IDS:
+                launch_quant = str(eff_saved_doc.get("quant") or opts.get("quant") or "")
+                launch_be = str(opts.get("backend") or eff_saved_doc.get("backend") or "auto")
+                probe_doc: Optional[Dict[str, Any]] = None
+                if verified.probe_output and verified.probe_output.lstrip().startswith("{"):
+                    try:
+                        parsed_probe = strict_json_loads(verified.probe_output)
+                        if isinstance(parsed_probe, dict):
+                            probe_doc = parsed_probe
+                    except ValueError:
+                        probe_doc = None
+                cal_entry: Optional[Dict[str, Any]] = None
+                if probe_doc is not None:
+                    cal_entry = _cal.lookup_calibration_entry(
+                        paths.data_dir,
+                        probe_doc,
+                        model_id=launch_mid,
+                        quant_id=launch_quant,
+                        backend=launch_be,
+                        engine_version=verified.version,
+                    )
+                    if cal_entry is None:
+                        cal_entry = _cal.derive_quick_host_calibration(
+                            probe_doc,
+                            model_id=launch_mid,
+                            quant_id=launch_quant,
+                            backend=launch_be,
+                            context_tokens=opts.get("ctx_max"),
+                            engine_version=verified.version,
+                        )
+                        try:
+                            _cal.save_calibration_entry(paths.data_dir, cal_entry)
+                        except OSError:
+                            pass
+                v1_defs = _reg.resolve_model_defaults(
+                    launch_mid,
+                    quant_id=launch_quant,
+                    backend=launch_be,
+                    context_tokens=opts.get("ctx_max"),
+                )
+                cal_settings = (cal_entry or {}).get("settings") if isinstance(cal_entry, dict) else {}
+                if opts.get("ablate") and opts.get("ablate_default") is None:
+                    opts["ablate_default"] = str(v1_defs.get("ablate_default") or "off")
+                if opts.get("drafting") is None and cal_settings.get("drafting") == "off":
+                    opts["drafting"] = "off"
+                if eff_saved_doc:
+                    srv_sec = dict(eff_saved_doc.get("server") or {})
+                    if "thinking_budget" not in srv_sec and "thinking_budget" in v1_defs:
+                        srv_sec["thinking_budget"] = int(v1_defs["thinking_budget"])
+                        eff_saved_doc["server"] = srv_sec
+        except Exception:
+            pass
         # P1-1: Enforce strict companion file existence on the SINGLE effective assembled argv before launch!
         _cli.build_engine_command(
             verified.core_binary,
@@ -1618,6 +1795,7 @@ def _start_real_http_controller(
             maya_version=verified.version,
             active_config_file=active_cfg_name,
             active_config_doc=eff_saved_doc or None,
+            tokenizer_path=tokenizer_path,
             explicit_cli_context=(model_settings or {}).get("ctx_max"),
             production=production,
             mcp_config=effective_mcp_cfg,
@@ -1741,6 +1919,7 @@ def run_launch(
     backend: Optional[str] = None,
     gpus: Optional[Sequence[int]] = None,
     model_settings: Optional[Mapping[str, Any]] = None,
+    tokenizer_path: Optional[Union[str, os.PathLike[str]]] = None,
     download_weights: bool = False,
     allow_cpu: bool = False,
     public_key: Optional[str] = None,
@@ -1821,6 +2000,7 @@ def run_launch(
         saved_port = _load_saved_port_override(paths)
         effective_port = int(saved_port) if saved_port is not None else DEFAULT_PORT
 
+    model_id, model_dir = _resolve_model_arg_as_path(model_id, model_dir)
     expected_model_canon = _reg.normalize_model_key(model_id) if model_id else None
     has_explicit_model_target = bool(
         (explicit_target_override if explicit_target_override is not None else bool(config_file))
@@ -2735,6 +2915,7 @@ def run_launch(
                 gpus=tuple(gpus) if gpus else None,
                 context_tokens=(model_settings or {}).get("ctx_max"),
                 model_settings=model_settings or {},
+                tokenizer_path=Path(tokenizer_path) if tokenizer_path else None,
             )
             try:
                 bres: BootstrapResult = run_wizard(b_opts, headless=headless, translator=eff_translator)
@@ -2923,6 +3104,7 @@ def run_launch(
                 backend_override=eff_backend_override,
                 gpus_override=gpus,
                 **({"model_settings": model_settings} if model_settings else {}),
+                **({"tokenizer_path": tokenizer_path} if tokenizer_path else {}),
                 allow_cpu=allow_cpu,
                 mcp_config=validated_mcp_cfg,
                 api_key=api_key,
@@ -3233,9 +3415,19 @@ def _extract_cli_data_dir(args: Sequence[str]) -> Optional[str]:
     return found
 
 
-def _terminal_launch_options(ns, translator) -> Dict[str, Any]:
-    return dict(host=ns.host, port=ns.port, strict_port=ns.strict_port, open_browser=not ns.no_browser, api_key=ns.api_key,
+def _terminal_launch_options(
+    ns,
+    translator,
+    *,
+    model_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    opts = dict(host=ns.host, port=ns.port, strict_port=ns.strict_port, open_browser=not ns.no_browser, api_key=ns.api_key,
                 mcp_config_path=ns.mcp_config, ready_timeout=ns.ready_timeout, lang=ns.lang, translator=translator)
+    if getattr(ns, "tokenizer", None):
+        opts["tokenizer_path"] = ns.tokenizer
+    if model_dir is not None:
+        opts["model_dir"] = model_dir
+    return opts
 
 
 def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = None) -> int:
@@ -3300,12 +3492,18 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
             print(f"maya launch: error: {be_launch_err}", file=sys.stderr)
             return 2
         tr_launch = get_translator(cli=getattr(ns, "lang", None), data_dir=eff_paths.data_dir)
+        eff_model_id, eff_model_dir = _resolve_model_arg_as_path(
+            ns.model_id,
+            Path(ns.model_dir) if ns.model_dir else None,
+        )
+        eff_tokenizer_path = Path(ns.tokenizer) if getattr(ns, "tokenizer", None) else None
         if not (ns.gui or ns.headless or ns.yes or ns.dry_run or ns.json_out or ns.allow_empty) and tui_setup.interactive():
             opts = BootstrapOptions(
-                paths=eff_paths, data_dir=eff_paths.data_dir, model_id=ns.model_id, quant_id=ns.quant_id,
+                paths=eff_paths, data_dir=eff_paths.data_dir, model_id=eff_model_id, quant_id=ns.quant_id,
                 gpus=ns.gpus, context_tokens=ns.context_tokens, model_settings=ns.model_settings,
+                tokenizer_path=eff_tokenizer_path,
                 download_weights=ns.download_model,
-                model_dir=Path(ns.model_dir) if ns.model_dir else None,
+                model_dir=eff_model_dir,
                 from_bundle=Path(ns.from_bundle) if ns.from_bundle else None, index_url=ns.index_url,
                 public_key=_read_key_arg(ns.public_key) if ns.public_key else get_trusted_public_keys(),
                 backend=eff_backend_launch, allow_cpu=allow_cpu_launch, production=not ns.allow_dry_run_index,
@@ -3313,13 +3511,16 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
             )
             # Only choose the screen here. run_launch verifies the release and
             # weights on its worker, so multi-GB hashes never block Textual startup.
-            configs = eff_paths.managed_configs_dir
-            configured = (not (opts.from_bundle or opts.index_url or opts.model_dir or opts.download_weights)
-                          and eff_paths.active_release_file.is_file()
-                          and (any(configs.glob("*.json")) if not opts.model_id else
-                               (configs / f"{Path(opts.model_id).name}.json").is_file()))
-            return tui_setup.run_setup(opts, plain=ns.plain, configured=configured,
-                                       launch_options=_terminal_launch_options(ns, tr_launch))
+            configured = (
+                not (opts.from_bundle or opts.index_url or opts.download_weights)
+                and _has_matching_saved_config_fast(eff_paths, model_id=opts.model_id, model_dir=opts.model_dir)
+            )
+            return tui_setup.run_setup(
+                opts,
+                plain=ns.plain,
+                configured=configured,
+                launch_options=_terminal_launch_options(ns, tr_launch, model_dir=(eff_model_dir if configured else None)),
+            )
         try:
             outcome = run_launch(
                 paths=eff_paths,
@@ -3333,11 +3534,12 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
                 download_weights=ns.download_model,
                 gpus=ns.gpus,
                 model_settings={**ns.model_settings, **({"ctx_max": ns.context_tokens} if ns.context_tokens else {})},
+                tokenizer_path=getattr(ns, "tokenizer", None),
                 dry_run=ns.dry_run,
                 from_bundle=Path(ns.from_bundle) if ns.from_bundle else None,
                 index_url=ns.index_url,
-                model_dir=Path(ns.model_dir) if ns.model_dir else None,
-                model_id=ns.model_id,
+                model_dir=eff_model_dir,
+                model_id=eff_model_id,
                 quant_id=getattr(ns, "quant_id", None),
                 backend=eff_backend_launch,
                 allow_cpu=allow_cpu_launch,
@@ -3410,6 +3612,7 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
             version=getattr(ns, "core_version", None),
             backend=eff_backend_wiz,
             gpus=ns.gpus, context_tokens=ns.context_tokens, model_settings=ns.model_settings,
+            tokenizer_path=Path(ns.tokenizer) if getattr(ns, "tokenizer", None) else None,
             download_weights=ns.download_model,
             allow_cpu=allow_cpu_wiz,
             public_key=_read_key_arg(ns.public_key) if ns.public_key else get_trusted_public_keys(),
@@ -3511,6 +3714,7 @@ def gui_main(argv: Optional[Sequence[str]] = None) -> int:
             model_dir=Path(ns.model_dir) if ns.model_dir else None,
             model_id=ns.model_id,
             quant_id=getattr(ns, "quant_id", None),
+            tokenizer_path=getattr(ns, "tokenizer", None),
             backend=eff_backend_gui,
             allow_cpu=allow_cpu_gui,
             public_key=ns.public_key,

@@ -71,10 +71,14 @@
   },
   "policy": {
     "kv_default": "mla_fp4",
+    "kv_gpu_default": "f16",
+    "kv_small_vram_auto": "mla_fp4",
     "kv_allowed": [
       "mla_fp4",
       "mla_fp8",
-      "f16"
+      "q8",
+      "f16",
+      "f32"
     ],
     "kv_only_prefill_skip": true,
     "engram_direct_io": true,
@@ -82,6 +86,13 @@
     "lookahead_prefetch": true,
     "helper_gpu_in_process": true,
     "batched_parallel_verify": true,
+    "drafter_default": "dspark",
+    "dspark_conf_default": 0.5,
+    "dspark_cum_default": 0.5,
+    "suffix_draft_default": 3,
+    "draft_vram_round_mib": 32,
+    "tp_gguf_default": 1,
+    "tp_exl3_default": 2,
     "quant_decoders": [
       "nvfp4",
       "exl3",
@@ -174,6 +185,14 @@
     "deepseek41.engram.head_count",
     "deepseek41.engram.head_dim",
     "deepseek41.engram.max_ngram_size",
+    "deepseek41.engram.pad_token_id",
+    "deepseek41.engram.token_map",
+    "deepseek41.ple.layers",
+    "deepseek41.ple.ngram_size",
+    "deepseek41.ple.heads_per_ngram",
+    "deepseek41.ple.layer_multipliers",
+    "deepseek41.ple.head_offsets",
+    "deepseek41.ple.head_vocab_sizes",
     "deepseek41.dspark.block_size",
     "deepseek41.dspark.target_layers",
     "deepseek41.rope.dimension_count",
@@ -182,8 +201,32 @@
   ],
   "defaults": {
     "temperature": 1.0,
-    "top_p": 0.95,
-    "ctx_max": 1048576
+    "top_p": 1.0,
+    "reasoning_effort": "high",
+    "thinking_budget": 32768,
+    "ablate_default": "off",
+    "kv": "auto",
+    "drafting": "auto",
+    "spec_min_p": 0.5,
+    "dspark_conf": 0.5,
+    "suffix_draft": 3,
+    "ctx_default": 65536,
+    "ctx_recommended_max": 262144,
+    "ctx_max": 1048576,
+    "quant_overrides": {
+      "Maya-XS": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0
+      },
+      "1214-maya-xs": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0
+      }
+    }
   },
   "chat": {
     "template": "from_model"

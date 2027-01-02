@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/gguf-quant-blocks.md
 // Project Maya - Maya-Core
 //
 // The CPU kernel lane: the matrix products and the routed-expert (MoE) FFN of the CPU backend, with the weights read
@@ -149,6 +151,11 @@ void matvec(const lane & ln, thread_pool * pool, const wmat_view & w, const floa
 // per token; the weights are read once per tile of rows and tokens. Equal to T matvecs, bit for bit.
 void matmul(const lane & ln, thread_pool * pool, const wmat_view & w, const float * x, int64_t xs, int64_t T,
             float * y, int64_t ys);
+
+// Same as matmul() using caller-owned pre-quantized activation rows (act_format_of(w.type)), avoiding repeated
+// per-tile quantization when splitting one matrix across row-parallel worker tasks.
+void matmul_prequant(const lane & ln, thread_pool * pool, const wmat_view & w, const act_row * acts, int64_t T,
+                     float * y, int64_t ys);
 
 // The routed experts and the shared expert of one MoE layer.
 struct moe_weights {

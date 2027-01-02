@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Spec: docs/maya-core/SPEC.md
+// Spec: docs/maya-core/spec/test-runner.md
 // Project Maya - Maya-Core
 //
 // The engine's small modes besides --serve: see q4_modes.h.
@@ -362,6 +362,7 @@ parts_check_result run_parts_check(backend & be, const parts_check_options & o) 
                     throw error("non-finite logits (NaN or infinity) at position " + std::to_string(i));
                 }
             }
+            last = logits;
             for (int64_t k = 0; k < o.n_predict; ++k) {
                 const int32_t tok = greedy_pick(logits.data(), bi.n_vocab);
                 if (tok < 0) {
@@ -379,7 +380,6 @@ parts_check_result run_parts_check(backend & be, const parts_check_options & o) 
                 ad.logits_out = &logits;
                 be.append(seq, one, ad);
             }
-            last = logits;
         } catch (...) {
             be.seq_free(seq);
             throw;

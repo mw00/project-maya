@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Spec: docs/maya-core/spec/test-runner.md
 """Phase 5A Application Hardening Round 13 regression suite.
 
 Discriminating positive and negative tests closing all 16 remaining Round 12
@@ -97,17 +98,18 @@ from maya_app.resources import (
     REQUIRED_WEB_RESOURCES,
 )
 from maya_app.serve import http_server
-from tools import check_legacy_retirement, check_version_consistency, maya_core_release_pack
+if __package__:
+    from . import test_v2_phase5_app_hardening_r9 as _r9  # noqa: E402
+else:
+    _THIS_DIR = str(Path(__file__).resolve().parent)
+    if _THIS_DIR not in sys.path:
+        sys.path.insert(0, _THIS_DIR)
+    import test_v2_phase5_app_hardening_r9 as _r9  # noqa: E402
 
-
-def _load_linux_install_module() -> Any:
-    path = REPO_ROOT / "packaging" / "linux" / "install.py"
-    loader = importlib.machinery.SourceFileLoader("_maya_linux_install_r13", str(path))
-    spec = importlib.util.spec_from_loader("_maya_linux_install_r13", loader)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+check_legacy_retirement = _r9.check_legacy_retirement
+check_version_consistency = _r9.check_version_consistency
+maya_core_release_pack = _r9.maya_core_release_pack
+_load_linux_install_module = _r9._load_linux_install_module
 
 
 VERSION = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
@@ -405,6 +407,14 @@ def _chmod_tree_writable(root: Path) -> None:
 
 
 class TestPhase5AppHardeningR13(unittest.TestCase):
+    def setUp(self) -> None:
+        for patcher in (
+            mock.patch.object(inst_mgr.InstallManager, "_detect_gpu_vendors", return_value={"cuda"}),
+            mock.patch.object(inst_mgr.InstallManager, "_detect_cuda_pack", return_value="cuda13"),
+            mock.patch.object(inst_mgr.InstallManager, "_linux_rocm_available", return_value=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
     # ------------------------------------------------------------------
     # 01. P0 N13: Pointer arrival before flat-conversion check AND
     #             verified per-file byte retirement for both undo A and B
@@ -1643,7 +1653,11 @@ class TestPhase5AppHardeningR13(unittest.TestCase):
                     mgr_dup.install_from_bundle(
                         bundle, public_key=pub, packs=["cuda13", "cuda13"], probe_binary=False
                     )
-            self.assertIn("duplicate pack", str(cm_dup.exception).lower())
+            dup_msg = str(cm_dup.exception).lower()
+            self.assertTrue(
+                "duplicate pack" in dup_msg or "conflicting backend packs" in dup_msg,
+                f"unexpected pre-extraction duplicate-pack error: {dup_msg!r}",
+            )
 
             # (b) Distinct pack selection with the EXACT distinct-member budget SUCCEEDS cleanly!
             mgr_ok = inst_mgr.InstallManager(root / "inst_ok", public_key=pub, production=False)

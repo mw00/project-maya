@@ -50,7 +50,6 @@ class HfBadgesTest(unittest.TestCase):
             qwen4_expected = (
                 counts["peasantsmith/Qwen4-35B-A3B-FITQ"]
                 + counts["peasantsmith/Qwen4-35B-A3B-Maya-GGUF"]
-                + counts["peasantsmith/Qwen4-35B-A3B-Maya-Experimental-Kernel-FT"]
                 + counts["peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw"]
             )
             inkling_expected = (
@@ -459,20 +458,15 @@ class HfBadgesTest(unittest.TestCase):
             # Build a REAL production Linux installer via build-installer.sh (A16 + L1 P2-01)!
             from maya_app.install import repo_identity as _ri_mod
             build_repo = base / "build_repo_hf"
-            build_repo.mkdir()
-            shutil.copy2(ROOT / "VERSION", build_repo / "VERSION")
-            shutil.copy2(ROOT / "LICENSE", build_repo / "LICENSE")
-            shutil.copy2(ROOT / "LICENSES.md", build_repo / "LICENSES.md")
-            shutil.copy2(ROOT / "NOTICE", build_repo / "NOTICE")
-            shutil.copy2(ROOT / "TRADEMARKS.md", build_repo / "TRADEMARKS.md")
-            (build_repo / "maya-core").mkdir(exist_ok=True)
-            shutil.copy2(ROOT / "maya-core" / "LICENSE", build_repo / "maya-core" / "LICENSE")
+            (build_repo / "maya-core").mkdir(parents=True, exist_ok=True)
+            for fname in ("VERSION", "LICENSE", "LICENSES.md", "NOTICE", "TRADEMARKS.md", "maya-core/LICENSE"):
+                shutil.copy2(ROOT / fname, build_repo / fname)
+            shutil.copytree(ROOT / "packaging" / "linux", build_repo / "packaging" / "linux")
             shutil.copytree(
                 ROOT / "maya_app",
                 build_repo / "maya_app",
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
             )
-            shutil.copytree(ROOT / "packaging" / "linux", build_repo / "packaging" / "linux")
             ri_f = build_repo / "maya_app" / "install" / "repo_identity.py"
             old_pin = next(iter(_ri_mod.PINNED_RELEASE_PUBLIC_KEYS.values()))
             ri_f.write_text(ri_f.read_text(encoding="utf-8").replace(old_pin, pub.hex()), encoding="utf-8")
@@ -481,22 +475,11 @@ class HfBadgesTest(unittest.TestCase):
             key_file = base / "installer.seed"
             key_file.write_bytes(seed)
             key_file.chmod(0o600)
-            bproc = _subprocess.run(
-                [
-                    "sh",
-                    str(build_repo / "packaging" / "linux" / "build-installer.sh"),
-                    "--out",
-                    str(inst_sh),
-                    "--signed-bundle",
-                    str(real_bundle_p),
-                    "--signing-key-file",
-                    str(key_file),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
+            build_cmd = [
+                "sh", str(build_repo / "packaging" / "linux" / "build-installer.sh"),
+                "--out", str(inst_sh), "--signed-bundle", str(real_bundle_p), "--signing-key-file", str(key_file),
+            ]
+            bproc = _subprocess.run(build_cmd, capture_output=True, text=True, timeout=120, check=False)
             self.assertEqual(bproc.returncode, 0, f"build-installer.sh failed: {bproc.stderr}\n{bproc.stdout}")
             self.assertTrue(Path(str(inst_sh) + ".sig").is_file())
 

@@ -20,12 +20,32 @@
     "hy4"
   ],
   "capabilities": {
-    "vision": false,
-    "mtp": false,
+    "vision": true,
+    "mtp": true,
     "parallel": true,
     "drafter": "dfly2"
   },
   "policy": {
+    "kv_default": "auto",
+    "kv_auto_q8_ctx_threshold": 131072,
+    "kv_allowed": [
+      "auto",
+      "f16",
+      "q8",
+      "nvfp4",
+      "rq4",
+      "f32"
+    ],
+    "drafter_default": "dfly2",
+    "drafter_choices": [
+      "auto",
+      "dfly2",
+      "mtp",
+      "none"
+    ],
+    "draft_tie_margin": 0.02,
+    "mtp_vram_bf16_scale": 0.56,
+    "dfly2_extra_mib": 32,
     "uneven_tp_host_ar": true,
     "kv_ring_ssd_spill": true,
     "engram_direct_io": true,
@@ -94,8 +114,18 @@
     "hy4.vocab_size"
   ],
   "defaults": {
-    "temperature": 0.7,
-    "top_p": 0.8,
+    "temperature": 0.9,
+    "top_p": 1.0,
+    "reasoning_effort": "high",
+    "thinking_budget": 32768,
+    "ablate_default": "off",
+    "kv": "auto",
+    "drafting": "auto",
+    "draft_window": 5,
+    "draft_floor": 0.8,
+    "mtp_draft_window": 3,
+    "mtp_draft_floor": 0.55,
+    "ctx_default": 65536,
     "ctx_max": 1048576
   },
   "chat": {

@@ -23,6 +23,7 @@ struct q4a_moe_pf_epi {
     const float *   scale_u = nullptr;
     const float *   scale_d = nullptr;
     const int32_t * sel     = nullptr;
+    const uint8_t * const * experts = nullptr;
     float *         out     = nullptr;
     int32_t         T       = 0;
     int32_t         k0      = 0;
@@ -122,6 +123,7 @@ Q4_DEV void q4k_moe_pf_combine_body(const q4_item & it, const q4a_moe_pf_epi a) 
     for (int j = 0; j < a.k_il; ++j) {
         const int   ex   = (a.sel != nullptr) ? a.sel[(int64_t) t * a.lsel + j] : 0;
         if (a.sel != nullptr && (ex < 0 || ex >= a.n_expert)) continue;
+        if (a.experts != nullptr && a.experts[ex] == nullptr) continue;
         const int   slot = t * a.k0 + j;
         float       v    = (a.x_bf16 != nullptr)
                                ? q4_as_f32((uint32_t) a.x_bf16[(int64_t) slot * a.ldx + r] << 16)

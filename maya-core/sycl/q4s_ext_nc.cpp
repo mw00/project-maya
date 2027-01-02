@@ -24,6 +24,8 @@ template <int NT> class q4s_k_nc_gdp_conv_silu_pf;
 template <int NT> class q4s_k_nc_gdp_conv_ring_tail;
 template <int NT> class q4s_k_nc_l2_head_norm;
 template <int NT> class q4s_k_nc_gdp_step;
+template <int NT> class q4s_k_nc_gdp_wy_mat;
+template <int NT> class q4s_k_nc_gdp_wy_state;
 template <int NT> class q4s_k_nc_rms_mul_silu;
 template <int NT> class q4s_k_nc_dsa_kv_append;
 template <int NT> class q4s_k_nc_dsa_score;
@@ -397,6 +399,7 @@ void q4s_nc_ext(sycl::queue & q, const q4a_nc & a, const q4s_ext_ctx * ctx) {
         }
         case q4_nc_wide_read: {
             if (a.WR < 1 || a.WR > 8) throw q4::error("nc_ext: wide_read WR out of range 1..8");
+            if (a.mode != 0) throw q4::error("nc_ext: wide_read invalid mode " + std::to_string(a.mode));
             if (a.T <= 0 || a.E <= 0) return;
             constexpr int NT = q4k_nc_nt;
             q.submit([&](sycl::handler & h) {
@@ -408,6 +411,7 @@ void q4s_nc_ext(sycl::queue & q, const q4a_nc & a, const q4s_ext_ctx * ctx) {
         }
         case q4_nc_wide_write: {
             if (a.WR < 1 || a.WR > 8) throw q4::error("nc_ext: wide_write WR out of range 1..8");
+            if (a.mode != 0) throw q4::error("nc_ext: wide_write invalid mode " + std::to_string(a.mode));
             if (a.T <= 0 || a.E <= 0) return;
             constexpr int NT = q4k_nc_nt;
             q.submit([&](sycl::handler & h) {
@@ -467,7 +471,66 @@ void q4s_nc_ext(sycl::queue & q, const q4a_nc & a, const q4s_ext_ctx * ctx) {
             break;
         }
         case q4_nc_gdp_step: {
+            if (a.mode != 0) throw q4::error("nc_ext: gdp_step invalid mode " + std::to_string(a.mode));
             if (a.T <= 0 || a.H <= 0) return;
+            if (ctx != nullptr && !ctx->repeatable && (ctx->prompt_fast || ctx->fast) && ctx->get_scratch != nullptr &&
+                a.T >= 16 && a.D == 128 && a.VD == 64 && a.HH == 3 &&
+                a.x != nullptr && a.x2 != nullptr && a.x3 != nullptr && a.x4 != nullptr &&
+                a.x5 != nullptr && a.x6 != nullptr && a.x7 != nullptr && a.state != nullptr && a.out != nullptr) {
+                const size_t lds_mat = q4k_nc_gdp_wy_mat_lds();
+                const size_t lds_st  = q4k_nc_gdp_wy_state_lds();
+                const uint64_t need_wy_f = q4k_nc_gdp_wy_scratch_floats(a.T, a.H);
+                const uint64_t blk_ch_f  = (uint64_t) a.H * q4k_nc_gdp_wy_blk_floats;
+                size_t need_bytes = 0u, q_bytes = 0u, k_bytes = 0u, v_bytes = 0u, s_bytes = 0u, o_bytes = 0u;
+                if (q4s_slm_fits(q, lds_mat) && q4s_slm_fits(q, lds_st) &&
+                    q4s_checked_mul_size((size_t) need_wy_f, sizeof(float), need_bytes) &&
+                    q4s_checked_mul_size((size_t) a.T * (size_t) a.H * 128u, sizeof(float), q_bytes) &&
+                    q4s_checked_mul_size((size_t) a.T * (size_t) a.H * 3u * 128u, sizeof(float), k_bytes) &&
+                    q4s_checked_mul_size((size_t) a.T * (size_t) a.H * 3u * 64u, sizeof(float), v_bytes) &&
+                    q4s_checked_mul_size((size_t) a.H * 64u * 128u, sizeof(float), s_bytes) &&
+                    q4s_checked_mul_size((size_t) a.T * (size_t) a.H * 64u, sizeof(float), o_bytes)) {
+                    void * const buf  = ctx->get_scratch(ctx->opaque, ctx->dev, need_bytes);
+                    const size_t have = (buf != nullptr && ctx->scratch_bytes != nullptr)
+                                            ? ctx->scratch_bytes(ctx->opaque, ctx->dev)
+                                            : 0u;
+                    const uint64_t have_f = have / sizeof(float);
+                    int32_t wave_ch = (blk_ch_f > 0u) ? (int32_t) (have_f / blk_ch_f) : 0;
+                    if (wave_ch > q4k_nc_gdp_wy_wave_ch) wave_ch = q4k_nc_gdp_wy_wave_ch;
+                    if (buf != nullptr && wave_ch >= 1 &&
+                        !q4s_ranges_overlap(buf, have, a.x, q_bytes) &&
+                        !q4s_ranges_overlap(buf, have, a.x2, k_bytes) &&
+                        !q4s_ranges_overlap(buf, have, a.x3, v_bytes) &&
+                        !q4s_ranges_overlap(buf, have, a.state, s_bytes) &&
+                        !q4s_ranges_overlap(buf, have, a.out, o_bytes)) {
+                        float * const wy_buf = static_cast<float *>(buf);
+                        const int32_t wave_t = wave_ch * q4k_nc_gdp_wy_ct;
+                        const size_t  grid_v = (size_t) ((a.VD + 31) / 32);
+                        for (int32_t t_base = 0; t_base < a.T; t_base += wave_t) {
+                            const int32_t T_wave = (a.T - t_base < wave_t) ? (a.T - t_base) : wave_t;
+                            const size_t  nch    = (size_t) ((T_wave + q4k_nc_gdp_wy_ct - 1) / q4k_nc_gdp_wy_ct);
+                            q.submit([&](sycl::handler & h) {
+                                q4s_lds_acc sm(q4s_lds_size(lds_mat), h);
+                                h.parallel_for<q4s_k_nc_gdp_wy_mat<q4k_nc_nt>>(
+                                    q4s_range(nch, (size_t) a.H, 1u, (size_t) q4k_nc_nt),
+                                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4k_nc_nt) {
+                                        q4k_nc_gdp_wy_mat_body<q4k_nc_nt>(q4_item(ndi), q4s_lds_ptr(sm), a, wy_buf,
+                                                                          t_base, T_wave);
+                                    });
+                            });
+                            q.submit([&](sycl::handler & h) {
+                                q4s_lds_acc sm(q4s_lds_size(lds_st), h);
+                                h.parallel_for<q4s_k_nc_gdp_wy_state<q4k_nc_nt>>(
+                                    q4s_range((size_t) a.H, grid_v, 1u, (size_t) q4k_nc_nt),
+                                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4k_nc_nt) {
+                                        q4k_nc_gdp_wy_state_body<q4k_nc_nt>(q4_item(ndi), q4s_lds_ptr(sm), a, wy_buf,
+                                                                            t_base, T_wave);
+                                    });
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
             constexpr int GNT     = q4k_nc_gdp_nt;
             const bool    fast_t1 = (a.T == 1 && a.D > 0 && a.D <= 256 && a.HH > 0 && a.HH <= 8);
             const size_t  split_v = (fast_t1 && a.VD >= 64) ? 4u : 1u;
@@ -502,8 +565,12 @@ void q4s_nc_ext(sycl::queue & q, const q4a_nc & a, const q4s_ext_ctx * ctx) {
             break;
         }
         case q4_nc_dsa_kv_append: {
-            const size_t kv_tot = (size_t) a.T * (size_t) a.KVH * (size_t) a.D;
-            const size_t id_tot = (a.state3 != nullptr && a.ID > 0) ? ((size_t) a.T * (size_t) a.ID) : 0u;
+            const size_t kv_w   = (size_t) a.KVH * (size_t) a.D;
+            const size_t kv_tot = (a.kv_fmt == 3) ? ((size_t) a.T * ((kv_w + 31u) >> 5)) : ((size_t) a.T * kv_w);
+            const size_t id_tot = (a.state3 != nullptr && a.ID > 0)
+                                      ? ((a.kv_fmt == 3) ? ((size_t) a.T * (((size_t) a.ID + 31u) >> 5))
+                                                         : ((size_t) a.T * (size_t) a.ID))
+                                      : 0u;
             const size_t total  = (kv_tot > id_tot) ? kv_tot : id_tot;
             if (total == 0u) return;
             constexpr int NT = q4k_nc_nt;
@@ -589,6 +656,9 @@ void q4s_nc_ext(sycl::queue & q, const q4a_nc & a, const q4s_ext_ctx * ctx) {
             break;
         }
         case q4_nc_moe_route: {
+            if (a.mode != 0 && a.mode != 1) {
+                throw q4::error("nc_ext: moe_route invalid mode " + std::to_string(a.mode));
+            }
             if (a.T <= 0 || a.n_expert <= 0) return;
             const int32_t K = (a.top_k < a.n_expert) ? a.top_k : a.n_expert;
             if (K <= 0 || K > 256) throw q4::error("nc_ext: moe_route top_k out of range 1..256");
@@ -989,6 +1059,8 @@ void q4s_nc_ext_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_nc_gdp_conv_ring_tail<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_gdp_conv_ring_tail<256>");
     q4s_check_kernel<q4s_k_nc_l2_head_norm<q4k_nc_gdp_nt>>(q, q4k_nc_gdp_nt, "q4k_nc_l2_head_norm<128>");
     q4s_check_kernel<q4s_k_nc_gdp_step<q4k_nc_gdp_nt>>(q, q4k_nc_gdp_nt, "q4k_nc_gdp_step<128>");
+    q4s_check_kernel<q4s_k_nc_gdp_wy_mat<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_gdp_wy_mat<256>");
+    q4s_check_kernel<q4s_k_nc_gdp_wy_state<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_gdp_wy_state<256>");
     q4s_check_kernel<q4s_k_nc_rms_mul_silu<q4k_nc_gdp_nt>>(q, q4k_nc_gdp_nt, "q4k_nc_rms_mul_silu<128>");
     q4s_check_kernel<q4s_k_nc_dsa_kv_append<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_dsa_kv_append<256>");
     q4s_check_kernel<q4s_k_nc_dsa_score<q4k_nc_nt>>(q, q4k_nc_nt, "q4k_nc_dsa_score<256>");
