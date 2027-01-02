@@ -1419,7 +1419,7 @@ class ServeConfig:
     instance_token: str | None = None
     release_key: str | None = None
     active_config_file: str | None = None
-    maya_version: str = "2.0.3"
+    maya_version: str = "2.0.4"
     require_control_session: bool = True
     session_ttl_s: float = 3600.0
     slot_timeout: float = 120.0
@@ -1429,7 +1429,7 @@ class ServeConfig:
         if not str(self.maya_version or "").strip():
             from .. import __version__ as _app_ver
 
-            self.maya_version = str(_app_ver or "2.0.3").strip() or "2.0.3"
+            self.maya_version = str(_app_ver or "2.0.4").strip() or "2.0.4"
 
 
 @dataclass
@@ -6201,7 +6201,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
 
         snap: dict[str, Any] = {
             "service": "maya",
-            "version": str(self.server.config.maya_version or _app_ver or "2.0.3"),
+            "version": str(self.server.config.maya_version or _app_ver or "2.0.4"),
             "status": "reloading" if reloading else ("ok" if is_ok else str(raw_snap.get("status") or "stopped")),
             "running": running,
             "ui_ready": bool(self.server.ui_ready),
@@ -9598,7 +9598,7 @@ def create_server(
     if maya_version is None or not str(maya_version).strip():
         from .. import __version__ as _app_ver
 
-        eff_maya_version = str(_app_ver or "2.0.3").strip() or "2.0.3"
+        eff_maya_version = str(_app_ver or "2.0.4").strip() or "2.0.4"
     else:
         eff_maya_version = str(maya_version).strip()
     cfg = ServeConfig(

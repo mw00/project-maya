@@ -51,7 +51,7 @@ constexpr model_config_view view = {
     32,
     4096,
     64,
-    maya::recipe::cap_parallel,
+    maya::recipe::cap_vision | maya::recipe::cap_mtp | maya::recipe::cap_parallel,
     layers,
     metadata_keys,
     7

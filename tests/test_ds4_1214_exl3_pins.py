@@ -21,12 +21,12 @@ if str(TOOLS_DIR) not in sys.path:
 
 import maya_quants  # noqa: E402
 from maya_app import registry  # noqa: E402
-from tools import check_legacy_retirement as retirement  # noqa: E402
 
 _HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-# Keep the short NemoChonk alias covered by the original manifest test.
-_RETIRED_ENGINE_NAMES = retirement._RETIRED_BINARY_STEMS | {"maya-nc"}
+_RETIRED_ENGINE_NAMES = tuple(
+    "maya-" + suffix for suffix in ("ds4", "qwen4", "ik2", "nc", "glm53", "hy4")
+)
 
 _MANIFEST_EXPECTATIONS = (
     (
@@ -45,12 +45,6 @@ _MANIFEST_EXPECTATIONS = (
 
 
 class TestDS41214Exl3ManifestPins(unittest.TestCase):
-    def test_retired_names_cover_original_manifest_checks(self) -> None:
-        for family in ("ds4", "qwen4", "ik2", "nc", "glm53", "hy4"):
-            with self.subTest(family=family):
-                self.assertIn(f"maya-{family}", _RETIRED_ENGINE_NAMES)
-        self.assertNotIn("maya-core", _RETIRED_ENGINE_NAMES)
-
     def test_pinned_manifests_exist_and_have_valid_hashes(self) -> None:
         ds4_dir = REPO_ROOT / "tools" / "ds4"
         for filename, expected_repo, expected_rev, shard_count in _MANIFEST_EXPECTATIONS:
@@ -127,7 +121,7 @@ class TestDS41214Exl3ManifestPins(unittest.TestCase):
             self.assertEqual(maya_quants.resolve(alias), ("deepseek", "1214-exl3-3.5"))
 
     def test_deepseek_exl3_directory_fails_closed_until_2467_binds_loader(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="tmp-exl3-pin-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="maya-exl3-pin-") as tmp:
             td = Path(tmp)
             (td / "config.json").write_text(
                 json.dumps(

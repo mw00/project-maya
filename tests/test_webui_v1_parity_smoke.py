@@ -186,6 +186,10 @@ _FAMILY_GGUF_META: Dict[str, Dict[str, Any]] = {
 }
 
 
+def _family_config_name(model: str) -> str:
+    return f"maya-{model}.json"
+
+
 def _stage_six_family_configs(root: Path) -> Dict[str, Path]:
     """Create managed configs + synthetic GGUF/mmproj/ablate/drafter assets for all 6 families."""
     configs_dir = root / "configs"
@@ -218,7 +222,7 @@ def _stage_six_family_configs(root: Path) -> Dict[str, Path]:
             )
             cfg["draft_model_path"] = str(drafter_file)
 
-        cfg_path = configs_dir / f"family-{model}.json"
+        cfg_path = configs_dir / _family_config_name(model)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         paths[model] = cfg_path
     return paths
@@ -637,13 +641,13 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                         # Open Models page, click "Switch to this" on the family's card, and confirm.
                         browser.eval_js("location.hash = '#models'; window.dispatchEvent(new HashChangeEvent('hashchange'));", await_promise=False)
                         browser.wait_for(
-                            f"[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes('family-{family}.json'))",
-                            desc=f"model card family-{family}.json",
+                            f"[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes({json.dumps(cfg_paths[family].name)}))",
+                            desc=f"model card {cfg_paths[family].name}",
                         )
                         clicked = browser.eval_js(
                             f"""(() => {{
                                 const card = [...document.querySelectorAll('.mdl-card')]
-                                    .find(c => c.textContent.includes('family-{family}.json'));
+                                    .find(c => c.textContent.includes({json.dumps(cfg_paths[family].name)}));
                                 const btn = card && [...card.querySelectorAll('button')]
                                     .find(b => b.textContent.includes('Switch to this'));
                                 if (!btn) return false;
@@ -656,7 +660,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                         browser.wait_for("!!document.querySelector('.dialog .btn--primary')", desc=f"confirm switch {family}")
                         browser.eval_js("document.querySelector('.dialog .btn--primary').click()", await_promise=False)
                         browser.wait_for(
-                            f"window.maya && window.maya.S && window.maya.S.health && window.maya.S.health.model === {json.dumps(family)} && [...document.querySelectorAll('.mdl-card.is-running')].some(c => c.textContent.includes('family-{family}.json'))",
+                            f"window.maya && window.maya.S && window.maya.S.health && window.maya.S.health.model === {json.dumps(family)} && [...document.querySelectorAll('.mdl-card.is-running')].some(c => c.textContent.includes({json.dumps(cfg_paths[family].name)}))",
                             desc=f"{family} active health & running card",
                         )
                         # Return to Chat view to check thinking levels for this family.
@@ -730,7 +734,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                     ok = browser.eval_js(
                         f"""(() => {{
                             const card = [...document.querySelectorAll('.mdl-card')]
-                                .find(c => c.textContent.includes('family-{family_id}.json'));
+                                .find(c => c.textContent.includes({json.dumps(cfg_paths[family_id].name)}));
                             const btn = card && [...card.querySelectorAll('button')]
                                 .find(b => b.textContent.includes('Engine settings'));
                             if (!btn) return false;
@@ -1121,16 +1125,17 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                     "(document.querySelector('.side__foot')?.textContent || '').includes('32K context')",
                     desc="initial sidebar 32K context",
                 )
+                q4_cfg_name = _family_config_name("qwen4moe")
                 browser1.wait_for(
-                    "[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes('family-qwen4moe.json') && c.textContent.includes('Engine settings'))",
+                    f"[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes({json.dumps(q4_cfg_name)}) && c.textContent.includes('Engine settings'))",
                     desc="phase1 qwen4moe card rendered",
                 )
                 browser1.eval_js(
-                    """(() => {
-                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes('family-qwen4moe.json'));
+                    f"""(() => {{
+                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes({json.dumps(q4_cfg_name)}));
                         const btn = card && [...card.querySelectorAll('button')].find(b => b.textContent.includes('Engine settings'));
                         if (btn) btn.click();
-                    })()""",
+                    }})()""",
                     await_promise=False,
                 )
                 browser1.wait_for("!!document.querySelector('.mdl-edit')", desc="qwen4moe engine settings open")
@@ -1151,7 +1156,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                 self.assertEqual(srv1.engine.max_context, 131072)
                 self.assertIsNone(srv1._explicit_cli_context)
                 self.assertIn(("qwen4moe", 131072), spawned1)
-                _assert_all_four_surfaces(browser1, family_file="family-qwen4moe.json", short_ctx="128K", full_tokens="131,072")
+                _assert_all_four_surfaces(browser1, family_file=q4_cfg_name, short_ctx="128K", full_tokens="131,072")
                 self.assertEqual(browser1.console_errors, [])
                 self.assertEqual(browser1.page_errors, [])
                 self.assertEqual(browser1.http_errors, [])
@@ -1177,34 +1182,34 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                     desc="phase2 initial 32768 health",
                 )
                 browser2.wait_for(
-                    "[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes('family-qwen4moe.json') && c.textContent.includes('Unload'))",
+                    f"[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes({json.dumps(q4_cfg_name)}) && c.textContent.includes('Unload'))",
                     desc="phase2 qwen4moe card and Unload button rendered",
                 )
                 # Click Unload on qwen4moe card.
                 unloaded_clicked = browser2.eval_js(
-                    """(() => {
-                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes('family-qwen4moe.json'));
+                    f"""(() => {{
+                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes({json.dumps(q4_cfg_name)}));
                         const btn = card && [...card.querySelectorAll('button')].find(b => b.textContent.trim() === 'Unload');
                         if (!btn) return false;
                         btn.click();
                         return true;
-                    })()""",
+                    }})()""",
                     await_promise=False,
                 )
                 self.assertTrue(unloaded_clicked, "Unload button missing")
                 browser2.wait_for(
-                    """[...document.querySelectorAll('.mdl-card')].some(c =>
-                        c.textContent.includes('family-qwen4moe.json') && c.textContent.includes('Unloaded')
+                    f"""[...document.querySelectorAll('.mdl-card')].some(c =>
+                        c.textContent.includes({json.dumps(q4_cfg_name)}) && c.textContent.includes('Unloaded')
                     )""",
                     desc="qwen4moe Unloaded pill",
                 )
                 # Open Engine settings while unloaded, set Context size to 128K, click Save.
                 browser2.eval_js(
-                    """(() => {
-                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes('family-qwen4moe.json'));
+                    f"""(() => {{
+                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes({json.dumps(q4_cfg_name)}));
                         const btn = card && [...card.querySelectorAll('button')].find(b => b.textContent.includes('Engine settings'));
                         if (btn) btn.click();
-                    })()""",
+                    }})()""",
                     await_promise=False,
                 )
                 browser2.wait_for("!!document.querySelector('.mdl-edit')", desc="unloaded engine settings open")
@@ -1220,13 +1225,13 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
 
                 # Click Load on qwen4moe card -> _load_active_from_disk re-reads 131072 from disk.
                 load_clicked = browser2.eval_js(
-                    """(() => {
-                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes('family-qwen4moe.json'));
+                    f"""(() => {{
+                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes({json.dumps(q4_cfg_name)}));
                         const btn = card && [...card.querySelectorAll('button')].find(b => b.textContent.trim() === 'Load');
                         if (!btn) return false;
                         btn.click();
                         return true;
-                    })()""",
+                    }})()""",
                     await_promise=False,
                 )
                 self.assertTrue(load_clicked, "Load button missing")
@@ -1239,22 +1244,23 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                 self.assertIsNone(srv2._explicit_cli_context)
                 self.assertIsNone(srv2._context_override)
                 self.assertEqual(spawned2[-1], ("qwen4moe", 131072))
-                _assert_all_four_surfaces(browser2, family_file="family-qwen4moe.json", short_ctx="128K", full_tokens="131,072")
+                _assert_all_four_surfaces(browser2, family_file=q4_cfg_name, short_ctx="128K", full_tokens="131,072")
 
                 # Switch to ds4 (settings.ctx_max = 65536) and verify 65536 is used, NOT clobbered to 131072 or 32768.
+                ds4_cfg_name = _family_config_name("ds4")
                 browser2.eval_js("location.hash = '#models'; window.dispatchEvent(new HashChangeEvent('hashchange'));", await_promise=False)
                 browser2.wait_for(
-                    "[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes('family-ds4.json'))",
+                    f"[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes({json.dumps(ds4_cfg_name)}))",
                     desc="ds4 card visible",
                 )
                 sw_clicked = browser2.eval_js(
-                    """(() => {
-                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes('family-ds4.json'));
+                    f"""(() => {{
+                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes({json.dumps(ds4_cfg_name)}));
                         const btn = card && [...card.querySelectorAll('button')].find(b => b.textContent.includes('Switch to this'));
                         if (!btn) return false;
                         btn.click();
                         return true;
-                    })()""",
+                    }})()""",
                     await_promise=False,
                 )
                 self.assertTrue(sw_clicked, "Switch to this button missing for ds4")
@@ -1267,7 +1273,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                 )
                 self.assertEqual(srv2.engine.max_context, 65536)
                 self.assertEqual(spawned2[-1], ("ds4", 65536))
-                _assert_all_four_surfaces(browser2, family_file="family-ds4.json", short_ctx="64K", full_tokens="65,536")
+                _assert_all_four_surfaces(browser2, family_file=ds4_cfg_name, short_ctx="64K", full_tokens="65,536")
 
                 self.assertEqual(browser2.console_errors, [])
                 self.assertEqual(browser2.page_errors, [])
