@@ -24,7 +24,7 @@ from maya_app import registry  # noqa: E402
 
 _HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-_RETIRED_ENGINE_NAMES = ("maya-ds4", "maya-qwen4", "maya-ik2", "maya-nc", "maya-glm53", "maya-hy4")
+_ENGINE_BINARY_RE = re.compile(r"maya-[a-z0-9]+(?:-[a-z0-9]+)*", re.IGNORECASE)
 
 _MANIFEST_EXPECTATIONS = (
     (
@@ -43,6 +43,11 @@ _MANIFEST_EXPECTATIONS = (
 
 
 class TestDS41214Exl3ManifestPins(unittest.TestCase):
+    def test_engine_binary_predicate_covers_retired_families(self) -> None:
+        for family in ("ds4", "qwen4", "ik2", "nc", "glm53", "hy4"):
+            with self.subTest(family=family):
+                self.assertIsNotNone(_ENGINE_BINARY_RE.search(f"maya-{family}"))
+
     def test_pinned_manifests_exist_and_have_valid_hashes(self) -> None:
         ds4_dir = REPO_ROOT / "tools" / "ds4"
         for filename, expected_repo, expected_rev, shard_count in _MANIFEST_EXPECTATIONS:
@@ -51,8 +56,7 @@ class TestDS41214Exl3ManifestPins(unittest.TestCase):
             raw_text = path.read_text(encoding="utf-8")
             self.assertNotIn("\u2013", raw_text, f"{filename} must not contain en dash")
             self.assertNotIn("\u2014", raw_text, f"{filename} must not contain em dash")
-            for legacy_name in _RETIRED_ENGINE_NAMES:
-                self.assertNotIn(legacy_name, raw_text, f"{filename} references retired engine {legacy_name!r}")
+            self.assertIsNone(_ENGINE_BINARY_RE.search(raw_text), f"{filename} references an engine executable")
 
             data = json.loads(raw_text)
             self.assertEqual(data["name"], "DeepSeek-V4.1-Flash-1214")
@@ -119,7 +123,7 @@ class TestDS41214Exl3ManifestPins(unittest.TestCase):
             self.assertEqual(maya_quants.resolve(alias), ("deepseek", "1214-exl3-3.5"))
 
     def test_deepseek_exl3_directory_fails_closed_until_2467_binds_loader(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="maya-ds4-exl3-pin-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="tmp-exl3-pin-") as tmp:
             td = Path(tmp)
             (td / "config.json").write_text(
                 json.dumps(
