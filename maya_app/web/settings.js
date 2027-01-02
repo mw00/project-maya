@@ -587,7 +587,7 @@ function gpuNames(name, count) {
 }
 export function facts() {   // (exported for serve/test_dashboard.py)
   const m = S.metrics || {}, eng = m.engine || {}, hw = m.hardware || {}, st = m.hardware_static || {}, storage = m.storage;
-  const ver = eng.maya_version || S.health.version || "v2.0.3";
+  const ver = eng.maya_version || S.health.version || "v2.0.4";
   const kvPerTok = eng.kv_gb && eng.kv_ctx ? (eng.kv_gb * 1073741824) / eng.kv_ctx : null;
   let kv;
   if (eng.engine_kind === "glm-fast") {

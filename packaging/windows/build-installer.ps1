@@ -270,7 +270,7 @@ if ($Iscc) {
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC.exe failed with exit code $LASTEXITCODE"
     }
-    $BuiltExe = Join-Path $OutDir "dist\MayaEngine-Setup-2.0.3-win-x64.exe"
+    $BuiltExe = Join-Path $OutDir "dist\MayaEngine-Setup-2.0.4-win-x64.exe"
     if (-not (Test-Path $BuiltExe)) {
         throw "Expected compiled installer executable missing at '$BuiltExe'."
     }
