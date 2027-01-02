@@ -1711,7 +1711,7 @@ def install_maya_linux(
 
             manifest = {
                 "schema": 4,
-                "version": "2.0.3",
+                "version": "2.0.4",
                 "platform": sys.platform,
                 "prefix": str(inst_prefix),
                 "data_dir": str(inst_data),
@@ -2008,7 +2008,7 @@ def install_maya_linux(
             if cleanup_permitted:
                 shutil.rmtree(backup_root, ignore_errors=True)
         # A04: Keep final progress callback strictly OUTSIDE the committed/rollback cleanup boundary!
-        _prog(1.0, "MayaEngine 2.0.3 installed cleanly.", key="linux.progDone")
+        _prog(1.0, "MayaEngine 2.0.4 installed cleanly.", key="linux.progDone")
         assert final_manifest is not None
         return final_manifest
     finally:
@@ -2334,7 +2334,7 @@ def run_gui_installer(
 
     frame = tk.Frame(root, bg="#11101a", padx=20, pady=18)
     frame.pack(fill="both", expand=True)
-    tk.Label(frame, text="MayaEngine 2.0.3", fg="#f3f1ff", bg="#11101a", font=("TkDefaultFont", 15, "bold")).pack(anchor="w")
+    tk.Label(frame, text="MayaEngine 2.0.4", fg="#f3f1ff", bg="#11101a", font=("TkDefaultFont", 15, "bold")).pack(anchor="w")
     tk.Label(frame, textvariable=status_var, fg="#c9c3e6", bg="#11101a", wraplength=490, justify="left").pack(anchor="w", pady=(10, 12))
     bar = ttk.Progressbar(frame, variable=prog_var, maximum=100.0, length=480)
     bar.pack(fill="x", pady=(0, 16))
@@ -2472,11 +2472,11 @@ _LINUX_FALLBACK_STRINGS: Dict[str, str] = {
     "linux.devKeyRequiresIsolated": "ERROR: --dev-public-key requires an isolated --data-dir outside the default live root.",
     "linux.removed.one": "MayaEngine uninstalled from {path} ({count} item removed).",
     "linux.removed.other": "MayaEngine uninstalled from {path} ({count} items removed).",
-    "linux.installed": "MayaEngine 2.0.3 installed cleanly to {path}",
+    "linux.installed": "MayaEngine 2.0.4 installed cleanly to {path}",
     "linux.cli": "CLI: {path}",
     "linux.desktop": "Desktop: {path}",
-    "linux.guiTitle": "MayaEngine 2.0.3 Installer",
-    "linux.guiReady": "Ready to install MayaEngine 2.0.3 per-user.",
+    "linux.guiTitle": "MayaEngine 2.0.4 Installer",
+    "linux.guiReady": "Ready to install MayaEngine 2.0.4 per-user.",
     "linux.guiLaunch": "Launch MayaEngine",
     "linux.guiRetry": "Retry",
     "linux.guiClose": "Close",
@@ -2488,7 +2488,7 @@ _LINUX_FALLBACK_STRINGS: Dict[str, str] = {
     "linux.progVerifyBundle": "Verifying and activating signed release bundle...",
     "linux.progActivateApp": "Activating MayaEngine application files...",
     "linux.progWriteLaunchers": "Writing isolated launchers and desktop entry...",
-    "linux.progDone": "MayaEngine 2.0.3 installed cleanly.",
+    "linux.progDone": "MayaEngine 2.0.4 installed cleanly.",
 }
 
 
@@ -2640,7 +2640,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     version = os.environ.get("MAYA_INSTALLER_VERSION")
     if not version:
         source_version = Path(__file__).resolve().parents[2] / "VERSION"
-        version = source_version.read_text(encoding="utf-8").strip() if source_version.is_file() else "2.0.3"
+        version = source_version.read_text(encoding="utf-8").strip() if source_version.is_file() else "2.0.4"
     # Older locale catalogs have a literal version in the success message.
     cat["linux.installed"] = re.sub(r"^MayaEngine [0-9]+\.[0-9]+\.[0-9]+", "MayaEngine {version}",
                                      cat["linux.installed"])

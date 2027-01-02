@@ -24,7 +24,9 @@ from maya_app import registry  # noqa: E402
 
 _HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-_RETIRED_ENGINE_NAMES = ("maya-ds4", "maya-qwen4", "maya-ik2", "maya-nc", "maya-glm53", "maya-hy4")
+_RETIRED_ENGINE_NAMES = tuple(
+    "maya-" + suffix for suffix in ("ds4", "qwen4", "ik2", "nc", "glm53", "hy4")
+)
 
 _MANIFEST_EXPECTATIONS = (
     (
@@ -119,7 +121,7 @@ class TestDS41214Exl3ManifestPins(unittest.TestCase):
             self.assertEqual(maya_quants.resolve(alias), ("deepseek", "1214-exl3-3.5"))
 
     def test_deepseek_exl3_directory_fails_closed_until_2467_binds_loader(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="maya-ds4-exl3-pin-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="maya-exl3-pin-") as tmp:
             td = Path(tmp)
             (td / "config.json").write_text(
                 json.dumps(
