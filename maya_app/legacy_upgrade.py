@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/packs.md
 """Idempotent, non-destructive MayaEngine v1.2.x to v2.0.0 upgrade importer.
 
 Imports legacy ``<repo_root>/maya-*.json`` configurations into ``maya_app``'s
@@ -1126,6 +1127,8 @@ def _pick_exl3_dir(directory: Path) -> Optional[Path]:
         return None
     ident = registry.inspect_safetensors_identity(directory)
     if ident is None:
+        if registry.declares_deepseek_exl3(directory):
+            raise registry.DeepSeekEXL3Error()
         return None
     return directory.resolve()
 
@@ -1308,6 +1311,8 @@ def _resolve_from_pack_dir(
                         )
                         if hit is not None:
                             return hit, False
+        except registry.DeepSeekEXL3Error:
+            raise
         except Exception:
             pass
 
@@ -4385,6 +4390,7 @@ def import_legacy_repo(
         staged_entries: List[Dict[str, Any]] = []
         durable_plan_records: List[Dict[str, Any]] = []
         phase_a_failures_by_cfg: Dict[str, Dict[str, str]] = {}
+        active_exl3_error = None
         retired_cfg_names: Set[str] = set()
 
         # Phase A: Inspect, validate, and deterministically plan EVERY config before writing configs or library.json.
@@ -4447,12 +4453,16 @@ def import_legacy_repo(
                     result.active_retired_name = disp_name
                 continue
 
-            resolved_pair, had_pack_only, missing_reason, missing_code, missing_diag = _resolve_legacy_weights(
-                raw_cfg,
-                repo_root=root,
-                extracted_flags=extracted_flags,
-                family_hint=fam_hint if (fam_hint in _IN_SCOPE_SET) else None,
-            )
+            try:
+                resolved_pair, had_pack_only, missing_reason, missing_code, missing_diag = _resolve_legacy_weights(
+                    raw_cfg,
+                    repo_root=root,
+                    extracted_flags=extracted_flags,
+                    family_hint=fam_hint if (fam_hint in _IN_SCOPE_SET) else None,
+                )
+            except registry.DeepSeekEXL3Error as exc:
+                resolved_pair, had_pack_only = None, False
+                missing_reason, missing_code, missing_diag = str(exc), "deepseek_exl3_companions", None
             if resolved_pair is None:
                 if is_retired_hint and fam_hint is not None:
                     disp_name = RETIRED_MODEL_DISPLAY_NAMES.get(fam_hint, fam_hint)
@@ -4517,6 +4527,12 @@ def import_legacy_repo(
                     )
                     continue
                 disp = IN_SCOPE_DISPLAY_NAMES.get(fam_hint or "", fam_hint or cfg_path.stem)
+                if missing_code == "deepseek_exl3_companions":
+                    if is_active_cfg or not active_requested:
+                        active_exl3_error = missing_reason
+                    result.skipped_configs.append({
+                        "config_file": cfg_path.name, "reason": missing_reason, "sub_reason": missing_code,
+                    })
                 phase_a_failures_by_cfg[cfg_key] = {
                     "reason": str(missing_reason or "weights not found"),
                     "sub_reason": str(missing_code or "weights_not_found"),
@@ -4585,16 +4601,18 @@ def import_legacy_repo(
                 continue
             except registry.RegistryError as exc:
                 reason = str(exc)
-                phase_a_failures_by_cfg[cfg_key] = {"reason": reason, "sub_reason": "registry_mismatch"}
+                incomplete = isinstance(exc, registry.DeepSeekEXL3Error)
+                sub_reason = "deepseek_exl3_companions" if incomplete else "registry_mismatch"
+                phase_a_failures_by_cfg[cfg_key] = {"reason": reason, "sub_reason": sub_reason}
                 result.skipped_configs.append({
                     "config_file": cfg_path.name,
                     "reason": reason,
-                    "sub_reason": "registry_mismatch",
+                    "sub_reason": sub_reason,
                 })
                 result.missing_weight_warnings.append(
                     _build_warning_entry(
                         reason_code="unsupported_config",
-                        sub_reason="registry_mismatch",
+                        sub_reason=sub_reason,
                         technical_detail=reason,
                         model_id=fam_hint or "",
                         display_name=IN_SCOPE_DISPLAY_NAMES.get(fam_hint or "", cfg_path.stem),
@@ -4603,6 +4621,8 @@ def import_legacy_repo(
                         message=f"{cfg_path.name}: {reason}",
                     )
                 )
+                if incomplete and (is_active_cfg or not active_requested):
+                    active_exl3_error = reason
                 continue
 
             if verified_fam not in _IN_SCOPE_SET:
@@ -4892,6 +4912,11 @@ def import_legacy_repo(
                 continue
 
             migrated_doc = dict(mig.config)
+            # A relative direction in a v1 preset belongs to the old checkout.
+            if isinstance(raw_cfg.get("ablate"), Mapping):
+                direction = _resolve_local_path(migrated_doc["settings"].get("ablate"), base_dir=cfg_path.parent)
+                if direction is not None:
+                    migrated_doc["settings"]["ablate"] = str(direction)
             migrated_doc.setdefault("installer", {})
             migrated_doc["installer"]["imported_from_legacy"] = True
             migrated_doc["installer"]["legacy_config_file"] = cfg_path.name
@@ -5089,6 +5114,13 @@ def import_legacy_repo(
                 "reason": fail_reason,
                 "sub_reason": fail_sub,
             })
+
+        # A rejected override must not shadow a working v2 selection with a
+        # new refusal or a pending migration on next launch.
+        if (active_exl3_error and (active_requested or not staged_entries)
+                and _selected_model_file_digest(paths) and has_prior_v2_state(paths)):
+            result.active_config_failed = True
+            return result
 
         persisted_active_config_val = (
             str(active_cfg_resolved)
@@ -5538,7 +5570,7 @@ def import_legacy_repo(
                     _write_blocked_selection(
                         paths,
                         reason="active_config_failed",
-                        message=(
+                        message=active_exl3_error or (
                             "Active legacy configuration could not be linked; refusing to silently fall back "
                             "to another managed model (repair the config, pass --model <id>, or use --allow-empty)."
                         ),
@@ -5767,6 +5799,11 @@ def should_handoff_from_maya_py(
             return False
         i += 1
 
+    # A model selector with --yes is a new launch, not a v1 config restart.
+    heads = {arg.partition("=")[0] for arg in raw_argv[:i]}
+    if ("--yes" in heads and "--config" not in heads
+            and heads & {"--model", "--model-dir", "--quant", "--cpu", "--plain", "--gui"}):
+        return False
     if explicit_engine == "legacy":
         return False
     if explicit_engine in ("core", "maya-core"):
@@ -5924,17 +5961,12 @@ def run_maya_py_handoff(
     root = Path(repo_root)
 
     hp = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    hp.add_argument("--yes", action="store_true")
+    _maya_cli._add_setup_options(hp)
+    hp.set_defaults(host=None, cpu=False, model_dir=None)
     hp.add_argument("--backend", default=None)
-    hp.add_argument("--port", type=int, default=None)
     hp.add_argument("--strict-port", dest="strict_port", action="store_true")
-    hp.add_argument("--host", default=None)
-    hp.add_argument("--api-key", dest="api_key", default=None)
-    hp.add_argument("--gpu", type=int, default=None)
-    hp.add_argument("--gpus", default=None)
     hp.add_argument("--config", default=None)
     hp.add_argument("--data-dir", dest="data_dir", default=None)
-    hp.add_argument("--no-browser", dest="no_browser", action="store_true")
     hp.add_argument("--headless", action="store_true")
     hp.add_argument("--no-probe", dest="no_probe", action="store_true")
     hp.add_argument("--allow-dry-run-index", dest="allow_dry_run_index", action="store_true")
@@ -5942,9 +5974,19 @@ def run_maya_py_handoff(
     hp.add_argument("--index", dest="index_url", default=None)
     hp.add_argument("--from", dest="from_bundle", default=None)
     hp.add_argument("--engine", default=None)
-    ns, _unknown = hp.parse_known_args(list(raw_argv))
-
-    eff_paths = paths if paths is not None else _maya_paths.resolve_paths(data_dir=ns.data_dir)
+    try:
+        ns = hp.parse_args(list(raw_argv))
+        eff_paths = paths if paths is not None else _maya_paths.resolve_paths(data_dir=ns.data_dir)
+        eff_paths = _maya_cli._setup_preferences(ns, eff_paths)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    except ValueError as exc:
+        _warn(str(exc))
+        return 2
+    if ns.check:
+        return _maya_cli._check_pc(eff_paths)
+    if ns.context_tokens:
+        ns.model_settings["ctx_max"] = ns.context_tokens
     norm_backend: Optional[str] = None
     allow_cpu = False
     if ns.backend:
@@ -6042,13 +6084,7 @@ def run_maya_py_handoff(
     production = not bool(ns.allow_dry_run_index)
     probe_binary = not bool(ns.no_probe)
 
-    eff_gpus_override: Optional[List[int]] = None
-    if ns.gpus:
-        parsed_gpus = [int(x.strip()) for x in str(ns.gpus).split(",") if x.strip().isdigit()]
-        if parsed_gpus:
-            eff_gpus_override = parsed_gpus
-    elif ns.gpu is not None:
-        eff_gpus_override = [int(ns.gpu)]
+    eff_gpus_override = list(ns.gpus) if ns.gpus else None
 
     # P0-2: Catch early lock/library/store failures before import_legacy_repo can escape unhandled!
     # Preserve bad files untouched and NEVER assume the same failed lock is writable for a warning file!
@@ -6225,6 +6261,7 @@ def run_maya_py_handoff(
             explicit_target_override=bool(ns.config),
             backend=norm_backend,
             gpus=eff_gpus_override,
+            **({"model_settings": ns.model_settings} if ns.model_settings else {}),
             allow_cpu=allow_cpu,
             index_url=ns.index_url,
             from_bundle=Path(ns.from_bundle) if ns.from_bundle else None,
@@ -6285,6 +6322,7 @@ def run_maya_py_handoff(
                 dev_retry_seq = read_operational_retry_seq(eff_paths)
                 loaded_cfg = config_store.read_config(managed_cfg_path, strict_scope=True)
                 opts: Dict[str, Any] = {}
+                config_store.apply_setup_settings(loaded_cfg.config, ns.model_settings)
                 extra_args = _maya_cli._merge_saved_config_into_opts(opts, loaded_cfg.config)
                 if norm_backend:
                     opts["backend"] = norm_backend
@@ -6308,6 +6346,7 @@ def run_maya_py_handoff(
                     maya_version=app_ver,
                     active_config_file=imp.active_config_file,
                     active_config_doc=loaded_cfg.config,
+                    explicit_cli_context=ns.context_tokens,
                     repo_root=root,
                     production=False,
                 )
@@ -6428,6 +6467,7 @@ def run_maya_py_handoff(
             explicit_target_override=bool(ns.config),
             backend=norm_backend,
             gpus=eff_gpus_override,
+            **({"model_settings": ns.model_settings} if ns.model_settings else {}),
             allow_cpu=allow_cpu,
             index_url=ns.index_url,
             from_bundle=Path(ns.from_bundle) if ns.from_bundle else None,

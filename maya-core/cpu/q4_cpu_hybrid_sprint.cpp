@@ -1143,6 +1143,40 @@ static void gemm_iq1_m_rows_scalar(const uint8_t * w, size_t rb, int64_t r0, int
     }
 }
 
+static void gemm_iq4_xs_rows_scalar(const uint8_t * w, size_t rb, int64_t r0, int64_t r1, const ActPack & ap,
+                                    int64_t t0, int64_t tn, float * y, int64_t ys) {
+    const int64_t nb = ap.nb;
+    float         acc[k_batch_tile][8];
+    int8_t        wb[256];
+    int16_t       mul[16];
+    for (int64_t r = r0; r < r1; ++r) {
+        const uint8_t * p = w + static_cast<size_t>(r) * rb;
+        if (r + 1 < r1) prefetch_t2(p + rb);
+        std::memset(acc, 0, sizeof(acc));
+        for (int64_t i = 0; i < nb; ++i) {
+            if (i + 2 < nb) prefetch_t2(p + static_cast<size_t>(i + 2) * 136u);
+            const uint8_t * b  = p + static_cast<size_t>(i) * 136u;
+            const float     fd = k_fp16_at(b);
+            if (hs_skip_block(ap, t0, tn, i, fd)) {
+                continue;
+            }
+            const uint16_t shi = k_le16(b + 2);
+            for (int ib = 0; ib < 8; ++ib) {
+                const int ls    = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF) | (((shi >> (2 * ib)) & 3) << 4);
+                mul[2 * ib]     = static_cast<int16_t>(ls - 32);
+                mul[2 * ib + 1] = static_cast<int16_t>(ls - 32);
+                const uint8_t * q = b + 8 + 16 * ib;
+                for (int j = 0; j < 16; ++j) {
+                    wb[32 * ib + j]      = mq::grids.curveLevels[q[j] & 0xF];
+                    wb[32 * ib + 16 + j] = mq::grids.curveLevels[q[j] >> 4];
+                }
+            }
+            hs_run_iq_scalar_block(wb, mul, fd, i, ap, t0, tn, acc);
+        }
+        for (int64_t t = 0; t < tn; ++t) y[(t0 + t) * ys + r] = k_reduce8(acc[t]);
+    }
+}
+
 static void fitq_strip_scalar(int8_t code, const uint8_t * strip_data, int64_t K, const int8_t * a_q,
                               const int32_t * xsum, int64_t nt, int32_t * acc_out) {
     (void) xsum;
@@ -2098,6 +2132,46 @@ Q4_HS_AVX2_FN void gemm_iq1_m_rows_avx2(const uint8_t * w, size_t rb, int64_t r0
                 const int sh        = 6 * (j & 1);
                 const int s         = sc[j >> 1];
                 mv[j]               = mul2_a2(2 * ((s >> sh) & 7) + 1, 2 * ((s >> (sh + 3)) & 7) + 1);
+            }
+            hs_run_iq_avx2_block(u, ws, mv, fd, i, ap, t0, tn, acc);
+        }
+        for (int64_t t = 0; t < tn; ++t) y[(t0 + t) * ys + r] = k_reduce8(acc[t]);
+    }
+}
+
+Q4_HS_AVX2_FN void gemm_iq4_xs_rows_avx2(const uint8_t * w, size_t rb, int64_t r0, int64_t r1, const ActPack & ap,
+                                         int64_t t0, int64_t tn, float * y, int64_t ys) {
+    const int64_t nb     = ap.nb;
+    const __m128i m0f128 = _mm_set1_epi8(0x0F);
+    const __m256i lut256 =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(mq::grids.curveLevels)));
+    float         acc[k_batch_tile][8];
+    __m256i       u[8], ws[8], mv[8];
+
+    for (int64_t r = r0; r < r1; ++r) {
+        const uint8_t * p = w + static_cast<size_t>(r) * rb;
+        if (r + 1 < r1) prefetch_t2(p + rb);
+        std::memset(acc, 0, sizeof(acc));
+        for (int64_t i = 0; i < nb; ++i) {
+            if (i + 2 < nb) {
+                prefetch_t2(p + static_cast<size_t>(i + 2) * 136u);
+                prefetch_t2(p + static_cast<size_t>(i + 2) * 136u + 64u);
+            }
+            const uint8_t * b  = p + static_cast<size_t>(i) * 136u;
+            const float     fd = k_fp16_at(b);
+            if (hs_skip_block(ap, t0, tn, i, fd)) {
+                continue;
+            }
+            const uint16_t shi = k_le16(b + 2);
+            for (int ib = 0; ib < 8; ++ib) {
+                const int     ls   = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF) | (((shi >> (2 * ib)) & 3) << 4);
+                const __m128i q    = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + 8 + 16 * ib));
+                const __m128i lo   = _mm_and_si128(q, m0f128);
+                const __m128i hi   = _mm_and_si128(_mm_srli_epi16(q, 4), m0f128);
+                const __m256i nibs = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+                ws[ib]             = _mm256_shuffle_epi8(lut256, nibs);
+                u[ib]              = _mm256_abs_epi8(ws[ib]);
+                mv[ib]             = _mm256_set1_epi16(static_cast<short>(ls - 32));
             }
             hs_run_iq_avx2_block(u, ws, mv, fd, i, ap, t0, tn, acc);
         }
@@ -4184,6 +4258,57 @@ Q4_HS_AVX512_FN void gemm_iq1_m_rows_avx512(const uint8_t * w, size_t rb, int64_
     }
 }
 
+Q4_HS_AVX512_FN void gemm_iq4_xs_rows_avx512(const uint8_t * w, size_t rb, int64_t r0, int64_t r1, const ActPack & ap,
+                                             int64_t t0, int64_t tn, float * y, int64_t ys) {
+    const int64_t nb     = ap.nb;
+    const __m128i m0f128 = _mm_set1_epi8(0x0F);
+    const __m256i lut256 =
+        _mm256_broadcastsi128_si256(ld128_a5(mq::grids.curveLevels));
+    const __m512i lut512 = join_a5(lut256, lut256);
+    float         acc[k_batch_tile][8];
+    __m512i       u[4], mv[4];
+    __mmask64     neg[4];
+    int16_t       mul[16];
+
+    for (int64_t r = r0; r < r1; ++r) {
+        const uint8_t * p = w + static_cast<size_t>(r) * rb;
+        if (r + 1 < r1) prefetch_t2(p + rb);
+        std::memset(acc, 0, sizeof(acc));
+        for (int64_t i = 0; i < nb; ++i) {
+            if (i + 2 < nb) {
+                prefetch_t2(p + static_cast<size_t>(i + 2) * 136u);
+                prefetch_t2(p + static_cast<size_t>(i + 2) * 136u + 64u);
+            }
+            const uint8_t * b  = p + static_cast<size_t>(i) * 136u;
+            const float     fd = k_fp16_at(b);
+            if (hs_skip_block(ap, t0, tn, i, fd)) {
+                continue;
+            }
+            const uint16_t shi = k_le16(b + 2);
+            for (int ib = 0; ib < 8; ++ib) {
+                const int ls    = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF) | (((shi >> (2 * ib)) & 3) << 4);
+                mul[2 * ib]     = static_cast<int16_t>(ls - 32);
+                mul[2 * ib + 1] = static_cast<int16_t>(ls - 32);
+            }
+            const __m512i mulvec = _mm512_castsi256_si512(ld256_a5(mul));
+            for (int c = 0; c < 4; ++c) {
+                const __m128i q0   = ld128_a5(b + 8 + 32 * c);
+                const __m128i q1   = ld128_a5(b + 8 + 32 * c + 16);
+                const __m256i n0   = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(q0, m0f128)),
+                                                             _mm_and_si128(_mm_srli_epi16(q0, 4), m0f128), 1);
+                const __m256i n1   = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(q1, m0f128)),
+                                                             _mm_and_si128(_mm_srli_epi16(q1, 4), m0f128), 1);
+                const __m512i wv   = _mm512_shuffle_epi8(lut512, join_a5(n0, n1));
+                u[c]               = _mm512_abs_epi8(wv);
+                neg[c]             = _mm512_movepi8_mask(wv);
+                mv[c]              = zmul_a5(mulvec, c);
+            }
+            hs_run_iq_avx512_block(u, neg, mv, fd, i, ap, t0, tn, acc);
+        }
+        for (int64_t t = 0; t < tn; ++t) y[(t0 + t) * ys + r] = k_reduce8(acc[t]);
+    }
+}
+
 #endif  // Q4_HS_CAN_AVX512
 
 // ===============================================================================================================
@@ -4876,6 +5001,22 @@ void hybrid_gemm_iq1_m(const void * w, size_t rb, int64_t n_in, int64_t n_out, c
                            w, rb, n_in, n_out, x, xs, T, y, ys, pool, isa);
 }
 
+void hybrid_gemm_iq4_xs(const void * w, size_t rb, int64_t n_in, int64_t n_out, const float * x, int64_t xs, int64_t T,
+                        float * y, int64_t ys, thread_pool * pool, SprintIsa isa) {
+    hybrid_gemm_iq256_impl("hybrid_gemm_iq4_xs", 136u, gemm_iq4_xs_rows_scalar,
+#if Q4_HS_CAN_AVX2
+                           gemm_iq4_xs_rows_avx2,
+#else
+                           nullptr,
+#endif
+#if Q4_HS_CAN_AVX512
+                           gemm_iq4_xs_rows_avx512,
+#else
+                           nullptr,
+#endif
+                           w, rb, n_in, n_out, x, xs, T, y, ys, pool, isa);
+}
+
 void hybrid_gemm_fitq(const fitq_matrix_desc & m, const float * x, int64_t xs, int64_t T, float * y, int64_t ys,
                       thread_pool * pool, SprintIsa isa) {
     if (T <= 0 || m.n_out <= 0 || m.n_in <= 0) {
@@ -4995,6 +5136,7 @@ void hybrid_gemm(const wmat_view & w, const float * x, int64_t xs, int64_t T, fl
         case T_MXFP4:   hybrid_gemm_mxfp4(w.data, w.rb, w.n_in, w.n_out, x, xs, T, y, ys, pool, isa); return;
         case T_Q4_K:    hybrid_gemm_q4_k(w.data, w.rb, w.n_in, w.n_out, x, xs, T, y, ys, pool, isa); return;
         case T_Q6_K:    hybrid_gemm_q6_k(w.data, w.rb, w.n_in, w.n_out, x, xs, T, y, ys, pool, isa); return;
+        case T_IQ4_XS:  hybrid_gemm_iq4_xs(w.data, w.rb, w.n_in, w.n_out, x, xs, T, y, ys, pool, isa); return;
         case T_IQ2_XXS: hybrid_gemm_iq2_xxs(w.data, w.rb, w.n_in, w.n_out, x, xs, T, y, ys, pool, isa); return;
         case T_IQ2_XS:  hybrid_gemm_iq2_xs(w.data, w.rb, w.n_in, w.n_out, x, xs, T, y, ys, pool, isa); return;
         case T_IQ2_S:   hybrid_gemm_iq2_s(w.data, w.rb, w.n_in, w.n_out, x, xs, T, y, ys, pool, isa); return;
@@ -5014,6 +5156,7 @@ int hybrid_act_block_elems(uint32_t type) noexcept {
             return 32;
         case T_Q4_K:
         case T_Q6_K:
+        case T_IQ4_XS:
         case T_IQ2_XXS:
         case T_IQ2_XS:
         case T_IQ2_S:
@@ -5101,6 +5244,7 @@ void hybrid_gemm_prepacked(const wmat_view & w, const HybridActPack & ap, float 
         case T_MXFP4:   select_kernels(17u,  gemm_mxfp4_rows_scalar,   Q4_HS_A2(gemm_mxfp4_rows_avx2),   Q4_HS_A5(gemm_mxfp4_rows_avx512));   break;
         case T_Q4_K:    select_kernels(144u, gemm_q4_k_rows_scalar,    Q4_HS_A2(gemm_q4_k_rows_avx2),    Q4_HS_A5(gemm_q4_k_rows_avx512));    break;
         case T_Q6_K:    select_kernels(210u, gemm_q6_k_rows_scalar,    Q4_HS_A2(gemm_q6_k_rows_avx2),    Q4_HS_A5(gemm_q6_k_rows_avx512));    break;
+        case T_IQ4_XS:  select_kernels(136u, gemm_iq4_xs_rows_scalar,  Q4_HS_A2(gemm_iq4_xs_rows_avx2),  Q4_HS_A5(gemm_iq4_xs_rows_avx512));  break;
         case T_IQ2_XXS: select_kernels(66u,  gemm_iq2_xxs_rows_scalar, Q4_HS_A2(gemm_iq2_xxs_rows_avx2), Q4_HS_A5(gemm_iq2_xxs_rows_avx512)); break;
         case T_IQ2_XS:  select_kernels(74u,  gemm_iq2_xs_rows_scalar,  Q4_HS_A2(gemm_iq2_xs_rows_avx2),  Q4_HS_A5(gemm_iq2_xs_rows_avx512));  break;
         case T_IQ2_S:   select_kernels(82u,  gemm_iq2_s_rows_scalar,   Q4_HS_A2(gemm_iq2_s_rows_avx2),   Q4_HS_A5(gemm_iq2_s_rows_avx512));   break;

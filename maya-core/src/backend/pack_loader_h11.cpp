@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -258,8 +259,10 @@ const char *blob_validation_error_name(BlobValidationError err) noexcept {
 DynamicLibrary::DynamicLibrary(void *handle,
                                std::filesystem::path path,
                                std::filesystem::path observed_path,
-                               FileIdentity identity) noexcept
+                               FileIdentity identity,
+                               void *dll_dir_cookie) noexcept
     : handle_(handle),
+      dll_dir_cookie_(dll_dir_cookie),
       path_(std::move(path)),
       observed_path_(std::move(observed_path)),
       identity_(identity) {}
@@ -270,10 +273,12 @@ DynamicLibrary::~DynamicLibrary() {
 
 DynamicLibrary::DynamicLibrary(DynamicLibrary &&other) noexcept
     : handle_(other.handle_),
+      dll_dir_cookie_(other.dll_dir_cookie_),
       path_(std::move(other.path_)),
       observed_path_(std::move(other.observed_path_)),
       identity_(other.identity_) {
     other.handle_ = nullptr;
+    other.dll_dir_cookie_ = nullptr;
     other.identity_ = {};
 }
 
@@ -281,24 +286,37 @@ DynamicLibrary &DynamicLibrary::operator=(DynamicLibrary &&other) noexcept {
     if (this != &other) {
         close();
         handle_ = other.handle_;
+        dll_dir_cookie_ = other.dll_dir_cookie_;
         path_ = std::move(other.path_);
         observed_path_ = std::move(other.observed_path_);
         identity_ = other.identity_;
         other.handle_ = nullptr;
+        other.dll_dir_cookie_ = nullptr;
         other.identity_ = {};
     }
     return *this;
 }
 
 void DynamicLibrary::close() noexcept {
-    if (!handle_) return;
+    if (handle_) {
 #ifdef _WIN32
-    static_assert(sizeof(HMODULE) == sizeof(void *), "HMODULE must fit in void *");
-    (void)FreeLibrary(reinterpret_cast<HMODULE>(handle_));
+        static_assert(sizeof(HMODULE) == sizeof(void *), "HMODULE must fit in void *");
+        (void)FreeLibrary(reinterpret_cast<HMODULE>(handle_));
 #else
-    (void)dlclose(handle_);
+        (void)dlclose(handle_);
 #endif
-    handle_ = nullptr;
+        handle_ = nullptr;
+    }
+#ifdef _WIN32
+    if (dll_dir_cookie_) {
+        static_assert(sizeof(DLL_DIRECTORY_COOKIE) == sizeof(void *),
+                      "DLL_DIRECTORY_COOKIE must fit in void *");
+        (void)RemoveDllDirectory(reinterpret_cast<DLL_DIRECTORY_COOKIE>(dll_dir_cookie_));
+        dll_dir_cookie_ = nullptr;
+    }
+#else
+    dll_dir_cookie_ = nullptr;
+#endif
     path_.clear();
     observed_path_.clear();
     identity_ = {};
@@ -323,8 +341,20 @@ DynamicLibrary::OpenResult DynamicLibrary::open(const std::filesystem::path &pat
             }
         }
         std::filesystem::path observed = path;
+        void *dll_dir_cookie = nullptr;
 #ifdef _WIN32
         static_assert(sizeof(HMODULE) == sizeof(void *), "HMODULE must fit in void *");
+        static_assert(sizeof(DLL_DIRECTORY_COOKIE) == sizeof(void *),
+                      "DLL_DIRECTORY_COOKIE must fit in void *");
+        // Restrict plain LoadLibrary calls inside loaded runtimes (e.g., sycl9.dll,
+        // ur_win_proxy_loader.dll, ur_loader_shared.dll loading ur_adapter_level_zero*.dll ->
+        // UMF.dll -> libhwloc-15.dll) to Application Dir + System32 + explicit verified pack
+        // directories added via AddDllDirectory, eliminating CWD/PATH hijacking while letting
+        // transitive pack dependencies resolve without oneAPI on PATH.
+        static std::once_flag win_default_dirs_once;
+        std::call_once(win_default_dirs_once, []() noexcept {
+            (void)SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        });
         // Hold a FILE_SHARE_READ-only handle across LoadLibraryExW so another process
         // cannot rename, delete, or overwrite the DLL between verification and load.
         HANDLE pin_handle = INVALID_HANDLE_VALUE;
@@ -347,13 +377,41 @@ DynamicLibrary::OpenResult DynamicLibrary::open(const std::filesystem::path &pat
                 return res;
             }
         }
-        HMODULE h = LoadLibraryExW(path.c_str(), nullptr,
-                                   LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        DLL_DIRECTORY_COOKIE dir_cookie = nullptr;
+        const std::filesystem::path pack_dir = path.parent_path();
+        if (!pack_dir.empty()) {
+            dir_cookie = AddDllDirectory(pack_dir.c_str());
+        }
+        auto release_dir_cookie = [&]() noexcept {
+            if (dir_cookie) {
+                (void)RemoveDllDirectory(dir_cookie);
+                dir_cookie = nullptr;
+            }
+        };
+        HMODULE h = nullptr;
+        DWORD code = 0;
+        const DWORD kRetryBackoffMs[2] = {50u, 100u};
+        const int max_attempts = require_regular_file ? 3 : 1;
+        for (int attempt = 0; attempt < max_attempts; ++attempt) {
+            h = LoadLibraryExW(path.c_str(), nullptr,
+                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (h) {
+                code = 0;
+                break;
+            }
+            code = GetLastError();
+            if (attempt + 1 < max_attempts &&
+                (code == ERROR_MOD_NOT_FOUND || code == ERROR_SHARING_VIOLATION)) {
+                Sleep(kRetryBackoffMs[attempt]);
+                continue;
+            }
+            break;
+        }
         if (pin_handle != INVALID_HANDLE_VALUE) {
             CloseHandle(pin_handle);
         }
         if (!h) {
-            const DWORD code = GetLastError();
+            release_dir_cookie();
             res.error = PackLoadError::dlopen_failed;
             res.detail = "LoadLibraryExW failed for " + path.string() +
                          " (Windows error " + std::to_string(code) + ")";
@@ -363,6 +421,7 @@ DynamicLibrary::OpenResult DynamicLibrary::open(const std::filesystem::path &pat
         const DWORD mod_len = GetModuleFileNameW(h, mod_buf.data(), static_cast<DWORD>(mod_buf.size()));
         if (mod_len == 0 || mod_len >= mod_buf.size()) {
             (void)FreeLibrary(h);
+            release_dir_cookie();
             res.error = PackLoadError::unsafe_file;
             res.detail = "GetModuleFileNameW failed to report mapped library path";
             return res;
@@ -378,12 +437,14 @@ DynamicLibrary::OpenResult DynamicLibrary::open(const std::filesystem::path &pat
                 post_id.ino_or_idx != pre_id.ino_or_idx ||
                 post_id.size != pre_id.size) {
                 (void)FreeLibrary(h);
+                release_dir_cookie();
                 res.error = PackLoadError::unsafe_file;
                 res.detail = "mapped DLL identity mismatch after LoadLibraryExW";
                 return res;
             }
         }
         void *raw = reinterpret_cast<void *>(h);
+        dll_dir_cookie = reinterpret_cast<void *>(dir_cookie);
 #else
         int pin_fd = -1;
         if (require_regular_file) {
@@ -436,7 +497,7 @@ DynamicLibrary::OpenResult DynamicLibrary::open(const std::filesystem::path &pat
         }
 #endif
         res.library = std::shared_ptr<DynamicLibrary>(
-            new DynamicLibrary(raw, path, std::move(observed), pre_id));
+            new DynamicLibrary(raw, path, std::move(observed), pre_id, dll_dir_cookie));
         res.error = PackLoadError::ok;
         return res;
     } catch (const std::exception &e) {

@@ -21,6 +21,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -837,7 +838,7 @@ def probed_gpu_devices(output: str, packs: Sequence[str]) -> Dict[str, List[int]
 
 def bind_probed_devices(cfg: Dict[str, Any], packs: Sequence[str], output: str) -> None:
     """Resolve the model against native device rows before publishing any config."""
-    from ..runtime_parity import parse_gpu_index_list
+    from ..runtime_parity import parse_gpu_index_list, supports_multi_arc
 
     if cfg.get("backend") == "cpu":
         return
@@ -859,7 +860,8 @@ def bind_probed_devices(cfg: Dict[str, Any], packs: Sequence[str], output: str) 
         )
     cfg["backend"] = backend
     if not requested:
-        cfg["gpus"] = [min(indices)]
+        usable = sorted(set(indices))
+        cfg["gpus"] = usable[:1] if backend == "sycl" and not supports_multi_arc(cfg.get("model_id")) else usable
 
 
 def _utc_now_iso() -> str:
@@ -6057,6 +6059,26 @@ class InstallManager:
 
     @staticmethod
     def _detect_gpu_vendors() -> Optional[set[str]]:
+        return set(InstallManager._detect_gpu_adapters()) or None
+
+    @staticmethod
+    def _linux_rocm_available() -> bool:
+        """A display controller alone does not provide an accessible HIP runtime."""
+        if not os.access("/dev/kfd", os.R_OK | os.W_OK):
+            return False
+        from ctypes.util import find_library
+
+        soname = "libamdhip64.so.7"
+        roots = ["/opt/rocm/lib", "/opt/rocm/lib64", *os.environ.get("LD_LIBRARY_PATH", "").split(":")]
+        if any(root and os.access(Path(root) / soname, os.R_OK) for root in roots):
+            return True
+        try:
+            return find_library("amdhip64") == soname
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    @staticmethod
+    def _detect_gpu_adapters() -> list[str]:
         """Avoid loading unrelated driver libraries. The native probe decides usability."""
         vendors = {"10de": "cuda", "1002": "hip", "8086": "sycl"}
         try:
@@ -6071,14 +6093,26 @@ class InstallManager:
                 )
                 ids = re.findall(r"PCI\\VEN_([0-9a-f]{4})", result.stdout.lower(), re.I)
             else:
-                ids = [
-                    (dev / "vendor").read_text().strip().lower().removeprefix("0x")
-                    for dev in Path("/sys/bus/pci/devices").iterdir()
-                    if (dev / "class").read_text().strip().startswith("0x03")
-                ]
+                ids = []
+                for dev in Path("/sys/bus/pci/devices").iterdir():
+                    if not (dev / "class").read_text().strip().startswith("0x03"):
+                        continue
+                    vid = (dev / "vendor").read_text().strip().lower().removeprefix("0x")
+                    if vid == "8086" and not any(
+                        os.access(Path("/dev/dri") / node.name, os.R_OK | os.W_OK)
+                        for node in (dev / "drm").glob("renderD*")
+                    ):
+                        continue
+                    ids.append(vid)
         except (OSError, subprocess.SubprocessError, UnicodeError):
-            return None
-        return {vendors[vid] for vid in ids if vid in vendors} or None
+            ids = []
+        adapters = [vendors[vid] for vid in ids if vid in vendors]
+        if sys.platform.startswith("linux"):
+            if not InstallManager._linux_rocm_available():
+                adapters = [v for v in adapters if v != "hip"]
+            elif "hip" not in adapters:
+                adapters.append("hip")
+        return adapters
 
     @staticmethod
     def _detect_cuda_pack() -> Optional[str]:
@@ -6104,41 +6138,114 @@ class InstallManager:
                 detected = "cuda13"
         return detected
 
-    def _pack_preferences(
-        self, available: Iterable[str], *, installed: Sequence[str] = (), preferred: Optional[str] = None,
+    def _select_target_packs(
+        self, available: Iterable[str], platform_id: str, *, packs: Optional[Sequence[str]],
+        preferred: Optional[str], select_for_host: bool, installed: Optional[Sequence[str]] = None,
     ) -> List[str]:
-        """Prefer compatible installed packs, allowing a changed host to require CUDA 12."""
-        available = set(available)
-        requested = str(preferred or "").strip().lower()
-        preferences = [p for p in installed if p in available]
-        if _ri.is_allowed_backend_id(requested) and _ri.backend_vendor_for(requested) != requested:
-            preferences = [p for p in preferences if _ri.backend_vendor_for(p) != _ri.backend_vendor_for(requested)]
-            preferences.append(requested)
-        if "cuda13" in available and "cuda12" not in preferences:
-            detected = self._detect_cuda_pack()
-            if detected is None and "cuda12" in installed and "cuda12" not in available and requested != "cuda13":
-                raise InstallIndexError("cannot confirm CUDA 13 compatibility after removal of the installed cuda12 pack")
-            if detected == "cuda12":
-                if requested == "cuda13":
-                    raise InstallIndexError("this host needs CUDA 12, incompatible with the requested cuda13 pack")
-                if detected not in available:
-                    raise InstallIndexError("this host needs CUDA 12, but the release has no compatible cuda12 pack")
-                preferences = [p for p in preferences if p != "cuda13"]
-                preferences.append(detected)
-        return preferences
+        """Choose exact IDs before staging. None means auto, an empty list means no GPU packs."""
+        target = str(preferred or "").strip().lower() or "auto"
+        if target == "cpu":
+            if packs:
+                raise InstallIndexError("conflicting backend options: --cpu cannot be combined with GPU packs")
+            return []
+        vendor = target if target in ("auto", "cuda", "hip", "sycl", "metal") else _ri.backend_vendor_for(target)
+        candidates = set(available)
+        if vendor != "auto":
+            candidates = {p for p in candidates if _ri.backend_vendor_for(p) == vendor}
+            if target != vendor:
+                candidates.intersection_update([target])
+            if not _ri._default_pack_ids(candidates, platform_id, ()):
+                raise InstallIndexError(f"requested backend {target!r} is unavailable in this release")
 
-    def _filter_host_packs(
-        self, packs: Iterable[str], *, installed: Sequence[str] = (), probe: bool = True,
-    ) -> List[str]:
-        packs = list(packs)
-        if len(packs) < 2:
-            return packs
-        present = self._detect_gpu_vendors() if probe else None
-        if not present and installed:
-            # A full update with no hardware inventory should not add new
-            # vendor libraries to a working installation.
-            present = {_ri.backend_vendor_for(p) for p in installed}
-        return [p for p in packs if not present or _ri.backend_vendor_for(p) in present]
+        if packs is not None:
+            if vendor != "auto" and not packs:
+                raise InstallIndexError(f"empty pack selection conflicts with backend {target!r}")
+            seen = set()
+            for pid in packs:
+                if pid not in candidates or not _ri._default_pack_ids([pid], platform_id, ()):
+                    raise InstallIndexError(f"pack {pid!r} is unavailable or conflicts with backend {target!r}")
+                family = _ri.backend_vendor_for(pid)
+                if family in seen:
+                    raise InstallIndexError(f"conflicting backend packs for vendor {family!r}")
+                seen.add(family)
+            candidates = set(packs)
+
+        auto = packs is None and vendor == "auto"
+        if auto and installed is not None:
+            # A verified update keeps its vendors, including an existing CPU-only inventory.
+            retain = {_ri.backend_vendor_for(p) for p in installed}
+            if select_for_host and sys.platform.startswith("linux") and "hip" in retain and not self._linux_rocm_available():
+                # Never restage a stale HIP library solely because it was installed
+                # before runtime filtering. Sibling requirements are checked under lock.
+                retain.remove("hip")
+                if not retain:
+                    raise InstallIndexError("ROCm is no longer accessible; choose --backend or pass --cpu")
+            candidates = {p for p in candidates if _ri.backend_vendor_for(p) in retain}
+            missing = retain - {_ri.backend_vendor_for(p) for p in candidates}
+            if missing:
+                raise InstallIndexError(f"cannot retain active backend(s) {sorted(missing)!r}; choose --backend or --cpu")
+
+        detected = None
+        if select_for_host and ("cuda13" in candidates or (auto and "cuda12" in candidates)):
+            detected = self._detect_cuda_pack()
+        if auto and select_for_host and candidates and installed is None:
+            present = set(self._detect_gpu_vendors() or ())
+            if sys.platform.startswith("linux"):
+                # nvidia-smi can see compute devices even when a container hides PCI.
+                present.discard("cuda")
+                if detected:
+                    present.add("cuda")
+                present.intersection_update(_ri.backend_vendor_for(p) for p in candidates)
+                if len(present) != 1:
+                    raise InstallIndexError("cannot choose a GPU automatically; specify --backend or pass --cpu")
+            if present:
+                candidates = {p for p in candidates if _ri.backend_vendor_for(p) in present}
+                if not candidates:
+                    raise InstallIndexError("no compatible GPU pack detected; specify --backend or pass --cpu")
+
+        if "cuda13" in candidates:
+            if detected == "cuda12":
+                if "cuda12" not in candidates:
+                    raise InstallIndexError("this host needs CUDA 12, incompatible with the selected cuda13 pack")
+                candidates.remove("cuda13")
+            elif (detected is None and "cuda12" in (installed or ()) and "cuda12" not in candidates
+                  and target != "cuda13" and packs is None):
+                raise InstallIndexError("cannot confirm CUDA 13 compatibility after removal of the installed cuda12 pack")
+        selected = _ri._default_pack_ids(candidates, platform_id, installed or ())
+        if candidates and not selected:
+            raise InstallIndexError(f"no compatible backend pack for {platform_id}; specify --backend or pass --cpu")
+        return selected
+
+    def _check_sibling_backends(
+        self, active: Optional[Mapping[str, Any]], packs: Sequence[str], staged: Optional[Mapping[str, Any]],
+    ) -> None:
+        """Under the publication lock, refuse to strand a different managed preset."""
+        from ..paths import resolve_paths
+
+        lost = {_ri.backend_vendor_for(p) for p in (active or {}).get("packs", ())}
+        lost.difference_update(_ri.backend_vendor_for(p) for p in packs)
+        if not lost:
+            return
+        replacement = (staged or {}).get("config_path")
+        if replacement:
+            configs = Path(replacement).parent
+        else:
+            paths = resolve_paths()
+            if paths.data_dir != self.data_dir:
+                paths = resolve_paths(data_dir=self.data_dir)
+            configs = paths.managed_configs_dir
+        for path in configs.glob("*.json"):
+            if replacement and path == Path(replacement):
+                continue
+            doc = _read_json_file(path, what="managed model config")
+            backend = str(doc.get("backend") or "").strip().lower() if isinstance(doc, Mapping) else ""
+            if _ri.is_allowed_backend_id(backend):
+                backend = _ri.backend_vendor_for(backend)
+            if backend in lost:
+                raise InstallError(
+                    f"removing {backend!r} would disable {path.name}; change that preset first "
+                    "or explicitly install all required packs with --pack"
+                )
 
     def install_release_set(
         self,
@@ -6178,34 +6285,25 @@ class InstallManager:
             else (self.production or (isinstance(index_obj.get("app"), Mapping) and bool(index_obj.get("app"))))
         )
 
+        target_ver, _ = self._select_version_entry(index_obj.get("core", {}), version, label="core")
+        rel_meta = (index_obj.get("releases") or {}).get(target_ver, {})
+        auto_packs = packs is None and str(preferred_pack or "").strip().lower() in ("", "auto")
         max_attempts = 2 if (merge_active_modules and rebase_on_concurrent_change) else 1
         for attempt_idx in range(max_attempts):
             pre_active_snapshot = self._snapshot_active_generation()
             # R3-05 / A08: Merge verified active sibling modules & packs when updating a subset of modules.
             eff_modules: Optional[List[str]] = list(modules) if modules is not None else None
-            eff_packs: Optional[List[str]] = list(packs) if packs is not None else None
-            if merge_active_modules and eff_modules is not None:
-                active_rel = self.get_active_release()
-                if active_rel is not None and str(active_rel.get("release_key") or "").strip():
-                    active_info = self.verify_active_release(probe_binary=False)
-                    pre_active_snapshot = (
-                        str(active_info["release_key"]),
-                        str(active_rel.get("meta_sha256") or "").strip(),
-                        str(active_info["meta"].get("inventory_sha256") or "").strip(),
-                    )
+            installed = None
+            if merge_active_modules and pre_active_snapshot[0] and (eff_modules is not None or auto_packs):
+                active_info = self.verify_active_release(probe_binary=False)
+                pre_active_snapshot = (
+                    active_info["release_key"], active_info["meta_sha256"], active_info["inventory_sha256"],
+                )
+                if auto_packs:
+                    installed = tuple(active_info.get("packs") or ())
+                if eff_modules is not None:
                     active_mods = active_info.get("modules") if isinstance(active_info.get("modules"), Mapping) else {}
-                    active_packs = list(active_info.get("packs") or ())
                     req_mod_ids = {s.split("@", 1)[0].strip() for s in eff_modules if s.strip()}
-                    core_sec = index_obj.get("core") if isinstance(index_obj.get("core"), Mapping) else {}
-                    if version is not None:
-                        target_ver = str(version)
-                    elif isinstance(core_sec.get("latest"), str) and core_sec["latest"] in core_sec:
-                        target_ver = str(core_sec["latest"])
-                    else:
-                        cands = sorted(k for k, v in core_sec.items() if k != "latest" and isinstance(v, Mapping))
-                        target_ver = cands[-1] if cands else ""
-                    rel_sec = index_obj.get("releases") if isinstance(index_obj.get("releases"), Mapping) else {}
-                    rel_meta = rel_sec.get(target_ver) if isinstance(rel_sec.get(target_ver), Mapping) else {}
                     rel_auth_mods = rel_meta.get("modules") if isinstance(rel_meta.get("modules"), Mapping) else None
                     idx_mods_sec = index_obj.get("modules") if isinstance(index_obj.get("modules"), Mapping) else {}
                     for sibling_mid in sorted(active_mods.keys()):
@@ -6222,44 +6320,21 @@ class InstallManager:
                                 f"cannot retain active sibling module {sibling_mid!r}: not present in signed release index"
                             )
                         eff_modules.append(sibling_mid)
-                    if (eff_packs is None or len(eff_packs) == 0) and active_packs:
-                        rel_auth_packs = rel_meta.get("packs") if isinstance(rel_meta.get("packs"), list) else None
-                        for sp in active_packs:
-                            if rel_auth_packs is not None and sp not in rel_auth_packs:
-                                raise InstallIndexError(
-                                    f"cannot retain active backend pack {sp!r} under signed release {target_ver!r}: "
-                                    "pack is not authorised by the signed compatibility policy"
-                                )
-                        eff_packs = list(active_packs)
-
-            preferences: List[str] = []
-            if eff_packs is None:
-                installed = ()
-                if pre_active_snapshot[0] is not None and merge_active_modules:
-                    installed = tuple(self.verify_active_release(probe_binary=False).get("packs") or ())
-                target_ver, _ = self._select_version_entry(index_obj["core"], version, label="core")
-                advertised = (index_obj.get("releases") or {}).get(target_ver, {}).get("packs") or ()
-                preferences = self._pack_preferences(advertised, installed=installed, preferred=preferred_pack)
             try:
+                eff_packs = self._select_target_packs(
+                    rel_meta.get("packs", index_obj.get("packs", ())), index_obj.get("platform") or _ri.current_platform_id(),
+                    packs=packs, preferred=preferred_pack, installed=installed, select_for_host=True,
+                )
                 resolved = _ri.resolve_release_set(
                     index_obj,
-                    version=version,
+                    version=target_ver,
                     packs=eff_packs,
-                    preferred_packs=preferences,
                     modules=eff_modules,
                     include_app=eff_include_app,
                     production=self.production,
                 )
             except _ri.ReleaseIndexError as exc:
                 raise InstallIndexError(str(exc)) from exc
-
-            if eff_packs is None:
-                host_packs = self._filter_host_packs(
-                    resolved["packs"], installed=installed if not preferred_pack else (), probe=probe_binary,
-                )
-                resolved["packs"] = {pid: resolved["packs"][pid] for pid in host_packs}
-            elif probe_binary and "cuda13" in eff_packs and self._detect_cuda_pack() == "cuda12":
-                raise InstallIndexError("this host needs CUDA 12, incompatible with the requested cuda13 pack")
 
             if required_modules:
                 avail_families = set(
@@ -6783,6 +6858,8 @@ class InstallManager:
                             f"active release changed concurrently from {expected_active_snapshot[0]!r} to {cur_snap[0]!r}"
                         )
 
+                old_active = self.get_active_release()
+                self._check_sibling_backends(old_active, installed_packs, staged_model_commit)
                 payload_key_doc = {
                     "version": rel_ver,
                     "core_sha256": core_sha,
@@ -6827,7 +6904,6 @@ class InstallManager:
                 final_exe = _find_core_entrypoint(final_rel_dir, core_entrypoint)
                 assert final_exe is not None
 
-                old_active = self.get_active_release()
                 prev_active_bytes = self.active_release_path.read_bytes() if self.active_release_path.is_file() else None
                 bs_plan: List[Tuple[Path, Optional[bytes], bytes]] = (
                     self._prepare_staged_bootstrap_plan_locked(staged_model_commit)
@@ -7862,6 +7938,7 @@ class InstallManager:
             for key, value in hdr_meta.items():
                 if key.rsplit(".", 1)[-1] in (
                     "block_count", "embedding_length", "loop_count", "num_loops", "n_loops", "expert_count", "name",
+                    "nextn_predict_layers", "has_blk45_nextn",
                 ):
                     gguf_ident[key] = value
             try:
@@ -7891,6 +7968,8 @@ class InstallManager:
             discovered_st_paths = [root / str(rec["path"]) for rec in safetensors_files]
             st_id_meta = _reg.inspect_safetensors_files_identity(discovered_st_paths)
             if not isinstance(st_id_meta, Mapping) or not str(st_id_meta.get("architecture") or "").strip():
+                if _reg.declares_deepseek_exl3(root):
+                    raise ModelImportError(f"incomplete or inconsistent shard inventory. {_reg.DeepSeekEXL3Error()}")
                 raise ModelImportError(
                     f"refusing direct import of safetensors directory {root}: missing, metadata-only, incomplete, or inconsistent safetensors identity"
                 )
@@ -7965,6 +8044,13 @@ class InstallManager:
                 or mid_low.startswith("hy4.1-")
                 or (approved_revisions is not None)
             )
+            # Files in other splits may still be downloading. Keep the complete
+            # directory for pairing, then check only the groups the user chose.
+            scoped_groups = None
+            if selected is not None and primary_fam != "hy4":
+                scoped_groups = {
+                    (g["dir"], g["prefix"].lower(), g["total"]) for g in shard_groups.values()
+                }
             checked_dirs: set[Path] = set()
             for grp in shard_groups.values():
                 d_rel = str(grp.get("dir") or ".")
@@ -7978,6 +8064,8 @@ class InstallManager:
                     strict=True,
                 )
                 for (pref_low, tot), dgrp in analysis["groups"].items():
+                    if scoped_groups is not None and (d_rel, pref_low, tot) not in scoped_groups:
+                        continue
                     label = f"{d_rel}/{dgrp['prefix']}" if d_rel != "." else str(dgrp["prefix"])
                     if dgrp["duplicate_indices"]:
                         raise ModelImportError(
@@ -8923,9 +9011,21 @@ class InstallManager:
         selected_core_build_mode: str = _ri.CORE_BUILD_MODE_MODULAR
         selected_builtin_models: Tuple[str, ...] = ()
 
-        if is_v2_release:
-            archived_packs = sorted(aid for (k, aid, _v) in archived_map if k == "pack")
+        archived_packs = sorted({aid for (k, aid, _v) in archived_map if k == "pack"})
+        installed = None
+        if select_for_host and packs is None and str(preferred_pack or "").strip().lower() in ("", "auto"):
+            active = self.verify_active_release_readonly()
+            if active is not None:
+                installed = tuple(active["packs"])
+        try:
+            eff_packs = self._select_target_packs(
+                archived_packs, verified_index.get("platform") or _ri.current_platform_id(),
+                packs=packs, preferred=preferred_pack, installed=installed, select_for_host=select_for_host,
+            )
+        except (_ri.ReleaseIndexError, InstallIndexError) as exc:
+            raise BundleError(str(exc)) from exc
 
+        if is_v2_release:
             if modules is None:
                 archived_mods = sorted(aid for (k, aid, _v) in archived_map if k == "module")
                 eff_mods: Optional[Sequence[str]] = archived_mods
@@ -8938,15 +9038,6 @@ class InstallManager:
                     verified_index, version=core_version, packs=archived_packs, modules=eff_mods,
                     include_app=include_app or has_archived_app,
                 )
-                if packs is None:
-                    preferences = self._pack_preferences(archived_packs, preferred=preferred_pack) if select_for_host else []
-                    eff_packs = _ri._default_pack_ids(
-                        archived_packs, verified_index.get("platform") or _ri.current_platform_id(), preferences,
-                    )
-                    if select_for_host:
-                        eff_packs = self._filter_host_packs(eff_packs)
-                else:
-                    eff_packs = list(packs)
                 resolved = _ri.resolve_release_set(
                     verified_index,
                     version=core_version,
@@ -8957,8 +9048,6 @@ class InstallManager:
                 )
             except (_ri.ReleaseIndexError, InstallIndexError) as exc:
                 raise BundleError(str(exc)) from exc
-            if select_for_host and packs and "cuda13" in packs and self._detect_cuda_pack() == "cuda12":
-                raise BundleError("this host needs CUDA 12, incompatible with the requested cuda13 pack")
 
             target_rel_ver = _validate_version(str(resolved["version"]))
             selected_core_build_mode = str(resolved.get("core_build_mode") or _ri.CORE_BUILD_MODE_MODULAR)
@@ -9065,22 +9154,7 @@ class InstallManager:
                 if not _ri.is_allowed_backend_id(pid):
                     raise BundleError(f"bundle contains unsupported backend pack {pid!r}")
                 by_pack_id.setdefault(pid, []).append(a)
-            want_packs = list(packs) if packs is not None else sorted(by_pack_id)
-            if select_for_host and packs is None and "cuda13" in by_pack_id:
-                try:
-                    preferences = self._pack_preferences(by_pack_id, preferred=preferred_pack)
-                except InstallIndexError as exc:
-                    raise BundleError(str(exc)) from exc
-                if "cuda12" in by_pack_id:
-                    want_packs.remove("cuda13" if "cuda12" in preferences else "cuda12")
-            if select_for_host and "cuda12" in want_packs and "cuda13" in want_packs:
-                raise BundleError("conflicting backend packs for vendor 'cuda'")
-            seen_p: set[str] = set()
-            for raw_pid in want_packs:
-                pid = str(raw_pid).strip()
-                if pid in seen_p:
-                    raise BundleError(f"duplicate pack {pid!r} requested from bundle")
-                seen_p.add(pid)
+            for pid in eff_packs:
                 entries = by_pack_id.get(pid, [])
                 if not entries:
                     raise BundleError(f"pack {pid!r} not found in bundle")
@@ -9221,7 +9295,7 @@ class InstallManager:
         core_version: Optional[str] = None,
         packs: Optional[Sequence[str]] = None,
         preferred_pack: Optional[str] = None,
-        select_for_host: bool = True,
+        select_for_host: Optional[bool] = None,
         modules: Optional[Sequence[str]] = None,
         required_modules: Optional[Sequence[str]] = None,
         required_external_modules: Optional[Sequence[str]] = None,
@@ -9230,6 +9304,10 @@ class InstallManager:
         verify_all_archived: bool = False,
     ) -> Dict[str, Any]:
         """Inspect and verify a signed offline bundle ZIP using the exact same routine as installation (A16 / A17 / L1 P2-01 / N19)."""
+        # Distribution checks authenticate archives for other machines. A
+        # recipient's installation plan, by contrast, resolves its own devices.
+        if select_for_host is None:
+            select_for_host = not verify_member_digests
         bundle_path = Path(bundle_zip)
         if not bundle_path.is_file() or bundle_path.is_symlink() or not zipfile.is_zipfile(bundle_path):
             raise BundleError(f"invalid offline bundle zip: {bundle_path}")
@@ -9365,6 +9443,7 @@ class InstallManager:
         if not bundle_path.is_file() or bundle_path.is_symlink() or not zipfile.is_zipfile(bundle_path):
             raise BundleError(f"invalid offline bundle zip: {bundle_path}")
 
+        pre_active_snapshot = self._snapshot_active_generation()
         shared_budget = _ArchiveBudget()
         _preflight_zip_eocd(bundle_path, max_members=shared_budget.max_members)
 
@@ -9576,6 +9655,7 @@ class InstallManager:
                         signed_index=signed_doc,
                         archive_budget=shared_budget,
                         staged_model_commit=staged_model_commit,
+                        expected_active_snapshot=pre_active_snapshot,
                         activation_receipt_path=activation_receipt_path,
                         required_modules=required_modules,
                         required_external_modules=required_external_modules,

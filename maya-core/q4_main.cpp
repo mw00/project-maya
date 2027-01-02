@@ -1815,7 +1815,7 @@ maya::exec::EffectiveExecutionPlan build_planned_execution_plan(
     plan.prefill_ubatch = expected_prefill_ubatch;
     plan.loaded_runtime = cki.runtime_version;
     plan.kv_explicit    = a.kv_explicit || a.kv_override.has_value();
-    if (a.backend == "cpu" && !plan.kv_explicit) {
+    if ((a.backend == "cpu" || a.repeatable) && !plan.kv_explicit) {
         plan.kv_k_type      = "f32";
         plan.kv_v_type      = "f32";
         plan.kv_tail_tokens = 0;
@@ -3117,14 +3117,17 @@ int run(int argc, char ** argv) {
                 mopt.kv_v_type      = q4::kv_name(v_fmt);
                 mopt.kv_tail_tokens = a.kv_override ? a.kv_override->tail : a.kv_options.tail.value_or(0);
             } else if (a.backend != "cpu" &&
-                       (mod_info.module_id == "glm53" || mod_info.module_id == "hy4")) {
-                // Default glm53 and hy4 GPU KV cache to f16 (matching --help and planner) when --kv is omitted,
-                // while keeping f32 under --repeatable.
+                       (mod_info.module_id == "glm53" || mod_info.module_id == "hy4" ||
+                        mod_info.module_id == "ds4" || mod_info.module_id == "ik2")) {
+                // Default GPU KV cache to f16 (matching --help and planner) when --kv is omitted,
+                // while keeping f32 under --repeatable. Mark kv_is_default so ds4 preserves its
+                // automatic small-VRAM mla_fp4 promotion (!ds4_kv_fmt_explicit_ && !repeatable_).
                 const std::string def_kv = a.repeatable ? "f32" : a.kv_k_resolved;
                 mopt.kv_type             = def_kv;
                 mopt.kv_k_type           = def_kv;
                 mopt.kv_v_type           = a.repeatable ? "f32" : a.kv_v_resolved;
                 mopt.kv_tail_tokens      = a.repeatable ? 0 : a.kv_tail_resolved;
+                mopt.kv_is_default       = true;
             }
             mopt.profile_path = a.profile;
             mopt.mmproj_path  = (a.vision_opt == "off" || a.vision_opt == "none") ? std::string() : a.mmproj;

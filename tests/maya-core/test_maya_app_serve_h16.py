@@ -16,6 +16,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -784,6 +785,28 @@ class TestLoopGuardH16(unittest.TestCase):
 
 
 class TestEngineProcessH16(unittest.TestCase):
+    def test_only_advancing_prefill_refreshes_idle_timeout(self) -> None:
+        engine = InProcessMockEngine(parallel=1)
+        handle = SlotHandle(engine, slot_id=0, rid=1, prompt_tokens=100)
+        handle.first_progress_timeout = 600
+        with patch("maya_app.serve.engine_process.time.monotonic", return_value=0) as clock:
+            events = handle.iter_events(timeout=120)
+            # Simulate queue polling without waiting hundreds of seconds.
+            def poll(timeout):
+                clock.return_value += timeout
+                if clock.return_value in updates:
+                    return EngineEvent(kind="pp", data={"read": updates[clock.return_value]})
+                raise queue.Empty
+
+            updates = {180: 10, 270: 20, 360: 20}
+            with patch.object(handle.events, "get", side_effect=poll):
+                for _ in range(3):
+                    self.assertEqual(next(events).kind, "pp")
+                with self.assertRaises(TimeoutError):
+                    next(events)
+                self.assertEqual(clock.return_value, 390)
+            self.assertEqual(engine.stop_calls, [1])
+
     def test_single_slot_protocol_lifecycle_and_stat(self) -> None:
         notes: list[str] = []
         stats_seen: list[dict[str, Any]] = []
@@ -981,6 +1004,44 @@ class TestMayaHTTPServerH16(unittest.TestCase):
             eos_ids=(2,),
             think_end_id=4,
         )
+
+    def test_stream_progress_and_stall_reuse(self) -> None:
+        def produce(req, handle):
+            if handle.rid == 1:
+                time.sleep(0.25)  # Silent prefill exceeds the decode idle budget.
+            elif handle.rid == 2:
+                handle.events.put(EngineEvent(kind="tok", slot_id=0, rid=2, token_id=10))
+                handle.cancelled.wait(3)
+            return [10, 11, 12, 13, 2]
+
+        engine = InProcessMockEngine(parallel=1, token_producer=produce, token_delay=0.06)
+        server = create_server(engine, host="127.0.0.1", port=0, tokenizer=self._build_tokenizer())
+        server.config.request_timeout = 0.15
+        server.config.first_progress_timeout = 1.0
+        self.addCleanup(engine.close)
+        host, port = server.start_background()
+        self.addCleanup(server.stop)
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        self.addCleanup(conn.close)
+        payload = json.dumps({"messages": [{"role": "user", "content": "test"}], "stream": True})
+        conn.connect()
+        sock = conn.sock
+        for rid in (1, 2, 3):
+            with self.subTest(rid=rid):
+                conn.request("POST", "/v1/chat/completions", payload, {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                self.assertTrue(response.chunked)
+                body = response.read()  # Raises IncompleteRead on missing final zero chunk.
+                self.assertIs(conn.sock, sock)
+                self.assertTrue(body.rstrip().endswith(b"data: [DONE]"))
+                if rid == 2:
+                    self.assertIn(b'"engine_error"', body)
+                    self.assertIn(b"timed out", body)
+                    self.assertEqual(engine.stop_calls, [2])
+                else:
+                    self.assertNotIn(b'"error"', body)
+                    self.assertEqual(parse_openai_sse(body)[0], "Hello Maya!")
+                self.assertEqual(engine.active_slot_count, 0)
 
     def test_http11_chunked_keepalive_reuse_and_endpoints(self) -> None:
         tok = self._build_tokenizer()

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Spec: docs/maya-core/spec/packs.md
 # Project Maya - qwen4moe
 #
 # Build of maya-core, the Qwen4 MoE engine (maya-core). Included by the top-level CMakeLists.txt, or by
@@ -76,10 +77,35 @@ if(MAYA_QWEN4MOE)
   endif()
   string(REPLACE ";" "," _q4_sycl_targets "${_q4_sycl_targets_list}")
 
+  # Linux x86_64 glibc <= 2.38 compatibility pin (Ubuntu 24.04 / Debian 13 runtime floor).
+  # Newer glibc build hosts (e.g. Ubuntu 26.04 glibc 2.43) bind sqrtf to sqrtf@@GLIBC_2.43.
+  # Wrap sqrtf to forward to sqrtf@GLIBC_2.2.5 with unchanged IEEE-754 math semantics.
+  # Non-Linux, non-x86_64, and non-glibc builds remain untouched.
+  set(_q4_linux_glibc_compat OFF)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    include(CheckCXXSymbolExists)
+    check_cxx_symbol_exists(__GLIBC__ "features.h" _q4_has_glibc)
+    if(_q4_has_glibc)
+      set(_q4_linux_glibc_compat ON)
+      add_library(q4_glibc_compat STATIC "${_q4_src}/src/backend/glibc_compat.cpp")
+      set_target_properties(q4_glibc_compat PROPERTIES
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
+        POSITION_INDEPENDENT_CODE ON
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN YES)
+      target_compile_options(q4_glibc_compat PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+      target_link_options(q4_glibc_compat INTERFACE "LINKER:--wrap=sqrtf")
+      target_link_libraries(q4_glibc_compat INTERFACE m)
+    endif()
+  endif()
+
   # engine core: every .cpp directly in maya-core except the program's entry point
   file(GLOB _q4_core_sources CONFIGURE_DEPENDS "${_q4_src}/*.cpp" "${_q4_src}/src/exec/blocks/*.cpp")
   list(REMOVE_ITEM _q4_core_sources "${_q4_src}/q4_main.cpp")
   add_library(q4_core STATIC ${_q4_core_sources} "${_q4_src}/src/backend/client.cpp")
+  if(_q4_linux_glibc_compat)
+    target_link_libraries(q4_core PUBLIC q4_glibc_compat)
+  endif()
   target_include_directories(q4_core PUBLIC "${_q4_src}")
   option(Q4_KVARN_K_GE_V "Build all Qwen4 KVarN pairs with key bits >= value bits" OFF)
   option(Q4_KVARN_ALL_PAIRS "Build all 49 ordered Qwen4 KVarN pairs (overrides Q4_KVARN_K_GE_V)" OFF)
@@ -755,6 +781,9 @@ if(MAYA_QWEN4MOE)
       endif()
       if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_options(${target} PRIVATE "LINKER:--exclude-libs,ALL" "LINKER:-z,defs")
+        if(TARGET q4_glibc_compat)
+          target_link_libraries(${target} PRIVATE q4_glibc_compat)
+        endif()
       endif()
     endfunction()
 

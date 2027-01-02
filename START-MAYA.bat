@@ -4,12 +4,12 @@ setlocal EnableExtensions
 chcp 65001 >nul 2>nul
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
-title MayaEngine
+rem The source bootstrap sets the console title from APP_TITLE.
 cd /d "%~dp0" || exit /b 1
 
 set "PY="
 if exist ".venv\Scripts\python.exe" (
-  ".venv\Scripts\python.exe" -c "import sys; sys.exit(sys.version_info < (3, 10) or sys.maxsize <= 2**32)" >nul 2>nul
+  ".venv\Scripts\python.exe" -I -c "import pip, sys; sys.exit(sys.version_info < (3, 10) or sys.maxsize <= 2**32)" >nul 2>nul
   if not errorlevel 1 set "PY=.venv\Scripts\python.exe"
 )
 if not defined PY call :findpy
@@ -19,6 +19,8 @@ if not defined PY (
   if not "%MAYA_NO_PAUSE%"=="1" pause
   endlocal & exit /b 1
 )
+%PY% -I -X utf8 maya_app\tui\__init__.py --source %*
+if not errorlevel 1 set "PY=.venv\Scripts\python.exe"
 %PY% -X utf8 maya.py %*
 set "RC=%errorlevel%"
 if not "%RC%"=="0" if not "%MAYA_NO_PAUSE%"=="1" pause

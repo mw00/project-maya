@@ -32,7 +32,7 @@ This is a source inventory. Hardware validation is recorded separately.
 `--dflash`, `--dflash-tree`, `--dfly2`, `--draft`, `--draft-floor`, `--draft-ids`, `--draft-model`, `--drafting`, `--dspark`, `--mtp`, `--mtp-mode`, `--require-mtp`, `--spec`, `--spec-min-p`
 
 **INFO and STAT**
-`draft_acc`, `draft_floor`, `draft_ms`, `draft_off`, `draft_ram_gb`, `draft_rounds`, `lookup`, `mtp`, `spec`, `spec_min_p`, `verify_ms`
+`draft_acc`, `draft_floor`, `draft_ms`, `draft_off`, `draft_ram_gb`, `draft_rounds`, `draft_zero`, `lookup`, `mtp`, `spec`, `spec_min_p`, `verify_ms`
 
 **GEN**
 `draft_floor`, `lookup_trust`, `spec`, `spec_adapt`, `spec_cum`, `spec_min_p`, `spec_mtp`, `spec_n_min`, `suffix_draft`

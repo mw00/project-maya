@@ -509,6 +509,7 @@ static bool use_hybrid_sprint_matvec(const q4::cpu::wmat_view &w) noexcept {
         case q4::T_MXFP4:
         case q4::T_Q4_K:
         case q4::T_Q6_K:
+        case q4::T_IQ4_XS:
         case q4::T_IQ2_XXS:
         case q4::T_IQ2_XS:
         case q4::T_IQ2_S:
@@ -822,6 +823,9 @@ uint64_t CpuRamExpertLane::eval_cpu_experts_host(const ExpertPool &pool, const H
         for (int32_t k = 0; k < args.k_used; ++k) {
             const size_t  sidx = static_cast<size_t>(t) * static_cast<size_t>(args.k_used) + static_cast<size_t>(k);
             const int32_t raw  = args.h_sel[sidx];
+            if (args.allow_masked_sel && raw == -1) {
+                continue;
+            }
             if (raw < 0 || static_cast<uint32_t>(raw) >= n_expert) {
                 throw std::invalid_argument("CpuRamExpertLane::eval_cpu_experts_host: expert id out of range");
             }
@@ -926,13 +930,16 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
     // routing weights, scales, and tensor specs BEFORE staging or queueing ANY GPU work.
     for (size_t i = 0; i < n_sel; ++i) {
         const int32_t raw = args.h_sel[i];
+        if (!std::isfinite(args.h_wts[i])) {
+            throw std::invalid_argument("CpuRamExpertLane::execute: non-finite routing weight");
+        }
+        if (args.allow_masked_sel && raw == -1) {
+            continue;
+        }
         if (raw < 0 || static_cast<uint32_t>(raw) >= n_expert) {
             throw std::invalid_argument("CpuRamExpertLane::execute: expert id out of range");
         }
         const uint32_t eid = static_cast<uint32_t>(raw);
-        if (!std::isfinite(args.h_wts[i])) {
-            throw std::invalid_argument("CpuRamExpertLane::execute: non-finite routing weight");
-        }
         if (args.h_scale_g && !std::isfinite(args.h_scale_g[eid])) {
             throw std::invalid_argument("CpuRamExpertLane::execute: non-finite gate scale");
         }
@@ -1027,8 +1034,12 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
     int32_t        cpu_t1       = 0;
     for (int32_t t = 0; t < T; ++t) {
         for (int32_t k = 0; k < k_used; ++k) {
-            const size_t   sidx = static_cast<size_t>(t) * static_cast<size_t>(k_used) + static_cast<size_t>(k);
-            const uint32_t eid  = static_cast<uint32_t>(args.h_sel[sidx]);
+            const size_t  sidx = static_cast<size_t>(t) * static_cast<size_t>(k_used) + static_cast<size_t>(k);
+            const int32_t raw  = args.h_sel[sidx];
+            if (args.allow_masked_sel && raw == -1) {
+                continue;
+            }
+            const uint32_t eid  = static_cast<uint32_t>(raw);
             const float    wt   = args.h_wts[sidx];
             if (use_cpu_lane && cpu_mask[sidx] != 0u) {
                 cpu_slots.push_back(SlotRef{t, eid, wt});
@@ -1327,7 +1338,13 @@ void CpuRamExpertLane::execute(q4_dev_ops &ops, const q4_launch &launch, ExpertP
             }
         }
         gpu_work_armed = true;
-        if (args.gpu_vram_batch_fn) {
+        if (gpu_slots.empty()) {
+            if (args.d_shared_add != nullptr) {
+                ops.copy(launch, args.d_out, args.d_shared_add, te_b);
+            } else {
+                ops.fill(launch, args.d_out, 0, te_b);
+            }
+        } else if (args.gpu_vram_batch_fn) {
             if (!args.gpu_vram_inits_out) {
                 if (args.d_shared_add != nullptr) {
                     ops.copy(launch, args.d_out, args.d_shared_add, te_b);

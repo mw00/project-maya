@@ -6,6 +6,73 @@ newer, update via the signed CLI updater (`./maya.sh update --index <signed-inde
 On legacy `v1.2.x` checkouts (`v1.2.48` and earlier), update via Settings › About and updates or `git pull` then
 `./setup.sh` (`START-MAYA.bat`).
 
+## [2.0.3] - 2027-01-01
+
+### Engine Multi-GPU Performance and Drafting (`maya-core`)
+- **DeepSeek-V4.1-Flash multi-GPU GGUF expert ownership and resident batching (`#2465`, `#2498`).** Each tensor-parallel
+  rank now owns and loads only its modulo expert partition (`expert_id % tp_degree == tp_rank`), eliminating cross-rank
+  hot-expert duplication while preserving global starter-profile IDs and accurate per-rank and overall residency
+  reporting. Adds batched resident GPU expert execution with chunk-wide local compaction and safe fallback.
+- **Non-contiguous GPU device-list reconciliation (`#2498`).** Reconciles logical device lists for lead-helper,
+  helper, and ordered split drafting plans when users pass non-contiguous `--gpus` selections.
+- **SYCL shared staging arena and pageable RAM accounting (`#2504`).** Allocates shared SYCL staging arenas per card
+  and tracks pageable RAM tier usage process-wide.
+
+### Multimodal Serving, Diagnostics, and Slot Safety (`maya_app/serve/`)
+- **Authoritative vision protocol tokens and sizing (`#2498`, `#2501`).** Binds `image_token`, `image_start`,
+  `image_break`, `image_end`, and float32 `vision_smart_resize` span geometry to each request's captured engine info
+  across prompt preparation and token-counting routes, including Pixtral `image_end` and row breaks and deduplicated
+  Qwen4 delimiters.
+- **Clearer 503 diagnostics and slot isolation (`#2498`).** Emits distinct sanitised 503 reason codes
+  (`engine_refusal`, `slot_busy_timeout`, `generation_inactivity_timeout`, `model_transition`, `engine_child_exit`)
+  with strict slot and process generation correlation so rejected pictures or cancellations leave subsequent text
+  requests healthy.
+- **Tool fallback and control-action guards (`#2485`, `#2479`).** Requires complete JSON arguments for direct
+  named-tool fallback and revalidates slot ownership and generation under the write lock before `STOP` or `PAUSE`.
+
+### Dual-AMD Telemetry and Fit Accuracy (`maya_app/serve/`, `maya_app/tui/`)
+- **KFD-ordered AMD GPU labels and Gorgon Halo unified memory.** Aligns Web UI and Textual TUI AMD GPU ordering with
+  ascending KFD topology node order (`hip:0`, `hip:1`, ...) and reports integrated Gorgon Halo APU unified memory
+  rather than the raw carve-out size, preventing inverted labels and false Fit warnings on dual-AMD systems.
+
+### Release Packaging and Verification (`tools/`)
+- **Streamlined release packaging and smoke gates.** Adds deterministic `Q4_PACK_BUILD_ID` native pack reuse
+  (`--reuse-native-from`), cross-OS Windows PE core version validation (`--expected-core-version`), automatic SYCL
+  `pack_manifest.json` generation, a unified Sun release gate pinning GCC 13 for host builds, a fast headless
+  Chromium Web UI parity smoke test, and cold Linux and Windows installer smoke scripts.
+
+## [2.0.2] - 2027-01-01
+
+### Web UI, Interactive TUI, and Setup (`maya_app/`)
+- **Restores the exact `v1.2.48` Web UI, Textual TUI setup wizard, and live terminal dashboard onto `maya-core`.**
+  Brings back the full `v1.2.48` browser interface and option parity (per-family thinking levels, refusal ablation
+  controls, `dflash2`/`dspark`/`dfly2` drafter selection, multimodal `Images` toggle when a projector is present,
+  restored Engine settings, and live AMD, NVIDIA, and Intel GPU telemetry) across all six Tier-1 languages.
+- **Offline-ready Textual TUI and safer setup flows.** Bundles Textual dependencies offline for source `.venv`, Linux
+  `.sh`, and Windows `.exe` installs, keeps Tkinter opt-in via `--gui`, fixes legacy top-level `"ablate"` config
+  migration (`#2494`), restores zero-network TUI reuse (`#2492`), keeps split-GGUF import file-scoped (`#2493`),
+  repairs broken `.venv` installs offline, and closes Windows setup logs cleanly.
+
+### Linux and Windows Packaging and Reliability
+- **Broader Linux compatibility (`#2091`, `#2499`).** Adds a Linux x86_64 `GLIBC <= 2.38` compatibility shim so
+  released Linux binaries run on Ubuntu 24.04 and Debian 13 systems rather than requiring glibc 2.43.
+- **Hardware-matched Linux pack selection (`#2499`).** Selects target GPU packs before staging so CPU-only and NVIDIA
+  systems (including hosts with integrated AMD Ryzen GPUs and Proxmox containers) do not pull `hip-rocm7`, while
+  preserving strict archive, signature, and native probe checks.
+- **Setup defaults, architecture checks, and streaming reliability.** Defaults fresh multi-GPU setup to all eligible
+  cards (`#2498`), recognizes both `deepseek_v41` aliases and blocks unsafe unbound DeepSeek EXL3 activation before
+  switching (`#2497`), supports 46-layer GLM-5.3-Flash Maya-S24 checkpoints (`#2473`), refreshes SSE streaming timeouts
+  on progress (`#2486`), and displays the packaged version across all six localized Linux installer help screens.
+- **Windows Intel Arc SYCL startup and probe fixes.** Fixes DLL search-path loading with `AddDllDirectory` and retry
+  backoff, speeds up cold Arc probes, and fixes Level Zero environment handling during app-launched serving.
+
+### Engine Performance and Drafting (`maya-core`)
+- **DeepSeek drafting and starter profile updates (`#2465`, `#2466`, `#2498`).** Adds DeepSeek `DSpark-XS2` GPU
+  execution and KV planning, plus raw starter expert profile loading for GGUF checkpoints.
+- **Inkling 2 Mini offload guard.** Guards verify-graph capture on 16 GB VRAM-offloaded `dspark` runs.
+- **Hy4.1-Flash speedups (`#2469`, `#2487`).** Improves DFly2 drafting, `IQ2_S`, and `IQ4_XS` GPU and CPU AVX-512
+  performance on AMD ROCm/HIP and CPU paths.
+
 ## [2.0.1] - 2027-01-01
 
 ### Engine Performance and Context (`maya-core`)

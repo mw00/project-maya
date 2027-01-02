@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/web-ui.md
 """Models control API, round-trip settings, and locked Monitor snapshot for ``maya_app``.
 
 Clean-room backend for the Web UI's Models page, Settings dialog, and Monitor:
@@ -24,6 +25,7 @@ import re
 import secrets
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -300,6 +302,9 @@ class LiveRequestTracker:
         self._lock = threading.Lock()
         self._active: Dict[str, Dict[str, Any]] = {}
         self._history: Deque[Dict[str, Any]] = collections.deque(maxlen=max(1, int(max_history)))
+        self._since = time.time()
+        self._total_reused = 0
+        self._peak_decode = None
         self._total_requests = 0
         self._total_prompt_tokens = 0
         self._total_output_tokens = 0
@@ -386,6 +391,9 @@ class LiveRequestTracker:
             row["generated"] = max(0, int(generated))
             decode_s = max(1e-6, now - float(row["first_token_at"]))
             row["tok_s"] = round(row["generated"] / decode_s, 2) if row["generated"] > 0 else 0.0
+            if (row["generated"] >= 32 and decode_s >= 0.1
+                    and (not self._peak_decode or row["tok_s"] > self._peak_decode["tok_s"])):
+                self._peak_decode = {"tok_s": row["tok_s"], "time": time.time(), "tokens": row["generated"]}
 
     def finish_request(
         self,
@@ -410,6 +418,9 @@ class LiveRequestTracker:
             self._total_requests += 1
             self._total_prompt_tokens += p_toks
             self._total_output_tokens += out_toks
+            self._total_reused += reused_toks
+            if out_toks >= 32 and (not self._peak_decode or decode_tok_s > self._peak_decode["tok_s"]):
+                self._peak_decode = {"tok_s": decode_tok_s, "time": time.time(), "tokens": out_toks}
             self._history.appendleft({
                 "id": row["id"],
                 "prompt_tokens": p_toks,
@@ -418,6 +429,9 @@ class LiveRequestTracker:
                 "duration_s": round(duration_s, 3),
                 "decode_tok_s": decode_tok_s,
                 "prefill_tok_s_mean": row["prefill_tok_s_mean"],
+                "time": time.time(),
+                "finish": finish_reason,
+                "prefill_tok_s": row["prefill_tok_s_mean"],
                 "finish_reason": finish_reason,
             })
 
@@ -485,6 +499,9 @@ class LiveRequestTracker:
                 "requests": copy.deepcopy(list(self._history)),
                 "totals": {
                     "requests": self._total_requests,
+                    "since": self._since,
+                    "peak_decode": copy.copy(self._peak_decode),
+                    "reused": self._total_reused,
                     "prompt_tokens": self._total_prompt_tokens,
                     "output_tokens": self._total_output_tokens,
                 },
@@ -494,6 +511,194 @@ class LiveRequestTracker:
 # ---------------------------------------------------------------------------
 # Models control API + round-trip settings controller
 # ---------------------------------------------------------------------------
+
+
+_EXTERNAL = {"glm53": "dflash2", "ds4": "dspark", "ik2": "dspark", "hy4": "dfly2"}
+_TP = {"glm53", "ds4", "hy4", "nemochonk"}
+_MODES = {"auto", "off", "mtp", "lookup", "mtp+lookup"}
+_TUNING = {"tp", "mmap", "fast_prefill", "dspark_conf", "ram_gb", "prompt_lookup", "images"}
+
+
+def _file(path: Path) -> bool:
+    try:
+        return not path.is_symlink() and path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _asset(cfg: Mapping[str, Any], role: str) -> str | None:
+    """Prefer recorded companions, then known catalog filenames in the same installation."""
+    from ..install._hf_catalog import CATALOG
+
+    model = cfg["model_id"]
+    settings = cfg["settings"]
+    vision = role == "vision"
+    key = "mmproj" if vision else {"dspark": "dspark", "dfly2": "dfly2"}.get(_EXTERNAL.get(model), "draft_model")
+    paths = [settings.get(key)]
+    paths += [cfg.get(k) for k in (("mmproj_path", "vision_path") if vision else ("draft_model_path", "drafter_path"))]
+    if cfg.get("model_path"):
+        root = Path(cfg["model_path"])
+        if not root.is_dir():
+            root = root.parent
+        table = CATALOG.get(model, {})
+        for asset in table.get("common", ()) + table.get(cfg.get("quant"), ()):
+            if asset.role != role or asset.filename.endswith(".bin"):
+                continue
+            if vision and not asset.filename.lower().startswith(("mmproj", "vision.json")):
+                continue
+            paths.append(root if asset.filename == "vision.json" else root / asset.filename)
+    for raw in paths:
+        if not raw:
+            continue
+        path = Path(raw)
+        if vision and path.is_dir() and not path.is_symlink():
+            if _file(path / "vision.json") and _file(path / "vision.bin"):
+                return str(path)
+        elif _file(path):
+            if not vision:
+                from ..cli import _validate_external_drafter_path
+                try:
+                    _validate_external_drafter_path("--" + key.replace("_", "-"), str(path), require_existing=True)
+                except ValueError:
+                    continue
+            return str(path)
+    return None
+
+
+def _number(raw: Any, maximum: float) -> float | None:
+    try:
+        n = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return n if math.isfinite(n) and 0 <= n <= maximum else None
+
+
+def _model_controls(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Return only bounded numbers, booleans and known mode names to the browser."""
+    model, settings, env = cfg["model_id"], cfg["settings"], cfg["env"]
+    external = _EXTERNAL.get(model)
+    mode = settings.get("drafting", "auto")
+    active = external and (settings.get("draft") == "dflash2" or settings.get(external))
+    default = settings.get("ablate_default", "on") in (True, "on")
+    projector = _asset(cfg, "vision")
+    values: dict[str, Any] = {
+        "images": bool(settings.get("mmproj") and projector),
+        "projector": bool(projector),
+        "ablate": {"available": bool(settings.get("ablate")), "default": default},
+        "external_draft": external if external and _asset(cfg, "drafter") else None,
+        "draft_mode": external if active and mode not in ("off", "lookup") else None,
+        "prompt_lookup": mode in ("on", "lookup", "mtp+lookup"),
+    }
+    if model in _TP:
+        values["tp"] = {"tp": "on", "pipeline": "off"}.get(env.get("MAYA_MULTI_GPU_MODE"), "auto")
+    if model == "ds4":
+        values["mmap"] = {"0": "on", "1": "off"}.get(env.get("MAYA_Q4_CPU_RAM_LANE"), "auto")
+        values["fast_prefill"] = settings.get("prefill_chunk") != 1
+    if external == "dspark":
+        values["dspark_conf"] = _number(env.get("MAYA_DSPARK_MIN_P"), 1)
+    cap = _number(env.get("MAYA_Q4_RAM_PIN_CAP_MIB"), 2**31 - 1)
+    values["ram_gb"] = None if cap is None else cap / 1024
+    if model == "ik2":
+        from ..install.catalog import estimate_memory_gb, resolve_catalog_model, resolve_quant_option
+        quant = resolve_quant_option(resolve_catalog_model(model), cfg.get("quant"))
+        if quant:
+            values["ik2_verdict"] = estimate_memory_gb(quant)
+    return values
+
+
+def _draft_patch(cfg: dict[str, Any], patch: dict[str, Any]) -> None:
+    model, saved = cfg["model_id"], cfg["settings"]
+    external = _EXTERNAL.get(model)
+    chosen = patch.get("draft")
+    lookup = patch.pop("prompt_lookup", None)
+    if lookup is not None and (model != "ds4" or type(lookup) is not bool):
+        raise ValueError("invalid prompt lookup setting")
+    if chosen is None and lookup is None:
+        return
+    if chosen is None:
+        chosen = _model_controls(cfg)["draft_mode"] or saved.get("drafting", "auto")
+    if not isinstance(chosen, str) or chosen not in _MODES | {"dspark", "dfly2", "dflash2", "on"}:
+        raise ValueError("unsupported draft mode")
+    if chosen in ("dflash2", "dspark", "dfly2"):
+        if chosen != external:
+            raise ValueError("drafter is incompatible with this model")
+        if chosen == "dflash2" and "draft_model" in patch:
+            return  # Explicit file pairs still go through the native cross-field validator.
+        path = _asset(cfg, "drafter")
+        if not path:
+            raise ValueError("Install this model's drafter before selecting it.")
+        if chosen == "dflash2":
+            patch.update(draft_model=path, drafting="auto")
+        else:
+            patch.pop("draft", None)
+            patch[chosen] = path
+            patch["drafting"] = "mtp+lookup" if lookup or (lookup is None and _model_controls(cfg)["prompt_lookup"]) else "mtp"
+        return
+    patch.pop("draft", None)
+    if external:
+        key = "draft_model" if external == "dflash2" else external
+        if saved.get(key):
+            cfg["draft_model_path"] = saved[key]
+            patch[key] = None
+        if external == "dflash2":
+            patch["draft"] = None
+    if lookup is not None:
+        mtp = chosen in ("mtp", "mtp+lookup", "on")
+        chosen = ("mtp+lookup" if mtp else "lookup") if lookup else ("mtp" if mtp else "off")
+    patch["drafting"] = chosen
+
+
+def _native_patch(cfg: dict[str, Any], request: Mapping[str, Any]) -> dict[str, Any]:
+    """Produce a minimal patch for the same command and environment used by launch."""
+    patch = dict(request)
+    model = cfg["model_id"]
+    if "images" in patch:
+        enabled = patch.pop("images")
+        projector = _asset(cfg, "vision")
+        if type(enabled) is not bool or not projector:
+            raise ValueError("An installed vision projector is required.")
+        cfg["mmproj_path"] = projector
+        patch["mmproj"] = projector if enabled else None
+    if "prompt_lookup" in patch and type(patch["prompt_lookup"]) is not bool:
+        raise ValueError("expected a boolean for prompt lookup")
+    _draft_patch(cfg, patch)
+    if not _TUNING.intersection(patch):
+        return patch
+    env = patch.get("env", {})
+    if not isinstance(env, Mapping):
+        raise ValueError("expected an environment object")
+    env = dict(env)
+    for key in _TUNING.intersection(patch):
+        value = patch.pop(key)
+        if key == "tp" and model in _TP and value in ("off", "on", "auto"):
+            if value == "on" and cfg["settings"].get("layer_split") not in (None, "", "auto"):
+                raise ValueError("Manual layer splits require pipeline mode.")
+            env["MAYA_MULTI_GPU_MODE"] = {"off": "pipeline", "on": "tp", "auto": None}[value]
+        elif key == "mmap" and model == "ds4" and value in ("on", "off", "auto"):
+            env["MAYA_Q4_CPU_RAM_LANE"] = {"on": "0", "off": "1", "auto": None}[value]
+            env["MAYA_DS4_EXL3_EAGER_COLD"] = env["MAYA_Q4_CPU_RAM_LANE"]
+        elif key == "fast_prefill" and model == "ds4" and type(value) is bool:
+            # Single-token prefill disables batching. Restore the previous chunk when enabled.
+            old = cfg["settings"].get("prefill_chunk")
+            if not value:
+                if old != 1:
+                    cfg["installer"]["batched_prefill_chunk"] = old
+                patch["prefill_chunk"] = 1
+            elif "prefill_chunk" not in patch and old == 1:
+                patch["prefill"] = cfg["installer"].pop("batched_prefill_chunk", None)
+        elif key == "dspark_conf" and model in ("ds4", "ik2"):
+            if value is not None and (type(value) not in (float, int) or _number(value, 1) is None):
+                raise ValueError("Draft confidence must be between zero and one.")
+            env["MAYA_DSPARK_MIN_P"] = None if value is None else str(value)
+        elif key == "ram_gb":
+            if value is not None and (type(value) not in (float, int) or _number(value, 1048576) is None):
+                raise ValueError("Invalid expert RAM budget.")
+            env["MAYA_Q4_RAM_PIN_CAP_MIB"] = None if value is None else str(round(value * 1024))
+        else:
+            raise ValueError("unsupported control or invalid value for this model")
+    if env:
+        patch["env"] = env
+    return patch
 
 
 class ModelsController:
@@ -527,6 +732,9 @@ class ModelsController:
         self._load_persisted_shared_settings()
         if self._active_file is None:
             self._active_file = self._infer_initial_active_file()
+        self._last_used: dict[str, str] = {}
+        if self._active_file:
+            self._last_used[self._active_file] = datetime.now(timezone.utc).isoformat()
 
     def _resolve_shared_install_lock_path(self) -> Optional[Path]:
         """Resolve the shared InstallManager .install.lock path so settings saves serialize with bootstrap/installer (A07)."""
@@ -806,6 +1014,10 @@ class ModelsController:
         "--model",
         "--gguf",
         "--draft-model",
+        "--dspark",
+        "--dfly2",
+        "--mtp",
+        "--ple",
         "--mmproj",
         "--ablate",
         "--engram-table",
@@ -944,6 +1156,7 @@ class ModelsController:
             raw_gpus = cfg.get("gpus")
             gpus_list = list(raw_gpus) if isinstance(raw_gpus, (list, tuple)) else []
             cmd_preview = self._build_command_preview(cfg)
+            model_controls = _model_controls(cfg)
         except Exception as exc:
             # N16: Isolate ALL per-entry sanitisation, preview, conversion, overflow, and file errors
             # so sibling models still list cleanly while preserving running status and revision!
@@ -964,6 +1177,12 @@ class ModelsController:
                 "error": str(exc) or "invalid model config",
                 "error_code": getattr(exc, "code", "invalid_setting_combination"),
             }
+        weight = Path(str(cfg.get("model_path") or ""))
+        try:
+            size = weight.stat().st_size if weight.is_file() else None
+            written = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+        except OSError:
+            size = written = None
         return {
             "id": path.stem,
             "file": path.name,
@@ -979,6 +1198,12 @@ class ModelsController:
             "settings": safe_settings,
             "env_count": len(env_map),
             "command": cmd_preview,
+            "size": size,
+            "written": written,
+            "folder": weight.parent.name or None,
+            **model_controls,
+            "last_used": self._last_used.get(path.name),
+            "context_range": {"min": 4096, "max": 1048576, "tested": 1048576},
         }
 
     def _is_reserved_state_file(self, path: Path) -> bool:
@@ -1591,6 +1816,14 @@ class ModelsController:
             updated.setdefault("settings", {})
             updated.setdefault("env", {})
             updated.setdefault("user_overrides", {"settings": {}, "env": {}, "args": []})
+            if "gpus" in body:
+                selected = body["gpus"]
+                if (not isinstance(selected, list) or not 1 <= len(selected) <= 64
+                        or any(type(i) is not int or i < 0 or i > 255 for i in selected)
+                        or len(set(selected)) != len(selected)):
+                    raise ModelsControlError("expected a list of distinct GPU indices", code="invalid_setting_value")
+                updated["gpus"] = selected.copy()
+                updated["user_overrides"]["gpus"] = selected.copy()
             removed_settings: set[str] = set()
             removed_env: set[str] = set()
 
@@ -1637,6 +1870,14 @@ class ModelsController:
                 updated["env"] = merged_env
                 updated["user_overrides"]["env"] = merged_ovr_env
 
+            # File-bearing controls are resolved under the revision/install lock.
+            # The browser can select an installed companion, never supply its path.
+            if {"dspark", "dfly2", "mmproj"}.intersection(raw_settings):
+                raise ModelsControlError("unsupported engine setting", code="unsupported_setting")
+            try:
+                raw_settings = _native_patch(updated, raw_settings)
+            except ValueError as exc:
+                raise ModelsControlError(str(exc), code="invalid_setting_value") from exc
             for raw_key, raw_val in raw_settings.items():
                 key = str(raw_key)
                 if key == "env":
@@ -1676,7 +1917,7 @@ class ModelsController:
                         updated["env"] = new_env
                         updated["user_overrides"]["env"] = dict(new_env)
                     continue
-                spec = _SETTINGS_KEY_MAP.get(key)
+                spec = (key, "file_path") if key in ("dspark", "dfly2", "mmproj") else _SETTINGS_KEY_MAP.get(key)
                 if spec is None:
                     raise ModelsControlError("unsupported engine setting", code="unsupported_setting")
                 canonical_key, kind = spec
@@ -1726,6 +1967,7 @@ class ModelsController:
                     "settings": self._sanitize_settings_view(updated["settings"]),
                     "env_count": len(updated.get("env") or {}),
                     "command": preview,
+                    "controls": _model_controls(updated),
                 }
 
             save_res = config_store.save_config(
@@ -1748,6 +1990,7 @@ class ModelsController:
                 "settings": self._sanitize_settings_view(save_res.config.get("settings") or {}),
                 "env_count": len(save_res.config.get("env") or {}),
                 "command": self._build_command_preview(save_res.config),
+                "controls": _model_controls(save_res.config),
             }
 
     def switch_model(self, body: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1780,6 +2023,7 @@ class ModelsController:
                         code="model_switch_failed",
                     )
             self._active_file = path.name
+            self._last_used[path.name] = datetime.now(timezone.utc).isoformat()
             self.active_model_id = target_model_id
             # Restore loaded=True on EVERY successful switch (P0-S2).
             self._loaded = True
@@ -1802,6 +2046,8 @@ class ModelsController:
         with self._lock:
             if self._on_load is not None:
                 self._on_load()
+            if self._active_file:
+                self._last_used[self._active_file] = datetime.now(timezone.utc).isoformat()
             self._loaded = True
             return {"ok": True, "loaded": True, "model": self.active_model_id}
 

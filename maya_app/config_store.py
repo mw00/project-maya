@@ -1009,6 +1009,43 @@ def _flatten_arg_pairs(pairs: Sequence[Tuple[str, Optional[str]]]) -> List[str]:
     return out
 
 
+def apply_setup_settings(doc: Dict[str, Any], overrides: Mapping[str, Any]) -> None:
+    """Apply explicit choices to a staged config or an in-memory launch copy."""
+    if not overrides:
+        return
+    allowed = {"ctx_max", "parallel", "kv", "ram_gb", "vram_reserve_mib", "ablate", "ablate_default"}
+    if not overrides.keys() <= allowed:
+        raise ConfigStoreError("unsupported setup preference")
+    settings = doc["settings"] = dict(doc.get("settings") or {})
+    flags = {"--" + key.replace("_", "-") for key in overrides}
+    if "ctx_max" in overrides:
+        flags.update(("--ctx", "--context", "--max-context"))
+    for key, value in overrides.items():
+        doc.pop(key, None)
+        if value is None:
+            settings.pop(key, None)
+        else:
+            settings[key] = value
+    # Native arguments follow structured settings in the final command.
+    # Keep unrelated arguments (including repeated and inline values) verbatim.
+    for source in (doc, settings):
+        for field_name in ("args", "extra_args"):
+            args = source.get(field_name)
+            if not isinstance(args, list):
+                continue
+            _reject_app_only_saved_args(args, field_name=field_name)
+            keep = []
+            i = 0
+            while i < len(args):
+                flag, eq, _ = str(args[i]).partition("=")
+                if flag not in flags:
+                    keep.append(args[i])
+                elif not eq and i + 1 < len(args) and not str(args[i + 1]).startswith("-"):
+                    i += 1
+                i += 1
+            source[field_name] = keep
+
+
 def _coerce_arg_value(kind: str, raw: str) -> Any:
     if kind == "int":
         try:
@@ -1213,6 +1250,20 @@ def migrate_legacy_config(
         if key in key_map:
             target = key_map[key]
             _mark_migrated(key)
+            if key == "ablate" and isinstance(value, Mapping):
+                # v1 stored metadata about the direction alongside its file.
+                # Preserve the canonical settings first, then the record, then args.
+                for field in ("file", "path"):
+                    direction = value.get(field)
+                    if isinstance(direction, str) and direction.strip():
+                        canonical["settings"].setdefault("ablate", direction.strip())
+                        break
+                default = value.get("default")
+                if isinstance(default, bool):
+                    default = "on" if default else "off"
+                if isinstance(default, str) and default.strip().lower() in ("on", "off"):
+                    canonical["settings"].setdefault("ablate_default", default.strip().lower())
+                continue
             if target == "model_id":
                 if not resolved_id and isinstance(value, str) and value.strip():
                     resolved_id = normalize_model_key(value)
@@ -1255,6 +1306,15 @@ def migrate_legacy_config(
         _reject_app_only_saved_args(raw["args"], field_name="args")
         kept_pairs: List[Tuple[str, Optional[str]]] = []
         for flag, val in _parse_arg_pairs(raw["args"]):
+            if isinstance(raw.get("ablate"), Mapping) and flag in ("--ablate", "--ablate-default") and val is not None:
+                field = "ablate" if flag == "--ablate" else "ablate_default"
+                if field == "ablate_default":
+                    val = val.strip().lower()
+                    if val not in ("on", "off"):
+                        raise ConfigStoreError("legacy --ablate-default must be on or off")
+                canonical["settings"].setdefault(field, val)
+                _mark_migrated(f"args:{flag}")
+                continue
             if flag in _LEGACY_ARG_TO_FIELD and val is not None:
                 target, kind = _LEGACY_ARG_TO_FIELD[flag]
                 coerced = _coerce_arg_value(kind, val)

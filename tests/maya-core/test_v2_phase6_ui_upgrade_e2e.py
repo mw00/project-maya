@@ -343,13 +343,31 @@ class TestV2Phase6LegacyImportAndReuse(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 5. ds4: EXL3 directory (2 safetensors shards + config.json + index.json) + dspark companion
-            ds4_dir = _write_synthetic_exl3_dir(models_base / "DeepSeek-V4.1-Flash-EXL3", arch="deepseek4")
+            # 5. ds4: DeepSeek GGUF weight file + dspark companion (shipped #2497 fails closed on
+            #    unbound DeepSeek EXL3 directories; verified separately below).
+            ds4_dir = models_base / "DeepSeek-V4.1-Flash"
+            ds4_gguf = _write_synthetic_gguf(
+                ds4_dir / "DeepSeek-V4.1-Flash-Maya-S.gguf",
+                {"general.architecture": "deepseek4", "general.name": "DeepSeek-V4.1-Flash"},
+            )
             ds4_dspark = _write_synthetic_gguf(models_base / "ds4-dspark.gguf", {"general.architecture": "deepseek4"})
+            (repo / "maya-ds4.json").write_text(
+                json.dumps({
+                    "exe": "build/maya-ds4",
+                    "backend": "cuda",
+                    "args": ["--model", str(ds4_gguf), "--dspark", str(ds4_dspark)],
+                    "installer": {"family": "deepseek", "gguf": str(ds4_gguf)},
+                }),
+                encoding="utf-8",
+            )
+
+            # 5b. Unbound DeepSeek EXL3 directory: #2497 MUST fail closed with a clear warning
+            #     and refuse to activate/link it while keeping legacy files completely untouched.
+            ds4_exl3_dir = _write_synthetic_exl3_dir(models_base / "DeepSeek-V4.1-Flash-EXL3", arch="deepseek4")
             ds4_pack = models_base / "ds4-pack"
             ds4_pack.mkdir(parents=True)
-            (ds4_pack / "ds4.txt").write_text(f"format exl3\nmodel_dir {ds4_dir}\n", encoding="utf-8")
-            (repo / "maya-ds4.json").write_text(
+            (ds4_pack / "ds4.txt").write_text(f"format exl3\nmodel_dir {ds4_exl3_dir}\n", encoding="utf-8")
+            (repo / "maya-ds4-exl3.json").write_text(
                 json.dumps({
                     "exe": "build/maya-ds4",
                     "backend": "cuda",
@@ -478,10 +496,24 @@ class TestV2Phase6LegacyImportAndReuse(unittest.TestCase):
             retired_ids = {r["model_id"] for r in res.detected_retired}
             self.assertEqual(retired_ids, {"mm3", "ling", "qwen38", "glm53-744b", "ik2-small"})
 
-            # Verify pack-only orphan recorded a clear missing-raw-weights warning and was NOT linked.
-            self.assertEqual(len(res.missing_weight_warnings), 1)
-            self.assertTrue(res.missing_weight_warnings[0]["pack_only"])
-            self.assertIn("sources.json", res.missing_weight_warnings[0]["message"])
+            # Verify pack-only orphan recorded a clear missing-raw-weights warning and was NOT linked,
+            # and unbound DeepSeek EXL3 (#2497) failed closed with an explicit warning/refusal rather than linking.
+            self.assertEqual(len(res.missing_weight_warnings), 2)
+            pack_only_warns = [w for w in res.missing_weight_warnings if w.get("pack_only")]
+            self.assertEqual(len(pack_only_warns), 1)
+            self.assertIn("sources.json", pack_only_warns[0]["message"])
+            exl3_warns = [
+                w for w in res.missing_weight_warnings
+                if w.get("config_file") == "maya-ds4-exl3.json"
+                and "DeepSeek EXL3" in str(w.get("message") or "")
+            ]
+            self.assertEqual(
+                len(exl3_warns),
+                1,
+                f"expected #2497 fail-closed warning for maya-ds4-exl3.json, got {res.missing_weight_warnings!r}",
+            )
+            with self.assertRaises(registry.DeepSeekEXL3Error):
+                registry.validate_model_variant(model_id="ds4", file_path=ds4_exl3_dir)
 
             # Verify companions preserved in managed configs!
             q4_cfg = config_store.read_config(paths.managed_configs_dir / "qwen4moe.json", strict_scope=True).config
@@ -494,7 +526,7 @@ class TestV2Phase6LegacyImportAndReuse(unittest.TestCase):
             self.assertEqual(Path(ik2_cfg["draft_model_path"]).resolve(), ik2_draft.resolve())
 
             ds4_cfg = config_store.read_config(paths.managed_configs_dir / "ds4.json", strict_scope=True).config
-            self.assertEqual(Path(ds4_cfg["model_path"]).resolve(), ds4_dir.resolve())
+            self.assertEqual(Path(ds4_cfg["model_path"]).resolve(), ds4_gguf.resolve())
             self.assertEqual(Path(ds4_cfg["draft_model_path"]).resolve(), ds4_dspark.resolve())
 
             hy4_cfg = config_store.read_config(paths.managed_configs_dir / "hy4.json", strict_scope=True).config

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // sycl/q4s_backend.cpp - the SYCL q4_dev_ops (docs/maya-core/GPU_DESIGN.md 3.1, 3.10, 5.6; row G12 of section 8), the
@@ -443,41 +445,23 @@ void pf_fold() {
 class q4s_ops final : public q4s_ops_base {
   public:
     explicit q4s_ops(const std::vector<int> & devices) : q4s_ops_base(devices) {
-        for (int d = 0; d < n_devices(); ++d) {
-            sycl::queue & q = queue(q4_launch{d, q4_queue_compute});
-            q4s_run("kernel checks", [&] {
-                q4s_gemv_check(q);
-                q4s_gemv_fast_check(q);
-                q4s_moevf_check(q);
-                q4s_gemm_check(q);
-                q4s_norm_check(q);
-                q4s_elem_check(q);
-                q4s_gdn_check(q);
-                q4s_hc_check(q);
-                q4s_ple_check(q);
-                q4s_moe_check(q);
-                q4s_pf_check(q);
-                q4s_attn_check(q);
-                q4s_qsa_check(q);
-                q4s_head_check(q);
-                q4s_decode_check(q);
-                q4s_fb_check(q);
-                q4s_decode_fast_check(q);
-                q4s_dec_mm_check(q);
-            });
-            caps_.push_back(info(d).caps);
+        const size_t nd = (size_t) n_devices();
+        checked_mask_   = std::make_unique<std::atomic<uint32_t>[]>(nd);
+        for (size_t d = 0; d < nd; ++d) {
+            checked_mask_[d].store(0u, std::memory_order_relaxed);
+            caps_.push_back(info((int) d).caps);
         }
-        fitq_dev_.resize((size_t) n_devices());
-        scratch_dev_.resize((size_t) n_devices());
-        fitq_checked_.assign((size_t) n_devices(), 0u);
-        k2_checked_.assign((size_t) n_devices(), 0u);
+        fitq_dev_.resize(nd);
+        scratch_dev_.resize(nd);
+        fitq_checked_.assign(nd, 0u);
+        k2_checked_.assign(nd, 0u);
 #if !defined(Q4_CASE_SCOPE)
-        ext_struct_checked_.assign((size_t) n_devices(), 0u);
-        ext_ik2_checked_.assign((size_t) n_devices(), 0u);
-        ext_nc_checked_.assign((size_t) n_devices(), 0u);
-        ext_glm53_checked_.assign((size_t) n_devices(), 0u);
-        ext_ds4_checked_.assign((size_t) n_devices(), 0u);
-        ext_hy4_checked_.assign((size_t) n_devices(), 0u);
+        ext_struct_checked_.assign(nd, 0u);
+        ext_ik2_checked_.assign(nd, 0u);
+        ext_nc_checked_.assign(nd, 0u);
+        ext_glm53_checked_.assign(nd, 0u);
+        ext_ds4_checked_.assign(nd, 0u);
+        ext_hy4_checked_.assign(nd, 0u);
 #endif
     }
     ~q4s_ops() override {
@@ -788,6 +772,7 @@ class q4s_ops final : public q4s_ops_base {
     }
     void fb(const q4_launch & l, const q4a_fb & a) override {
         prepare(l);
+        ensure_fb_checked(l.dev);
         sycl::queue & q = queue(l); pf_span sp(q, PF_FB); q4s_run("fallback", [&] { q4s_fb_launch(q, a); });
     }
 
@@ -831,6 +816,7 @@ class q4s_ops final : public q4s_ops_base {
         const int gemm_k = gemm_env();
         if (gemm_k != 4 && a.T > 8 && !l.mode.verify_window && a.cols == nullptr && a.tiles == nullptr &&
             q4s_gemm_supported(a.w.type)) {
+            ensure_gemm_checked(l.dev);
             pf_span    sp(q, PF_GEMM);
             const bool xmx = q4s_xmx_ready(q);
             q4s_run("mm", [&] {
@@ -876,6 +862,7 @@ class q4s_ops final : public q4s_ops_base {
         // when l.mode.prompt_fast is on (repeatable keeps canonical q4s_gemm). Never cache converted X across
         // independent mm() calls because callers may mutate X in place between launches.
         if (a.tiles != nullptr && a.cols != nullptr && q4s_gemm_supported(a.w.type)) {
+            ensure_gemm_checked(l.dev);
             pf_span    sp(q, PF_GEMM_GROUP);
             const bool xmx = q4s_xmx_ready(q);
             q4s_run("mm", [&] {
@@ -891,6 +878,7 @@ class q4s_ops final : public q4s_ops_base {
                                   1, false, nullptr, rec);
                 } else if (l.mode.prompt_fast && !l.mode.verify_window && gemm_k != 1 && (gemm_k == 2 || gemm_k == 3) &&
                            a.T >= 2048) {
+                    ensure_pf_checked(l.dev);
                     q4s_pf_gemm(q, a);
                 } else {
                     q4s_gemm(q, a);
@@ -930,6 +918,7 @@ class q4s_ops final : public q4s_ops_base {
         dec_probe.T           = dec_t_slice;
         if (l.mode.any_fast && (l.mode.fast || l.mode.fast_cls == q4fast_gdn) && dec_head_ok && dec_slm_ok &&
             q4s_dec_mm_supported(dec_probe)) {
+            ensure_dec_mm_checked(l.dev);
             q4s_run("dec_mm", [&] {
                 const int n_cu = gpu_caps(l.dev).scale_n_cu();
                 if (a.T <= 8) {
@@ -958,6 +947,11 @@ class q4s_ops final : public q4s_ops_base {
         const bool gfast_ok = l.mode.fast && a.cols == nullptr && a.w.n_in % 32 == 0 && q4s_gemv_fast_supported(a.w.type);
         const bool gfast    = gfast_ok && q4s_slm_fits(q, (size_t) q4f_plan_of(a, q4_gemv_tc(std::min<int>(a.T, 8)), 1, 1).lds);
         const bool fast     = !gfast && l.mode.fast && a.cols == nullptr && a.w.n_in % 32 == 0 && q4s_gemv_q8_supported(a.w.type);
+        if (gfast) {
+            ensure_gemv_fast_checked(l.dev);
+        } else {
+            ensure_gemv_checked(l.dev);
+        }
         q4a_mm     c     = a;
         q4s_run("mm", [&] {
             if (gfast && q4f_quantised(a.w.type)) {  // the activation codes once for every column (q4k_quantf)
@@ -1037,6 +1031,7 @@ class q4s_ops final : public q4s_ops_base {
                     }
                 }
                 if (ok && max_need > 0) {
+                    ensure_gemm_checked(l.dev);
                     pf_span sp(q, PF_GEMM);
                     q4s_run("mm_multi", [&] {
                         void *       buf = tc_scratch(l.dev, max_need);
@@ -1096,6 +1091,7 @@ class q4s_ops final : public q4s_ops_base {
                 a[0].w.type == q4::T_IQ3_XXS ? (256u * sizeof(uint32_t) + 128u * sizeof(uint32_t)) : 0u;
             const bool slm_ok = (m_lds_need == 0u) || q4s_slm_fits(q, m_lds_need);
             if (slm_ok) {
+                ensure_dec_mm_checked(l.dev);
                 pf_span sp_v(q, PF_GEMV);
                 q4s_run("dec_mm_multi", [&] { q4s_dec_mm_multi(q, a, n, gpu_caps(l.dev).scale_n_cu()); });
                 return;
@@ -1106,6 +1102,7 @@ class q4s_ops final : public q4s_ops_base {
         }
     }
     void quant_q8(const q4_launch & l, const q4a_mm & a) override {
+        ensure_gemv_checked(l.dev);
         q4s_run("quant_q8", [&] { q4s_quant_q8(queue(l), a); });
     }
     void norm(const q4_launch & l, const q4a_norm & a) override {
@@ -1114,22 +1111,27 @@ class q4s_ops final : public q4s_ops_base {
         pf_span       sp(q, PF_NORM);
         q4s_run("norm", [&] {
             if ((l.mode.any_fast || (l.mode.kernels2 && l.mode.prompt_fast)) && q4s_norm_fast_supported(a)) {
+                ensure_decode_fast_checked(l.dev);
                 if (!l.mode.any_fast && l.mode.kernels2) {
                     ++k2_launches_;
                 }
                 q4s_norm_fast(q, a);
             } else {
+                ensure_norm_checked(l.dev);
                 q4s_norm(q, a);
             }
         });
     }
     void rope(const q4_launch & l, const q4a_rope & a) override {
+        ensure_norm_checked(l.dev);
         q4s_run("rope", [&] { q4s_rope(queue(l), a); });
     }
     void elem(const q4_launch & l, const q4a_elem & a) override {
+        ensure_elem_checked(l.dev);
         sycl::queue & q = queue(l); pf_span sp(q, PF_ELEM); q4s_run("elem", [&] { q4s_elem(q, a); });
     }
     void steer(const q4_launch & l, const q4a_steer & a) override {
+        ensure_elem_checked(l.dev);
         sycl::queue & q = queue(l); pf_span sp(q, PF_ELEM); q4s_run("steer", [&] { q4s_steer(q, a); });
     }
     void hc_up_mix(const q4_launch & l, const q4a_hc & a) override {
@@ -1183,6 +1185,7 @@ class q4s_ops final : public q4s_ops_base {
                     mg.T      = ts;
                     mg.hc     = a.mix.hc;
                     mg.n_embd = a.mix.n_embd;
+                    ensure_hc_checked(l.dev);
                     q4s_hc_mix_gate(q, mg);
                 }
                 return;
@@ -1194,11 +1197,13 @@ class q4s_ops final : public q4s_ops_base {
                 const size_t need = q4s_xmx_hc_mix_tc_bytes(a.mix, l2);
                 void *       buf  = tc_scratch(l.dev, need);
                 if (buf != nullptr && tc_bytes_of(l.dev) >= need) {
+                    ensure_gemm_checked(l.dev);
                     q4s_xmx_hc_mix_tc(q, a.mix, buf, need, l2);
                     return;
                 }
             }
             if (q4s_k2_hc_up_mix_i8g128_supported(a.mix)) {
+                ensure_k2_checked(l.dev);
                 if (l.mode.kernels2) {
                     ++k2_launches_;
                 }
@@ -1211,17 +1216,21 @@ class q4s_ops final : public q4s_ops_base {
                 return;
             }
             if (l.mode.any_fast && q4s_hc_up_mix_q4k_supported(a.mix)) {
+                ensure_decode_fast_checked(l.dev);
                 q4s_hc_up_mix_q4k(q, a.mix);
                 return;
             }
+            ensure_hc_checked(l.dev);
             q4s_hc_up_mix(q, a.mix);
         });
     }
     void hc_combine(const q4_launch & l, const q4a_hc & a) override {
+        ensure_hc_checked(l.dev);
         sycl::queue & q = queue(l); pf_span sp(q, PF_HC_COMB); q4s_run("hc_combine", [&] { q4s_hc_combine(q, a.combine); });
     }
     void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) override {
         if ((l.mode.any_fast || (l.mode.kernels2 && l.mode.prompt_fast)) && q4s_hc_combine_norm_supported(c, n)) {
+            ensure_decode_fast_checked(l.dev);
             sycl::queue & q = queue(l);
             pf_span       sp(q, PF_HC_COMB);
             if (l.mode.kernels2) {
@@ -1244,6 +1253,7 @@ class q4s_ops final : public q4s_ops_base {
             return true;
         }
         if (l.mode.fast && q4s_shexp_gu_swiglu_supported(gate, up, y)) {
+            ensure_dec_mm_checked(l.dev);
             sycl::queue & q = queue(l);
             pf_span       sp_v(q, PF_GEMV);
             q4s_run("shexp_gu_swiglu", [&] { q4s_shexp_gu_swiglu(q, gate, up, y, gpu_caps(l.dev).scale_n_cu()); });
@@ -1268,6 +1278,7 @@ class q4s_ops final : public q4s_ops_base {
     }
     bool gdn_step_t1(const q4_launch & l, const q4a_gdn & g) override {
         if (l.mode.any_fast && q4s_gdn_fast_supported(g)) {
+            ensure_decode_fast_checked(l.dev);
             sycl::queue & q = queue(l);
             pf_span       sp(q, PF_GDN);
             if (l.mode.kernels2) {
@@ -1282,6 +1293,7 @@ class q4s_ops final : public q4s_ops_base {
     }
     bool gdn_conv_prep(const q4_launch & l, const q4a_gdn & g) override {
         if (l.mode.kernels2 && l.mode.prompt_fast && q4s_gdn_conv_prep_pf_supported(g)) {
+            ensure_decode_fast_checked(l.dev);
             sycl::queue & q = queue(l);
             pf_span       sp(q, PF_GDN);
             ++k2_launches_;
@@ -1305,21 +1317,26 @@ class q4s_ops final : public q4s_ops_base {
                 ++k2_launches_;
                 q4s_k2_router(q, a);
             } else if (l.mode.any_fast && q4s_router_fast_supported(a)) {
+                ensure_decode_fast_checked(l.dev);
                 q4s_router_fast(q, a);
             } else {
+                ensure_moe_checked(l.dev);
                 q4s_router(q, a);
             }
         });
     }
     // the prefill dispatch (4.7): the router's counts, the experts' prefix sums and tiles, the slot lists
     void moe_count(const q4_launch & l, const q4a_moe & a) override {
+        ensure_moe_checked(l.dev);
         sycl::queue & q = queue(l); pf_span sp(q, PF_MOE_DISP); q4s_run("moe_count", [&] { q4s_moe_count(q, a); });
     }
     void moe_scan(const q4_launch & l, const q4a_moe & a) override {
+        ensure_moe_checked(l.dev);
         pf_n_exp_hint_ = a.n_expert;
         sycl::queue & q = queue(l); pf_span sp(q, PF_MOE_DISP); q4s_run("moe_scan", [&] { q4s_moe_scan(q, a); });
     }
     void moe_fill(const q4_launch & l, const q4a_moe & a) override {
+        ensure_moe_checked(l.dev);
         sycl::queue & q = queue(l); pf_span sp(q, PF_MOE_DISP); q4s_run("moe_fill", [&] { q4s_moe_fill(q, a); });
     }
     bool moe_pf_up_bf16(const q4_launch & l, const q4a_moe & e) override {
@@ -1389,6 +1406,7 @@ class q4s_ops final : public q4s_ops_base {
         q4a_fb c = comb;
         c.op     = down_bf16 ? q4fb_moe_comb_bf16 : q4fb_moe_comb;
         {
+            ensure_fb_checked(l.dev);
             pf_span sp(q, PF_FB);
             q4s_run("fb", [&] { q4s_fb_launch(q, c); });
         }
@@ -1438,6 +1456,7 @@ class q4s_ops final : public q4s_ops_base {
             sw.rows = e.T * e.k0;
             sw.n    = e.n_ff;
             {
+                ensure_elem_checked(l.dev);
                 pf_span sp_e(q, PF_ELEM);
                 q4s_run("fitq_moe_pf_swiglu", [&] { q4s_elem(q, sw); });
             }
@@ -1484,6 +1503,7 @@ class q4s_ops final : public q4s_ops_base {
                         if (disjoint && a.gate_up.n_out == 2 * a.n_ff &&
                             q4s_xmx_moe_grouped_can_run(q, a.gate_up, a.n_expert, a.T, a.k_il, a.sel, a.cur, a.ldx,
                                                         false, a.act, a.lda, buf, cap)) {
+                            ensure_gemm_checked(l.dev);
                             q4s_xmx_moe_prep prep{};
                             ok = q4s_xmx_moe_grouped_proj(q, a.gate_up, a.n_expert, a.T, a.k_il, a.sel, a.cur, a.ldx,
                                                           false, a.act, a.lda, buf, cap, l2, false, false, &prep, gen,
@@ -1505,6 +1525,7 @@ class q4s_ops final : public q4s_ops_base {
                                                         a.act, a.lda, buf, cap) &&
                             q4s_xmx_moe_grouped_can_run(q, a.up, a.n_expert, a.T, a.k_il, a.sel, a.cur, a.ldx, false,
                                                         a.act + a.n_ff, a.lda, buf, cap)) {
+                            ensure_gemm_checked(l.dev);
                             q4s_xmx_moe_prep prep{};
                             ok = q4s_xmx_moe_grouped_proj(q, a.gate, a.n_expert, a.T, a.k_il, a.sel, a.cur, a.ldx,
                                                           false, a.act, a.lda, buf, cap, l2, false, false, &prep, gen,
@@ -1542,14 +1563,17 @@ class q4s_ops final : public q4s_ops_base {
                 }
             }
             if (l.mode.fast && (l.mode.fast_cls & q4fast_experts) != 0 && q4s_moef_iq_up_supported(a)) {
+                ensure_decode_fast_checked(l.dev);
                 q4s_moef_iq_up(q, a);
                 return;
             }
             if (!moe_fast(l, a)) {
                 if (l.mode.fast && (l.mode.fast_cls & q4fast_experts) != 0 && q4s_moef_q4k_up_supported(a)) {
+                    ensure_decode_fast_checked(l.dev);
                     q4s_moef_q4k_up(q, a);
                     return;
                 }
+                ensure_moe_checked(l.dev);
                 q4s_moe_up(q, a);
                 return;
             }
@@ -1561,6 +1585,7 @@ class q4s_ops final : public q4s_ops_base {
             g.x               = a.cur;
             g.ldx             = a.ldx;
             if (q4f_quantised(ty)) {  // the tokens' rows as codes once (both passes read them)
+                ensure_gemv_fast_checked(l.dev);
                 const int64_t ldq = q4_xq_row_floats(w.n_in, P);
                 float *       qx  = q8_buf(l.dev, (uint64_t) ldq * (uint64_t) a.T);
                 q4a_mm        mm{};
@@ -1577,9 +1602,11 @@ class q4s_ops final : public q4s_ops_base {
             g.y   = a.act;  // the gate rows at act[slot][0 .. n_ff), the up rows at act[slot][n_ff .. 2 * n_ff)
             g.ldy = a.lda;
             if (!mr && q4s_moef_gu_supported(ty, w.row_bytes)) {
+                ensure_decode_fast_checked(l.dev);
                 q4s_moef_gu_swiglu(q, g, a.up, P);
                 return;
             }
+            ensure_moevf_checked(l.dev);
             q4s_moevf_rows(q, g, P);
             if (!mr) {
                 g.mm.w = a.up;
@@ -1596,6 +1623,7 @@ class q4s_ops final : public q4s_ops_base {
             e.ldy  = a.lda;
             e.rows = a.T * a.k0;
             e.n    = a.n_ff;
+            ensure_elem_checked(l.dev);
             q4s_elem(q, e);
         });
     }
@@ -1634,6 +1662,7 @@ class q4s_ops final : public q4s_ops_base {
         pf_span sp(q, PF_MOE_DOWN);
         q4s_run("moe_down", [&] {
             if (a.act == nullptr && a.lane != nullptr && a.out != nullptr) {
+                ensure_moe_checked(l.dev);
                 g_q4s_moe_down_combines.fetch_add(1u, std::memory_order_relaxed);
                 q4s_moe_combine(q, a);
                 return;
@@ -1665,11 +1694,15 @@ class q4s_ops final : public q4s_ops_base {
                                                                      (size_t) a.down.n_out, (size_t) a.ldlane,
                                                                      sizeof(float));
                     q4s_xmx_moe_prep prep{};
+                    if (disjoint) {
+                        ensure_gemm_checked(l.dev);
+                    }
                     if (disjoint &&
                         q4s_xmx_moe_grouped_proj(q, a.down, a.n_expert, a.T, a.k_il, a.sel, a.act, a.lda, true,
                                                  a.lane, a.ldlane, buf, cap, l2, false, false, &prep, gen, rec)) {
                         g_q4s_moe_down_grouped_ok.fetch_add(1u, std::memory_order_relaxed);
                         if (a.out != nullptr) {
+                            ensure_moe_checked(l.dev);
                             g_q4s_moe_down_combines.fetch_add(1u, std::memory_order_relaxed);
                             q4s_moe_combine(q, a);
                         }
@@ -1680,19 +1713,23 @@ class q4s_ops final : public q4s_ops_base {
             if (a.out == nullptr && a.lane != nullptr) {
                 // Slot-only deferred down fallback (P0.1): index directly by (t, j), skipping masked entries
                 // without clearing earlier banks or requiring grouped dispatch buffers.
+                ensure_moe_checked(l.dev);
                 g_q4s_moe_down_direct_slots.fetch_add(1u, std::memory_order_relaxed);
                 q4s_moe_down_slots_direct(q, a);
                 return;
             }
             if (l.mode.fast && (l.mode.fast_cls & q4fast_experts) != 0 && q4s_moef_iq_down_supported(a)) {
+                ensure_decode_fast_checked(l.dev);
                 q4s_moef_iq_down(q, a);
                 return;
             }
             if (!moe_fast(l, a)) {
                 if (l.mode.fast && (l.mode.fast_cls & q4fast_experts) != 0 && q4s_moef_q4k_down_supported(a)) {
+                    ensure_decode_fast_checked(l.dev);
                     q4s_moef_q4k_down(q, a);
                     return;
                 }
+                ensure_moe_checked(l.dev);
                 q4s_moe_down(q, a);
                 return;
             }
@@ -1700,6 +1737,7 @@ class q4s_ops final : public q4s_ops_base {
             const int64_t ldq = q4_xq_row_floats(a.down.n_in, P);
             float *       qa  = nullptr;
             if (q4f_quantised(a.down.type)) {  // the slots' act rows as codes; a float type reads them as they are
+                ensure_gemv_fast_checked(l.dev);
                 qa     = q8_buf(l.dev, (uint64_t) ldq * (uint64_t) (a.T * a.k0));
                 q4a_mm mm{};
                 mm.w   = a.down;
@@ -1719,17 +1757,21 @@ class q4s_ops final : public q4s_ops_base {
             g.ldy       = a.ldo;
             g.sh        = a.sh;
             g.ldsh      = a.ldh;
+            ensure_moevf_checked(l.dev);
             q4s_moevf_down(q, g, P);
         });
     }
 
     void attn_prep(const q4_launch & l, const q4a_attn_prep & a) override {
+        ensure_attn_checked(l.dev);
         sycl::queue & q = queue(l); pf_span sp(q, PF_ATTN_PREP); q4s_run("attn_prep", [&] { q4s_attn_prep(q, a); });
     }
     void qsa_pool(const q4_launch & l, const q4a_qsa & a) override {
+        ensure_qsa_checked(l.dev);
         sycl::queue & q = queue(l); pf_span sp(q, PF_QSA_POOL); q4s_run("qsa_pool", [&] { q4s_qsa_pool(q, a.pool, a.pools_cap); });
     }
     void qsa_score(const q4_launch & l, const q4a_qsa & a) override {
+        ensure_qsa_checked(l.dev);
         sycl::queue & q = queue(l);
         pf_span       sp(q, PF_QSA_SEL);
         q4s_run("qsa_score", [&] {
@@ -1757,6 +1799,7 @@ class q4s_ops final : public q4s_ops_base {
         pf_span       sp(q, PF_ATTN);
         q4s_run("attn", [&] {
             if (l.mode.any_fast && q4s_attn_fast_supported(a)) {
+                ensure_decode_fast_checked(l.dev);
                 q4s_attn_fast(q, a);
             } else if (l.mode.kernels2 && l.mode.prompt_fast && !l.mode.verify_window && gemm_env() != 1 &&
                        q4s_k2_attn_pf_supported(q, a, &gpu_caps(l.dev))) {
@@ -1764,25 +1807,32 @@ class q4s_ops final : public q4s_ops_base {
                 q4s_k2_attn_pf(q, a);
             } else if (l.mode.prompt_fast && !l.mode.verify_window && gemm_env() != 1 &&
                        q4s_xmx_attn_pf_supported(q, a)) {
+                ensure_gemm_checked(l.dev);
                 q4s_xmx_attn_pf(q, a);
             } else {
+                ensure_attn_checked(l.dev);
                 q4s_attn(q, a);
             }
         });
     }
     void ple_gate(const q4_launch & l, const q4a_ple & a) override {
+        ensure_ple_checked(l.dev);
         sycl::queue & q = queue(l); pf_span sp(q, PF_PLE); q4s_run("ple_gate", [&] { q4s_ple_gate(q, a); });
     }
     void ple_conv(const q4_launch & l, const q4a_ple & a) override {
+        ensure_ple_checked(l.dev);
         sycl::queue & q = queue(l); pf_span sp(q, PF_PLE); q4s_run("ple_conv", [&] { q4s_ple_conv(q, a); });
     }
     void gdn_conv(const q4_launch & l, const q4a_gdn & a) override {
+        ensure_gdn_checked(l.dev);
         sycl::queue & q = queue(l); pf_span sp(q, PF_GDN); q4s_run("gdn_conv", [&] { q4s_gdn_conv(q, a); });
     }
     void gdn_prep(const q4_launch & l, const q4a_gdn & a) override {
+        ensure_gdn_checked(l.dev);
         sycl::queue & q = queue(l); pf_span sp(q, PF_GDN); q4s_run("gdn_prep", [&] { q4s_gdn_prep(q, a); });
     }
     void gdn_scan(const q4_launch & l, const q4a_gdn & a) override {
+        ensure_gdn_checked(l.dev);
         sycl::queue & q = queue(l);
         pf_span       sp(q, PF_GDN);
         q4s_run("gdn_scan", [&] {
@@ -1806,6 +1856,7 @@ class q4s_ops final : public q4s_ops_base {
         });
     }
     void gdn_wy(const q4_launch & l, const q4a_gdn & a) override {
+        ensure_gdn_checked(l.dev);
         sycl::queue & q = queue(l); pf_span sp(q, PF_GDN); q4s_run("gdn_wy", [&] { q4s_gdn_wy(q, a); });
     }
     void gdn_out(const q4_launch & l, const q4a_gdn & a) override {
@@ -1813,32 +1864,40 @@ class q4s_ops final : public q4s_ops_base {
         pf_span       sp(q, PF_GDN);
         q4s_run("gdn_out", [&] {
             if (l.mode.kernels2 && l.mode.prompt_fast && !l.mode.verify_window && q4s_gdn_out_pf_supported(a)) {
+                ensure_decode_fast_checked(l.dev);
                 ++k2_launches_;
                 q4s_gdn_out_pf(q, a);
                 return;
             }
+            ensure_gdn_checked(l.dev);
             q4s_gdn_out(q, a);
         });
     }
     void decode_rows(const q4_launch & l, const q4a_mm & a) override {
+        ensure_decode_checked(l.dev);
         q4s_run("decode_rows", [&] { q4s_decode_rows(queue(l), a); });
     }
     void embed(const q4_launch & l, const q4a_head & a) override {
+        ensure_head_checked(l.dev);
         q4s_run("embed", [&] { q4s_embed(queue(l), a); });
     }
     void mtp_in(const q4_launch & l, const q4a_head & a) override {
+        ensure_head_checked(l.dev);
         q4s_run("mtp_in", [&] { q4s_mtp_in(queue(l), a); });
     }
     void draft_pick(const q4_launch & l, const q4a_head & a) override {
+        ensure_head_checked(l.dev);
         q4s_run("draft_pick", [&] { q4s_draft_pick(queue(l), a); });
     }
     bool top_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, int32_t k, void * scratch,
                   void * out_dev) override {
+        ensure_head_checked(l.dev);
         q4s_run("top_rows", [&] { q4s_row_top(queue(l), logits, n_rows, n_vocab, k, scratch, out_dev); });
         return true;
     }
     bool argmax_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
                      int32_t * out_dev) override {
+        ensure_head_checked(l.dev);
         q4s_run("argmax_rows", [&] { q4s_argmax_rows(queue(l), logits, n_rows, n_vocab, scratch, out_dev); });
         return true;
     }
@@ -2011,6 +2070,60 @@ class q4s_ops final : public q4s_ops_base {
         }();
         return m;
     }
+
+    // Lazy per-device kernel-family validation (rule R4): avoids eagerly compiling/caching all ~2,300
+    // SYCL device kernels at context creation (which stalls cold-cache probes and unused architectures).
+    static constexpr uint32_t kChkGemv       = 1u << 0;
+    static constexpr uint32_t kChkGemvFast   = 1u << 1;
+    static constexpr uint32_t kChkMoevf      = 1u << 2;
+    static constexpr uint32_t kChkGemm       = 1u << 3;
+    static constexpr uint32_t kChkNorm       = 1u << 4;
+    static constexpr uint32_t kChkElem       = 1u << 5;
+    static constexpr uint32_t kChkGdn        = 1u << 6;
+    static constexpr uint32_t kChkHc         = 1u << 7;
+    static constexpr uint32_t kChkPle        = 1u << 8;
+    static constexpr uint32_t kChkMoe        = 1u << 9;
+    static constexpr uint32_t kChkPf         = 1u << 10;
+    static constexpr uint32_t kChkAttn       = 1u << 11;
+    static constexpr uint32_t kChkQsa        = 1u << 12;
+    static constexpr uint32_t kChkHead       = 1u << 13;
+    static constexpr uint32_t kChkDecode     = 1u << 14;
+    static constexpr uint32_t kChkFb         = 1u << 15;
+    static constexpr uint32_t kChkDecodeFast = 1u << 16;
+    static constexpr uint32_t kChkDecMm      = 1u << 17;
+
+    std::mutex                                 check_mtx_;
+    std::unique_ptr<std::atomic<uint32_t>[]>   checked_mask_;
+
+    template <class Fn>
+    void ensure_family_checked(int dev, uint32_t bit, const char * label, Fn && fn) {
+        if (dev < 0 || dev >= n_devices()) return;
+        if ((checked_mask_[(size_t) dev].load(std::memory_order_acquire) & bit) != 0u) return;
+        std::lock_guard<std::mutex> lk(check_mtx_);
+        if ((checked_mask_[(size_t) dev].load(std::memory_order_relaxed) & bit) != 0u) return;
+        sycl::queue & q = queue(q4_launch{dev, q4_queue_compute});
+        q4s_run(label, [&] { fn(q); });
+        checked_mask_[(size_t) dev].fetch_or(bit, std::memory_order_release);
+    }
+
+    void ensure_gemv_checked(int dev)        { ensure_family_checked(dev, kChkGemv,       "gemv kernel checks",        q4s_gemv_check); }
+    void ensure_gemv_fast_checked(int dev)   { ensure_family_checked(dev, kChkGemvFast,   "gemv_fast kernel checks",   q4s_gemv_fast_check); }
+    void ensure_moevf_checked(int dev)       { ensure_family_checked(dev, kChkMoevf,      "moevf kernel checks",       q4s_moevf_check); }
+    void ensure_gemm_checked(int dev)        { ensure_family_checked(dev, kChkGemm,       "gemm kernel checks",        q4s_gemm_check); }
+    void ensure_norm_checked(int dev)        { ensure_family_checked(dev, kChkNorm,       "norm kernel checks",        q4s_norm_check); }
+    void ensure_elem_checked(int dev)        { ensure_family_checked(dev, kChkElem,       "elem kernel checks",        q4s_elem_check); }
+    void ensure_gdn_checked(int dev)         { ensure_family_checked(dev, kChkGdn,        "gdn kernel checks",         q4s_gdn_check); }
+    void ensure_hc_checked(int dev)          { ensure_family_checked(dev, kChkHc,         "hc kernel checks",          q4s_hc_check); }
+    void ensure_ple_checked(int dev)         { ensure_family_checked(dev, kChkPle,        "ple kernel checks",         q4s_ple_check); }
+    void ensure_moe_checked(int dev)         { ensure_family_checked(dev, kChkMoe,        "moe kernel checks",         q4s_moe_check); }
+    void ensure_pf_checked(int dev)          { ensure_family_checked(dev, kChkPf,         "pf kernel checks",          q4s_pf_check); }
+    void ensure_attn_checked(int dev)        { ensure_family_checked(dev, kChkAttn,       "attn kernel checks",        q4s_attn_check); }
+    void ensure_qsa_checked(int dev)         { ensure_family_checked(dev, kChkQsa,        "qsa kernel checks",         q4s_qsa_check); }
+    void ensure_head_checked(int dev)        { ensure_family_checked(dev, kChkHead,       "head kernel checks",        q4s_head_check); }
+    void ensure_decode_checked(int dev)      { ensure_family_checked(dev, kChkDecode,     "decode kernel checks",      q4s_decode_check); }
+    void ensure_fb_checked(int dev)          { ensure_family_checked(dev, kChkFb,         "fb kernel checks",          q4s_fb_check); }
+    void ensure_decode_fast_checked(int dev) { ensure_family_checked(dev, kChkDecodeFast, "decode_fast kernel checks", q4s_decode_fast_check); }
+    void ensure_dec_mm_checked(int dev)      { ensure_family_checked(dev, kChkDecMm,      "dec_mm kernel checks",      q4s_dec_mm_check); }
 
     // below this prompt size the canonical GEMM wins; MAYA_Q4_GPU_GEMM=f16|mma overrides it
     int                   gemm_mma_min_ = 9;

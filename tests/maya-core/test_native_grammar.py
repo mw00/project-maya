@@ -86,6 +86,15 @@ class NativeGrammar(unittest.TestCase):
                     self.assertEqual(status,400,raw)
             status,raw=post('/v1/chat/completions',dict(base,grammar=SOURCE,tools=[{'type':'function','function':{'name':'sensor','parameters':{'type':'object'}}}],tool_choice='none'))
             self.assertEqual(status,200,raw)
+            for ablate in (False, True):
+                for grammar in (None, SOURCE):
+                    status,raw=post('/v1/chat/completions',dict(base,ablate=ablate,grammar=grammar))
+                    self.assertEqual(status,200,raw)
+                    params=engine.generate.call_args.args[0].extra_params
+                    self.assertEqual(params['ablate'],int(ablate))
+                    self.assertEqual('grammar_hex' in params,grammar is not None)
+                    if grammar is not None:
+                        self.assertEqual(params['grammar_hex'],SOURCE.encode().hex())
             count=engine.generate.call_count
             status,_=post('/v1/chat/completions',dict(base,grammar=SOURCE,tools=[{'type':'function','function':{'name':'sensor','parameters':{}}}]))
             self.assertEqual(status,400); self.assertEqual(engine.generate.call_count,count)

@@ -21,11 +21,13 @@ if str(ROOT) not in sys.path:
 
 from maya_app.install import bootstrap, crypto, downloader, manager, release_index as ri, repo_identity
 from maya_app.paths import resolve_paths
-from tools import check_version_consistency as gate, maya_core_release_pack as packer
 if __package__:
-    from .test_v2_phase5_app_hardening_r10 import _build_real_signed_linux_installer
+    from . import test_v2_phase5_app_hardening_r10 as _r10
 else:
-    from test_v2_phase5_app_hardening_r10 import _build_real_signed_linux_installer
+    import test_v2_phase5_app_hardening_r10 as _r10
+gate = _r10.check_version_consistency
+packer = _r10.maya_core_release_pack
+_build_real_signed_linux_installer = _r10._build_real_signed_linux_installer
 
 LINUX = "linux-x86_64"
 WINDOWS = "windows-x86_64"
@@ -156,9 +158,11 @@ class TestSignedDelivery(unittest.TestCase):
             self.assertEqual(crypto.sha256_file(dest_path), entry["sha256"])
             return downloader.DownloadResult(dest_path, entry["url"], entry["sha256"], entry["size"], 0, 1, (entry["url"],))
 
-        for tag, detected, preferred, expected in (
-            ("old", "cuda12", None, "cuda12"), ("new", "cuda13", None, "cuda13"),
-            ("unknown", None, None, "cuda13"), ("requested", "cuda13", "cuda12", "cuda12"),
+        for tag, detected, vendors, preferred, expected in (
+            ("old", "cuda12", None, None, "cuda12"),
+            ("new", "cuda13", None, None, "cuda13"),
+            ("requested", "cuda13", None, "cuda12", "cuda12"),
+            ("sycl-only", None, {"sycl"}, None, "sycl"),
         ):
             downloads.clear()
             mgr = manager.InstallManager(self.root / tag, production=True, public_key=self.trust, expected_platform=LINUX)
@@ -166,17 +170,36 @@ class TestSignedDelivery(unittest.TestCase):
                 self.subTest(tag=tag),
                 mock.patch.object(mgr, "_download_signed_artifact", side_effect=local_download),
                 mock.patch.object(mgr, "_detect_cuda_pack", return_value=detected) as detect,
+                mock.patch.object(mgr, "_detect_gpu_vendors", return_value=vendors),
             ):
                 result = mgr.install_release_set(stage.index, preferred_pack=preferred, probe_binary=False)
-                self.assertEqual(set(result.packs), {expected, "sycl"})
+                # Shipped #2499 hardware-matched pack selection installs only the matching vendor pack (no sycl alongside CUDA).
+                self.assertEqual(set(result.packs), {expected})
                 self.assertEqual({row for row in downloads if row.startswith("pack ")},
-                                 {f"pack {expected}@{VERSION}", f"pack sycl@{VERSION}"})
-                self.assertEqual(set(mgr.verify_active_release(probe_binary=False)["packs"]), {expected, "sycl"})
+                                 {f"pack {expected}@{VERSION}"})
+                self.assertEqual(set(mgr.verify_active_release(probe_binary=False)["packs"]), {expected})
                 self.assertEqual(detect.call_count, 0 if preferred else 1)
                 downloads.clear()
                 with self.assertRaises(manager.InstallIndexError):
                     mgr.install_release_set(stage.index, packs=["cuda12", "cuda13"], probe_binary=False)
                 self.assertFalse(downloads)
+
+        # Unknown host GPU with auto selection MUST fail closed instead of guessing cuda13/sycl (#2499).
+        downloads.clear()
+        mgr_unknown = manager.InstallManager(
+            self.root / "unknown", production=True, public_key=self.trust, expected_platform=LINUX
+        )
+        with (
+            mock.patch.object(mgr_unknown, "_download_signed_artifact", side_effect=local_download),
+            mock.patch.object(mgr_unknown, "_detect_cuda_pack", return_value=None),
+            mock.patch.object(mgr_unknown, "_detect_gpu_vendors", return_value=None),
+        ):
+            with self.assertRaises(manager.InstallIndexError):
+                mgr_unknown.install_release_set(stage.index, preferred_pack=None, probe_binary=False)
+            self.assertFalse(downloads)
+            cpu_res = mgr_unknown.install_release_set(stage.index, preferred_pack="cpu", probe_binary=False)
+            self.assertEqual(set(cpu_res.packs), set())
+            self.assertEqual([row for row in downloads if row.startswith("pack ")], [])
 
     def test_detect_cuda_respects_mixed_cards_and_driver(self):
         for rows, expected in (("8.6, 580.42", "cuda13"), ("8.0, 575.88", "cuda12"),
@@ -200,7 +223,9 @@ class TestSignedDelivery(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux shell installer")
     def test_standalone_and_dual_signature_installs(self):
-        stage = self.stage()
+        # Stage CUDA packs only so #2499 hardware-matched selection picks a single vendor cleanly
+        # across heterogeneous hosts (AMD ROCm, Intel Arc, NVIDIA, or headless CI) via mock nvidia-smi.
+        stage = self.stage(packs=("cuda12", "cuda13"))
         mgr = manager.InstallManager(self.root / "bundle-data", public_key=self.trust, production=True)
         bundle = mgr.create_bundle(self.root / "bundle.zip", stage.index, stage.out_dir, include_app=True)
         built = _build_real_signed_linux_installer(
@@ -208,6 +233,11 @@ class TestSignedDelivery(unittest.TestCase):
         )
         fresh = self.root / "fresh"
         fresh.mkdir()
+        mock_bin = self.root / "mock-bin"
+        mock_bin.mkdir(exist_ok=True)
+        fake_smi = mock_bin / "nvidia-smi"
+        fake_smi.write_text("#!/bin/sh\necho '8.6, 580.42'\n", encoding="utf-8")
+        fake_smi.chmod(0o755)
         script = Path(shutil.copy2(built, fresh / "single download.sh"))
         self.assertEqual(list(fresh.iterdir()), [script])
         sidecar = Path(str(script) + ".sig")
@@ -221,6 +251,7 @@ class TestSignedDelivery(unittest.TestCase):
         def install(tag, pure=False):
             prefix = self.root / tag
             env = {key: value for key, value in os.environ.items() if not key.startswith("MAYA_INSTALLER_")}
+            env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
             env["MAYA_ED25519_FORCE_PURE"] = str(int(pure))
             if tag not in ("standalone", "paired"):
                 # Neither a matching digest nor an environment opt-out authenticates a damaged file.

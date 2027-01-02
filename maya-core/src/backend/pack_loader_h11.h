@@ -45,7 +45,9 @@ const char *pack_load_error_name(PackLoadError err) noexcept;
 // Cross-platform RAII dynamic library handle.
 // - Linux/Unix: dlopen(..., RTLD_NOW | RTLD_LOCAL) (prevents cross-pack symbol bleed)
 //               plus pre-load no-follow file identity capture and dladdr symbol-owner proof.
-// - Windows:    LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
+// - Windows:    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) +
+//               AddDllDirectory(verified_pack_dir) +
+//               LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
 //               plus pre-load FILE_SHARE_READ identity capture and GetModuleHandleExW owner proof.
 class DynamicLibrary {
 public:
@@ -108,8 +110,10 @@ private:
     explicit DynamicLibrary(void *handle,
                             std::filesystem::path path,
                             std::filesystem::path observed_path,
-                            FileIdentity identity) noexcept;
+                            FileIdentity identity,
+                            void *dll_dir_cookie = nullptr) noexcept;
     void *handle_ = nullptr;
+    void *dll_dir_cookie_ = nullptr;
     std::filesystem::path path_;
     std::filesystem::path observed_path_;
     FileIdentity identity_{};

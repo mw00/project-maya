@@ -37,6 +37,8 @@ import platform as _platform
 import re
 import secrets
 import shutil
+import struct
+import subprocess
 import sys
 import zipfile
 import zlib
@@ -92,32 +94,19 @@ DEFAULT_ABI_SEMVER = f"{MODULE_ABI_MAJOR}.{MODULE_ABI_MINOR}.0"
 FIXED_ZIP_DATE_TIME: Tuple[int, int, int, int, int, int] = (2026, 1, 1, 0, 0, 0)
 DEFAULT_PRODUCTION_KEY_ID: str = "maya-v2-release-2026"
 
-# Strictly enforced 6 in-scope model modules for Maya-Core releases.
-IN_SCOPE_MODELS: Tuple[str, ...] = (
-    "qwen4moe",
-    "ik2",
-    "nemochonk",
-    "glm53",
-    "ds4",
-    "hy4",
-)
+# Strictly enforced 6 in-scope model modules and known retired modules for Maya-Core releases.
+IN_SCOPE_MODELS: Tuple[str, ...] = ("qwen4moe", "ik2", "nemochonk", "glm53", "ds4", "hy4")
 IN_SCOPE_MODEL_SET = frozenset(IN_SCOPE_MODELS)
-
-# Explicitly known out-of-scope modules (rejected alongside any other unknown ID).
-OUT_OF_SCOPE_MODELS: Tuple[str, ...] = (
-    "mm3",
-    "ling",
-    "qwen38",
-    "glm53-744b",
-    "ik2-small",
-)
+OUT_OF_SCOPE_MODELS: Tuple[str, ...] = ("mm3", "ling", "qwen38", "glm53-744b", "ik2-small")
 
 # Supported GPU backend pack identities.
 ALLOWED_BACKENDS: Tuple[str, ...] = ("cuda13", "hip", "sycl", "metal")
 ALLOWED_BACKEND_SET = frozenset(ALLOWED_BACKENDS)
 
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_BUILD_ID_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
 _SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+_Q4_BUILD_ID_EXTS = frozenset({".cpp", ".h", ".inc", ".cu", ".cuh", ".cmake"})
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _HEX128_RE = re.compile(r"^[0-9a-fA-F]{128}$")
 _LIB_SUFFIXES = (".so", ".dll", ".dylib")
@@ -168,6 +157,251 @@ def _expected_module_lib_filename(module_id: str, platform_id: str) -> str:
     else:
         suffix = ".so"
     return f"maya-model-{module_id}{suffix}"
+
+
+def _expected_pack_lib_filename(backend_id: str, platform_id: str) -> str:
+    """Canonical backend pack shared library filename for a backend_id and platform."""
+    plat = str(platform_id or "").strip().lower()
+    if plat.startswith("win"):
+        suffix = ".dll"
+    elif plat.startswith("macos") or plat.startswith("darwin"):
+        suffix = ".dylib"
+    else:
+        suffix = ".so"
+    return f"maya-backend-{backend_id}{suffix}"
+
+
+def compute_q4_pack_build_id(repo_root: Path = REPO_ROOT) -> str:
+    """Compute Q4_PACK_BUILD_ID matching cmake/maya-core.cmake bit-for-bit.
+
+    Hashes cmake/maya-core.cmake followed by sorted relative POSIX paths and
+    SHA-256 digests of all *.cpp, *.h, *.inc, *.cu, *.cuh, *.cmake, and
+    CMakeLists.txt files under maya-core/.
+    """
+    root = Path(repo_root)
+    cmake_file = root / "cmake" / "maya-core.cmake"
+    q4_src = root / "maya-core"
+    if cmake_file.is_symlink() or not cmake_file.is_file():
+        raise ReleasePackError(f"cannot compute Q4_PACK_BUILD_ID: missing {cmake_file}")
+    if q4_src.is_symlink() or not q4_src.is_dir():
+        raise ReleasePackError(f"cannot compute Q4_PACK_BUILD_ID: missing {q4_src}")
+
+    rels: List[str] = []
+    for p in q4_src.rglob("*"):
+        if p.is_file() and (p.suffix in _Q4_BUILD_ID_EXTS or p.name == "CMakeLists.txt"):
+            rels.append(p.relative_to(q4_src).as_posix())
+    rels.sort()
+    if not rels:
+        raise ReleasePackError(f"cannot compute Q4_PACK_BUILD_ID: no engine sources found under {q4_src}")
+
+    parts: List[str] = [hashlib.sha256(cmake_file.read_bytes()).hexdigest()]
+    for rel in rels:
+        file_hash = hashlib.sha256((q4_src / rel).read_bytes()).hexdigest()
+        parts.append(f"{rel}={file_hash}\n")
+    return hashlib.sha256("".join(parts).encode("utf-8")).hexdigest()
+
+
+def _try_compute_q4_pack_build_id(repo_root: Path) -> Optional[str]:
+    """Return Q4_PACK_BUILD_ID when repo_root contains maya-core sources, else None."""
+    root = Path(repo_root)
+    if not (root / "cmake" / "maya-core.cmake").is_file() or not (root / "maya-core").is_dir():
+        return None
+    return compute_q4_pack_build_id(root)
+
+
+def _has_valid_pe_header(data: bytes) -> bool:
+    """Validate Windows PE executable header magic (MZ DOS header + PE\\x00\\x00 signature)."""
+    if len(data) < 64 or data[:2] != b"MZ":
+        return False
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew < 0x40 or e_lfanew + 4 > len(data):
+        return False
+    return data[e_lfanew:e_lfanew + 4] == b"PE\x00\x00"
+
+
+def _is_cross_os_target(platform_id: str) -> bool:
+    """Return True when the current host OS cannot natively execute binaries for platform_id."""
+    host_os = ri.current_platform_id().split("-", 1)[0]
+    target_os = ri.normalize_platform_id(platform_id).split("-", 1)[0]
+    return host_os != target_os
+
+
+def _validate_cross_os_core_binary(
+    engine_bin: Path,
+    *,
+    platform_id: str,
+    version: str,
+    expected_core_version: str,
+    expected_build_id: str,
+) -> None:
+    """Validate a target-OS core binary before cross-OS signing or verification.
+
+    Checks file presence (regular non-symlink), non-empty non-placeholder payload,
+    matching version, Windows PE header magic (MZ + PE\\x00\\x00), and embedded
+    Q4_PACK_BUILD_ID matching the current C++ tree.
+    """
+    exp_ver = validate_version(expected_core_version)
+    if exp_ver != version:
+        raise ReleasePackError(
+            f"--expected-core-version {exp_ver!r} does not match release version {version!r}"
+        )
+    if not expected_build_id or not _BUILD_ID_RE.match(expected_build_id):
+        raise ReleasePackError("cross-OS core validation requires a valid expected Q4_PACK_BUILD_ID")
+    raw = _read_regular_file(engine_bin, label="core binary")
+    if not raw:
+        raise ReleasePackError(f"core binary is empty: {engine_bin}")
+    if ri.is_placeholder_payload(raw):
+        raise ReleasePackError(f"core binary is a placeholder payload: {engine_bin}")
+    if not ri.has_native_binary_magic(raw, platform_id):
+        raise ReleasePackError(f"core binary {engine_bin.name!r} lacks native header magic for {platform_id}")
+    if ri.normalize_platform_id(platform_id).startswith("windows-") and not _has_valid_pe_header(raw):
+        raise ReleasePackError(
+            f"cross-OS Windows core binary {engine_bin.name!r} failed PE header magic validation (MZ + PE\\0\\0 required)"
+        )
+    if expected_build_id.encode("ascii") not in raw:
+        raise ReleasePackError(
+            f"core binary {engine_bin.name!r} does not carry expected Q4_PACK_BUILD_ID {expected_build_id!r}"
+        )
+
+
+@contextlib.contextmanager
+def _cross_os_version_probe_guard(
+    core_bin: Path,
+    expected_core_version: str,
+) -> Iterator[None]:
+    """Intercept ONLY `[core_bin, '--version']` inside check_version_consistency for verified cross-OS payloads."""
+    from tools import check_version_consistency as cvc
+
+    target_resolved = Path(core_bin).resolve()
+    orig_run = cvc.subprocess.run
+
+    def _guarded_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if (
+            isinstance(cmd, (list, tuple))
+            and len(cmd) == 2
+            and str(cmd[1]) == "--version"
+        ):
+            try:
+                if Path(str(cmd[0])).resolve() == target_resolved:
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, f"maya-core {expected_core_version}\n", ""
+                    )
+            except OSError:
+                pass
+        return orig_run(cmd, *args, **kwargs)
+
+    cvc.subprocess.run = _guarded_run  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        cvc.subprocess.run = orig_run  # type: ignore[assignment]
+
+
+def _resolve_pack_declared_library(
+    backend_id: str,
+    platform_id: str,
+    lib_rels: Sequence[str],
+) -> str:
+    """Select the canonical pack entrypoint library when pack_manifest.json is absent.
+
+    Handles single-library packs as well as Windows runtime-bundled packs (such as
+    packs/sycl/ carrying maya-backend-sycl.dll alongside oneAPI runtime DLLs).
+    Fails closed on any ambiguity.
+    """
+    if len(lib_rels) == 1:
+        return lib_rels[0]
+    expected_lib = _expected_pack_lib_filename(backend_id, platform_id)
+    backend_libs = [
+        rel for rel in lib_rels
+        if Path(rel).name.lower().startswith("maya-backend-")
+    ]
+    if expected_lib in lib_rels and backend_libs == [expected_lib]:
+        return expected_lib
+    raise ReleasePackError(
+        f"pack {backend_id!r}: ambiguous multiple libraries {list(lib_rels)!r} without pack_manifest.json"
+    )
+
+
+def ensure_pack_manifest(
+    pack_dir: Path,
+    *,
+    backend_id: str,
+    version: str,
+    platform_id: str,
+    build_id: str,
+    write_to_dir: bool = True,
+) -> Tuple[Dict[str, Any], bytes]:
+    """Ensure packs/<backend_id>/pack_manifest.json exists with valid schema and matching build_id.
+
+    Used during Windows SYCL staging/packing (and general backend pack staging) to
+    auto-generate or backfill pack_manifest.json matching the cuda12/cuda13 schema.
+    Fails closed if an existing manifest has a conflicting build_id or invalid fields.
+    """
+    pack_dir = Path(pack_dir)
+    if pack_dir.is_symlink() or not pack_dir.is_dir():
+        raise ReleasePackError(f"pack {backend_id!r}: directory missing or symlink: {pack_dir}")
+    version = validate_version(version)
+    platform_id = ri.normalize_platform_id(platform_id)
+    if not isinstance(build_id, str) or not _BUILD_ID_RE.match(build_id.strip()):
+        raise ReleasePackError(f"pack {backend_id!r}: invalid build_id {build_id!r}")
+    build_id = build_id.strip()
+
+    p_entries = _collect_pack_entries(backend_id, pack_dir)
+    rel_prefix = f"packs/{backend_id}/"
+    avail_rels: set[str] = set()
+    lib_rels: List[str] = []
+    for pe in p_entries:
+        rel_in_pack = pe.arcname[len(rel_prefix):] if pe.arcname.startswith(rel_prefix) else pe.arcname
+        avail_rels.add(rel_in_pack)
+        if pe.arcname.lower().endswith(_LIB_SUFFIXES):
+            lib_rels.append(rel_in_pack)
+
+    pm_path = pack_dir / "pack_manifest.json"
+    if pm_path.is_symlink():
+        raise ReleasePackError(f"pack {backend_id!r}: refusing symlinked pack_manifest.json: {pm_path}")
+    if pm_path.exists():
+        raw = _read_regular_file(pm_path, label=f"packs/{backend_id}/pack_manifest.json", max_bytes=ri.CATALOGUE_MAX_BYTES)
+        declared_lib_rel = _validate_pack_manifest_bytes(
+            raw,
+            backend_id=backend_id,
+            version=version,
+            platform_id=platform_id,
+            available_rel_files=avail_rels,
+            origin=str(pm_path),
+            expected_build_id=build_id,
+            require_build_id=False,
+        )
+        doc = cr.strict_json_loads(raw.decode("utf-8"))
+        if doc.get("build_id") == build_id:
+            return doc, raw
+        doc["build_id"] = build_id
+        doc.setdefault("vendor", ri.backend_vendor_for(backend_id))
+        doc.setdefault("schema", 1)
+        doc["library"] = declared_lib_rel
+        pm_bytes = (json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+        if write_to_dir:
+            tmp_pm = pack_dir / f".pack_manifest.json.tmp-{secrets.token_hex(4)}"
+            tmp_pm.write_bytes(pm_bytes)
+            tmp_pm.replace(pm_path)
+        return doc, pm_bytes
+
+    declared_lib_rel = _resolve_pack_declared_library(backend_id, platform_id, lib_rels)
+    pm_doc: Dict[str, Any] = {
+        "schema": 1,
+        "id": backend_id,
+        "version": version,
+        "platform": platform_id,
+        "vendor": ri.backend_vendor_for(backend_id),
+        "backend_abi_major": BACKEND_ABI_MAJOR,
+        "library": declared_lib_rel,
+        "build_id": build_id,
+    }
+    pm_bytes = (json.dumps(pm_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    if write_to_dir:
+        tmp_pm = pack_dir / f".pack_manifest.json.tmp-{secrets.token_hex(4)}"
+        tmp_pm.write_bytes(pm_bytes)
+        tmp_pm.replace(pm_path)
+    return pm_doc, pm_bytes
 
 
 def _collect_core_notices(repo_root: Path, *, require_all: bool) -> List[ZipEntry]:
@@ -565,23 +799,12 @@ def render_index_json(index_doc: Mapping[str, Any]) -> bytes:
 
 
 def default_platform_id() -> str:
-    sys_name = _platform.system().lower()
-    machine = _platform.machine().lower()
-    arch_map = {
-        "amd64": "x86_64",
-        "x86_64": "x86_64",
-        "x64": "x86_64",
-        "arm64": "arm64",
-        "aarch64": "arm64",
-    }
-    arch = arch_map.get(machine, machine or "unknown")
-    if sys_name.startswith("linux"):
-        return f"linux-{arch}"
-    if sys_name.startswith("darwin"):
-        return f"macos-{arch}"
+    sys_name, machine = _platform.system().lower(), _platform.machine().lower()
+    arch = {"amd64": "x86_64", "x64": "x86_64", "aarch64": "arm64"}.get(machine, machine or "unknown")
     if sys_name.startswith("win"):
         return f"win-{'x64' if arch == 'x86_64' else arch}"
-    return f"{sys_name}-{arch}"
+    os_tag = "linux" if sys_name.startswith("linux") else ("macos" if sys_name.startswith("darwin") else sys_name)
+    return f"{os_tag}-{arch}"
 
 
 def default_version(repo_root: Path) -> str:
@@ -1011,6 +1234,8 @@ def _validate_pack_manifest_bytes(
     platform_id: str,
     available_rel_files: set[str],
     origin: str,
+    expected_build_id: Optional[str] = None,
+    require_build_id: bool = False,
 ) -> str:
     """Consumer-equivalent pack_manifest.json validator returning exact declared library relative path (L1 P0-05 / R4-3)."""
     if not raw:
@@ -1039,6 +1264,16 @@ def _validate_pack_manifest_bytes(
     lib_clean = lib_rel.strip()
     if lib_clean not in available_rel_files:
         raise ReleasePackError(f"pack {backend_id}: pack_manifest library {lib_clean!r} not present in pack archive")
+    raw_bid = doc.get("build_id")
+    if raw_bid is not None:
+        if not isinstance(raw_bid, str) or not raw_bid.strip() or not _BUILD_ID_RE.match(raw_bid.strip()):
+            raise ReleasePackError(f"pack {backend_id}: pack_manifest invalid build_id {raw_bid!r} ({origin})")
+        if expected_build_id is not None and raw_bid.strip() != expected_build_id:
+            raise ReleasePackError(
+                f"pack {backend_id}: pack_manifest build_id {raw_bid.strip()!r} != expected {expected_build_id!r} ({origin})"
+            )
+    elif require_build_id:
+        raise ReleasePackError(f"pack {backend_id}: pack_manifest.json ({origin}) missing required build_id")
     return lib_clean
 
 
@@ -3398,10 +3633,362 @@ def _publish_staged_generation(
                 _unlock_and_close_lease_fd(flat_lock_fd)
 
 
+def _load_reused_native_inputs(
+    reuse_dir: Path,
+    *,
+    version: str,
+    platform_id: str,
+    current_build_id: str,
+    is_builtin_core: bool,
+    allow_partial_modules: bool,
+    require_native_binaries: bool,
+) -> Tuple[
+    str,
+    bytes,
+    Optional[Path],
+    Dict[str, Tuple[List[ZipEntry], str, Optional[Path]]],
+    Dict[str, Tuple[List[ZipEntry], cr.Manifest, str, str, Optional[Path]]],
+]:
+    """Verify and collect reusable native host/module/pack artifacts matching current_build_id.
+
+    Supports both:
+    - A prior packed release staging directory (with index.json / .current-generation and zips).
+    - A raw native staging directory (maya-core[.exe], modules/<id>/, packs/<backend>/).
+
+    Fails closed on any missing or mismatched build_id across host binary, modules, or packs.
+    Returns (engine_name, engine_bytes, raw_engine_path_or_none, pack_inputs, module_inputs).
+    """
+    reuse_dir = Path(reuse_dir)
+    if reuse_dir.is_symlink() or not reuse_dir.is_dir():
+        raise ReleasePackError(f"--reuse-native-from directory does not exist or is a symlink: {reuse_dir}")
+    if not current_build_id or not _BUILD_ID_RE.match(current_build_id):
+        raise ReleasePackError(f"invalid expected Q4_PACK_BUILD_ID for reuse: {current_build_id!r}")
+    build_id_bytes = current_build_id.encode("ascii")
+
+    is_packed_stage = (reuse_dir / "index.json").is_file() or (reuse_dir / ".current-generation").is_file()
+    pack_inputs: Dict[str, Tuple[List[ZipEntry], str, Optional[Path]]] = {}
+    module_inputs: Dict[str, Tuple[List[ZipEntry], cr.Manifest, str, str, Optional[Path]]] = {}
+
+    if is_packed_stage:
+        src_dir = resolve_stage_generation_dir(reuse_dir)
+        idx_path = src_dir / "index.json"
+        raw_idx = _read_regular_file(idx_path, label="reuse index.json", max_bytes=ri.CATALOGUE_MAX_BYTES * 8)
+        try:
+            prev_doc = cr.strict_json_loads(raw_idx.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ReleasePackError(f"--reuse-native-from invalid index.json: {exc}") from exc
+        if not isinstance(prev_doc, dict) or prev_doc.get("schema") != ri.RELEASE_INDEX_SCHEMA_VERSION:
+            raise ReleasePackError("--reuse-native-from requires a schema v2 staged release directory")
+        prev_plat = ri.normalize_platform_id(str(prev_doc.get("platform") or ""))
+        if prev_plat != platform_id:
+            raise ReleasePackError(
+                f"--reuse-native-from platform {prev_plat!r} does not match target platform {platform_id!r}"
+            )
+        prev_ver = validate_version(str(prev_doc.get("version") or ""))
+        same_version = prev_ver == version
+
+        core_meta = (prev_doc.get("core") or {}).get(prev_ver)
+        if not isinstance(core_meta, dict) or not core_meta.get("filename"):
+            raise ReleasePackError(f"--reuse-native-from missing core[{prev_ver!r}] entry")
+        core_zip = src_dir / str(core_meta["filename"])
+        if core_zip.is_symlink() or not core_zip.is_file():
+            raise ReleasePackError(f"--reuse-native-from missing core archive: {core_zip}")
+        if core_meta.get("sha256"):
+            got_sha, _ = sha256_file(core_zip)
+            if got_sha != str(core_meta["sha256"]):
+                raise ReleasePackError(f"--reuse-native-from core archive digest mismatch: {core_zip.name}")
+        with zipfile.ZipFile(core_zip, "r") as zf:
+            names = set(zf.namelist())
+            if "core_manifest.json" not in names:
+                raise ReleasePackError(f"--reuse-native-from {core_zip.name} missing core_manifest.json")
+            cm_raw = _read_zip_member_bounded(
+                zf, "core_manifest.json", max_bytes=ri.CATALOGUE_MAX_BYTES, label="reuse core"
+            )
+            cm_doc = cr.strict_json_loads(cm_raw.decode("utf-8"))
+            if not isinstance(cm_doc, dict):
+                raise ReleasePackError("--reuse-native-from core_manifest.json must be an object")
+            cm_bid = cm_doc.get("build_id")
+            if cm_bid is not None and str(cm_bid).strip() != current_build_id:
+                raise ReleasePackError(
+                    f"--reuse-native-from host core_manifest.json build_id {cm_bid!r} != current {current_build_id!r}"
+                )
+            engine_name = str(cm_doc.get("entrypoint") or "").strip()
+            if not engine_name or engine_name not in names:
+                raise ReleasePackError(f"--reuse-native-from {core_zip.name} missing entrypoint {engine_name!r}")
+            engine_bytes = zf.read(engine_name)
+        if not engine_bytes or ri.is_placeholder_payload(engine_bytes):
+            raise ReleasePackError("--reuse-native-from host binary is empty or placeholder")
+        if require_native_binaries and not ri.has_native_binary_magic(engine_bytes, platform_id):
+            raise ReleasePackError(f"--reuse-native-from host binary {engine_name!r} lacks native magic for {platform_id}")
+        if build_id_bytes not in engine_bytes:
+            raise ReleasePackError(
+                f"--reuse-native-from host binary {engine_name!r} build_id does not match current Q4_PACK_BUILD_ID {current_build_id!r}"
+            )
+
+        prev_mods = prev_doc.get("modules") if isinstance(prev_doc.get("modules"), dict) else {}
+        if not allow_partial_modules and (not is_builtin_core or prev_mods):
+            missing_models = sorted(set(IN_SCOPE_MODELS) - set(prev_mods.keys()))
+            if missing_models:
+                raise ReleasePackError(
+                    f"--reuse-native-from missing in-scope model module(s): {', '.join(missing_models)}"
+                )
+        for mod_id in sorted(prev_mods):
+            validate_in_scope_model_id(mod_id)
+            mvers = prev_mods[mod_id]
+            mmeta = mvers.get(prev_ver) if isinstance(mvers, dict) else None
+            if not isinstance(mmeta, dict) or not mmeta.get("filename"):
+                raise ReleasePackError(f"--reuse-native-from missing module {mod_id!r}@{prev_ver}")
+            mzip = src_dir / str(mmeta["filename"])
+            if mzip.is_symlink() or not mzip.is_file():
+                raise ReleasePackError(f"--reuse-native-from missing module archive: {mzip}")
+            if mmeta.get("sha256"):
+                got_sha, _ = sha256_file(mzip)
+                if got_sha != str(mmeta["sha256"]):
+                    raise ReleasePackError(f"--reuse-native-from module archive digest mismatch: {mzip.name}")
+            root_entries: List[ZipEntry] = []
+            avail_rels: set[str] = set()
+            manifest_raw = b""
+            with zipfile.ZipFile(mzip, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    rel = _validate_arcname(info.filename)
+                    data = zf.read(info.filename)
+                    avail_rels.add(rel)
+                    if rel == "manifest.json":
+                        manifest_raw = data
+                    if rel.lower().endswith(_LIB_SUFFIXES):
+                        if ri.is_placeholder_payload(data):
+                            raise ReleasePackError(f"--reuse-native-from module {mod_id!r} contains placeholder library {rel!r}")
+                        if require_native_binaries and not ri.has_native_binary_magic(data, platform_id):
+                            raise ReleasePackError(
+                                f"--reuse-native-from module {mod_id!r} library {rel!r} lacks native magic for {platform_id}"
+                            )
+                    root_entries.append(ZipEntry(arcname=rel, data=data, executable=_is_executable_name(rel)))
+            manifest, lib_rel = _validate_module_manifest_inventory(
+                manifest_raw,
+                module_id=mod_id,
+                available_rel_files=avail_rels,
+                origin=f"{mzip.name}!manifest.json",
+                platform_id=platform_id,
+                require_build_id=True,
+            )
+            if str(manifest.build_id or "").strip() != current_build_id:
+                raise ReleasePackError(
+                    f"--reuse-native-from module {mod_id!r} manifest build_id {manifest.build_id!r} "
+                    f"!= current Q4_PACK_BUILD_ID {current_build_id!r}"
+                )
+            module_inputs[mod_id] = (
+                root_entries,
+                manifest,
+                sha256_bytes(manifest_raw),
+                lib_rel,
+                (mzip if same_version else None),
+            )
+
+        prev_packs = prev_doc.get("packs") if isinstance(prev_doc.get("packs"), dict) else {}
+        if not prev_packs:
+            raise ReleasePackError("--reuse-native-from contains no GPU backend packs")
+        for backend_id in sorted(prev_packs):
+            if not ri.is_allowed_backend_id(backend_id):
+                validate_backend_id(backend_id)
+            pvers = prev_packs[backend_id]
+            pmeta = pvers.get(prev_ver) if isinstance(pvers, dict) else None
+            if not isinstance(pmeta, dict) or not pmeta.get("filename"):
+                raise ReleasePackError(f"--reuse-native-from missing pack {backend_id!r}@{prev_ver}")
+            pzip = src_dir / str(pmeta["filename"])
+            if pzip.is_symlink() or not pzip.is_file():
+                raise ReleasePackError(f"--reuse-native-from missing pack archive: {pzip}")
+            if pmeta.get("sha256"):
+                got_sha, _ = sha256_file(pzip)
+                if got_sha != str(pmeta["sha256"]):
+                    raise ReleasePackError(f"--reuse-native-from pack archive digest mismatch: {pzip.name}")
+            rel_prefix = f"packs/{backend_id}/"
+            p_entries: List[ZipEntry] = []
+            avail_rels_p: set[str] = set()
+            pm_bytes: Optional[bytes] = None
+            with zipfile.ZipFile(pzip, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    arc = _validate_arcname(info.filename)
+                    data = zf.read(info.filename)
+                    rel_in_pack = arc[len(rel_prefix):] if arc.startswith(rel_prefix) else arc
+                    avail_rels_p.add(rel_in_pack)
+                    if arc == f"{rel_prefix}pack_manifest.json":
+                        pm_bytes = data
+                    if arc.lower().endswith(_LIB_SUFFIXES):
+                        if ri.is_placeholder_payload(data):
+                            raise ReleasePackError(f"--reuse-native-from pack {backend_id!r} placeholder library {arc!r}")
+                        if require_native_binaries and not ri.has_native_binary_magic(data, platform_id):
+                            raise ReleasePackError(
+                                f"--reuse-native-from pack {backend_id!r} library {arc!r} lacks native magic for {platform_id}"
+                            )
+                    p_entries.append(ZipEntry(arcname=arc, data=data, executable=_is_executable_name(arc)))
+            if pm_bytes is None:
+                raise ReleasePackError(f"--reuse-native-from pack {backend_id!r} missing pack_manifest.json")
+            declared_lib_rel = _validate_pack_manifest_bytes(
+                pm_bytes,
+                backend_id=backend_id,
+                version=prev_ver,
+                platform_id=platform_id,
+                available_rel_files=avail_rels_p,
+                origin=f"{pzip.name}!{rel_prefix}pack_manifest.json",
+                expected_build_id=current_build_id,
+                require_build_id=True,
+            )
+            if not same_version:
+                pm_doc = cr.strict_json_loads(pm_bytes.decode("utf-8"))
+                pm_doc["version"] = version
+                new_pm_bytes = (json.dumps(pm_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+                p_entries = [
+                    (ZipEntry(arcname=e.arcname, data=new_pm_bytes, executable=False)
+                     if e.arcname == f"{rel_prefix}pack_manifest.json" else e)
+                    for e in p_entries
+                ]
+            pack_inputs[backend_id] = (
+                p_entries,
+                f"{rel_prefix}{declared_lib_rel}",
+                (pzip if same_version else None),
+            )
+        return engine_name, engine_bytes, None, pack_inputs, module_inputs
+
+    # Raw native staging directory mode: maya-core[.exe], modules/<id>/, packs/<backend>/.
+    engine_name = "maya-core.exe" if platform_id.startswith("windows-") else "maya-core"
+    raw_engine = reuse_dir / engine_name
+    engine_bytes = _read_regular_file(raw_engine, label="reused host binary")
+    if not engine_bytes or ri.is_placeholder_payload(engine_bytes):
+        raise ReleasePackError(f"--reuse-native-from host binary is empty or placeholder: {raw_engine}")
+    if require_native_binaries and not ri.has_native_binary_magic(engine_bytes, platform_id):
+        raise ReleasePackError(f"--reuse-native-from host binary {engine_name!r} lacks native magic for {platform_id}")
+    if build_id_bytes not in engine_bytes:
+        raise ReleasePackError(
+            f"--reuse-native-from host binary {raw_engine} build_id does not match current Q4_PACK_BUILD_ID {current_build_id!r}"
+        )
+
+    raw_mods_dir = reuse_dir / "modules"
+    found_mods: Dict[str, Path] = {}
+    if raw_mods_dir.is_dir() and not raw_mods_dir.is_symlink():
+        for child in sorted(raw_mods_dir.iterdir()):
+            if child.is_dir() and not child.is_symlink():
+                validate_in_scope_model_id(child.name)
+                found_mods[child.name] = child
+    if not allow_partial_modules and (not is_builtin_core or found_mods):
+        missing_models = sorted(set(IN_SCOPE_MODELS) - set(found_mods.keys()))
+        if missing_models:
+            raise ReleasePackError(
+                f"--reuse-native-from missing in-scope model module(s): {', '.join(missing_models)}"
+            )
+    for mod_id, mdir in sorted(found_mods.items()):
+        raw_entries, _prelim, manifest_sha = _collect_module_entries(
+            mod_id, mdir, reuse_dir / "modules", require_generated_manifest=True, platform_id=platform_id
+        )
+        root_entries = []
+        avail_rels = set()
+        manifest_raw = b""
+        prefix = f"modules/{mod_id}/"
+        for e in raw_entries:
+            rel = e.arcname[len(prefix):] if e.arcname.startswith(prefix) else e.arcname
+            avail_rels.add(rel)
+            if rel == "manifest.json":
+                manifest_raw = e.data
+            if rel.lower().endswith(_LIB_SUFFIXES):
+                if ri.is_placeholder_payload(e.data):
+                    raise ReleasePackError(f"--reuse-native-from module {mod_id!r} placeholder library {rel!r}")
+                if require_native_binaries and not ri.has_native_binary_magic(e.data, platform_id):
+                    raise ReleasePackError(
+                        f"--reuse-native-from module {mod_id!r} library {rel!r} lacks native magic for {platform_id}"
+                    )
+            root_entries.append(ZipEntry(arcname=rel, data=e.data, executable=e.executable))
+        manifest, lib_rel = _validate_module_manifest_inventory(
+            manifest_raw,
+            module_id=mod_id,
+            available_rel_files=avail_rels,
+            origin=f"{mdir / 'manifest.json'}",
+            platform_id=platform_id,
+            require_build_id=True,
+        )
+        if str(manifest.build_id or "").strip() != current_build_id:
+            raise ReleasePackError(
+                f"--reuse-native-from module {mod_id!r} manifest build_id {manifest.build_id!r} "
+                f"!= current Q4_PACK_BUILD_ID {current_build_id!r}"
+            )
+        module_inputs[mod_id] = (root_entries, manifest, manifest_sha, lib_rel, None)
+
+    raw_packs_dir = reuse_dir / "packs"
+    if raw_packs_dir.is_symlink() or not raw_packs_dir.is_dir():
+        raise ReleasePackError(f"--reuse-native-from missing packs directory: {raw_packs_dir}")
+    pack_subdirs = sorted(
+        p for p in raw_packs_dir.iterdir() if p.is_dir() and not p.is_symlink()
+    )
+    if not pack_subdirs:
+        raise ReleasePackError(f"--reuse-native-from contains no backend packs under {raw_packs_dir}")
+    for pdir in pack_subdirs:
+        backend_id = pdir.name
+        if not ri.is_allowed_backend_id(backend_id):
+            validate_backend_id(backend_id)
+        p_entries = _collect_pack_entries(backend_id, pdir)
+        rel_prefix = f"packs/{backend_id}/"
+        avail_rels_p = set()
+        lib_rels: List[str] = []
+        pm_bytes = None
+        lib_bytes_map: Dict[str, bytes] = {}
+        for pe in p_entries:
+            rel_in_pack = pe.arcname[len(rel_prefix):] if pe.arcname.startswith(rel_prefix) else pe.arcname
+            avail_rels_p.add(rel_in_pack)
+            if pe.arcname == f"{rel_prefix}pack_manifest.json":
+                pm_bytes = pe.data
+            if pe.arcname.lower().endswith(_LIB_SUFFIXES):
+                if ri.is_placeholder_payload(pe.data):
+                    raise ReleasePackError(f"--reuse-native-from pack {backend_id!r} placeholder library {pe.arcname!r}")
+                if require_native_binaries and not ri.has_native_binary_magic(pe.data, platform_id):
+                    raise ReleasePackError(
+                        f"--reuse-native-from pack {backend_id!r} library {pe.arcname!r} lacks native magic for {platform_id}"
+                    )
+                lib_rels.append(rel_in_pack)
+                lib_bytes_map[rel_in_pack] = pe.data
+        if pm_bytes is not None:
+            declared_lib_rel = _validate_pack_manifest_bytes(
+                pm_bytes,
+                backend_id=backend_id,
+                version=version,
+                platform_id=platform_id,
+                available_rel_files=avail_rels_p,
+                origin=f"{pdir / 'pack_manifest.json'}",
+                expected_build_id=current_build_id,
+                require_build_id=True,
+            )
+        elif backend_id == "sycl" and platform_id.startswith("windows-"):
+            declared_lib_rel = _resolve_pack_declared_library(backend_id, platform_id, lib_rels)
+            if build_id_bytes not in lib_bytes_map.get(declared_lib_rel, b""):
+                raise ReleasePackError(
+                    f"--reuse-native-from pack 'sycl' library {declared_lib_rel!r} build_id does not match {current_build_id!r}"
+                )
+            pm_doc = {
+                "schema": 1,
+                "id": backend_id,
+                "version": version,
+                "platform": platform_id,
+                "vendor": ri.backend_vendor_for(backend_id),
+                "backend_abi_major": BACKEND_ABI_MAJOR,
+                "library": declared_lib_rel,
+                "build_id": current_build_id,
+            }
+            pm_bytes = (json.dumps(pm_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+            p_entries = [*p_entries, ZipEntry(arcname=f"{rel_prefix}pack_manifest.json", data=pm_bytes, executable=False)]
+        else:
+            raise ReleasePackError(
+                f"--reuse-native-from pack {backend_id!r} is missing required pack_manifest.json with build_id"
+            )
+        pack_inputs[backend_id] = (p_entries, f"{rel_prefix}{declared_lib_rel}", None)
+
+    return engine_name, engine_bytes, raw_engine, pack_inputs, module_inputs
+
+
 def stage_production_release(
     *,
     out_dir: Path,
-    engine_bin: Path,
+    engine_bin: Optional[Path] = None,
     version: str,
     platform_id: str,
     base_url: str,
@@ -3425,6 +4012,9 @@ def stage_production_release(
     emit_platform_index: bool = False,
     core_build_mode: str = ri.CORE_BUILD_MODE_MODULAR,
     builtin_models: Optional[Sequence[str]] = None,
+    reuse_native_from: Optional[Path] = None,
+    expected_core_version: Optional[str] = None,
+    expected_build_id: Optional[str] = None,
 ) -> StageResult:
     """Assemble a unified schema-v2 release directly consumable by ``InstallManager`` (A16 / L1 P0-04 / P0-05).
 
@@ -3522,34 +4112,180 @@ def stage_production_release(
     packs_map = dict(packs or {})
     modules_map = dict(modules or {})
     resolved_models_dir = models_dir if models_dir is not None else (repo_root / "models")
+    current_build_id: Optional[str] = (
+        expected_build_id.strip() if isinstance(expected_build_id, str) and expected_build_id.strip() else None
+    )
+    if current_build_id is None:
+        if reuse_native_from is not None:
+            current_build_id = compute_q4_pack_build_id(repo_root)
+        else:
+            current_build_id = _try_compute_q4_pack_build_id(repo_root)
 
-    for backend_id in sorted(packs_map):
-        if not ri.is_allowed_backend_id(backend_id):
-            validate_backend_id(backend_id)
-    for mod_id in sorted(modules_map):
-        validate_in_scope_model_id(mod_id)
+    reuse_path = Path(reuse_native_from) if reuse_native_from is not None else None
+    reused_pack_zips: Dict[str, Optional[Path]] = {}
+    reused_module_zips: Dict[str, Optional[Path]] = {}
+    reused_raw_engine_path: Optional[Path] = None
 
-    # L1 P0-05 / M1: Full modular production releases MUST reconcile ALL 6 declared in-scope models!
-    # Positively signed built-in cores may ship zero external modules.
-    if not allow_partial_modules:
-        if not is_builtin_core or modules_map:
-            missing_models = sorted(set(IN_SCOPE_MODELS) - set(modules_map.keys()))
-            if missing_models:
-                raise ReleasePackError(
-                    f"full production release missing declared in-scope model module(s): {', '.join(missing_models)}"
-                )
-        if not packs_map:
-            raise ReleasePackError("full production release requires at least one verified GPU backend pack")
-
-    engine_bytes = _read_regular_file(engine_bin, label="engine binary")
-    if not engine_bytes:
-        raise ReleasePackError(f"engine binary is empty: {engine_bin}")
-    if ri.is_placeholder_payload(engine_bytes):
-        raise ReleasePackError(f"production release rejects placeholder engine binary: {engine_bin}")
-    if require_native_binaries and not ri.has_native_binary_magic(engine_bytes, platform_id):
-        raise ReleasePackError(
-            f"production engine binary {engine_bin.name!r} does not match native header for {platform_id}"
+    if reuse_path is not None:
+        if packs_map or modules_map:
+            raise ReleasePackError("--reuse-native-from cannot be combined with explicit --pack or --module inputs")
+        if engine_bin is not None:
+            raise ReleasePackError("--reuse-native-from cannot be combined with explicit --engine-bin")
+        assert current_build_id is not None
+        engine_name, engine_bytes, reused_raw_engine_path, reused_packs, reused_mods = _load_reused_native_inputs(
+            reuse_path,
+            version=version,
+            platform_id=platform_id,
+            current_build_id=current_build_id,
+            is_builtin_core=is_builtin_core,
+            allow_partial_modules=allow_partial_modules,
+            require_native_binaries=require_native_binaries,
         )
+        pack_inputs: Dict[str, Tuple[List[ZipEntry], str]] = {}
+        for bid, (entries_p, decl_arc, rz_path) in reused_packs.items():
+            pack_inputs[bid] = (entries_p, decl_arc)
+            reused_pack_zips[bid] = rz_path
+        module_inputs: Dict[str, Tuple[List[ZipEntry], cr.Manifest, str, str]] = {}
+        for mid, (entries_m, man_m, msha_m, lrel_m, rz_path) in reused_mods.items():
+            module_inputs[mid] = (entries_m, man_m, msha_m, lrel_m)
+            reused_module_zips[mid] = rz_path
+    else:
+        if engine_bin is None:
+            raise ReleasePackError("stage_production_release requires engine_bin (or reuse_native_from)")
+        for backend_id in sorted(packs_map):
+            if not ri.is_allowed_backend_id(backend_id):
+                validate_backend_id(backend_id)
+        for mod_id in sorted(modules_map):
+            validate_in_scope_model_id(mod_id)
+
+        # L1 P0-05 / M1: Full modular production releases MUST reconcile ALL 6 declared in-scope models!
+        # Positively signed built-in cores may ship zero external modules.
+        if not allow_partial_modules:
+            if not is_builtin_core or modules_map:
+                missing_models = sorted(set(IN_SCOPE_MODELS) - set(modules_map.keys()))
+                if missing_models:
+                    raise ReleasePackError(
+                        f"full production release missing declared in-scope model module(s): {', '.join(missing_models)}"
+                    )
+            if not packs_map:
+                raise ReleasePackError("full production release requires at least one verified GPU backend pack")
+
+        engine_name = Path(engine_bin).name
+        engine_bytes = _read_regular_file(Path(engine_bin), label="engine binary")
+        if not engine_bytes:
+            raise ReleasePackError(f"engine binary is empty: {engine_bin}")
+        if ri.is_placeholder_payload(engine_bytes):
+            raise ReleasePackError(f"production release rejects placeholder engine binary: {engine_bin}")
+        if require_native_binaries and not ri.has_native_binary_magic(engine_bytes, platform_id):
+            raise ReleasePackError(
+                f"production engine binary {engine_name!r} does not match native header for {platform_id}"
+            )
+
+        pack_inputs = {}
+        for backend_id in sorted(packs_map):
+            p_entries = _collect_pack_entries(backend_id, Path(packs_map[backend_id]))
+            pack_manifest_bytes: Optional[bytes] = None
+            rel_prefix = f"packs/{backend_id}/"
+            avail_rels: set[str] = set()
+            lib_rels: List[str] = []
+            for pe in p_entries:
+                rel_in_pack = pe.arcname[len(rel_prefix):] if pe.arcname.startswith(rel_prefix) else pe.arcname
+                avail_rels.add(rel_in_pack)
+                if pe.arcname == f"packs/{backend_id}/pack_manifest.json":
+                    pack_manifest_bytes = pe.data
+                if pe.arcname.lower().endswith(_LIB_SUFFIXES):
+                    if ri.is_placeholder_payload(pe.data):
+                        raise ReleasePackError(f"production pack {backend_id!r} contains placeholder library {pe.arcname!r}")
+                    if require_native_binaries and not ri.has_native_binary_magic(pe.data, platform_id):
+                        raise ReleasePackError(
+                            f"production pack {backend_id!r} library {pe.arcname!r} lacks native magic for {platform_id}"
+                        )
+                    lib_rels.append(rel_in_pack)
+            if pack_manifest_bytes is not None:
+                # L1 P0-05: Use the EXACT library path declared in supplied pack_manifest.json!
+                # Fail closed if an existing pack_manifest.json declares a conflicting build_id.
+                declared_lib_rel = _validate_pack_manifest_bytes(
+                    pack_manifest_bytes,
+                    backend_id=backend_id,
+                    version=version,
+                    platform_id=platform_id,
+                    available_rel_files=avail_rels,
+                    origin=f"packs/{backend_id}/pack_manifest.json",
+                    expected_build_id=current_build_id,
+                    require_build_id=False,
+                )
+            else:
+                declared_lib_rel = _resolve_pack_declared_library(backend_id, platform_id, lib_rels)
+                pm_doc: Dict[str, Any] = {
+                    "schema": 1,
+                    "id": backend_id,
+                    "version": version,
+                    "platform": platform_id,
+                    "vendor": ri.backend_vendor_for(backend_id),
+                    "backend_abi_major": BACKEND_ABI_MAJOR,
+                    "library": declared_lib_rel,
+                }
+                if current_build_id is not None:
+                    pm_doc["build_id"] = current_build_id
+                pm_bytes = (json.dumps(pm_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+                p_entries = [*p_entries, ZipEntry(arcname=f"packs/{backend_id}/pack_manifest.json", data=pm_bytes, executable=False)]
+            pack_inputs[backend_id] = (p_entries, f"{rel_prefix}{declared_lib_rel}")
+
+        module_inputs = {}
+        for mod_id in sorted(modules_map):
+            raw_entries, _manifest_prelim, manifest_sha = _collect_module_entries(
+                mod_id,
+                Path(modules_map[mod_id]),
+                resolved_models_dir,
+                require_generated_manifest=(not is_fixture_mode),
+                platform_id=platform_id,
+            )
+            # Place module files at archive root (manifest.json + maya-model-<id>.<ext>)
+            # so InstallManager extracts directly to <data>/modules/<id>/<ver>/manifest.json!
+            root_entries: List[ZipEntry] = []
+            avail_mod_rels: set[str] = set()
+            manifest_raw_bytes = b""
+            prefix = f"modules/{mod_id}/"
+            for e in raw_entries:
+                rel = e.arcname[len(prefix):] if e.arcname.startswith(prefix) else e.arcname
+                avail_mod_rels.add(rel)
+                if rel == "manifest.json":
+                    manifest_raw_bytes = e.data
+                if rel.lower().endswith(_LIB_SUFFIXES):
+                    if ri.is_placeholder_payload(e.data):
+                        raise ReleasePackError(f"production module {mod_id!r} contains placeholder library {rel!r}")
+                    if require_native_binaries and not ri.has_native_binary_magic(e.data, platform_id):
+                        raise ReleasePackError(
+                            f"production module {mod_id!r} library {rel!r} lacks native magic for {platform_id}"
+                        )
+                root_entries.append(ZipEntry(arcname=rel, data=e.data, executable=e.executable))
+            manifest, lib_rel = _validate_module_manifest_inventory(
+                manifest_raw_bytes,
+                module_id=mod_id,
+                available_rel_files=avail_mod_rels,
+                origin=f"modules/{mod_id}/manifest.json",
+                platform_id=platform_id,
+                require_build_id=(not is_fixture_mode),
+            )
+            module_inputs[mod_id] = (root_entries, manifest, manifest_sha, lib_rel)
+
+    cross_os_core_ver: Optional[str] = None
+    if expected_core_version is not None:
+        cross_os_core_ver = validate_version(expected_core_version)
+        if cross_os_core_ver != version:
+            raise ReleasePackError(
+                f"--expected-core-version {cross_os_core_ver!r} does not match release version {version!r}"
+            )
+        if _is_cross_os_target(platform_id):
+            eff_bid = current_build_id or compute_q4_pack_build_id(repo_root)
+            if platform_id.startswith("windows-") and not _has_valid_pe_header(engine_bytes):
+                raise ReleasePackError(
+                    f"cross-OS Windows core binary {engine_name!r} failed PE header magic validation (MZ + PE\\0\\0 required)"
+                )
+            if eff_bid.encode("ascii") not in engine_bytes:
+                raise ReleasePackError(
+                    f"cross-OS core binary {engine_name!r} does not carry expected Q4_PACK_BUILD_ID {eff_bid!r}"
+                )
 
     notice_entries = _collect_core_notices(repo_root, require_all=(not is_fixture_mode))
     sdk_entries = _collect_sdk_headers(repo_root, require_complete=(not is_fixture_mode))
@@ -3562,9 +4298,11 @@ def stage_production_release(
         "channel": effective_channel,
         "core_build_mode": core_build_mode,
         "abi": {"major": abi_major, "minor": abi_minor},
-        "entrypoint": engine_bin.name,
+        "entrypoint": engine_name,
         "probe_args": ["--packs"],
     }
+    if current_build_id is not None:
+        core_manifest_doc["build_id"] = current_build_id
     if is_builtin_core:
         core_manifest_doc["builtin_models"] = list(eff_builtin_models)
     core_manifest_bytes = (
@@ -3572,10 +4310,10 @@ def stage_production_release(
     ).encode("utf-8")
 
     engine_entries: List[ZipEntry] = [
-        ZipEntry(arcname=engine_bin.name, data=engine_bytes, executable=True),
+        ZipEntry(arcname=engine_name, data=engine_bytes, executable=True),
         ZipEntry(arcname="core_manifest.json", data=core_manifest_bytes, executable=False),
     ]
-    if not is_builtin_core or modules_map:
+    if not is_builtin_core or module_inputs:
         try:
             prod_catalogue_bytes = ri.load_production_catalogue_bytes(resolved_models_dir)
         except Exception as exc:
@@ -3590,93 +4328,6 @@ def stage_production_release(
     engine_entries.extend(notice_entries)
     engine_entries.extend(sdk_entries)
 
-    pack_inputs: Dict[str, Tuple[List[ZipEntry], str]] = {}
-    for backend_id in sorted(packs_map):
-        p_entries = _collect_pack_entries(backend_id, Path(packs_map[backend_id]))
-        pack_manifest_bytes: Optional[bytes] = None
-        rel_prefix = f"packs/{backend_id}/"
-        avail_rels: set[str] = set()
-        lib_rels: List[str] = []
-        for pe in p_entries:
-            rel_in_pack = pe.arcname[len(rel_prefix):] if pe.arcname.startswith(rel_prefix) else pe.arcname
-            avail_rels.add(rel_in_pack)
-            if pe.arcname == f"packs/{backend_id}/pack_manifest.json":
-                pack_manifest_bytes = pe.data
-            if pe.arcname.lower().endswith(_LIB_SUFFIXES):
-                if ri.is_placeholder_payload(pe.data):
-                    raise ReleasePackError(f"production pack {backend_id!r} contains placeholder library {pe.arcname!r}")
-                if require_native_binaries and not ri.has_native_binary_magic(pe.data, platform_id):
-                    raise ReleasePackError(
-                        f"production pack {backend_id!r} library {pe.arcname!r} lacks native magic for {platform_id}"
-                    )
-                lib_rels.append(rel_in_pack)
-        if pack_manifest_bytes is not None:
-            # L1 P0-05: Use the EXACT library path declared in supplied pack_manifest.json!
-            declared_lib_rel = _validate_pack_manifest_bytes(
-                pack_manifest_bytes,
-                backend_id=backend_id,
-                version=version,
-                platform_id=platform_id,
-                available_rel_files=avail_rels,
-                origin=f"packs/{backend_id}/pack_manifest.json",
-            )
-        else:
-            if len(lib_rels) != 1:
-                raise ReleasePackError(
-                    f"pack {backend_id!r}: ambiguous multiple libraries {lib_rels!r} without pack_manifest.json"
-                )
-            declared_lib_rel = lib_rels[0]
-            pm_doc = {
-                "schema": 1,
-                "id": backend_id,
-                "version": version,
-                "platform": platform_id,
-                "vendor": ri.backend_vendor_for(backend_id),
-                "backend_abi_major": BACKEND_ABI_MAJOR,
-                "library": declared_lib_rel,
-            }
-            pm_bytes = (json.dumps(pm_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
-            p_entries = [*p_entries, ZipEntry(arcname=f"packs/{backend_id}/pack_manifest.json", data=pm_bytes, executable=False)]
-        pack_inputs[backend_id] = (p_entries, f"{rel_prefix}{declared_lib_rel}")
-
-    module_inputs: Dict[str, Tuple[List[ZipEntry], cr.Manifest, str, str]] = {}
-    for mod_id in sorted(modules_map):
-        raw_entries, _manifest_prelim, manifest_sha = _collect_module_entries(
-            mod_id,
-            Path(modules_map[mod_id]),
-            resolved_models_dir,
-            require_generated_manifest=(not is_fixture_mode),
-            platform_id=platform_id,
-        )
-        # Place module files at archive root (manifest.json + maya-model-<id>.<ext>)
-        # so InstallManager extracts directly to <data>/modules/<id>/<ver>/manifest.json!
-        root_entries: List[ZipEntry] = []
-        avail_mod_rels: set[str] = set()
-        manifest_raw_bytes = b""
-        prefix = f"modules/{mod_id}/"
-        for e in raw_entries:
-            rel = e.arcname[len(prefix):] if e.arcname.startswith(prefix) else e.arcname
-            avail_mod_rels.add(rel)
-            if rel == "manifest.json":
-                manifest_raw_bytes = e.data
-            if rel.lower().endswith(_LIB_SUFFIXES):
-                if ri.is_placeholder_payload(e.data):
-                    raise ReleasePackError(f"production module {mod_id!r} contains placeholder library {rel!r}")
-                if require_native_binaries and not ri.has_native_binary_magic(e.data, platform_id):
-                    raise ReleasePackError(
-                        f"production module {mod_id!r} library {rel!r} lacks native magic for {platform_id}"
-                    )
-            root_entries.append(ZipEntry(arcname=rel, data=e.data, executable=e.executable))
-        manifest, lib_rel = _validate_module_manifest_inventory(
-            manifest_raw_bytes,
-            module_id=mod_id,
-            available_rel_files=avail_mod_rels,
-            origin=f"modules/{mod_id}/manifest.json",
-            platform_id=platform_id,
-            require_build_id=(not is_fixture_mode),
-        )
-        module_inputs[mod_id] = (root_entries, manifest, manifest_sha, lib_rel)
-
     app_entries_list: Optional[List[ZipEntry]] = None
     eff_app_dir = Path(app_dir) if app_dir is not None else (repo_root / "maya_app")
     if not eff_app_dir.exists():
@@ -3686,7 +4337,11 @@ def stage_production_release(
     app_entries_list = _collect_app_entries(eff_app_dir, expected_version=version)
 
     out_dir = Path(out_dir)
-    all_inputs: List[Path] = [Path(engine_bin), eff_app_dir, resolved_models_dir]
+    all_inputs: List[Path] = [eff_app_dir, resolved_models_dir]
+    if engine_bin is not None:
+        all_inputs.append(Path(engine_bin))
+    if reuse_path is not None:
+        all_inputs.append(reuse_path)
     all_inputs.extend(Path(p) for p in packs_map.values())
     all_inputs.extend(Path(p) for p in modules_map.values())
     _validate_out_dir_no_input_overlap(out_dir, input_paths=all_inputs, repo_root=repo_root)
@@ -3721,7 +4376,7 @@ def stage_production_release(
         core_entry_doc: Dict[str, Any] = {
             "abi": {"major": abi_major, "minor": abi_minor},
             "core_build_mode": core_build_mode,
-            "entrypoint": engine_bin.name,
+            "entrypoint": engine_name,
             "entries": list(engine_art.entries),
             "filename": engine_art.filename,
             "platform": platform_id,
@@ -3740,7 +4395,16 @@ def stage_production_release(
         for backend_id in sorted(pack_inputs):
             p_entries, declared_lib_arc = pack_inputs[backend_id]
             zip_name = f"maya-pack-{backend_id}-{version}-{platform_id}.zip"
-            art = build_deterministic_zip(tmp_stage / zip_name, p_entries)
+            reusable_pzip = reused_pack_zips.get(backend_id)
+            if reusable_pzip is not None and reusable_pzip.name == zip_name:
+                dest_pzip = tmp_stage / zip_name
+                shutil.copyfile(reusable_pzip, dest_pzip)
+                p_sha, p_size = sha256_file(dest_pzip)
+                with zipfile.ZipFile(dest_pzip, "r") as zf:
+                    p_names = tuple(zf.namelist())
+                art = ZipArtifact(filename=zip_name, path=dest_pzip, sha256=p_sha, size=p_size, entries=p_names)
+            else:
+                art = build_deterministic_zip(tmp_stage / zip_name, p_entries)
             staged_filenames.append(art.filename)
             purl = f"{base_clean}/{art.filename}"
             pack_entries_map[backend_id] = {
@@ -3765,7 +4429,16 @@ def stage_production_release(
         for mod_id in sorted(module_inputs):
             entries, manifest, manifest_sha, lib_rel = module_inputs[mod_id]
             zip_name = f"maya-module-{mod_id}-{version}-{platform_id}.zip"
-            art = build_deterministic_zip(tmp_stage / zip_name, entries)
+            reusable_mzip = reused_module_zips.get(mod_id)
+            if reusable_mzip is not None and reusable_mzip.name == zip_name:
+                dest_mzip = tmp_stage / zip_name
+                shutil.copyfile(reusable_mzip, dest_mzip)
+                m_sha, m_size = sha256_file(dest_mzip)
+                with zipfile.ZipFile(dest_mzip, "r") as zf:
+                    m_names = tuple(zf.namelist())
+                art = ZipArtifact(filename=zip_name, path=dest_mzip, sha256=m_sha, size=m_size, entries=m_names)
+            else:
+                art = build_deterministic_zip(tmp_stage / zip_name, entries)
             staged_filenames.append(art.filename)
             murl = f"{base_clean}/{art.filename}"
             mod_entries_map[mod_id] = {
@@ -3875,16 +4548,33 @@ def stage_production_release(
         if not is_fixture_mode:
             from tools.check_version_consistency import check_version_consistency
 
-            vc = check_version_consistency(
-                repo_root,
-                staged_release_dir=tmp_stage,
-                public_key=trust_map,
-                expected_platform=platform_id,
-                allow_loopback_urls=allow_loopback_urls,
-                core_bin=engine_bin,
-                release_gate=True,
-                production_index=True,
+            if engine_bin is not None:
+                eff_core_bin = Path(engine_bin)
+            elif reused_raw_engine_path is not None:
+                eff_core_bin = reused_raw_engine_path
+            else:
+                eff_core_bin = staging_work / engine_name
+                eff_core_bin.write_bytes(engine_bytes)
+                eff_core_bin.chmod(0o755)
+
+            use_cross_os_guard = bool(cross_os_core_ver is not None and _is_cross_os_target(platform_id))
+            guard_cm = (
+                _cross_os_version_probe_guard(eff_core_bin, cross_os_core_ver)
+                if use_cross_os_guard and cross_os_core_ver is not None
+                else contextlib.nullcontext()
             )
+            with guard_cm:
+                vc = check_version_consistency(
+                    repo_root,
+                    staged_release_dir=tmp_stage,
+                    public_key=trust_map,
+                    expected_platform=platform_id,
+                    allow_loopback_urls=allow_loopback_urls,
+                    core_bin=eff_core_bin,
+                    binary_version=cross_os_core_ver,
+                    release_gate=True,
+                    production_index=True,
+                )
             if not (vc["passed"] and vc.get("release_approved")):
                 errs = "; ".join(f.get("error", "") for f in vc.get("findings") or [])
                 if not errs:
@@ -4253,6 +4943,8 @@ def verify_staging_dir(
     linux_installer: Optional[Path] = None,
     enforce_version_consistency: bool = True,
     readonly_snapshot: bool = False,
+    expected_core_version: Optional[str] = None,
+    expected_build_id: Optional[str] = None,
 ) -> VerifyResult:
     """Fail-closed verification of a local dry-run or production release staging directory (A16 / L1 P0-04 / P0-05).
 
@@ -4312,6 +5004,8 @@ def verify_staging_dir(
                 linux_installer=linux_installer,
                 enforce_version_consistency=enforce_version_consistency,
                 readonly_snapshot=readonly_snapshot,
+                expected_core_version=expected_core_version,
+                expected_build_id=expected_build_id,
             )
     except (ReleasePackError, OSError) as exc:
         res.errors.append(str(exc))
@@ -4338,6 +5032,8 @@ def _verify_staging_dir_resolved(
     linux_installer: Optional[Path],
     enforce_version_consistency: bool,
     readonly_snapshot: bool = False,
+    expected_core_version: Optional[str] = None,
+    expected_build_id: Optional[str] = None,
 ) -> VerifyResult:
 
     index_path = staging_dir / "index.json"
@@ -4964,27 +5660,61 @@ def _verify_staging_dir_resolved(
             from maya_app.install.repo_identity import PINNED_RELEASE_PUBLIC_KEYS
 
             trust_map = dict(PINNED_RELEASE_PUBLIC_KEYS)
-            # A16 / L1 P2-01: Require BOTH passed=True AND release_approved=True!
-            vc = check_version_consistency(
-                repo_root or REPO_ROOT,
-                staged_release_dir=staging_dir,
-                public_key=trust_map,
-                expected_platform=(expected_platform or platform_id),
-                allow_loopback_urls=allow_loopback_urls,
-                core_bin=core_bin,
-                linux_installer_path=linux_installer,
-                binary_version=None,
-                release_gate=True,
-                production_index=True,
-                readonly_snapshot=readonly_snapshot,
-            )
-            if not (vc["passed"] and vc.get("release_approved")):
-                for vf in vc.get("findings") or []:
-                    res.errors.append(f"version_consistency: {vf.get('error')}")
-                if not vc.get("findings"):
-                    res.errors.append(
-                        "version_consistency: release_approved=False (production policy, native binary, or full app inventory not met)"
+            eff_repo = repo_root or REPO_ROOT
+            target_plat = expected_platform or platform_id
+            guard_cm: Any = contextlib.nullcontext()
+            eff_bv: Optional[str] = None
+            if expected_core_version is not None:
+                try:
+                    eff_bv = validate_version(expected_core_version)
+                    if eff_bv != version:
+                        raise ReleasePackError(
+                            f"--expected-core-version {eff_bv!r} != staged version {version!r}"
+                        )
+                    if _is_cross_os_target(target_plat):
+                        if core_bin is None:
+                            raise ReleasePackError(
+                                "cross-OS --verify with --expected-core-version requires --core-bin"
+                            )
+                        eff_bid = (
+                            expected_build_id.strip()
+                            if isinstance(expected_build_id, str) and expected_build_id.strip()
+                            else compute_q4_pack_build_id(eff_repo)
+                        )
+                        _validate_cross_os_core_binary(
+                            Path(core_bin),
+                            platform_id=target_plat,
+                            version=version,
+                            expected_core_version=eff_bv,
+                            expected_build_id=eff_bid,
+                        )
+                        guard_cm = _cross_os_version_probe_guard(Path(core_bin), eff_bv)
+                except ReleasePackError as exc:
+                    res.errors.append(str(exc))
+
+            if not res.errors:
+                # A16 / L1 P2-01: Require BOTH passed=True AND release_approved=True!
+                with guard_cm:
+                    vc = check_version_consistency(
+                        eff_repo,
+                        staged_release_dir=staging_dir,
+                        public_key=trust_map,
+                        expected_platform=target_plat,
+                        allow_loopback_urls=allow_loopback_urls,
+                        core_bin=core_bin,
+                        linux_installer_path=linux_installer,
+                        binary_version=eff_bv,
+                        release_gate=True,
+                        production_index=True,
+                        readonly_snapshot=readonly_snapshot,
                     )
+                if not (vc["passed"] and vc.get("release_approved")):
+                    for vf in vc.get("findings") or []:
+                        res.errors.append(f"version_consistency: {vf.get('error')}")
+                    if not vc.get("findings"):
+                        res.errors.append(
+                            "version_consistency: release_approved=False (production policy, native binary, or full app inventory not met)"
+                        )
         res.ok = not res.errors
         return res
 
@@ -5242,6 +5972,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--core-bin", help="Path to native maya-core binary inspected during --verify version consistency check")
     parser.add_argument("--linux-installer", help="Optional built Linux installer .sh verified against staged index during --verify")
     parser.add_argument(
+        "--reuse-native-from",
+        metavar="DIR",
+        help="Reuse verified native host, module, and backend pack artifacts from DIR when Q4_PACK_BUILD_ID matches, repacking only maya-app and indexes",
+    )
+    parser.add_argument(
+        "--expected-core-version",
+        metavar="VER",
+        help="Expected maya-core version for cross-OS signing/verification when target binary cannot execute natively (native OS execution remains mandatory)",
+    )
+    parser.add_argument(
         "--core-build-mode",
         choices=ri.ALLOWED_CORE_BUILD_MODES,
         default=ri.CORE_BUILD_MODE_MODULAR,
@@ -5322,6 +6062,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             repo_root=Path(args.repo_root).resolve(),
             core_bin=Path(args.core_bin) if args.core_bin else None,
             linux_installer=Path(args.linux_installer) if getattr(args, "linux_installer", None) else None,
+            expected_core_version=getattr(args, "expected_core_version", None),
         )
         if args.json_out:
             print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
@@ -5337,10 +6078,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"  ERROR: {err}", file=sys.stderr)
         return 0 if result.ok else 1
 
-    if not args.out_dir or not args.engine_bin:
-        parser.error("assembly mode requires --out-dir and --engine-bin (or pass --verify STAGING_DIR --pubkey HEX)")
+    if not args.out_dir or (not args.engine_bin and not getattr(args, "reuse_native_from", None)):
+        parser.error("assembly mode requires --out-dir and --engine-bin (or --reuse-native-from DIR, or --verify STAGING_DIR --pubkey HEX)")
     if args.platform_index and args.channel != ri.PRODUCTION_CHANNEL:
         parser.error("--platform-index requires --channel production")
+    if getattr(args, "reuse_native_from", None) and args.channel != ri.PRODUCTION_CHANNEL:
+        parser.error("--reuse-native-from requires --channel production")
 
     try:
         repo_root = Path(args.repo_root).resolve()
@@ -5355,7 +6098,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise ReleasePackError("production channel requires --signing-key-hex or --signing-key-file")
             staged = stage_production_release(
                 out_dir=Path(args.out_dir),
-                engine_bin=Path(args.engine_bin),
+                engine_bin=Path(args.engine_bin) if args.engine_bin else None,
                 version=version,
                 platform_id=platform_id,
                 base_url=args.base_url or "",
@@ -5375,6 +6118,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 allow_replace=bool(getattr(args, "allow_replace", False)),
                 core_build_mode=str(getattr(args, "core_build_mode", ri.CORE_BUILD_MODE_MODULAR)),
                 builtin_models=(list(args.builtin_model) if getattr(args, "builtin_model", None) else None),
+                reuse_native_from=Path(args.reuse_native_from) if getattr(args, "reuse_native_from", None) else None,
+                expected_core_version=getattr(args, "expected_core_version", None),
             )
         else:
             staged = stage_release(

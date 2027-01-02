@@ -75,7 +75,11 @@ Q4_HD void q4k_hy4_mla_bounds(int mode, int64_t pos0, int t, int T, int g0, int 
         if (nk > (int64_t) ldk) nk = (int64_t) ldk;
         out_nk = nk;
     } else if (mode == 2) {
-        const int64_t lo      = (g0 > 0) ? (int64_t) g0 : 0;
+        int64_t lo = (g0 > 0) ? (int64_t) g0 : 0;
+        if (N_SWA > 0 && pos0 > (int64_t) N_SWA) {
+            const int64_t win_lo = pos0 - (int64_t) N_SWA;
+            if (win_lo > lo) lo = win_lo;
+        }
         const int64_t hi_excl = (pos0 >= 0) ? (pos0 + (int64_t) T) : 0;
         const int64_t cap_hi  = (hi_excl < (int64_t) kv_cap) ? hi_excl : (int64_t) kv_cap;
         out_lo                = lo;
@@ -1156,7 +1160,11 @@ Q4_DEV void q4hy4_mla_active_span(const q4a_hy4 & a, int t, int64_t & out_lo, in
         return;
     }
     if (a.mode == 2) {
-        const int64_t lo  = (a.g0 > 0) ? (int64_t) a.g0 : 0;
+        int64_t lo = (a.g0 > 0) ? (int64_t) a.g0 : 0;
+        if (a.N_SWA > 0 && pos0 > (int64_t) a.N_SWA) {
+            const int64_t win_lo = pos0 - (int64_t) a.N_SWA;
+            if (win_lo > lo) lo = win_lo;
+        }
         const int64_t end = pos0 + (int64_t) a.T;
         if (end > lo) {
             out_lo = lo;
@@ -1217,6 +1225,10 @@ Q4_DEV void q4k_hy4_mla_attn_body(const q4_item & it, unsigned char * lds, const
             if (nk > (int64_t) a.ldk) nk = (int64_t) a.ldk;
         } else if (a.mode == 2) {
             lo = (a.g0 > 0) ? (int64_t) a.g0 : 0;
+            if (a.N_SWA > 0 && pos0 > (int64_t) a.N_SWA) {
+                const int64_t win_lo = pos0 - (int64_t) a.N_SWA;
+                if (win_lo > lo) lo = win_lo;
+            }
             const int64_t hi_excl = (pos0 >= 0) ? (pos0 + (int64_t) a.T) : 0;
             const int64_t cap_hi  = (hi_excl < (int64_t) a.kv_cap) ? hi_excl : (int64_t) a.kv_cap;
             nk = (cap_hi > lo) ? (cap_hi - lo) : 0;
@@ -1322,6 +1334,10 @@ Q4_DEV void q4k_hy4_mla_attn_body(const q4_item & it, unsigned char * lds, const
         if (nk > (int64_t) a.ldk) nk = (int64_t) a.ldk;
     } else if (a.mode == 2) {
         lo = (a.g0 > 0) ? (int64_t) a.g0 : 0;
+        if (a.N_SWA > 0 && pos0 > (int64_t) a.N_SWA) {
+            const int64_t win_lo = pos0 - (int64_t) a.N_SWA;
+            if (win_lo > lo) lo = win_lo;
+        }
         const int64_t hi_excl = (pos0 >= 0) ? (pos0 + (int64_t) a.T) : 0;
         const int64_t cap_hi  = (hi_excl < (int64_t) a.kv_cap) ? hi_excl : (int64_t) a.kv_cap;
         nk = (cap_hi > lo) ? (cap_hi - lo) : 0;
@@ -3121,7 +3137,10 @@ Q4_DEV void q4k_hy4_moe_gu_clamp_q4_0_preq_body(const q4_item & it, const q4a_hy
 
 // 20c. H39a fast IQ/K-quant MoE gate+up+clamp kernel: 32 rows/block (8 lanes/row),
 //      single-pass P=1 Q8_1 static-SMEM activation quantizer (zero dynamic LDS),
-//      portable across CUDA and AMD HIP using q4fq<TYPE> + q4f_unit_dot<Q, 1>.
+//      portable across CUDA and AMD HIP (wave32 and wave64) using q4fq<TYPE> + q4f_unit_dot<Q, 1>.
+//      For small verify windows (T in 2..16, top_k <= 16, nb <= 64), deduplicates repeated expert
+//      selections and reuses each loaded weight block across up to 4 matching tokens in-register,
+//      preserving exact slot ordering, replay keys, rollback, and bit-identical arithmetic.
 template <int NT, uint32_t TYPE>
 Q4_DEV void q4k_hy4_moe_gu_clamp_iq_fast_body(const q4_item & it, const q4a_hy4 a) {
     static_assert(NT == 256, "q4k_hy4_moe_gu_clamp_iq_fast_body: NT is 256");
@@ -3138,59 +3157,159 @@ Q4_DEV void q4k_hy4_moe_gu_clamp_iq_fast_body(const q4_item & it, const q4a_hy4 
     const int n_in  = a.w_g.n_in;
     const int n_out = a.w_g.n_out;
     const int nb    = n_in >> 5;
-    const float * const x_src = a.x + (size_t) t * (size_t) n_in;
 
-    __shared__ int   q_lds[128 * 8];
-    __shared__ float d_lds[128];
-    __shared__ float s_lds[128];
+    __shared__ int   q_lds[256 * 8];
+    __shared__ float d_lds[256];
+    __shared__ float s_lds[256];
 
     const int u0 = it.tid() >> 3;
     const int l8 = it.tid() & 7;
     constexpr int USTEP = NT >> 3;
-    for (int b0 = 0; b0 < nb; b0 += USTEP) {
-        const int  u      = b0 + u0;
-        const bool active = (u < nb);
-        float x0 = 0.0f, x1 = 0.0f, x2 = 0.0f, x3 = 0.0f;
-        if (active) {
-            q4w34_ld4f(x_src + (size_t) (u * 32 + l8 * 4), x0, x1, x2, x3);
-        }
-        float amax = q4_max(q4_max(q4_fabsf(x0), q4_fabsf(x1)), q4_max(q4_fabsf(x2), q4_fabsf(x3)));
-        amax = q4_max(amax, q4_shfl_xor(it, amax, 4));
-        amax = q4_max(amax, q4_shfl_xor(it, amax, 2));
-        amax = q4_max(amax, q4_shfl_xor(it, amax, 1));
-        const float d   = amax / 127.0f;
-        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        int q0 = (int) q4_rintf(x0 * inv);
-        int q1 = (int) q4_rintf(x1 * inv);
-        int q2 = (int) q4_rintf(x2 * inv);
-        int q3 = (int) q4_rintf(x3 * inv);
-        q0 = q0 > 127 ? 127 : (q0 < -127 ? -127 : q0);
-        q1 = q1 > 127 ? 127 : (q1 < -127 ? -127 : q1);
-        q2 = q2 > 127 ? 127 : (q2 < -127 ? -127 : q2);
-        q3 = q3 > 127 ? 127 : (q3 < -127 ? -127 : q3);
-        const uint32_t w = ((uint32_t) (q0 & 0xff)) |
-                           (((uint32_t) (q1 & 0xff)) << 8) |
-                           (((uint32_t) (q2 & 0xff)) << 16) |
-                           (((uint32_t) (q3 & 0xff)) << 24);
-        int sum_q = q0 + q1 + q2 + q3;
-        sum_q += q4_shfl_xor(it, sum_q, 4);
-        sum_q += q4_shfl_xor(it, sum_q, 2);
-        sum_q += q4_shfl_xor(it, sum_q, 1);
-        if (active) {
-            q_lds[8 * u + l8] = (int) w;
-            if (l8 == 0) {
-                d_lds[u] = d;
-                s_lds[u] = (float) sum_q;
+
+    auto quant_row_to_lds = [&](const float * const x_row, int dst_blk_base) {
+        for (int b0 = 0; b0 < nb; b0 += USTEP) {
+            const int  u      = b0 + u0;
+            const bool active = (u < nb);
+            float x0 = 0.0f, x1 = 0.0f, x2 = 0.0f, x3 = 0.0f;
+            if (active) {
+                q4w34_ld4f(x_row + (size_t) (u * 32 + l8 * 4), x0, x1, x2, x3);
+            }
+            float amax = q4_max(q4_max(q4_fabsf(x0), q4_fabsf(x1)), q4_max(q4_fabsf(x2), q4_fabsf(x3)));
+            amax = q4_max(amax, q4_shfl_xor(it, amax, 4));
+            amax = q4_max(amax, q4_shfl_xor(it, amax, 2));
+            amax = q4_max(amax, q4_shfl_xor(it, amax, 1));
+            const float d   = amax / 127.0f;
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int q0 = (int) q4_rintf(x0 * inv);
+            int q1 = (int) q4_rintf(x1 * inv);
+            int q2 = (int) q4_rintf(x2 * inv);
+            int q3 = (int) q4_rintf(x3 * inv);
+            q0 = q0 > 127 ? 127 : (q0 < -127 ? -127 : q0);
+            q1 = q1 > 127 ? 127 : (q1 < -127 ? -127 : q1);
+            q2 = q2 > 127 ? 127 : (q2 < -127 ? -127 : q2);
+            q3 = q3 > 127 ? 127 : (q3 < -127 ? -127 : q3);
+            const uint32_t w = ((uint32_t) (q0 & 0xff)) |
+                               (((uint32_t) (q1 & 0xff)) << 8) |
+                               (((uint32_t) (q2 & 0xff)) << 16) |
+                               (((uint32_t) (q3 & 0xff)) << 24);
+            int sum_q = q0 + q1 + q2 + q3;
+            sum_q += q4_shfl_xor(it, sum_q, 4);
+            sum_q += q4_shfl_xor(it, sum_q, 2);
+            sum_q += q4_shfl_xor(it, sum_q, 1);
+            if (active) {
+                const int idx = dst_blk_base + u;
+                q_lds[8 * idx + l8] = (int) w;
+                if (l8 == 0) {
+                    d_lds[idx] = d;
+                    s_lds[idx] = (float) sum_q;
+                }
             }
         }
-    }
-    q4_sync(it);
+    };
 
     const int r    = it.bx() * 32 + (it.tid() >> 3);
     const int lane = it.tid() & 7;
     const bool on  = (r < n_out);
     const uint8_t * const rg = on ? (bg + (uint64_t) r * a.w_g.row_bytes) : bg;
     const uint8_t * const ru = on ? (bu + (uint64_t) r * a.w_u.row_bytes) : bu;
+
+    if (a.T >= 2 && a.T <= 16 && a.top_k <= 16 && nb <= 64) {
+        __shared__ int s_dup;
+        __shared__ int s_match_cnt;
+        __shared__ int s_match_slots[256];
+        const int n_slots = a.T * a.top_k;
+        const int my_idx  = t * a.top_k + j;
+        if (it.tid() == 0) {
+            int dup = 0;
+            int cnt = 0;
+            for (int idx = 0; idx < n_slots; ++idx) {
+                if (a.sel_idx[idx] == e) {
+                    if (idx < my_idx) {
+                        dup = 1;
+                        break;
+                    }
+                    s_match_slots[cnt++] = idx;
+                }
+            }
+            s_dup       = dup;
+            s_match_cnt = cnt;
+        }
+        q4_sync(it);
+        if (s_dup != 0) return;
+        const int total_m = s_match_cnt;
+        if (total_m >= 2) {
+            for (int m0 = 0; m0 < total_m; m0 += 4) {
+                const int mc = (total_m - m0 < 4) ? (total_m - m0) : 4;
+                for (int m = 0; m < mc; ++m) {
+                    const int tm = s_match_slots[m0 + m] / a.top_k;
+                    quant_row_to_lds(a.x + (size_t) tm * (size_t) n_in, m * nb);
+                }
+                q4_sync(it);
+                float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (on) {
+                    for (int u = lane; u < nb; u += 8) {
+                        const int      e0   = u << 5;
+                        const uint64_t boff = (uint64_t) (e0 / D::QK) * (uint64_t) D::BYTES;
+                        const int      i0   = e0 % D::QK;
+                        int            c[8];
+                        float          sc[Q::NS];
+                        float          off = 0.0f;
+                        Q::run(rg + boff, i0, c, sc, off);
+                        Q4_UNROLL
+                        for (int m = 0; m < 4; ++m) {
+                            if (m < mc) {
+                                const int   bu_idx = m * nb + u;
+                                const int * qu     = q_lds + 8 * bu_idx;
+                                const float du     = d_lds[bu_idx];
+                                const float su     = Q::OFF ? s_lds[bu_idx] : 0.0f;
+                                ag[m] = q4_fma(du, q4f_unit_dot<Q, 1>(c, sc, off, qu, su), ag[m]);
+                            }
+                        }
+                        off = 0.0f;
+                        Q::run(ru + boff, i0, c, sc, off);
+                        Q4_UNROLL
+                        for (int m = 0; m < 4; ++m) {
+                            if (m < mc) {
+                                const int   bu_idx = m * nb + u;
+                                const int * qu     = q_lds + 8 * bu_idx;
+                                const float du     = d_lds[bu_idx];
+                                const float su     = Q::OFF ? s_lds[bu_idx] : 0.0f;
+                                au[m] = q4_fma(du, q4f_unit_dot<Q, 1>(c, sc, off, qu, su), au[m]);
+                            }
+                        }
+                    }
+                }
+                Q4_UNROLL
+                for (int m = 0; m < 4; ++m) {
+                    if (m < mc) {
+                        float agm = ag[m];
+                        float aum = au[m];
+                        agm += q4_shfl_xor(it, agm, 4);
+                        agm += q4_shfl_xor(it, agm, 2);
+                        agm += q4_shfl_xor(it, agm, 1);
+                        aum += q4_shfl_xor(it, aum, 4);
+                        aum += q4_shfl_xor(it, aum, 2);
+                        aum += q4_shfl_xor(it, aum, 1);
+                        float gv = agm * a.w_g.scale;
+                        float uv = aum * a.w_u.scale;
+                        if (on && lane == 0) {
+                            if (a.clamp_limit > 0.0f) {
+                                gv = fminf(gv, a.clamp_limit);
+                                uv = fminf(fmaxf(uv, -a.clamp_limit), a.clamp_limit);
+                            }
+                            a.out[(size_t) s_match_slots[m0 + m] * (size_t) n_out + (size_t) r] = q4x_silu(gv) * uv;
+                        }
+                    }
+                }
+                q4_sync(it);
+            }
+            return;
+        }
+    }
+
+    quant_row_to_lds(a.x + (size_t) t * (size_t) n_in, 0);
+    q4_sync(it);
 
     float ag = 0.0f;
     float au = 0.0f;
@@ -5787,6 +5906,61 @@ Q4_DEV void q4k_hy4_argmax_val_body(const q4_item & it, const q4a_hy4 a) {
         } else {
             a.out[t]     = gv;
             a.sel_idx[t] = gi + a.pos0;
+        }
+    }
+}
+
+// 30. Device-side DFly2 slot confidence scoring (Grid: (1,1,1), NT=256).
+//     mode == 0: confidence head sigmoid(bias + dot(x[0..E-1], w[0..E-1]) + dot(x2[0..KL-1], w[E..E+KL-1])),
+//                clamped to KM = total length of w. Bias is w2[0] (or 0 if w2 == nullptr).
+//     mode == 1: top-1 softmax probability 1 / sum_v exp(x[v] - x2[0]) over E = n_vocab logits.
+//     If sel_idx != nullptr && sel_idx[0] < 0, writes NAN to out[0].
+template <int NT>
+Q4_DEV void q4k_hy4_dfly_conf_body(const q4_item & it, unsigned char * lds, const q4a_hy4 a) {
+    static_assert(NT == 256, "q4k_hy4_dfly_conf_body: NT must be 256");
+    const int tid = it.tid();
+    float * const red = q4_lds_take<float>(lds, Q4_RED_FLOATS(NT));
+    const bool tok_bad = (a.sel_idx != nullptr && a.sel_idx[0] < 0);
+    if (a.mode == 0) {
+        const int lim_h = (a.KM > 0 && a.KM < a.E) ? a.KM : a.E;
+        float acc = 0.0f;
+        if (!tok_bad && a.x != nullptr && a.w != nullptr) {
+            for (int d = tid; d < lim_h; d += NT) {
+                acc = q4_fma(a.w[d], a.x[d], acc);
+            }
+            if (a.x2 != nullptr && a.KL > 0 && a.KM > a.E) {
+                const int rem = a.KM - a.E;
+                const int lim_l = (a.KL < rem) ? a.KL : rem;
+                for (int r = tid; r < lim_l; r += NT) {
+                    acc = q4_fma(a.w[a.E + r], a.x2[r], acc);
+                }
+            }
+        }
+        const float sum = q4_block_sum16<NT>(it, acc, red);
+        if (tid == 0) {
+            if (tok_bad || !q4k_hy4_isfinite(sum)) {
+                a.out[0] = NAN;
+            } else {
+                const float bias = (a.w2 != nullptr) ? a.w2[0] : 0.0f;
+                a.out[0]         = q4x_sigmoid(sum + bias);
+            }
+        }
+    } else {
+        const float mx = (a.x2 != nullptr) ? a.x2[0] : NAN;
+        const bool  ok = !tok_bad && q4k_hy4_isfinite(mx) && a.x != nullptr && a.E > 0;
+        float denom    = 0.0f;
+        if (ok) {
+            for (int v = tid; v < a.E; v += NT) {
+                denom += q4x_expf(a.x[v] - mx);
+            }
+        }
+        const float tot = q4_block_sum16<NT>(it, denom, red);
+        if (tid == 0) {
+            if (!ok || !q4k_hy4_isfinite(tot) || tot <= 0.0f) {
+                a.out[0] = NAN;
+            } else {
+                a.out[0] = 1.0f / tot;
+            }
         }
     }
 }

@@ -1,72 +1,27 @@
 // SPDX-License-Identifier: MIT
 // Spec: docs/maya-core/spec/web-ui.md
+// maya_app/web/app.js - the MayaEngine web app: the chat, the Monitor and Settings, built with Preact + htm (web/preact.js,
+// local: the page needs nothing from the network).  The state lives in state.js; the server's side in server.js; the chats
+// in chats.js.
+import {html, render, useEffect, useRef, useState} from "./preact.js";
+import {initLocale, onLocaleChange, t} from "./i18n.js";
+import {refreshUpgradeNotice, dismissUpgradeNotice} from "./server.js";
+import {Modal} from "./ui.js";
+import {toast as pushToast} from "./state.js";
+import {getSessionToken, isPhone} from "./lib.js";
+import {S, applyScheme, applyTheme, closeDialog, emit, useStore} from "./state.js";
+import {loadHealth, loadMcp, loadUpdate, poll, whenHealth} from "./server.js";
+import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, send, stopAnswer,
+        updateCtxMeter} from "./chats.js";
+import {DialogHost, Toasts, trapTab} from "./ui.js";
+import {SavedSheet, SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
+import {ChatPage} from "./chat-view.js";
+import {SettingsDialog} from "./settings.js";
+import {MonitorPage} from "./monitor.js";
+import {ModelsPage} from "./models.js";
 
-import { html, render, useEffect, useLayoutEffect, useRef, useState } from "./preact.js";
-import { applyTheme, familyProfile, pushToast, setActiveView, setSidebarCollapsed, setSidebarOpen, setTheme, useStore, store, notify } from "./state.js";
-import { getLocale, getLocaleChoice, initLocale, t } from "./i18n.js";
-import { fmtContext, fmtTokens } from "./lib.js";
-import { loadChats } from "./chats.js";
-import {
-  dismissUpgradeNotice,
-  refreshContext,
-  refreshMcp,
-  refreshThinkingBudget,
-  refreshUpgradeNotice,
-  startPolling,
-  stopPolling,
-} from "./server.js";
-import { Sidebar } from "./sidebar.js";
-import { ChatView } from "./chat-view.js";
-import { MonitorView } from "./monitor.js";
-import { ModelsView } from "./models.js";
-import { SettingsView } from "./settings.js";
-import { Badge, Button, Icon, Modal, ModelStatus, ToastStack } from "./ui.js";
-
-function TopBar({ mobile }) {
-  const s = useStore();
-  const chat = s.view === "chat";
-  const model = s.health?.model;
-  const name = model ? familyProfile(model).label : "Maya";
-  const nextTheme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  const max = s.metrics?.max_context || s.contextInfo?.context || s.contextInfo?.max_context;
-  const tokens = s.tokenPreview?.tokens;
-  const percent = max ? Math.min(100, 100 * tokens / max) : 0;
-  const count = t("format.tokens", { count: fmtTokens(tokens) + (max ? " / " + fmtContext(max) : "") });
-
-  return html`
-    <header class="chat-head">
-      <div class="chat-head__left">
-        ${(mobile || s.sidebarCollapsed) && html`
-          <${Button} variant="ghost" size="icon" icon=${mobile ? "menu" : "panel-left"}
-            id="menu-button" aria-expanded=${String(s.sidebarOpen)} aria-controls="navigation"
-            title=${t("nav.open")} onClick=${() => mobile ? setSidebarOpen(true) : setSidebarCollapsed(false)} />
-        `}
-        ${chat ? html`
-          <button type="button" class="model-btn" title=${t("chat.models")} onClick=${() => setActiveView("models")}>
-            <span>${name}</span><${Icon} name="chevron" />
-          </button>
-        ` : html`<h1>${t(s.view === "models" ? "nav.models" : "nav.monitor")}</h1>`}
-      </div>
-      <div class="chat-head__right">
-        ${chat && tokens != null && html`
-          <span class="meter" title=${count} aria-label=${count}>
-            ${max > 0 && html`<svg viewBox="0 0 24 24" class="meter__ring" aria-hidden="true">
-              <circle cx="12" cy="12" r="10" class="meter__track" />
-              <circle cx="12" cy="12" r="10" pathLength="100" class="meter__fill"
-                stroke-dasharray=${percent + " 100"} />
-            </svg>`}
-            <span>${count}</span>
-          </span>
-        `}
-        ${!chat && html`<${ModelStatus} health=${s.health} />`}
-        <${Button} variant="ghost" size="icon" icon=${nextTheme === "light" ? "sun" : "moon"}
-          title=${nextTheme === "light" ? t("theme.light") : t("theme.dark")} onClick=${() => setTheme(nextTheme)} />
-        ${!chat && html`<${Button} variant="ghost" size="icon" icon="chat"
-          title=${t("nav.chat")} onClick=${() => setActiveView("chat")} />`}
-      </div>
-    </header>
-  `;
-}
+applyTheme();
+applyScheme();
 
 const UPGRADE_WARNING_REASON_KEYS = {
   pack_sources_missing: "upgrade.warn.pack_sources_missing",
@@ -149,9 +104,9 @@ function UpgradeNoticeModal() {
   };
 
   const footer = html`
-    <${Button} variant="primary" disabled=${busy} onClick=${handleDismiss}>
+    <button class="btn btn--primary" disabled=${busy} onClick=${handleDismiss}>
       ${showRetryOnly ? t("upgrade.retryDismiss") : t("upgrade.dismiss")}
-    </${Button}>
+    </button>
   `;
 
   const renderWarningItem = (w, idx) => {
@@ -205,7 +160,7 @@ function UpgradeNoticeModal() {
               <li key=${item.id} class=${detected ? "me-upgrade-item me-upgrade-item-detected" : "me-upgrade-item"}>
                 <div class="me-upgrade-item-row">
                   <strong>${item.name}</strong>
-                  ${detected ? html`<${Badge} tone="warn">${t("upgrade.detectedBadge")}</${Badge}>` : null}
+                  ${detected ? html`<span class="pill pill--warn">${t("upgrade.detectedBadge")}</span>` : null}
                 </div>
                 ${cfgs.length ? html`
                   <div class="me-field-hint me-mono">${t("upgrade.detectedConfigs", { files: cfgs.join(", ") })}</div>
@@ -259,89 +214,111 @@ function UpgradeNoticeModal() {
 }
 
 function App() {
-  const s = useStore();
-  const [mobile, setMobile] = useState(() => window.matchMedia("(max-width: 900px)").matches);
-  const retriedNoticeRef = useRef(false);
-
+  useStore();
+  const phone = isPhone();
   useEffect(() => {
-    applyTheme(s.theme);
-    loadChats();
-    startPolling();
-    refreshContext();
-    refreshThinkingBudget();
-    refreshMcp();
-    refreshUpgradeNotice();
-    return () => stopPolling();
-  }, []);
-
-  useEffect(() => {
-    if (s.health && s.health.status === "ok" && s.upgradeNotice === null && !retriedNoticeRef.current) {
-      retriedNoticeRef.current = true;
-      refreshUpgradeNotice({ retryOnError: false });
-    }
-  }, [s.health && s.health.status, s.upgradeNotice]);
-
-  useLayoutEffect(() => {
-    const media = window.matchMedia("(max-width: 900px)");
-    const resize = () => {
-      setMobile(media.matches);
-      setSidebarOpen(false);
-    };
-    media.addEventListener("change", resize);
-    return () => media.removeEventListener("change", resize);
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!s.sidebarOpen) return;
-    const button = document.getElementById("menu-button");
-    document.querySelector(".side__head button")?.focus();
-    const close = () => setSidebarOpen(false);
-    const escape = (ev) => {
-      if (ev.key === "Escape" && !document.querySelector("dialog[open]")) close();
-    };
-    document.addEventListener("keydown", escape);
-    return () => {
-      document.removeEventListener("keydown", escape);
-      button?.focus();
-    };
-  }, [s.sidebarOpen]);
-
-  useEffect(() => {
-    const media = window.matchMedia("(prefers-color-scheme: light)");
-    const sync = () => {
-      if (store.theme === "system") {
-        applyTheme("system");
-        notify();
-      }
-    };
-    media.addEventListener("change", sync);
-    return () => media.removeEventListener("change", sync);
-  }, []);
-
-  let body = null;
-  if (s.view === "monitor") body = html`<${MonitorView} />`;
-  else if (s.view === "models") body = html`<${ModelsView} />`;
-  else body = html`<${ChatView} mobile=${mobile} />`;
-
-  return html`
-    <div class=${"me-shell" + (s.sidebarOpen ? " is-open" : "")}>
-      <${Sidebar} mobile=${mobile} />
-      <main class="me-main" inert=${s.sidebarOpen || undefined}>
-        <${TopBar} mobile=${mobile} />
-        ${body}
-      </main>
-      ${s.settingsOpen && html`<${SettingsView} />`}
-      <${UpgradeNoticeModal} />
-      ${!s.settingsOpen && html`<${ToastStack} />`}
-    </div>
-  `;
-}
-
-const rootEl = document.getElementById("app");
-if (rootEl) {
-  initLocale().finally(() => {
-    store.locale = getLocale();
-    store.localeChoice = getLocaleChoice();
-    render(html`<${App} />`, rootEl);
+    // the address follows the view: #monitor, #models, #settings (an old #about opens Settings' About)
+    const want = S.view === "monitor" ? "#monitor" : S.view === "models" ? "#models" : S.settings ? "#settings" : "";
+    if (location.hash !== want) history.replaceState(null, "", want || location.pathname + location.search);
   });
+  const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>` : html`<${ChatPage}/>`;
+  return html`<div class=${`shell${S.sideOpen && !phone ? "" : " shell--closed"}`}>
+    ${phone ? html`<${PhonePush} page=${page}/>` : S.sideOpen ? html`<${Sidebar}/>` : null}
+    ${phone ? null : page}
+    ${S.settings ? html`<${SettingsDialog}/>` : null}
+    ${S.search ? html`<${SearchDialog}/>` : null}
+    ${S.savedSheet && phone ? html`<${SavedSheet}/>` : null}
+    <${UpgradeNoticeModal}/>
+    <${DialogHost}/>
+    <${Toasts}/>
+  </div>`;
 }
+
+// a phone: the chats slide in from the left and push the page over (as ChatGPT's app), its edge left in view, dimmed; a
+// tap there, a swipe to the left, Escape or × closes them.  Both stay in the page, so they slide back as well.
+function PhonePush({page}) {
+  const open = !!S.drawer;
+  const [drag, setDrag] = useState(0);
+  const touch = useRef(null);
+  const close = () => { S.drawer = false; emit(); };
+  const start = (e) => {
+    touch.current = open && e.touches.length === 1 ? {x: e.touches[0].clientX, y: e.touches[0].clientY, on: false} : null;
+  };
+  const move = (e) => {
+    const t = touch.current;
+    if (!t) return;
+    const dx = e.touches[0].clientX - t.x, dy = e.touches[0].clientY - t.y;
+    if (!t.on) {
+      if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) { touch.current = null; return; }   // (a scroll)
+      if (dx > -10) return;
+      t.on = true;
+    }
+    setDrag(Math.min(0, dx));
+  };
+  const end = () => {
+    const t = touch.current;
+    touch.current = null;
+    if (!t || !t.on) return;
+    if (drag < -70) close();
+    setDrag(0);
+  };
+  return html`<div class=${`push${open ? " is-open" : ""}${drag ? " is-drag" : ""}`} style=${drag ? `--push-drag:${drag}px` : ""}
+      onTouchStart=${start} onTouchMove=${move} onTouchEnd=${end} onTouchCancel=${end}>
+    <${Sidebar} drawer open=${open}/>
+    <div class="push__main" inert=${open}>${page}</div>
+    <button type="button" class="push__dim" tabindex="-1" aria-hidden="true" onClick=${close}></button>
+  </div>`;
+}
+
+// ------------------------------------------------------------------ the keyboard
+document.addEventListener("keydown", (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.shiftKey && (e.key === "O" || e.key === "o")) { e.preventDefault(); newChat(); return; }
+  if (mod && !e.shiftKey && (e.key === "k" || e.key === "K")) { e.preventDefault(); S.search = !S.search; emit(); return; }
+  if (mod && e.key === ",") { e.preventDefault(); if (S.settings) S.settings = null; else openSettings(); emit(); return; }
+  if (mod && e.shiftKey && (e.key === "S" || e.key === "s") && !isPhone()) { e.preventDefault(); setSide(!S.sideOpen); return; }
+  if (e.key === "Tab" && S.drawer) { const d = document.querySelector(".side--drawer"); if (d) trapTab(e, d); return; }
+  if (e.key !== "Escape" || e.defaultPrevented) return;
+  // (menus, popovers and dialogs with the keyboard inside them close themselves first; this is Escape anywhere else)
+  if (S.dialog) { closeDialog(); return; }
+  if (S.search) { S.search = false; emit(); return; }
+  if (S.settings) { S.settings = null; emit(); return; }
+  if (S.drawer) { S.drawer = false; emit(); return; }
+  if (S.editIndex != null) { cancelEdit(); return; }
+  if (S.busy && S.busy.chat === S.current && S.view === "chat") stopAnswer();
+});
+
+// a phone turned into a tablet (or a window resized past the breakpoint) gets the other layout
+let wasPhone = isPhone();
+addEventListener("resize", () => { if (isPhone() !== wasPhone) { wasPhone = isPhone(); S.drawer = false; S.savedSheet = false; emit(); } });
+
+// the address: #monitor, #models, #settings, #about
+function route() {
+  const h = location.hash.slice(1);
+  if (h === "monitor" || h === "models") showView(h);
+  else if (h === "settings" || h === "about") { S.view = S.view === "monitor" || S.view === "models" ? S.view : "chat"; openSettings(h === "about" ? "about" : "general"); }
+  else if (!h && (S.view === "monitor" || S.view === "models")) showView("chat");
+}
+addEventListener("hashchange", route);
+
+// ------------------------------------------------------------------ start
+const startQuestion = new URLSearchParams(location.search).get("q");   // /?q=... starts a chat (a shortcut)
+if (startQuestion) history.replaceState(null, "", location.pathname + location.hash);
+await initLocale();
+onLocaleChange(emit);
+S.current = newChatObj();
+render(html`<${App}/>`, document.getElementById("app"));
+route();
+whenHealth(() => updateCtxMeter());
+loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); return loadHealth(); }).then(loadMcp).then(() => {
+  if (getSessionToken()) refreshUpgradeNotice();
+  loadUpdate();                                    // (Settings' dot when a new version is out)
+  resumePending(true);
+  if (startQuestion) {
+    if (S.current.messages.length) openChat(newChatObj());
+    S.draft = startQuestion;
+    send();
+  }
+});
+poll();
+window.maya = {S, chatView};   // for a look from the browser's console
