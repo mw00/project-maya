@@ -1,6 +1,7 @@
 // Project Maya - Maya-Core
 // SPDX-License-Identifier: Apache-2.0
 // Spec: docs/maya-core/SPEC.md
+// Spec: docs/maya-core/spec/gguf-quant-blocks.md
 //
 // FITQ 1.0 format foundation: trellis code parameters, exact ring/tile decoders, Hadamard rotation,
 // SHA-256 integrity verification, strict JSON parser, FITQ container reader, and backend-agnostic
@@ -154,7 +155,9 @@ struct fitq_table_shard {
     uint32_t         row_words  = 0;
     uint64_t         row_bytes  = 0;
     const uint8_t *  data       = nullptr;      // streams / u8 / exact bytes
+    uint64_t         data_off   = 0;            // byte offset of data in file_path (0 when unknown)
     const uint16_t * scale      = nullptr;      // fp16[n_rows]; nullptr for exact
+    uint64_t         scale_off  = 0;            // byte offset of scale in file_path (0 when unknown)
 };
 
 struct fitq_table_desc {
@@ -162,6 +165,7 @@ struct fitq_table_desc {
     uint64_t                      total_rows     = 0;
     uint64_t                      max_row_bytes  = 0;
     uint64_t                      uniform_stride = 0;  // non-zero when all shards except possibly the last share this row count
+    std::string                   file_path;          // the container file (for direct reads of the row cache)
     std::vector<fitq_table_shard> shards;
 
     // Locates the shard index and local row index for global row r; throws q4::error if out of range.

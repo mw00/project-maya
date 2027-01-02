@@ -1,4 +1,6 @@
 // Project Maya - Maya-Core
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/modules.md
 //
 // q4_dev_ple.cpp - the PLE row cache (q4_dev_ple.h; docs/maya-core/GPU_DESIGN.md section 4.10).
 
@@ -11,14 +13,20 @@
 #include "q4_threads.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 
 #if defined(__unix__) || defined(__APPLE__)
+#    include <fcntl.h>
 #    include <sys/mman.h>
 #    include <unistd.h>
 #    define Q4_PLE_MADVISE 1
+#    if defined(O_DIRECT)
+#        define Q4_PLE_ODIRECT 1
+#    endif
 #endif
 
 namespace {
@@ -75,6 +83,74 @@ void hint_table_row(const q4_ple_table & t, uint64_t row) {
     }
     will_need(sh.data + lr * sh.row_bytes, sh.row_bytes);
 }
+
+// Asks the OS to start reading rows [r0, r1) in whole runs (one madvise per shard run instead of one per row). A
+// range hint this size lets the kernel issue large reads through its readahead instead of faulting pages one at a time.
+void hint_table_rows(const q4_ple_table & t, uint64_t r0, uint64_t r1) {
+    if (r1 <= r0 || t.row_bytes == 0) {
+        return;
+    }
+    if (t.fitq == nullptr) {
+        will_need(t.data + r0 * t.row_bytes, (r1 - r0) * t.row_bytes);
+        return;
+    }
+    uint64_t r = r0;
+    while (r < r1) {
+        uint32_t si = 0;
+        uint64_t lr = 0;
+        t.fitq->locate(r, si, lr);
+        const q4::fitq_table_shard & sh = t.fitq->shards[si];
+        const uint64_t               n =
+            std::min<uint64_t>(r1 - r, sh.row_start + sh.n_rows > r ? sh.row_start + sh.n_rows - r : r1 - r);
+        if (sh.scale != nullptr) {
+            will_need(reinterpret_cast<const uint8_t *>(sh.scale + lr), n * sizeof(uint16_t));
+        }
+        will_need(sh.data + lr * sh.row_bytes, n * sh.row_bytes);
+        r += n;
+    }
+}
+
+#if defined(Q4_PLE_ODIRECT)
+// Direct (un-cached) read of [foff, foff + n) into an aligned buffer, aligned down to 4 KiB and rounded up to a 4 KiB
+// length as O_DIRECT wants. `out` points at foff inside buf. Used by the whole-table read: the mapping's page-fault
+// path burns CPU per page on network filesystems, while an O_DIRECT read of the same bytes is a plain network read
+// with almost no CPU and leaves the page cache untouched.
+bool pread_aligned(int fd, uint8_t * buf, size_t cap, uint64_t foff, size_t n, const uint8_t *& out) {
+    if (n == 0) {
+        out = buf;
+        return true;
+    }
+    const size_t   a      = 4096;
+    const uint64_t astart = foff & ~((uint64_t) a - 1);
+    const size_t   need   = (size_t) (foff - astart) + n;
+    const size_t   alen   = (need + a - 1) / a * a;
+    if (alen > cap) {
+        return false;
+    }
+    size_t have = 0;
+    while (have < alen) {
+        const ssize_t r = ::pread(fd, buf + have, alen - have, (off_t) (astart + have));
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (r == 0) {
+            break;
+        }
+        have += (size_t) r;
+        if (have % a != 0) {
+            break;  // a short non-aligned read cannot be continued with O_DIRECT
+        }
+    }
+    if (have < need) {
+        return false;
+    }
+    out = buf + (size_t) (foff - astart);
+    return true;
+}
+#endif
 
 bool slot_equals_row(const q4_ple_table & t, uint64_t row, const uint8_t * slot_ptr) {
     if (t.fitq == nullptr) {
@@ -420,17 +496,179 @@ q4_ple_cache::~q4_ple_cache() {
 }
 
 void q4_ple_cache::background_load() {
-    // in table order (sequential reads); a row a lookup already claimed is skipped
-    const uint64_t rb = t_.row_bytes;
-    for (uint64_t r = 0; r < cap_ && !stop_.load(std::memory_order_relaxed); ++r) {
-        uint8_t want = st_empty;
-        if (wst_[(size_t) r].compare_exchange_strong(want, st_loading, std::memory_order_acquire)) {
-            copy_table_row(t_, r, slab_.data() + r * rb);
-            wst_[(size_t) r].store(st_ready, std::memory_order_release);
-            std::lock_guard<std::mutex> lk(mu_);
-            c_.rows_bg += 1;
-            c_.bytes_read += rb;
+    // In table order, each thread on its own contiguous run; a row a lookup already claimed is skipped. Reading the
+    // table through the mapping is CPU-bound per page on network/FUSE filesystems (about 6 MB/s on one thread), so a
+    // whole table is split over threads, each asking for the next block to be read ahead in one piece.
+    const uint64_t rb        = t_.row_bytes;
+    int            n_threads = (int) std::min<unsigned>(16u, std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+    if (const char * e = std::getenv("MAYA_Q4_PLE_LOAD_THREADS")) {
+        const int n = std::atoi(e);
+        if (n > 0) {
+            n_threads = std::min(n, 64);
         }
+    }
+    if (n_threads <= 1 || cap_ < 4096) {
+        n_threads = 1;
+    }
+#if defined(Q4_PLE_ODIRECT)
+    // FITQ sharded table: read the rows straight from the container file with O_DIRECT (no page cache, little CPU),
+    // in 4 MiB runs per thread, and build the cache rows in place. Falls back to the mapping below on any failure.
+    // MAYA_Q4_O_DIRECT=off/0 forces the mapping (for measuring the FS-Cache/page-cache path).
+    const char * od_env      = std::getenv("MAYA_Q4_O_DIRECT");
+    const bool   od_enabled = od_env == nullptr || *od_env == '\0' ||
+                               !(std::strcmp(od_env, "0") == 0 || std::strcmp(od_env, "off") == 0 ||
+                                 std::strcmp(od_env, "false") == 0 || std::strcmp(od_env, "no") == 0);
+    bool direct_ok = od_enabled && t_.fitq != nullptr && !t_.fitq->file_path.empty();
+    if (direct_ok) {
+        for (const q4::fitq_table_shard & sh : t_.fitq->shards) {
+            if (sh.data_off == 0 || sh.row_bytes == 0 || (sh.scale != nullptr && sh.scale_off == 0)) {
+                direct_ok = false;
+                break;
+            }
+        }
+    }
+    if (direct_ok) {
+        const int fd = ::open(t_.fitq->file_path.c_str(), O_RDONLY | O_DIRECT);
+        if (fd >= 0) {
+            std::atomic<bool> failed{false};
+            const uint64_t    block_bytes = 4ull << 20;
+            const auto        direct_work = [this, fd, rb, block_bytes, &failed](uint64_t r0, uint64_t r1) {
+                uint8_t * dbuf = nullptr;
+                uint8_t * sbuf = nullptr;
+                if (posix_memalign(reinterpret_cast<void **>(&dbuf), 4096, (size_t) block_bytes + 16384) != 0) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                if (posix_memalign(reinterpret_cast<void **>(&sbuf), 4096, (size_t) block_bytes + 16384) != 0) {
+                    std::free(dbuf);
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                const size_t dcap = (size_t) block_bytes + 16384;
+                const size_t scap = (size_t) block_bytes + 16384;
+                uint64_t     done = 0, bytes = 0;
+                uint64_t     r = r0;
+                while (r < r1 && !failed.load(std::memory_order_relaxed) && !stop_.load(std::memory_order_relaxed)) {
+                    uint32_t si = 0;
+                    uint64_t lr = 0;
+                    t_.fitq->locate(r, si, lr);
+                    const q4::fitq_table_shard & sh     = t_.fitq->shards[si];
+                    const uint64_t               sh_end = sh.row_start + sh.n_rows;
+                    const uint64_t               rpb =
+                        std::max<uint64_t>(1, block_bytes / std::max<uint64_t>(1, sh.row_bytes));
+                    uint64_t rows = std::min<uint64_t>(r1, sh_end) - r;
+                    if (rows > rpb) {
+                        rows = rpb;
+                    }
+                    const uint8_t * src = nullptr;
+                    if (!pread_aligned(fd, dbuf, dcap, sh.data_off + lr * sh.row_bytes, (size_t) (rows * sh.row_bytes),
+                                       src)) {
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    const uint16_t * scs = nullptr;
+                    if (sh.scale != nullptr) {
+                        const uint8_t * sp = nullptr;
+                        if (!pread_aligned(fd, sbuf, scap, sh.scale_off + lr * 2, (size_t) (rows * 2), sp)) {
+                            failed.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                        scs = reinterpret_cast<const uint16_t *>(sp);
+                    }
+                    for (uint64_t i = 0; i < rows && !stop_.load(std::memory_order_relaxed); ++i) {
+                        const uint64_t row  = r + i;
+                        uint8_t        want = st_empty;
+                        if (wst_[(size_t) row].compare_exchange_strong(want, st_loading, std::memory_order_acquire)) {
+                            uint8_t *      dst  = slab_.data() + row * rb;
+                            const uint32_t si32 = si;
+                            const uint16_t sc   = scs != nullptr ? scs[i] : 0u;
+                            const uint16_t z    = 0u;
+                            std::memcpy(dst + 0, &si32, 4);
+                            std::memcpy(dst + 4, &sc, 2);
+                            std::memcpy(dst + 6, &z, 2);
+                            std::memcpy(dst + 8, src + i * sh.row_bytes, (size_t) sh.row_bytes);
+                            if (8 + sh.row_bytes < rb) {
+                                std::memset(dst + 8 + sh.row_bytes, 0, (size_t) (rb - 8 - sh.row_bytes));
+                            }
+                            wst_[(size_t) row].store(st_ready, std::memory_order_release);
+                            done += 1;
+                            bytes += rb;
+                        }
+                    }
+                    r += rows;
+                }
+                if (done != 0) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    c_.rows_bg += done;
+                    c_.bytes_read += bytes;
+                }
+                std::free(dbuf);
+                std::free(sbuf);
+            };
+            const uint64_t per = (cap_ + (uint64_t) n_threads - 1) / (uint64_t) n_threads;
+            if (n_threads == 1) {
+                direct_work(0, cap_);
+            } else {
+                std::vector<std::thread> threads;
+                threads.reserve((size_t) n_threads - 1);
+                for (int t = 1; t < n_threads; ++t) {
+                    const uint64_t r0 = std::min<uint64_t>(cap_, (uint64_t) t * per);
+                    const uint64_t r1 = std::min<uint64_t>(cap_, r0 + per);
+                    if (r0 < r1) {
+                        threads.emplace_back(direct_work, r0, r1);
+                    }
+                }
+                direct_work(0, std::min<uint64_t>(cap_, per));
+                for (std::thread & th : threads) {
+                    th.join();
+                }
+            }
+            ::close(fd);
+            if (!failed.load()) {
+                return;
+            }
+        }
+    }
+#endif
+    const uint64_t block = std::max<uint64_t>(1, (8ull << 20) / std::max<uint64_t>(1, rb));  // rows per read-ahead hint
+    const auto     work  = [this, rb, block](uint64_t r0, uint64_t r1) {
+        uint64_t done = 0, bytes = 0;
+        for (uint64_t r = r0; r < r1 && !stop_.load(std::memory_order_relaxed);) {
+            const uint64_t e = std::min<uint64_t>(r1, r + block);
+            hint_table_rows(t_, r, e);
+            for (; r < e && !stop_.load(std::memory_order_relaxed); ++r) {
+                uint8_t want = st_empty;
+                if (wst_[(size_t) r].compare_exchange_strong(want, st_loading, std::memory_order_acquire)) {
+                    copy_table_row(t_, r, slab_.data() + r * rb);
+                    wst_[(size_t) r].store(st_ready, std::memory_order_release);
+                    done += 1;
+                    bytes += rb;
+                }
+            }
+        }
+        if (done != 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            c_.rows_bg += done;
+            c_.bytes_read += bytes;
+        }
+    };
+    if (n_threads == 1) {
+        work(0, cap_);
+        return;
+    }
+    std::vector<std::thread> threads;
+    threads.reserve((size_t) n_threads - 1);
+    const uint64_t per = (cap_ + (uint64_t) n_threads - 1) / (uint64_t) n_threads;
+    for (int t = 1; t < n_threads; ++t) {
+        const uint64_t r0 = std::min<uint64_t>(cap_, (uint64_t) t * per);
+        const uint64_t r1 = std::min<uint64_t>(cap_, r0 + per);
+        if (r0 < r1) {
+            threads.emplace_back(work, r0, r1);
+        }
+    }
+    work(0, std::min<uint64_t>(cap_, per));
+    for (std::thread & th : threads) {
+        th.join();
     }
 }
 
