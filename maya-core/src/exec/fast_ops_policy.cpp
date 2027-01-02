@@ -7,6 +7,7 @@
 #include "fast_ops_policy.h"
 
 #include "ds4_v1243_policy.h"
+#include "nc_ik2_v1243_helpers.h"
 
 #include <algorithm>
 #include <cctype>
@@ -52,6 +53,7 @@ FastOpsConfig FastOpsConfig::from_env() {
     FastOpsConfig cfg{};
     cfg.ik2_cape_pool      = std::max(0, env_int_opt("MAYA_IK2_CAPE_POOL", "IK2_CAPE_POOL", 0));
     cfg.ik2_case_skip      = std::max(0, env_int_opt("MAYA_IK2_CASE_SKIP", "IK2_CASE_SKIP", 0));
+    cfg.ik2_profimoe       = maya::v1243::ik2_parse_profimoe_drop(std::getenv("MAYA_IK2_PROFIMOE"));
     cfg.nc_seal4           = env_bool_opt("MAYA_NC_SEAL4", nullptr, false);
     cfg.nc_q8_float_gemv   = env_bool_opt("MAYA_NC_Q8_FLOAT_GEMV", nullptr, true);
     cfg.ds4_sdot4_indexer  = env_bool_opt("MAYA_DS4_SDOT4_INDEXER", nullptr, true);

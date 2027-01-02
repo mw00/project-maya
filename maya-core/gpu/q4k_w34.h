@@ -4581,8 +4581,9 @@ Q4_DEV void q4k_ik2_moe_up_fast(const q4_item & it, unsigned char * lds, const q
         const int  row1   = row0 + 1;
         const bool v0     = (t < a.T && row0 < a.n_ff);
         const bool v1     = (t < a.T && row1 < a.n_ff);
-        const int  ex     = v0 ? a.sel[slot] : -1;
-        const bool ex_ok  = v0 && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
+        const int  ex        = v0 ? a.sel[slot] : -1;
+        const bool skip_slot = (a.wts != nullptr && v0 && a.wts[slot] == 0.0f);
+        const bool ex_ok     = v0 && !skip_slot && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
         const uint8_t * g_base = ex_ok ? (merged ? q4d_expert(a.w_gu, ex) : q4d_expert(a.w_g, ex)) : nullptr;
         const uint8_t * u_base = ex_ok ? (merged ? g_base : q4d_expert(a.w_u, ex)) : nullptr;
         const bool w_ok   = ex_ok && (g_base != nullptr) && (u_base != nullptr);
@@ -4681,8 +4682,9 @@ Q4_DEV void q4k_ik2_moe_up_fast(const q4_item & it, unsigned char * lds, const q
         const int  lane  = tid & 31;
         const int  row   = it.bx() * 8 + w32;
         const bool valid = (t < a.T && row < a.n_ff);
-        const int  ex    = valid ? a.sel[slot] : -1;
-        const bool ex_ok = valid && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
+        const int  ex        = valid ? a.sel[slot] : -1;
+        const bool skip_slot = (a.wts != nullptr && valid && a.wts[slot] == 0.0f);
+        const bool ex_ok     = valid && !skip_slot && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
         const uint8_t * g_base = ex_ok ? (merged ? q4d_expert(a.w_gu, ex) : q4d_expert(a.w_g, ex)) : nullptr;
         const uint8_t * u_base = ex_ok ? (merged ? g_base : q4d_expert(a.w_u, ex)) : nullptr;
         const bool w_ok  = ex_ok && (g_base != nullptr) && (u_base != nullptr);
@@ -4791,9 +4793,10 @@ Q4_DEV void q4k_ik2_moe_down_fast(const q4_item & it, unsigned char * lds, const
             float tot0 = 0.0f;
             float tot1 = 0.0f;
             for (int k = k_part; k < a.k_used; k += 8) {
-                const int64_t   slot  = (int64_t) t * (int64_t) a.k_used + (int64_t) k;
-                const int       ex    = (t < a.T) ? a.sel[slot] : -1;
-                const bool      ex_ok = v0 && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
+                const int64_t   slot      = (int64_t) t * (int64_t) a.k_used + (int64_t) k;
+                const int       ex        = (t < a.T) ? a.sel[slot] : -1;
+                const bool      skip_slot = (a.mode != 0 && a.wts != nullptr && t < a.T && a.wts[slot] == 0.0f);
+                const bool      ex_ok     = v0 && !skip_slot && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
                 const uint8_t * base  = ex_ok ? q4d_expert(a.w_d, ex) : nullptr;
                 const bool      w_ok  = ex_ok && (base != nullptr);
                 float           a0    = 0.0f;
@@ -4874,9 +4877,10 @@ Q4_DEV void q4k_ik2_moe_down_fast(const q4_item & it, unsigned char * lds, const
         float tot0 = 0.0f;
         float tot1 = 0.0f;
         for (int k = k_part; k < a.k_used; k += 4) {
-            const int64_t   slot  = (int64_t) t * (int64_t) a.k_used + (int64_t) k;
-            const int       ex    = (t < a.T) ? a.sel[slot] : -1;
-            const bool      ex_ok = v0 && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
+            const int64_t   slot      = (int64_t) t * (int64_t) a.k_used + (int64_t) k;
+            const int       ex        = (t < a.T) ? a.sel[slot] : -1;
+            const bool      skip_slot = (a.mode != 0 && a.wts != nullptr && t < a.T && a.wts[slot] == 0.0f);
+            const bool      ex_ok     = v0 && !skip_slot && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
             const uint8_t * base  = ex_ok ? q4d_expert(a.w_d, ex) : nullptr;
             const bool      w_ok  = ex_ok && (base != nullptr);
             float           a0    = 0.0f;
@@ -4964,9 +4968,10 @@ Q4_DEV void q4k_ik2_moe_down_fast(const q4_item & it, unsigned char * lds, const
 
             float total = 0.0f;
             for (int k = k_part; k < a.k_used; k += 8) {
-                const int64_t   slot  = (int64_t) t * (int64_t) a.k_used + (int64_t) k;
-                const int       ex    = (t < a.T) ? a.sel[slot] : -1;
-                const bool      ex_ok = valid && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
+                const int64_t   slot      = (int64_t) t * (int64_t) a.k_used + (int64_t) k;
+                const int       ex        = (t < a.T) ? a.sel[slot] : -1;
+                const bool      skip_slot = (a.mode != 0 && a.wts != nullptr && t < a.T && a.wts[slot] == 0.0f);
+                const bool      ex_ok     = valid && !skip_slot && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
                 const uint8_t * base  = ex_ok ? q4d_expert(a.w_d, ex) : nullptr;
                 const bool      w_ok  = ex_ok && (base != nullptr);
                 float           acc   = 0.0f;
@@ -5030,9 +5035,10 @@ Q4_DEV void q4k_ik2_moe_down_fast(const q4_item & it, unsigned char * lds, const
 
         float total = 0.0f;
         for (int k = k_part; k < a.k_used; k += 4) {
-            const int64_t   slot  = (int64_t) t * (int64_t) a.k_used + (int64_t) k;
-            const int       ex    = (t < a.T) ? a.sel[slot] : -1;
-            const bool      ex_ok = valid && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
+            const int64_t   slot      = (int64_t) t * (int64_t) a.k_used + (int64_t) k;
+            const int       ex        = (t < a.T) ? a.sel[slot] : -1;
+            const bool      skip_slot = (a.mode != 0 && a.wts != nullptr && t < a.T && a.wts[slot] == 0.0f);
+            const bool      ex_ok     = valid && !skip_slot && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
             const uint8_t * base  = ex_ok ? q4d_expert(a.w_d, ex) : nullptr;
             const bool      w_ok  = ex_ok && (base != nullptr);
             float           acc   = 0.0f;
@@ -5097,9 +5103,10 @@ Q4_DEV void q4k_ik2_moe_up(const q4_item & it, unsigned char * lds, const q4a_ik
     const int  t     = slot / a.k_used;
     const bool valid = (t < a.T && row < a.n_ff);
 
-    const bool merged = (a.w_gu.data != nullptr || a.w_gu.experts != nullptr);
-    const int  ex     = valid ? a.sel[slot] : -1;
-    const bool ex_ok  = valid && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
+    const bool merged    = (a.w_gu.data != nullptr || a.w_gu.experts != nullptr);
+    const int  ex        = valid ? a.sel[slot] : -1;
+    const bool skip_slot = (a.wts != nullptr && valid && a.wts[slot] == 0.0f);
+    const bool ex_ok     = valid && !skip_slot && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
     const uint8_t * g_base = ex_ok ? (merged ? q4d_expert(a.w_gu, ex) : q4d_expert(a.w_g, ex)) : nullptr;
     const uint8_t * u_base = ex_ok ? (merged ? g_base : q4d_expert(a.w_u, ex)) : nullptr;
     const bool w_ok   = ex_ok && (g_base != nullptr) && (u_base != nullptr);
@@ -5157,9 +5164,10 @@ Q4_DEV void q4k_ik2_moe_down(const q4_item & it, unsigned char * lds, const q4a_
 
     float total = 0.0f;
     for (int k = 0; k < a.k_used; ++k) {
-        const int64_t   slot  = (int64_t) t * (int64_t) a.k_used + (int64_t) k;
-        const int       ex    = valid ? a.sel[slot] : -1;
-        const bool      ex_ok = valid && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
+        const int64_t   slot      = (int64_t) t * (int64_t) a.k_used + (int64_t) k;
+        const int       ex        = valid ? a.sel[slot] : -1;
+        const bool      skip_slot = (a.mode != 0 && a.wts != nullptr && valid && a.wts[slot] == 0.0f);
+        const bool      ex_ok     = valid && !skip_slot && (ex >= 0) && (a.n_expert <= 0 || ex < a.n_expert);
         const uint8_t * base  = ex_ok ? q4d_expert(a.w_d, ex) : nullptr;
         const bool      w_ok  = ex_ok && (base != nullptr);
         float           acc   = 0.0f;

@@ -333,6 +333,42 @@ static void run_device_suite(int dev_id, const char *dev_name) {
         check(case_ok && skipped_cnt == 2,
               "ik2 IK2_CASE_SKIP zeroes 2 lowest-contribution experts (121, 123) and preserves surviving gates bit-exact");
 
+        // 5. ik2 MAYA_IK2_PROFIMOE (PAA + first-order OMR: 1 / (0.5 + 0.5 * cov))
+        ik2_profimoe_route(dev_id, nullptr, dl, db, dsd, did0, dwt0, dms0, 1.0f, E, K, /*profimoe_drop=*/0);
+        ik2_profimoe_route(dev_id, nullptr, dl, db, dsd, did2, dwt2, dms2, 1.0f, E, K, /*profimoe_drop=*/2);
+        v1243b_dev_sync(dev_id);
+
+        std::vector<int32_t> pm_id0(K), pm_id2(K);
+        std::vector<float>   pm_wt0(K), pm_wt2(K);
+        uint32_t pm_ms0 = 99u, pm_ms2 = 0u;
+        v1243b_d2h(dev_id, pm_id0.data(), did0, K * sizeof(int32_t));
+        v1243b_d2h(dev_id, pm_wt0.data(), dwt0, K * sizeof(float));
+        v1243b_d2h(dev_id, &pm_ms0, dms0, sizeof(uint32_t));
+        v1243b_d2h(dev_id, pm_id2.data(), did2, K * sizeof(int32_t));
+        v1243b_d2h(dev_id, pm_wt2.data(), dwt2, K * sizeof(float));
+        v1243b_d2h(dev_id, &pm_ms2, dms2, sizeof(uint32_t));
+
+        bool pm_ok = (pm_ms0 == 0u) && (pm_id0 == id0) && (pm_id2 == id0) && (pm_ms2 == ms2);
+        for (int k = 0; k < K; ++k) {
+            if (std::memcmp(&pm_wt0[k], &wt0[k], sizeof(float)) != 0) pm_ok = false;
+        }
+        float kept_wt_sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            if (((pm_ms2 >> k) & 1u) == 0u) kept_wt_sum += pm_wt0[k];
+        }
+        const float expected_omr = 1.0f / (0.5f + 0.5f * kept_wt_sum);
+        for (int k = 0; k < K; ++k) {
+            const bool bit = ((pm_ms2 >> k) & 1u) != 0u;
+            if (bit) {
+                if (pm_wt2[k] != 0.0f) pm_ok = false;
+            } else {
+                const float want = pm_wt0[k] * expected_omr;
+                if (std::fabs(pm_wt2[k] - want) > 1e-6f) pm_ok = false;
+            }
+        }
+        check(pm_ok,
+              "ik2 MAYA_IK2_PROFIMOE is bit-exact at drop=0, drops (121, 123) at drop=2, and applies exact OMR rescale");
+
         v1243b_dev_free(dev_id, dl);
         v1243b_dev_free(dev_id, db);
         v1243b_dev_free(dev_id, dsd);

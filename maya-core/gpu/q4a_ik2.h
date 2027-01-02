@@ -31,7 +31,8 @@ enum q4_ik2_op : int32_t {
     q4_ik2_exl3_gemm = 34, q4_ik2_exl3_dequant = 35,
     q4_ik2_exl3_trellis_gemm = 36, q4_ik2_exl3_trellis_dequant = 37,
     q4_ik2_exl3_had_rot = 38, q4_ik2_exl3_situ_act = 39,
-    q4_ik2_exl3_weighted_add = 40
+    q4_ik2_exl3_weighted_add = 40,
+    q4_ik2_profimoe = 41
 };
 
 struct q4_ik2_conv_rec_entry {

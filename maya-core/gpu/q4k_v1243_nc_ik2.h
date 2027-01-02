@@ -379,7 +379,8 @@ struct q4a_ik2_case_skip {
     float         scale        = 1.0f;
     int32_t       E            = 0;        // <= 128
     int32_t       K            = 0;        // <= 16
-    int32_t       case_skip    = 0;        // 0 => bit-identical plain routing
+    int32_t       case_skip     = 0;       // 0 => bit-identical plain routing
+    int32_t       profimoe_drop = 0;       // ProFiMoE (arXiv:2612.38535): PAA + OMR when case_skip == 0 && K == 8
 };
 
 template <int NT>
@@ -427,9 +428,15 @@ Q4_DEV void q4k_ik2_route_case_skip(const q4_item & it, unsigned char * lds, con
         }
 
         uint32_t drop_mask = 0u;
-        if (a.case_skip > 0 && a.K > 1) {
-            const int n_skip = a.case_skip < a.K ? a.case_skip : (a.K - 1);
-            for (int r = 0; r < n_skip; ++r) {
+        float    omr       = 1.0f;
+        // Opt-in CASE (arXiv:2612.18209): skip case_skip lowest-contribution decode experts without renormalizing.
+        // Opt-in ProFiMoE (arXiv:2612.38535): PAA + first-order Observed-Mass Rescaling (OMR) when case_skip == 0.
+        const bool use_profimoe = (a.case_skip <= 0 && a.profimoe_drop > 0 && a.K == 8 && a.profimoe_drop < a.K);
+        const int  n_drop       = (a.case_skip > 0 && a.K > 1)
+                                      ? (a.case_skip < a.K ? a.case_skip : (a.K - 1))
+                                      : (use_profimoe ? a.profimoe_drop : 0);
+        if (n_drop > 0 && a.K > 1) {
+            for (int r = 0; r < n_drop; ++r) {
                 int   lo = -1;
                 float lv = 3.402823466e+38f;
                 for (int k = 0; k < a.K; ++k) {
@@ -441,14 +448,23 @@ Q4_DEV void q4k_ik2_route_case_skip(const q4_item & it, unsigned char * lds, con
                 }
                 if (lo >= 0) drop_mask |= (1u << lo);
             }
+            if (use_profimoe) {
+                float kept_sig = 0.0f;
+                for (int k = 0; k < a.K; ++k) {
+                    if ((drop_mask & (1u << k)) == 0u) kept_sig = kept_sig + sigs[k];
+                }
+                const float cov = kept_sig / (sig_sum + 1e-20f);
+                omr = 1.0f / (0.5f + 0.5f * cov);
+            }
         }
         if (a.skipped_mask != nullptr) *a.skipped_mask = drop_mask;
 
         const float inv = a.scale / (sig_sum + 1e-20f);
         for (int k = 0; k < a.K; ++k) {
-            const bool skip = ((drop_mask & (1u << k)) != 0u);
-            a.top_ids[k] = picks[k];
-            a.top_wts[k] = skip ? 0.0f : (sigs[k] * inv);
+            const bool  skip = ((drop_mask & (1u << k)) != 0u);
+            const float wk   = sigs[k] * inv;
+            a.top_ids[k]     = picks[k];
+            a.top_wts[k]     = skip ? 0.0f : (use_profimoe ? (wk * omr) : wk);
         }
     }
 }

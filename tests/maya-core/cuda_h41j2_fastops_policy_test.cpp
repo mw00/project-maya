@@ -219,15 +219,26 @@ void test_gpu_fast_ops(q4_dev_ops &ops, int dev, const q4_launch &launch) {
         cs.aux_out = reinterpret_cast<float *>(dmask); cs.sel_out = dsel; cs.wts_out = dwts;
         ops.ik2_ext(launch, cs);
 
-        std::vector<int32_t> hsel(K);
-        std::vector<float> hwts(K);
-        ops.copy(launch, hsel.data(), dsel, K * sizeof(int32_t));
-        ops.copy(launch, hwts.data(), dwts, K * sizeof(float));
+        q4a_ik2 pm{};
+        pm.op = q4_ik2_profimoe; pm.T = 1; pm.n_expert = E; pm.k_used = 8; pm.mode = 2;
+        pm.route_scale = 1.0f; pm.x = dlog; pm.y_in = dbias; pm.w = nullptr;
+        pm.aux_out = reinterpret_cast<float *>(dmask); pm.sel_out = dsel; pm.wts_out = dwts;
+        ops.ik2_ext(launch, pm);
+
+        std::vector<int32_t> hsel(8);
+        std::vector<float> hwts(8);
+        ops.copy(launch, hsel.data(), dsel, 8 * sizeof(int32_t));
+        ops.copy(launch, hwts.data(), dwts, 8 * sizeof(float));
         ops.sync(launch);
 
         bool found29 = false;
-        for (int k = 0; k < K; ++k) if (hsel[k] == 29) found29 = true;
-        check(found29 && hwts[0] > 0.0f, "q4_ik2_cape_pool & q4_ik2_case_skip dispatch cleanly on GPU");
+        int  zero_cnt = 0;
+        for (int k = 0; k < 8; ++k) {
+            if (hsel[k] == 29) found29 = true;
+            if (hwts[k] == 0.0f) ++zero_cnt;
+        }
+        check(found29 && zero_cnt == 2 && hwts[0] > 0.0f,
+              "q4_ik2_cape_pool, q4_ik2_case_skip & q4_ik2_profimoe dispatch cleanly on GPU");
 
         ops.release(dev, dlog, q4_mem::device);
         ops.release(dev, dbias, q4_mem::device);

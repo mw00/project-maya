@@ -21,6 +21,7 @@ namespace maya::exec {
 struct FastOpsConfig {
     int  ik2_cape_pool      = 0;     // MAYA_IK2_CAPE_POOL / IK2_CAPE_POOL (0 = off, >K = pool size)
     int  ik2_case_skip      = 0;     // MAYA_IK2_CASE_SKIP / IK2_CASE_SKIP (0 = off, 1..K-1)
+    int  ik2_profimoe       = 0;     // MAYA_IK2_PROFIMOE (0 = off, 1 -> drop 2 of 8, 2..4 = drop count)
     bool nc_seal4           = false; // MAYA_NC_SEAL4=1
     bool nc_q8_float_gemv   = true;  // MAYA_NC_Q8_FLOAT_GEMV (default on when eligible)
     bool ds4_sdot4_indexer  = true;  // MAYA_DS4_SDOT4_INDEXER (default on when arch supports sdot4)
