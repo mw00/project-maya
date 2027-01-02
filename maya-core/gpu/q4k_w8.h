@@ -4507,7 +4507,7 @@ Q4_DEV void q4k_nc_dsa_attn_split_part_body(const q4_item & it, const q4a_nc a) 
                 q4_sync(it);
 
                 const int32_t d_loc = w * 32;
-                const int32_t t_idx = slab * 2;
+                [[maybe_unused]] const int32_t t_idx = slab * 2;
 #    if defined(Q4_GPU_HIP)
                 Q4_UNROLL
                 for (int32_t ki = 0; ki < 2; ++ki) {

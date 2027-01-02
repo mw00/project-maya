@@ -7,8 +7,11 @@
 //   2. expert_pool should_trim_disk_mmap cross-platform isolation (!WIN32 -> false, WIN32 RAM thresholds)
 //   3. Windows DXGI / PDH local VRAM probe safe fallback on null/empty/bogus LUID and reserve clamping
 //   4. q4g_ctx cross-device non-portable host_pinned (hipHostMallocDefault) H2D/D2H/H2H & concurrent dual-GPU stress
+//   5. q4g_ctx pageable host slab bounce + q4_win_hip_d0_keepalive contracts
+//   6. q4g_ctx top-level GraphLaunch vs >64 KiB SDMA D2H / async H2D ordering contract (StepGraph::run_logits race)
 
 #include "gpu/q4_gpu.h"
+#include "gpu/q4a_norm.h"
 #include "q4_dev.h"
 #include "src/backend/client.h"
 
@@ -576,6 +579,98 @@ static void test_q4g_ctx_wddm_d0_idle_keepalive_contract(int gpu_count) {
 #endif
 }
 
+// -----------------------------------------------------------------------------
+// 6. Top-level GraphLaunch vs >64 KiB SDMA D2H / async H2D ordering contract
+// -----------------------------------------------------------------------------
+static void test_q4g_ctx_win_hip_graph_sdma_ordering_contract(int gpu_count) {
+    if (gpu_count < 1) {
+        return;
+    }
+    q4::gpu_backend_options opt{};
+    opt.devices    = {0};
+    opt.repeatable = false;
+    auto ops = q4::open_backend(maya_gpu_ops_v1(), opt);
+    if (!ops->info(0).graphs) {
+        return;
+    }
+
+    // Exercise StepGraph::run_logits pattern: async H2D (host_pinned -> device) -> 32-kernel GraphLaunch
+    // -> 512 KiB (>64 KiB SDMA threshold) async D2H (device -> host_pinned) -> sync across 16 steps.
+    constexpr int32_t kVocabFloats = 131072;  // 512 KiB (> 64 KiB ROCm/clr SDMA threshold)
+    constexpr size_t  kLogitsBytes = static_cast<size_t>(kVocabFloats) * sizeof(float);
+    constexpr int     kGraphNodes  = 32;
+    const q4_launch   l0{0, q4_queue_compute};
+    void * d_delta  = ops->alloc(0, kLogitsBytes, q4_mem::device);
+    void * h_delta  = ops->alloc(0, kLogitsBytes, q4_mem::host_pinned);
+    void * d_logits = ops->alloc(0, kLogitsBytes, q4_mem::device);
+    void * h_logits = ops->alloc(0, kLogitsBytes, q4_mem::host_pinned);
+    ops->fill(l0, d_delta, 0, kLogitsBytes);
+    ops->fill(l0, d_logits, 0, kLogitsBytes);
+    ops->sync(l0);
+
+    ops->graph_begin(l0);
+    {
+        q4a_elem cp{};
+        cp.op   = q4_elem_copy;
+        cp.a    = static_cast<const float *>(d_delta);
+        cp.lda  = kVocabFloats;
+        cp.y    = static_cast<float *>(d_logits);
+        cp.ldy  = kVocabFloats;
+        cp.rows = 1;
+        cp.n    = kVocabFloats;
+        ops->elem(l0, cp);
+
+        q4a_elem ad{};
+        ad.op   = q4_elem_add;
+        ad.a    = static_cast<const float *>(d_logits);
+        ad.lda  = kVocabFloats;
+        ad.b    = static_cast<const float *>(d_delta);
+        ad.ldb  = kVocabFloats;
+        ad.y    = static_cast<float *>(d_logits);
+        ad.ldy  = kVocabFloats;
+        ad.rows = 1;
+        ad.n    = kVocabFloats;
+        for (int k = 1; k < kGraphNodes; ++k) {
+            ops->elem(l0, ad);
+        }
+    }
+    const int gh = ops->graph_end(l0);
+    CHECK(gh >= 0, "captured 32-node 512 KiB logits update graph cleanly");
+
+    bool all_steps_exact = true;
+    for (int step = 1; step <= 16; ++step) {
+        float * hd = static_cast<float *>(h_delta);
+        for (int32_t i = 0; i < kVocabFloats; ++i) {
+            hd[i] = static_cast<float>(step) + static_cast<float>(i & 63) * 0.25f;
+        }
+        ops->copy(l0, d_delta, h_delta, kLogitsBytes);
+        ops->graph_launch(l0, gh);
+        ops->copy(l0, h_logits, d_logits, kLogitsBytes);
+        ops->sync(l0);
+
+        const float * got = static_cast<const float *>(h_logits);
+        for (int32_t idx = 0; idx < kVocabFloats; ++idx) {
+            const float expected = static_cast<float>(kGraphNodes) *
+                                   (static_cast<float>(step) + static_cast<float>(idx & 63) * 0.25f);
+            if (got[idx] != expected) {
+                all_steps_exact = false;
+                break;
+            }
+        }
+        if (!all_steps_exact) {
+            break;
+        }
+    }
+    CHECK(all_steps_exact,
+          "16-step H2D -> 32-node GraphLaunch -> 512 KiB SDMA D2H sequence produced exact logits across all 131072 floats");
+
+    ops->graph_free(gh);
+    ops->release(0, h_logits, q4_mem::host_pinned);
+    ops->release(0, d_logits, q4_mem::device);
+    ops->release(0, h_delta, q4_mem::host_pinned);
+    ops->release(0, d_delta, q4_mem::device);
+}
+
 }  // namespace
 
 int main() {
@@ -591,6 +686,7 @@ int main() {
         test_q4g_ctx_cross_device_host_pinned_copy(gpu_count);
         test_q4g_ctx_pageable_host_and_idle_pagetab_copy(gpu_count);
         test_q4g_ctx_wddm_d0_idle_keepalive_contract(gpu_count);
+        test_q4g_ctx_win_hip_graph_sdma_ordering_contract(gpu_count);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "EXCEPTION: %s\n", e.what());
         return 1;

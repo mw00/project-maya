@@ -395,34 +395,69 @@ class dev_backend final : public q4::backend {
         // RDNA 3+ cards (gfx11+ and not integrated), keeping RDNA 1/2 (gfx10*) and integrated APUs off unless
         // overridden by MAYA_Q4_GPU_GRAPHS. Keeping this per-device lets heterogeneous HIP splits (e.g. integrated
         // APU + discrete RDNA 3) use HIP graphs on the discrete card without forcing them onto the APU.
-        auto hip_graphs_default = [this](const q4_dev_info & di) -> bool {
-            if (di.backend != "hip" || di.arch.rfind("gfx1", 0) != 0) {
+        auto hip_graphs_default = [](const q4_dev_info & di, int n_dev) -> bool {
+            if (di.backend != "hip") {
                 return true;
             }
 #if defined(_WIN32)
             // Windows WDDM AMD HIP (amdhip64_7.dll): hipGraphLaunch exhibits command-buffer replay
             // races across multi-GPU fences, host-RAM expert swap-in, and gfx1151 temp > 0 sampling
-            // (#2470); keep graphs off by default on Windows HIP unless overridden via MAYA_Q4_GPU_GRAPHS=1.
-            if (n_dev_ >= 1) {
-                return false;
+            // (#2470); keep graphs off by default on Windows HIP unless overridden via
+            // MAYA_Q4_GPU_GRAPH=1 / MAYA_Q4_GPU_GRAPHS=1.
+            (void) n_dev;
+            return false;
+#else
+            if (di.arch.rfind("gfx1", 0) != 0) {
+                return true;
             }
-#endif
             if (di.integrated) {
-                return n_dev_ == 1 && di.arch.compare(0, 7, "gfx1151") == 0;
+                return n_dev == 1 && di.arch.compare(0, 7, "gfx1151") == 0;
             }
             return di.arch.size() >= 5 && di.arch.rfind("gfx10", 0) != 0 &&
                    di.arch[4] >= '1' && di.arch[4] <= '9';
+#endif
         };
-        const char * graphs_env = std::getenv("MAYA_Q4_GPU_GRAPHS");
+        const char * graphs_env = std::getenv("MAYA_Q4_GPU_GRAPH");
+        if (graphs_env == nullptr || graphs_env[0] == '\0') {
+            graphs_env = std::getenv("MAYA_Q4_GPU_GRAPHS");
+        }
+        auto parse_graphs_override = [](const char * v, bool fallback) -> bool {
+            if (v == nullptr || v[0] == '\0') {
+                return fallback;
+            }
+            auto ieq = [](const char * a, const char * b) noexcept -> bool {
+                while (*a && *b) {
+                    unsigned char ca = static_cast<unsigned char>(*a++);
+                    unsigned char cb = static_cast<unsigned char>(*b++);
+                    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+                    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+                    if (ca != cb) {
+                        return false;
+                    }
+                }
+                return *a == '\0' && *b == '\0';
+            };
+            if (std::strcmp(v, "0") == 0 || ieq(v, "off") || ieq(v, "false") || ieq(v, "no")) {
+                return false;
+            }
+            if (std::strcmp(v, "1") == 0 || ieq(v, "on") || ieq(v, "true") || ieq(v, "yes")) {
+                return true;
+            }
+            char * endp = nullptr;
+            const long n = std::strtol(v, &endp, 10);
+            if (endp != v && *endp == '\0') {
+                return n != 0;
+            }
+            return fallback;
+        };
         for (int d = 0; d < n_dev_; ++d) {
             const q4_dev_info & di = dis[(size_t) d];
             // DMA destinations depend on live slot page assignments and the append's absolute offset.
             if (opt.kv_resident && opt.kv_host_dma) {
                 parts_[(size_t) d].graphs = false;
-            } else if (graphs_env != nullptr) {
-                parts_[(size_t) d].graphs = di.graphs && std::atoi(graphs_env) != 0;
             } else {
-                parts_[(size_t) d].graphs = di.graphs && hip_graphs_default(di);
+                parts_[(size_t) d].graphs = di.graphs &&
+                                            parse_graphs_override(graphs_env, hip_graphs_default(di, n_dev_));
             }
         }
 
