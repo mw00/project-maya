@@ -1,4 +1,6 @@
 // Project Maya - qwen4moe
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/test-runner.md
 //
 // The conversation state of the protocol loop (maya-core/q4_convo.h), driven as q4_serve drives it:
 //   - the restore points' kinds: len - 1, the root (the second turn token, or `shared=`), the last turn token,
@@ -18,9 +20,11 @@
 // and the exit code is CTest's skip code (77), not a pass.
 
 #include "q4_backend.h"
+#include "q4_check.h"
 #include "q4_convo.h"
 #include "q4_fake_backend.h"
 #include "q4_model.h"
+#include "src/exec/inspect.h"
 
 #include <algorithm>
 #include <chrono>
@@ -30,8 +34,10 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -680,6 +686,381 @@ void test_file() {
     CHECK(q4::crc32_of((const uint8_t *) "123456789", 9) == 0xCBF43926u);  // the standard check value
 }
 
+// --- the shared directory store ------------------------------------------------------------------------------------
+
+std::vector<std::filesystem::path> entry_files(const std::filesystem::path & root) {
+    std::vector<std::filesystem::path> out;
+    std::error_code                    ec;
+    if (!std::filesystem::is_directory(root, ec)) {
+        return out;
+    }
+    std::filesystem::recursive_directory_iterator it(
+        root, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::recursive_directory_iterator end;
+    while (!ec && it != end) {
+        if (it->is_regular_file(ec) && it->path().extension() == ".q4ce") {
+            out.push_back(it->path());
+        }
+        it.increment(ec);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+uint64_t tree_bytes(const std::filesystem::path & root) {
+    uint64_t      total = 0;
+    std::error_code ec;
+    std::filesystem::recursive_directory_iterator it(
+        root, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::recursive_directory_iterator end;
+    while (!ec && it != end) {
+        if (it->is_regular_file(ec)) {
+            const uint64_t sz = (uint64_t) std::filesystem::file_size(it->path(), ec);
+            if (!ec) total += sz;
+        }
+        it.increment(ec);
+    }
+    return total;
+}
+
+void test_slot_env() {
+    std::map<std::string, std::string> env;
+    auto getter = [&](const char * k) -> const char * {
+        auto it = env.find(k ? k : "");
+        return it == env.end() ? nullptr : it->second.c_str();
+    };
+    auto cfg = q4::resolve_slot_env("def.slots", nullptr, getter);
+    CHECK(cfg.dir.empty() && !cfg.dir_from_env && cfg.dir_mib == 16384 && cfg.dir_entries == 256);
+    env["MAYA_Q4_SLOT_DIR"] = "q4dir";
+    env["MAYA_Q4_SLOT_DIR_MIB"] = "4096";
+    env["MAYA_Q4_SLOT_DIR_ENTRIES"] = "7";
+    cfg = q4::resolve_slot_env("def.slots", nullptr, getter);
+    CHECK(cfg.dir == "q4dir" && cfg.dir_from_env && cfg.dir_mib == 4096 && cfg.dir_entries == 7);
+    env["MAYA_NC_SLOT_DIR"] = "ncdir";
+    env["MAYA_NC_SLOT_DIR_MIB"] = "8192";
+    env["MAYA_NC_SLOT_DIR_ENTRIES"] = "0";
+    cfg = q4::resolve_slot_env("def.slots", nullptr, getter);
+    CHECK(cfg.dir == "ncdir" && cfg.dir_mib == 8192 && cfg.dir_entries == 0);
+    // empty NC aliases fall back to Q4
+    env["MAYA_NC_SLOT_DIR"] = "";
+    env["MAYA_NC_SLOT_DIR_MIB"] = "";
+    env["MAYA_NC_SLOT_DIR_ENTRIES"] = "";
+    cfg = q4::resolve_slot_env("def.slots", nullptr, getter);
+    CHECK(cfg.dir == "q4dir" && cfg.dir_mib == 4096 && cfg.dir_entries == 7);
+}
+
+void test_dir() {
+    const std::filesystem::path base = scratch() / "dir";
+    std::error_code             ec;
+    std::filesystem::remove_all(base, ec);
+    const std::filesystem::path dir = base / "share";
+
+    fake_backend::options bo;
+    bo.n_vocab = V;
+    q4::convo_options o = keep_opts();
+    o.dir              = utf8(dir);
+    o.file             = "";
+    o.key              = "dir-key 1";
+    const ids_t a1 = cat({TURN}, run_of(110, 40));
+    const ids_t b1 = cat({TURN}, run_of(111, 30));
+    answer      ra, rb;
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, o, quiet());
+        cv.load();
+        ra = ask(be, cv, a1, 5);
+        rb = ask(be, cv, b1, 5);
+        CHECK(cv.kept() == 1);
+        cv.save();
+    }
+    auto files = entry_files(dir);
+    CHECKF(files.size() == 2, "%zu directory entries after save", files.size());
+
+    auto restart_dir = [&](const q4::convo_options & oo, std::vector<std::string> * lines,
+                           size_t * kept) -> std::pair<int64_t, int64_t> {
+        fake_backend be(bo);
+        std::vector<std::string> dummy;
+        q4::convo cv(be, oo, into(lines ? *lines : dummy));
+        cv.load();
+        if (kept) *kept = cv.kept();
+        const ids_t f1 = cat(cat(a1, head(ra.T, 4)), run_of(112, 3));
+        answer      x  = ask(be, cv, f1, 3);
+        consistent(be, cv, f1, x, "directory restart");
+        const ids_t f2 = cat(cat(b1, head(rb.T, 4)), run_of(113, 3));
+        answer      y  = ask(be, cv, f2, 3);
+        consistent(be, cv, f2, y, "directory restart");
+        return std::make_pair(x.reused, y.reused);
+    };
+
+    size_t kept = 0;
+    std::vector<std::string> lines;
+    auto r = restart_dir(o, &lines, &kept);
+    CHECK(kept == 2);
+    CHECKF(r.first == (int64_t) a1.size() + 4 && r.second == (int64_t) b1.size() + 4,
+           "directory reused %lld, %lld", (long long) r.first, (long long) r.second);
+    CHECK(has_line(lines, "read 2"));
+
+    // keep_max=1 still reads the live + kept limit as the file store does
+    q4::convo_options o1 = o;
+    o1.keep_max          = 1;
+    r = restart_dir(o1, nullptr, &kept);
+    CHECK(kept == 2);
+
+    // a different identity key sees nothing in the same directory
+    q4::convo_options o2 = o;
+    o2.key              = "dir-key 2";
+    r = restart_dir(o2, &lines, &kept);
+    CHECK(kept == 0 && r.first == 0 && r.second == 0);
+
+    // transfer the directory (simulating another host with the same model/config)
+    const std::filesystem::path moved = base / "share-copy";
+    std::filesystem::copy(dir, moved, std::filesystem::copy_options::recursive |
+                                          std::filesystem::copy_options::overwrite_existing, ec);
+    CHECK(!ec);
+    q4::convo_options om = o;
+    om.dir              = utf8(moved);
+    lines.clear();
+    r = restart_dir(om, &lines, &kept);
+    CHECK(kept == 2);
+    CHECKF(r.first == (int64_t) a1.size() + 4 && r.second == (int64_t) b1.size() + 4,
+           "copied directory reused %lld, %lld", (long long) r.first, (long long) r.second);
+
+    // two models share one directory and each keeps its own cache
+    const std::filesystem::path cross = base / "cross";
+    q4::convo_options oa = keep_opts();
+    oa.dir              = utf8(cross);
+    oa.key              = "model-A";
+    q4::convo_options ob = oa;
+    ob.key              = "model-B";
+    const ids_t c1 = cat({TURN}, run_of(120, 40));
+    const ids_t c2 = cat({TURN}, run_of(121, 30));
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, oa, quiet());
+        ask(be, cv, a1, 5);
+        ask(be, cv, b1, 5);
+        cv.save();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, ob, quiet());
+        ask(be, cv, c1, 5);
+        ask(be, cv, c2, 5);
+        cv.save();
+    }
+    CHECK(entry_files(cross).size() == 4);
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, oa, quiet());
+        cv.load();
+        CHECK(cv.kept() == 2);
+    }
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, ob, quiet());
+        cv.load();
+        CHECK(cv.kept() == 2);
+    }
+
+    // global entry cap across models: oldest entries are evicted first
+    const std::filesystem::path capdir = base / "cap-entries";
+    q4::convo_options ca = keep_opts();
+    ca.dir              = utf8(capdir);
+    ca.key              = "model-A";
+    ca.dir_entries      = 3;
+    q4::convo_options cb = ca;
+    cb.key              = "model-B";
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, ca, quiet());
+        ask(be, cv, a1, 5);
+        ask(be, cv, b1, 5);
+        cv.save();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, cb, quiet());
+        ask(be, cv, c1, 5);
+        ask(be, cv, c2, 5);
+        cv.save();
+    }
+    CHECKF(entry_files(capdir).size() == 3, "%zu entries under cap 3", entry_files(capdir).size());
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, ca, quiet());
+        cv.load();
+        CHECK(cv.kept() == 1);  // A's live entry survives; its older kept entry was evicted
+    }
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, cb, quiet());
+        cv.load();
+        CHECK(cv.kept() == 2);  // B's entries are newest and survive
+    }
+
+    // global byte cap across models: old model A is evicted to fit model B's two entries
+    const std::filesystem::path measure = base / "measure-B";
+    q4::convo_options mb = keep_opts();
+    mb.dir              = utf8(measure);
+    mb.key              = "model-B";
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, mb, quiet());
+        ask(be, cv, c1, 5);
+        ask(be, cv, c2, 5);
+        cv.save();
+    }
+    const uint64_t b_total = tree_bytes(measure);
+    CHECK(b_total > 0);
+    const std::filesystem::path bcapdir = base / "cap-bytes";
+    q4::convo_options bca = keep_opts();
+    bca.dir              = utf8(bcapdir);
+    bca.key              = "model-A";
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, bca, quiet());
+        ask(be, cv, a1, 5);
+        ask(be, cv, b1, 5);
+        cv.save();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    q4::convo_options bcb = keep_opts();
+    bcb.dir              = utf8(bcapdir);
+    bcb.key              = "model-B";
+    bcb.dir_bytes        = b_total;
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, bcb, quiet());
+        ask(be, cv, c1, 5);
+        ask(be, cv, c2, 5);
+        cv.save();
+    }
+    CHECKF(tree_bytes(bcapdir) <= b_total, "directory bytes %llu over cap %llu",
+           (unsigned long long) tree_bytes(bcapdir), (unsigned long long) b_total);
+    CHECK(entry_files(bcapdir).size() == 2);
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, bcb, quiet());
+        cv.load();
+        CHECK(cv.kept() == 2);
+    }
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, bca, quiet());
+        cv.load();
+        CHECK(cv.kept() == 0);
+    }
+
+    // damaged entry is skipped, the others in the directory are read
+    const std::filesystem::path bad_dir = base / "bad";
+    q4::convo_options oo = keep_opts();
+    oo.dir              = utf8(bad_dir);
+    oo.key              = "bad-key";
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, oo, quiet());
+        ask(be, cv, a1, 5);
+        cv.save();
+    }
+    auto dfiles = entry_files(bad_dir);
+    CHECK(dfiles.size() == 1);
+    if (dfiles.size() == 1) {
+        const std::vector<uint8_t> good = slurp(dfiles[0]);
+        CHECKF(good.size() > 32, "entry too small");
+        std::vector<uint8_t> bad = good;
+        bad.back() ^= 0x5a;
+        spit(dfiles[0], bad);
+        lines.clear();
+        {
+            fake_backend be(bo);
+            q4::convo    cv(be, oo, into(lines));
+            cv.load();
+            CHECK(cv.kept() == 0);
+        }
+        CHECK(has_line(lines, "not read"));
+        spit(dfiles[0], std::vector<uint8_t>(good.begin(), good.begin() + (ptrdiff_t) (good.size() / 2)));
+        lines.clear();
+        {
+            fake_backend be(bo);
+            q4::convo    cv(be, oo, into(lines));
+            cv.load();
+            CHECK(cv.kept() == 0);
+        }
+        CHECK(has_line(lines, "not read"));
+    }
+
+    // concurrent writers to one namespace: unique temp files, both records survive
+    const std::filesystem::path conc = base / "concurrent";
+    q4::convo_options co = keep_opts();
+    co.dir              = utf8(conc);
+    co.key              = "concurrent-key";
+    auto writer = [&](uint64_t seed) {
+        fake_backend::options bx;
+        bx.n_vocab = V;
+        fake_backend be(bx);
+        q4::convo    cv(be, co, quiet());
+        ask(be, cv, cat({TURN}, run_of(seed, 30)), 4);
+        cv.save();
+    };
+    std::thread t1(writer, 130), t2(writer, 131);
+    t1.join();
+    t2.join();
+    CHECK(entry_files(conc).size() == 2);
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, co, quiet());
+        cv.load();
+        CHECK(cv.kept() == 2);
+    }
+    std::filesystem::remove_all(base, ec);
+}
+
+// --- the shared directory's portable identity --------------------------------------------------------------------
+
+// Two identical local copies at different paths/inodes must share the directory namespace; approved
+// members use their SHA-256, unapproved local files the host-independent content sample.
+void test_portable_identity() {
+    const std::string path = "bench/qwen4moe/q4tiny-full.gguf";
+    std::error_code   ec;
+    if (!std::filesystem::exists(path, ec)) {
+        std::printf("portable id %s is absent (tools/qwen4/make_tiny_gguf.py writes it): skipped\n", path.c_str());
+        g_skipped = true;
+        return;
+    }
+    const std::filesystem::path base = scratch() / "portable";
+    std::filesystem::remove_all(base, ec);
+    const std::filesystem::path a = base / "a" / "q4tiny-full.gguf";
+    const std::filesystem::path b = base / "b" / "q4tiny-full.gguf";
+    const std::filesystem::path c = base / "c" / "q4tiny-full.gguf";
+    std::filesystem::create_directories(a.parent_path(), ec);
+    std::filesystem::create_directories(b.parent_path(), ec);
+    std::filesystem::create_directories(c.parent_path(), ec);
+    const std::vector<uint8_t> bytes = slurp(path);
+    spit(a, bytes);
+    spit(b, bytes);
+    std::vector<uint8_t> changed = bytes;
+    changed.back() ^= 0x5a;
+    spit(c, changed);
+    const auto va = q4::check::verify_local_model_files(utf8(a), {}, "", "", "");
+    const auto vb = q4::check::verify_local_model_files(utf8(b), {}, "", "", "");
+    const auto vc = q4::check::verify_local_model_files(utf8(c), {}, "", "", "");
+    CHECKF(va.ok && vb.ok && vc.ok, "verify copies: %s / %s / %s", va.error.c_str(), vb.error.c_str(),
+           vc.error.c_str());
+    if (va.ok && vb.ok && vc.ok) {
+        const std::string pa = maya::exec::compute_verified_saved_state_identity(va, false, nullptr, true);
+        const std::string pb = maya::exec::compute_verified_saved_state_identity(vb, false, nullptr, true);
+        const std::string pc = maya::exec::compute_verified_saved_state_identity(vc, false, nullptr, true);
+        const std::string la = maya::exec::compute_verified_saved_state_identity(va, false);
+        const std::string lb = maya::exec::compute_verified_saved_state_identity(vb, false);
+        CHECK(pa.size() == 64 && pa == pb);
+        CHECK(pa != pc);
+        CHECK(la != lb);
+    }
+    std::filesystem::remove_all(base, ec);
+}
+
 // --- the CPU reference: bit for bit ------------------------------------------------------------------------------
 
 std::vector<float> fresh(q4::backend & be, const ids_t & ids) {
@@ -840,6 +1221,7 @@ int main() {
     const part parts[] = {
         {"kinds", test_kinds},   {"budget peak", test_budget_peak}, {"kept", test_kept},
         {"pause keep", test_pause_keep}, {"long answer", test_long_answer}, {"file", test_file},
+        {"slot env", test_slot_env}, {"dir", test_dir}, {"portable id", test_portable_identity},
         {"cold", test_cold},
         {"cpu full", [] { test_cpu("full"); }},  {"cpu split", [] { test_cpu("split"); }},
         {"cpu sparse", [] { test_cpu("sparse"); }}, {"cpu wide", [] { test_cpu("wide"); }},

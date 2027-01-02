@@ -1,4 +1,6 @@
 // Project Maya - Maya-Core
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/modules.md
 //
 // The conversation state of the protocol loop (docs/maya-core/PROTOCOL.md section 7): what one backend sequence holds,
 // the restore points taken over it, the conversations set aside, and the file they are kept in across starts.
@@ -103,10 +105,15 @@ struct slot_env_config {
     int64_t     file_mib      = 16384;  // MAYA_NC_SLOT_FILE_MIB / MAYA_Q4_SLOT_FILE_MIB (1..2^40, default 16384)
     std::string file;                   // MAYA_NC_SLOT_FILE / MAYA_Q4_SLOT_FILE (default: default_file)
     bool        file_from_env = false;
+    std::string dir;                    // MAYA_NC_SLOT_DIR / MAYA_Q4_SLOT_DIR: shared directory store (overrides file)
+    bool        dir_from_env  = false;
+    int64_t     dir_mib       = 16384;  // MAYA_NC_SLOT_DIR_MIB / MAYA_Q4_SLOT_DIR_MIB (1..2^40, default 16384)
+    int64_t     dir_entries   = 256;    // MAYA_NC_SLOT_DIR_ENTRIES / MAYA_Q4_SLOT_DIR_ENTRIES (0: no limit, default 256)
 };
 
-// Resolves all 6 slot-parking env vars with MAYA_NC_SLOT_* preferred over MAYA_Q4_SLOT_*
-// (matching docs/SETTINGS.md and src/nemochonk/nc_main.cpp), enforcing [lo, hi] range bounds.
+// Resolves the slot-parking env vars (KEEP/CAP/MIN/MIB/FILE/FILE_MIB and directory mode
+// DIR/DIR_MIB/DIR_ENTRIES) with MAYA_NC_SLOT_* preferred over MAYA_Q4_SLOT_* (matching
+// docs/SETTINGS.md and src/nemochonk/nc_main.cpp), enforcing [lo, hi] range bounds.
 // `getenv_fn` defaults to std::getenv when empty (injectable for deterministic tests).
 slot_env_config resolve_slot_env(const std::string & default_file,
                                  const std::function<void(const std::string &)> & warn = nullptr,
@@ -121,10 +128,13 @@ struct convo_options {
     uint64_t keep_bytes    = UINT64_MAX;  // what they may hold together in RAM
     int64_t  keep_min      = 1024;        // the shortest conversation set aside (inputs)
     std::string file;                     // the kept conversations' file ("" : none)
-    std::string key;                      // the model/engine identity a file must carry
+    std::string dir;                      // shared directory store (non-empty: overrides file)
+    std::string key;                      // the model/engine identity a file or directory namespace must carry
     std::string projector_key;            // vision projector identity ("none" when text-only)
     uint32_t n_vocab       = 0;           // vocabulary range bound (0: use backend::info().n_vocab)
-    uint64_t file_bytes    = UINT64_MAX;  // the most the file may hold
+    uint64_t file_bytes    = UINT64_MAX;  // the most the file (or one directory entry) may hold
+    uint64_t dir_bytes     = UINT64_MAX;  // directory-wide cap across all models (directory mode)
+    uint64_t dir_entries   = 0;           // directory-wide entry count cap (0: no limit, directory mode)
 };
 
 // The server's restore positions for one prompt (7.4); -1: none.

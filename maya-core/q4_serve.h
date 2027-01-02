@@ -1,4 +1,6 @@
 // Project Maya - Maya-Core
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/modules.md
 //
 // The engine's side of Maya's stdio protocol, as docs/maya-core/PROTOCOL.md describes it (written from that document;
 // section numbers below are its sections). One conversation at a time unless `parallel` is above 1: then READY carries
@@ -127,10 +129,13 @@ struct serve_options {
     uint64_t             keep_bytes     = UINT64_MAX;  // the RAM they may hold together
     int64_t              keep_min       = 1024;  // the shortest conversation set aside (tokens)
     std::string          keep_file;              // where they are written at the end and read at the start ("": none)
-    std::string          keep_key;               // the identity that file must carry (engine, model, settings)
+    std::string          keep_dir;               // shared directory cache (non-empty: overrides keep_file)
+    std::string          keep_key;               // the identity that file/directory namespace must carry (engine, model, settings)
     std::string          keep_projector_key;     // vision projector identity ("none" when text-only, H41b)
     uint32_t             keep_n_vocab    = 0;    // vocabulary range bound for parked history checks (H41b)
-    uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file may hold
+    uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file (or one directory entry) may hold
+    uint64_t             keep_dir_bytes  = UINT64_MAX;  // directory-wide cap across all models (directory mode)
+    uint64_t             keep_dir_entries = 0;          // directory-wide entry cap (0: no limit, directory mode)
     bool                 no_reuse       = false;  // every prompt is read from 0 (MAYA_Q4_NO_REUSE: cold measurements;
                                                  // state, restore points and kept conversations are still kept)
     bool                 prefix_sharing = true;  // cross-slot shared PrefixBlockPool attachment under --parallel > 1

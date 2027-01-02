@@ -4313,8 +4313,43 @@ std::string detect_host_runtime_version(const std::string &backend) {
 #endif
 }
 
-static std::string verified_member_fingerprint(const q4::h3::verified_shard_member &m) {
+// A host-independent fallback for unapproved local files whose verified members carry no full
+// SHA-256: small files are hashed whole; larger ones hash a fixed set of evenly spaced 64 KiB
+// windows plus the file size. Two hosts with the same file get the same fingerprint even though
+// device/inode/mtime differ; approved releases keep their full SHA-256.
+static std::string verified_member_portable_sample(const q4::h3::verified_shard_member &m) {
+    if (!m.handle || !m.handle->valid() || m.size == 0u) return {};
+    const uint64_t full_limit = 16ull << 20;
+    const uint64_t win        = 64ull << 10;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    if (m.size <= full_limit) {
+        ranges.emplace_back(0u, m.size);
+    } else {
+        const uint64_t samples = 16u;
+        for (uint64_t i = 0; i < samples; ++i) {
+            const uint64_t off = (m.size - win) * i / (samples - 1u);
+            ranges.emplace_back(off, win);
+        }
+    }
+    std::string manifest = "sample-v1|" + std::to_string(m.size);
+    for (const auto &r : ranges) {
+        std::vector<uint8_t> bytes;
+        std::string          err;
+        if (!q4::check::read_verified_handle_range(*m.handle, m.size, r.first, r.second, bytes, err)) {
+            return {};
+        }
+        manifest += "|" + std::to_string(r.first) + ":" + std::to_string(r.second) + ":" +
+                    q4::check::sha256_hex(bytes.data(), bytes.size());
+    }
+    return "sample-v1:" + q4::check::sha256_hex(manifest.data(), manifest.size());
+}
+
+static std::string verified_member_fingerprint(const q4::h3::verified_shard_member &m,
+                                               bool portable_fallback = false) {
     if (!m.sha256.empty()) return m.sha256;
+    if (portable_fallback) {
+        if (const std::string sampled = verified_member_portable_sample(m); !sampled.empty()) return sampled;
+    }
     if (!m.identity.valid) return {};
     return "meta:" + std::to_string(static_cast<unsigned long long>(m.identity.dev_or_vol)) + ":" +
            std::to_string(static_cast<unsigned long long>(m.identity.ino_or_idx)) + ":" +
@@ -5413,7 +5448,8 @@ void parse_module_backend_description(const std::string &desc,
 
 std::string compute_verified_saved_state_identity(const q4::h3::verified_shard_set &verified,
                                                   bool include_mtp,
-                                                  uint64_t *total_bytes_out) {
+                                                  uint64_t *total_bytes_out,
+                                                  bool portable_fallback) {
     if (total_bytes_out) *total_bytes_out = 0u;
     if (!verified.ok || verified.members.empty()) return "0";
     std::vector<const q4::h3::verified_shard_member *> picked;
@@ -5448,13 +5484,14 @@ std::string compute_verified_saved_state_identity(const q4::h3::verified_shard_s
         blob += std::to_string(m->role.size()) + ":" + m->role + "|" +
                 std::to_string(m->rel_path.size()) + ":" + m->rel_path + "|" +
                 std::to_string(m->shard_ordinal) + "/" + std::to_string(m->shard_count) + "|" +
-                std::to_string(m->size) + "|" + verified_member_fingerprint(*m) + "\n";
+                std::to_string(m->size) + "|" + verified_member_fingerprint(*m, portable_fallback) + "\n";
     }
     if (total_bytes_out) *total_bytes_out = sum_bytes;
     return q4::check::sha256_hex(blob.data(), blob.size());
 }
 
-std::string compute_verified_projector_identity(const q4::h3::verified_shard_set &verified) {
+std::string compute_verified_projector_identity(const q4::h3::verified_shard_set &verified,
+                                                bool portable_fallback) {
     if (!verified.ok || verified.members.empty()) return "none";
     std::vector<const q4::h3::verified_shard_member *> projs;
     for (const auto &m : verified.members) {
@@ -5469,7 +5506,7 @@ std::string compute_verified_projector_identity(const q4::h3::verified_shard_set
     uint64_t sum_bytes = 0u;
     for (const auto *m : projs) {
         sum_bytes += m->size;
-        blob += std::to_string(m->size) + "|" + verified_member_fingerprint(*m) + "\n";
+        blob += std::to_string(m->size) + "|" + verified_member_fingerprint(*m, portable_fallback) + "\n";
     }
     return "mmproj|" + std::to_string(static_cast<unsigned long long>(sum_bytes)) + "|" +
            q4::check::sha256_hex(blob.data(), blob.size());
