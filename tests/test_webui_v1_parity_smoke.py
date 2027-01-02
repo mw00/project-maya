@@ -186,6 +186,10 @@ _FAMILY_GGUF_META: Dict[str, Dict[str, Any]] = {
 }
 
 
+def _family_config_name(model: str) -> str:
+    return f"maya-{model}.json"
+
+
 def _stage_six_family_configs(root: Path) -> Dict[str, Path]:
     """Create managed configs + synthetic GGUF/mmproj/ablate/drafter assets for all 6 families."""
     configs_dir = root / "configs"
@@ -218,7 +222,7 @@ def _stage_six_family_configs(root: Path) -> Dict[str, Path]:
             )
             cfg["draft_model_path"] = str(drafter_file)
 
-        cfg_path = configs_dir / f"maya-{model}.json"
+        cfg_path = configs_dir / _family_config_name(model)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         paths[model] = cfg_path
     return paths
@@ -637,13 +641,13 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                         # Open Models page, click "Switch to this" on the family's card, and confirm.
                         browser.eval_js("location.hash = '#models'; window.dispatchEvent(new HashChangeEvent('hashchange'));", await_promise=False)
                         browser.wait_for(
-                            f"[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes('maya-{family}.json'))",
-                            desc=f"model card maya-{family}.json",
+                            f"[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes({json.dumps(cfg_paths[family].name)}))",
+                            desc=f"model card {cfg_paths[family].name}",
                         )
                         clicked = browser.eval_js(
                             f"""(() => {{
                                 const card = [...document.querySelectorAll('.mdl-card')]
-                                    .find(c => c.textContent.includes('maya-{family}.json'));
+                                    .find(c => c.textContent.includes({json.dumps(cfg_paths[family].name)}));
                                 const btn = card && [...card.querySelectorAll('button')]
                                     .find(b => b.textContent.includes('Switch to this'));
                                 if (!btn) return false;
@@ -656,7 +660,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                         browser.wait_for("!!document.querySelector('.dialog .btn--primary')", desc=f"confirm switch {family}")
                         browser.eval_js("document.querySelector('.dialog .btn--primary').click()", await_promise=False)
                         browser.wait_for(
-                            f"window.maya && window.maya.S && window.maya.S.health && window.maya.S.health.model === {json.dumps(family)} && [...document.querySelectorAll('.mdl-card.is-running')].some(c => c.textContent.includes('maya-{family}.json'))",
+                            f"window.maya && window.maya.S && window.maya.S.health && window.maya.S.health.model === {json.dumps(family)} && [...document.querySelectorAll('.mdl-card.is-running')].some(c => c.textContent.includes({json.dumps(cfg_paths[family].name)}))",
                             desc=f"{family} active health & running card",
                         )
                         # Return to Chat view to check thinking levels for this family.
@@ -730,7 +734,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                     ok = browser.eval_js(
                         f"""(() => {{
                             const card = [...document.querySelectorAll('.mdl-card')]
-                                .find(c => c.textContent.includes('maya-{family_id}.json'));
+                                .find(c => c.textContent.includes({json.dumps(cfg_paths[family_id].name)}));
                             const btn = card && [...card.querySelectorAll('button')]
                                 .find(b => b.textContent.includes('Engine settings'));
                             if (!btn) return false;
@@ -1121,7 +1125,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                     "(document.querySelector('.side__foot')?.textContent || '').includes('32K context')",
                     desc="initial sidebar 32K context",
                 )
-                q4_cfg_name = "maya-" + "qwen4moe.json"
+                q4_cfg_name = _family_config_name("qwen4moe")
                 browser1.wait_for(
                     f"[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes({json.dumps(q4_cfg_name)}) && c.textContent.includes('Engine settings'))",
                     desc="phase1 qwen4moe card rendered",
@@ -1243,7 +1247,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                 _assert_all_four_surfaces(browser2, family_file=q4_cfg_name, short_ctx="128K", full_tokens="131,072")
 
                 # Switch to ds4 (settings.ctx_max = 65536) and verify 65536 is used, NOT clobbered to 131072 or 32768.
-                ds4_cfg_name = "maya-" + "ds4.json"
+                ds4_cfg_name = _family_config_name("ds4")
                 browser2.eval_js("location.hash = '#models'; window.dispatchEvent(new HashChangeEvent('hashchange'));", await_promise=False)
                 browser2.wait_for(
                     f"[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes({json.dumps(ds4_cfg_name)}))",
