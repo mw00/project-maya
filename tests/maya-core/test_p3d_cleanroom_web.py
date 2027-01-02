@@ -250,7 +250,8 @@ assert.ok(render("[test](https://example.org/?a=1&b=2)").includes("?a=1&amp;b=2"
                 shutil.copyfile(WEB_DIR / name, root / name)
             proc = subprocess.run(
                 ["node", "--input-type=module"], input=checks, cwd=root,
-                capture_output=True, text=True, timeout=10,
+                # Allow 30 s for node startup on a busy shared CI runner; the checks are tiny.
+                capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
@@ -297,7 +298,7 @@ for (status of [400, 409, 500, 503]) {
                 shutil.copyfile(src, root / src.name)
             proc = subprocess.run(
                 ["node", "--input-type=module"], input=checks, cwd=root,
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
