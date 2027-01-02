@@ -37,7 +37,8 @@ enum q4_nc_op : int32_t {
     q4_nc_seal4_unpack      = 17,
     q4_nc_seal4_dot         = 18,
     q4_nc_q8_float_gemv     = 19,
-    q4_nc_dhead_put_q8      = 20
+    q4_nc_dhead_put_q8      = 20,
+    q4_nc_q8_p4_gemm        = 21   // CUDA sm_61..69 only: w_d (Q8_0), x [T][n_in], out [T][n_out]
 };
 
 struct q4a_nc {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // gpu/q4g_p4.cu - Dedicated Pascal (sm_61..69) CUDA compilation unit.
@@ -15,6 +16,7 @@
 #include "q4k_fitq_rot_a8.h"
 #include "q4k_head_p4.h"
 #include "q4k_i8g128_p4.h"
+#include "q4k_nc_q8_p4.h"
 #include "q4k_qsa_p4.h"
 
 #include <algorithm>
@@ -38,6 +40,11 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_i8_p4_nt, 2) q4g_p4_i8g128_gemm_entry(const
 __global__ void Q4_LAUNCH_BOUNDS(q4k_i8_p4_nt, 2) q4g_p4_i8g128_hc_mix4_entry(const q4a_i8g128_imma_hc_mix4 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_i8g128_p4_hc_mix4<q4k_i8_p4_nt>(q4_item(), lds, a);
+}
+
+template <int RM, int PN>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_nc_q8_p4_nt) q4g_p4_nc_q8_gemm_entry(const q4a_mm a) {
+    q4k_nc_q8_p4_gemm<RM, PN>(a);
 }
 
 __global__ void Q4_LAUNCH_BOUNDS(q4k_attn_p4_nt, 2) q4g_p4_attn_pf_entry(const q4a_attn a) {
@@ -919,5 +926,20 @@ bool q4g_p4_fitq_mm_bp4(void * stream_vp, const q4a_mm & a, float * scratch, uin
             Q4G_CHECK(cudaGetLastError());
         }
     }
+    return true;
+}
+
+bool q4g_p4_nc_q8_gemm(void * stream_vp, const q4a_mm & a) {
+    const q4g_stream_t s = static_cast<q4g_stream_t>(stream_vp);
+    if (!q4g_p4_cur_dev() || a.w.type != q4::T_Q8_0 || a.w.data == nullptr || a.epi != q4_epi_none ||
+        a.cols != nullptr || a.tiles != nullptr || a.T <= 0 || a.w.n_out <= 0 || a.w.n_in <= 0 ||
+        (a.w.n_in & 63) != 0 || (a.ldx & 3) != 0 || ((uintptr_t) a.w.data & 1u) != 0u) {
+        return false;
+    }
+    const int tile = a.T >= 128 ? 128 : 64;  // rows and tokens a block
+    void (*const k)(const q4a_mm) = tile == 128 ? &q4g_p4_nc_q8_gemm_entry<8, 8> : &q4g_p4_nc_q8_gemm_entry<4, 4>;
+    Q4_LAUNCH(k, dim3((unsigned) ((a.w.n_out + tile - 1) / tile), (unsigned) ((a.T + tile - 1) / tile), 1u),
+              dim3((unsigned) q4k_nc_q8_p4_nt), 0, s, a);
+    Q4G_CHECK(cudaGetLastError());
     return true;
 }
