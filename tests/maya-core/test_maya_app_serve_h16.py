@@ -22,6 +22,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from maya_app.serve.loop_guard import BOS_ID, BOS_REPS
+from maya_app.serve.http_server import _guard_bos_id
 from maya_app.serve import (  # noqa: E402
     ACTION_CLOSE_THINKING,
     ACTION_PENALTY,
@@ -677,6 +679,83 @@ class TestLoopGuardH16(unittest.TestCase):
         self.assertEqual([a.kind for a in actions], [ACTION_PENALTY, ACTION_PENALTY, ACTION_CLOSE_THINKING])
         self.assertFalse(guard.in_thinking)
         self.assertIsNone(guard.penalty)
+
+    def test_bos_loop_default_disabled(self) -> None:
+        guard = LoopGuard()
+        emitted: list[int] = []
+        for _ in range(BOS_REPS + 4):
+            res = guard.feed(BOS_ID)
+            self.assertIsNone(res.action)
+            emitted.extend(res.emitted)
+        emitted.extend(guard.flush())
+        self.assertEqual(emitted, [BOS_ID] * (BOS_REPS + 4))
+
+    def test_bos_loop_holds_then_releases_below_threshold(self) -> None:
+        guard = LoopGuard(bos_id=BOS_ID, bos_reps=BOS_REPS)
+        prefix = [10, 11]
+        emitted: list[int] = []
+        for tok in prefix:
+            emitted.extend(guard.feed(tok).emitted)
+        self.assertEqual(emitted, prefix)
+        for i in range(BOS_REPS - 1):
+            res = guard.feed(BOS_ID)
+            self.assertIsNone(res.action)
+            self.assertEqual(res.emitted, [])
+            self.assertEqual(guard.bos_run, i + 1)
+        res = guard.feed(12)
+        self.assertIsNone(res.action)
+        self.assertEqual(guard.bos_run, 0)
+        emitted.extend(res.emitted)
+        emitted.extend(guard.flush())
+        self.assertEqual(emitted, prefix + [BOS_ID] * (BOS_REPS - 1) + [12])
+
+    def test_bos_loop_aborts_in_answer_and_thinking(self) -> None:
+        for in_thinking in (False, True):
+            guard = LoopGuard(in_thinking=in_thinking, think_end=4, bos_id=BOS_ID, bos_reps=BOS_REPS)
+            emitted: list[int] = []
+            emitted.extend(guard.feed(10).emitted)
+            res = None
+            for _ in range(BOS_REPS):
+                res = guard.feed(BOS_ID)
+                emitted.extend(res.emitted)
+            assert res is not None
+            self.assertIsNotNone(res.action)
+            assert res.action is not None
+            self.assertEqual(res.action.kind, ACTION_STOP)
+            self.assertTrue(res.action.bos)
+            self.assertEqual(res.action.drop, BOS_REPS)
+            self.assertEqual(emitted, [10])
+            self.assertEqual(guard.flush(), [])
+            self.assertEqual(guard.history, [10])
+
+    def test_bos_loop_split_answer_resets_run(self) -> None:
+        guard = LoopGuard(in_thinking=True, think_end=4, bos_id=BOS_ID, bos_reps=BOS_REPS)
+        for _ in range(BOS_REPS - 1):
+            self.assertIsNone(guard.feed(BOS_ID).action)
+        res = guard.feed(4)
+        self.assertTrue(res.split_answer)
+        self.assertEqual(guard.bos_run, 0)
+        for _ in range(BOS_REPS - 1):
+            self.assertIsNone(guard.feed(BOS_ID).action)
+
+    def test_guard_bos_id_selection(self) -> None:
+        class _Dialect:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+        class _Tok:
+            def __init__(self, bos_token_id: int | None) -> None:
+                self.bos_token_id = bos_token_id
+
+        class _Wrap:
+            def __init__(self, inner: _Tok) -> None:
+                self._tok = inner
+
+        self.assertIsNone(_guard_bos_id(_Tok(0), _Dialect("qwen4moe")))
+        self.assertIsNone(_guard_bos_id(_Tok(0), None))
+        self.assertEqual(_guard_bos_id(_Tok(None), _Dialect("ds4")), BOS_ID)
+        self.assertEqual(_guard_bos_id(_Tok(7), _Dialect("ds4")), 7)
+        self.assertEqual(_guard_bos_id(_Wrap(_Tok(5)), _Dialect("ds4")), 5)
 
     def test_issue_2164_harness_reminder_stripping_and_tool_loop_detection(self) -> None:
         raw = (

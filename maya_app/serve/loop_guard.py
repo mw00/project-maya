@@ -52,6 +52,9 @@ PENALTY_MIN_N = 128
 PENALTY_EXTRA = 128
 PENALTY_N_MAX = 4096
 
+BOS_ID = 0
+BOS_REPS = 8
+
 ACTION_PENALTY = "penalty"
 ACTION_CLOSE_THINKING = "close_thinking"
 ACTION_STOP = "stop"
@@ -110,6 +113,7 @@ class LoopAction:
     where: str  # "thinking" or "answer"
     at: int
     penalty: PenaltySpec | None = None
+    bos: bool = False
 
 
 @dataclass
@@ -286,6 +290,8 @@ class LoopGuard:
         think_penalties: int = THINK_PENALTIES,
         stop_after: int = STOP_AFTER,
         loop_penalty: float = LOOP_PENALTY,
+        bos_id: int | None = None,
+        bos_reps: int = BOS_REPS,
     ) -> None:
         self.p_max = resolve_p_max(p_max)
         self.hold_min_run = max(1, int(hold_min_run))
@@ -296,6 +302,9 @@ class LoopGuard:
         self.think_penalties = max(0, int(think_penalties))
         self.stop_after = max(1, int(stop_after))
         self.loop_penalty = float(loop_penalty)
+        self.bos_id = None if bos_id is None else int(bos_id)
+        self.bos_reps = max(1, int(bos_reps))
+        self.bos_run: int = 0
 
         self.detector = CycleDetector(p_min=p_min, p_max=self.p_max)
         self.penalty: PenaltySpec | None = None
@@ -349,6 +358,7 @@ class LoopGuard:
             self.penalties_cleared_at_think_end += 1
             cleared = True
         self.detector.clear_runs()
+        self.bos_run = 0
         return cleared
 
     def _is_think_end(self, token_id: int) -> bool:
@@ -382,11 +392,51 @@ class LoopGuard:
                 held=0,
             )
 
+        # Abort immediately on consecutive generated BOS tokens (DeepSeek templates).
+        if self.bos_id is not None:
+            if token_id == self.bos_id:
+                self.bos_run += 1
+                if self.bos_run >= self.bos_reps:
+                    at = len(self._history)
+                    where = "thinking" if self.in_thinking else "answer"
+                    self.total_loops += 1
+                    if self.in_thinking:
+                        self.thinking_loops += 1
+                    else:
+                        self.answer_loops += 1
+                    drop_count = min(self.bos_run, len(self._pending))
+                    for _ in range(drop_count):
+                        self._pending.pop()
+                        if self._history:
+                            self._history.pop()
+                    emitted = list(self._pending)
+                    self._pending.clear()
+                    self.bos_run = 0
+                    self.detector.reset(self._history)
+                    action = LoopAction(
+                        kind=ACTION_STOP,
+                        period=1,
+                        copies=float(drop_count),
+                        drop=drop_count,
+                        where=where,
+                        at=at,
+                        bos=True,
+                    )
+                    return FeedResult(
+                        emitted=emitted,
+                        action=action,
+                        split_answer=False,
+                        penalty_cleared=False,
+                        held=0,
+                    )
+            else:
+                self.bos_run = 0
+
         match = self.detector.push(token_id, thinking=self.in_thinking)
         if match is not None:
             return self._handle_match(match)
 
-        target = self.smooth_hold_target(self.detector.max_run)
+        target = max(self.smooth_hold_target(self.detector.max_run), self.bos_run)
         emitted: list[int] = []
         while len(self._pending) > target:
             emitted.append(self._pending.popleft())
