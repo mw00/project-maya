@@ -78,6 +78,11 @@ def detect_quant(path: Path, family: str, metadata: Mapping[str, Any] | None = N
     names = {path.name.lower()}
     if path.is_symlink():
         names.add(path.resolve().name.lower())
+    if family == "glm53" and any(
+        re.search(r"(?:^|-)maya-s24-iq2_xxs_s(?:-\d{5}-of-\d{5})?\.gguf(?:_file)?$", name)
+        for name in names
+    ):
+        return "Maya-S"
     for quant, files in CATALOG[family].items():
         if quant != "common" and any(f.role == "weight" and f.filename.lower() in names for f in files):
             return quant

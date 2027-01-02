@@ -824,14 +824,14 @@ def _derive_expected_distribution_static_hashes(
     if isinstance(desk_raw, str) and desk_raw.strip():
         drel = _relative_subdir_portable(desk_raw, recorded_root_str, installed_tree, is_win=False)
         if drel is not None and drel:
-            maya_gui_bin_raw = receipt_doc.get("maya_gui_bin")
-            if not (isinstance(maya_gui_bin_raw, str) and maya_gui_bin_raw.strip()):
+            maya_bin_raw = receipt_doc.get("maya_bin")
+            if not (isinstance(maya_bin_raw, str) and maya_bin_raw.strip()):
                 findings.append({
                     "kind": "install_receipt_missing_field",
                     "file": "install_manifest.json",
                     "line": 0,
-                    "match": "maya_gui_bin",
-                    "text": "in-prefix desktop_entry requires recorded 'maya_gui_bin' in install_manifest.json to derive expected desktop file bytes",
+                    "match": "maya_bin",
+                    "text": "in-prefix desktop_entry requires recorded 'maya_bin' in install_manifest.json to derive expected desktop file bytes",
                 })
             else:
                 tpl_p = root / "packaging" / "linux" / "MayaEngine.desktop"
@@ -846,12 +846,12 @@ def _derive_expected_distribution_static_hashes(
                             "Name=MayaEngine\n"
                             'Exec="@EXEC_PATH@" launch\n'
                             "Icon=@ICON_PATH@\n"
-                            "Terminal=false\n"
+                            "Terminal=true\n"
                             "Categories=Utility;Development;\n"
                         )
                     icon_val = str(icon_rec) if icon_rec else "maya-engine"
                     rendered_desk = tpl.replace(
-                        "@EXEC_PATH@", inst_mod._desktop_exec_escape(maya_gui_bin_raw.strip())
+                        "@EXEC_PATH@", inst_mod._desktop_exec_escape(maya_bin_raw.strip())
                     ).replace("@ICON_PATH@", icon_val)
                     expected[drel] = hashlib.sha256(rendered_desk.encode("utf-8")).hexdigest()
                 except (OSError, UnicodeDecodeError) as exc:

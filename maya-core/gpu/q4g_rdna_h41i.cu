@@ -111,9 +111,9 @@ __global__ void __launch_bounds__(256, 4) q4g_h41i_hy4_moe_gu_t1_iq2xxs_rdna_ent
     q4k_hy4_moe_gu_t1_iq2xxs_rdna_body<256>(q4_item(), a);
 }
 
-template <int NT, uint32_t TYPE>
+template <int NT, uint32_t TYPE, bool GROUPED = (TYPE == q4::T_IQ2_XXS)>
 __global__ void __launch_bounds__(NT, 3) q4g_h41i_hy4_moe_gu_rdna_entry(const q4a_hy4 a) {
-    q4k_hy4_moe_gu_clamp_rdna_body<NT, TYPE>(q4_item(), a);
+    q4k_hy4_moe_gu_clamp_rdna_body<NT, TYPE, GROUPED>(q4_item(), a);
 }
 
 template <int NT, uint32_t TYPE>
@@ -431,6 +431,13 @@ bool try_hy4_moe_gu_clamp_rdna(void * stream, const q4a_hy4 & a, bool fast_mode)
         case q4::T_Q8_0:    kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q8_0>; break;
         case q4::T_Q4_K:    if (k256) kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q4_K>; break;
         case q4::T_Q6_K:    if (k256) kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q6_K>; break;
+        case q4::T_IQ4_XS:
+            if (k256) {
+                kf = (a.T > 1 && a.T <= 16 && a.top_k <= 16 && a.w_g.n_in <= 2048)
+                         ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ4_XS, true>
+                         : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ4_XS, false>;
+            }
+            break;
         case q4::T_IQ1_S:   if (k256) kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ1_S>; break;
         case q4::T_IQ2_XXS:
             if (k256) {
@@ -438,7 +445,13 @@ bool try_hy4_moe_gu_clamp_rdna(void * stream, const q4a_hy4 & a, bool fast_mode)
                                                       : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ2_XXS>;
             }
             break;
-        case q4::T_IQ2_S:   if (k256) kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ2_S>; break;
+        case q4::T_IQ2_S:
+            if (k256) {
+                kf = (a.T > 1 && a.T <= 16 && a.top_k <= 16 && a.w_g.n_in <= 2048)
+                         ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ2_S, true>
+                         : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ2_S, false>;
+            }
+            break;
         case q4::T_IQ3_XXS: if (k256) kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ3_XXS>; break;
         case q4::T_IQ3_S:   if (k256) kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ3_S>; break;
         default: break;
@@ -471,6 +484,7 @@ void hy4_moe_down_i8(int device_id, void * stream, const q4_wdesc & w_down,
             case q4::T_Q8_0:    kf = &q4g_h41i_hy4_moe_down_rdna_entry<256, q4::T_Q8_0>; break;
             case q4::T_Q4_K:    if (k256) kf = &q4g_h41i_hy4_moe_down_rdna_entry<256, q4::T_Q4_K>; break;
             case q4::T_Q6_K:    if (k256) kf = &q4g_h41i_hy4_moe_down_rdna_entry<256, q4::T_Q6_K>; break;
+            case q4::T_IQ4_XS:  if (k256) kf = &q4g_h41i_hy4_moe_down_rdna_entry<256, q4::T_IQ4_XS>; break;
             case q4::T_IQ1_S:   if (k256) kf = &q4g_h41i_hy4_moe_down_rdna_entry<256, q4::T_IQ1_S>; break;
             case q4::T_IQ2_XXS: if (k256) kf = &q4g_h41i_hy4_moe_down_rdna_entry<256, q4::T_IQ2_XXS>; break;
             case q4::T_IQ2_S:   if (k256) kf = &q4g_h41i_hy4_moe_down_rdna_entry<256, q4::T_IQ2_S>; break;

@@ -364,6 +364,27 @@ class TestFiveMayaAppParityGaps(unittest.TestCase):
         )
         self.assertEqual(env_wsl_override["UR_L0_USE_IMMEDIATE_COMMANDLISTS"], "1")
 
+        # Single zero-based Arc GPU selects level_zero:0; non-zero-based / non-contiguous
+        # GPU lists use level_zero:gpu so --gpus indices are not double-indexed by SYCL.
+        env_single0 = runtime_parity.build_sycl_env([0], base_env={}, is_wsl2=False)
+        self.assertEqual(env_single0["ONEAPI_DEVICE_SELECTOR"], "level_zero:0")
+        self.assertEqual(env_single0["SYCL_CACHE_PERSISTENT"], "1")
+        self.assertEqual(env_single0["ZES_ENABLE_SYSMAN"], "1")
+
+        env_nonzero = runtime_parity.build_sycl_env([1], base_env={}, is_wsl2=False)
+        self.assertEqual(env_nonzero["ONEAPI_DEVICE_SELECTOR"], "level_zero:gpu")
+
+        env_noncontig = runtime_parity.build_sycl_env([0, 2], base_env={}, is_wsl2=False)
+        self.assertEqual(env_noncontig["ONEAPI_DEVICE_SELECTOR"], "level_zero:gpu")
+
+        # Empty/blank ONEAPI_DEVICE_SELECTOR in base_env falls back to default, while
+        # an explicit non-empty override is preserved verbatim.
+        env_blank = runtime_parity.build_sycl_env([0], base_env={"ONEAPI_DEVICE_SELECTOR": "   "}, is_wsl2=False)
+        self.assertEqual(env_blank["ONEAPI_DEVICE_SELECTOR"], "level_zero:0")
+
+        env_explicit = runtime_parity.build_sycl_env([1], base_env={"ONEAPI_DEVICE_SELECTOR": "level_zero:1"}, is_wsl2=False)
+        self.assertEqual(env_explicit["ONEAPI_DEVICE_SELECTOR"], "level_zero:1")
+
 
 class TestModelsControlApiAndLockedLiveMonitor(unittest.TestCase):
     def test_models_control_settings_roundtrip_and_live_monitor(self) -> None:

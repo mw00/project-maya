@@ -46,7 +46,8 @@ enum q4_hy4_op : int32_t {
     q4_hy4_quant_x_q8      = 26,
     q4_hy4_pq8_mm          = 27,
     q4_hy4_nvfp4_mm        = 28,
-    q4_hy4_argmax_val      = 29
+    q4_hy4_argmax_val      = 29,
+    q4_hy4_dfly_conf       = 30
 };
 
 struct q4a_hy4 {

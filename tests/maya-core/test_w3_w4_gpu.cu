@@ -14,6 +14,7 @@
 //   8. Multi-layer W3 & W4 end-to-end forward steps (GPU vs CPU reference)
 
 #include "gpu/q4_gpu.h"
+#include "gpu/q4a_hy4.h"
 #include "gpu/q4g_ple_stage.h"
 #include "gpu/q4k_w34.h"
 #include "include/maya/core_blocks.h"
@@ -1871,6 +1872,242 @@ void test_multilayer_w3_w4_forward(q4_dev_ops & ops) {
     }
 }
 
+void test_hy4_v202_dfly_and_iq_fast_verify(q4_dev_ops & ops) {
+    // 1. Grouped IQ2_S and IQ4_XS Hy4 MoE gate+up+clamp fast path:
+    //    verify bit-exact parity between grouped T=6 verify window and single-token T=1 fast path,
+    //    plus bounded parity against canonical FP32 (mode=0).
+    {
+        const int n_in     = 1536;
+        const int n_out    = 128;
+        const int n_expert = 12;
+        const int top_k    = 8;
+        const int T        = 6;
+        rng_t     rng(0x202469u);
+
+        std::vector<float> h_x((size_t) T * (size_t) n_in);
+        rng.fill(h_x, -1.0f, 1.0f);
+        std::vector<int32_t> h_sel((size_t) T * (size_t) top_k);
+        // Deliberately repeat experts 0..3 heavily across all 6 tokens while keeping some unique experts.
+        for (int t = 0; t < T; ++t) {
+            for (int j = 0; j < top_k; ++j) {
+                h_sel[(size_t) t * (size_t) top_k + (size_t) j] = (j < 5) ? (j % 4) : ((t + j) % n_expert);
+            }
+        }
+        dev_arr<float>   d_x(ops, 0, h_x);
+        dev_arr<int32_t> d_sel(ops, 0, h_sel);
+
+        const uint32_t types[2] = {q4::T_IQ2_S, q4::T_IQ4_XS};
+        const char *   names[2] = {"IQ2_S", "IQ4_XS"};
+        for (int ti = 0; ti < 2; ++ti) {
+            int qk = 0, bbytes = 0;
+            CHECK(q4d_block_of(types[ti], qk, bbytes), "hy4 v202 q4d_block_of");
+            const uint64_t rb  = (uint64_t) (n_in / qk) * (uint64_t) bbytes;
+            const uint64_t est = (uint64_t) n_out * rb;
+            const auto     wg_b = make_valid_quant_bytes(types[ti], n_expert, n_out, n_in, 0x202500u + (uint64_t) ti * 13u);
+            const auto     wu_b = make_valid_quant_bytes(types[ti], n_expert, n_out, n_in, 0x202600u + (uint64_t) ti * 17u);
+            dev_arr<uint8_t> d_wg(ops, 0, wg_b);
+            dev_arr<uint8_t> d_wu(ops, 0, wu_b);
+            dev_arr<float>   d_out_grp(ops, 0, (size_t) T * (size_t) top_k * (size_t) n_out);
+            dev_arr<float>   d_out_ref(ops, 0, (size_t) T * (size_t) top_k * (size_t) n_out);
+            dev_arr<float>   d_out_t1(ops, 0, (size_t) top_k * (size_t) n_out);
+
+            q4_wdesc wg{};
+            wg.data = d_wg.p; wg.type = types[ti]; wg.n_in = n_in; wg.n_out = n_out;
+            wg.row_bytes = rb; wg.expert_stride = est; wg.scale = 1.0f;
+            q4_wdesc wu = wg;
+            wu.data = d_wu.p;
+
+            q4_launch lf{};
+            lf.dev                = 0;
+            lf.mode.fast          = 1;
+            lf.mode.verify_window = 1;
+            q4a_hy4 a{};
+            a.op          = q4_hy4_moe_gu_clamp;
+            a.T           = T;
+            a.n_expert    = n_expert;
+            a.top_k       = top_k;
+            a.mode        = 1;
+            a.clamp_limit = 7.0f;
+            a.x           = d_x.p;
+            a.sel_idx     = d_sel.p;
+            a.out         = d_out_grp.p;
+            a.w_g         = wg;
+            a.w_u         = wu;
+            ops.hy4_ext(lf, a);
+
+            q4_launch lc{};
+            lc.dev       = 0;
+            lc.mode.fast = 0;
+            a.mode       = 0;
+            a.out        = d_out_ref.p;
+            ops.hy4_ext(lc, a);
+
+            std::vector<float> t1_cat((size_t) T * (size_t) top_k * (size_t) n_out);
+            for (int t = 0; t < T; ++t) {
+                q4a_hy4 a1 = a;
+                a1.T       = 1;
+                a1.mode    = 1;
+                a1.x       = d_x.p + (size_t) t * (size_t) n_in;
+                a1.sel_idx = d_sel.p + (size_t) t * (size_t) top_k;
+                a1.out     = d_out_t1.p;
+                ops.hy4_ext(lf, a1);
+                ops.sync(lf);
+                const auto row = d_out_t1.download();
+                std::memcpy(t1_cat.data() + (size_t) t * (size_t) top_k * (size_t) n_out, row.data(),
+                            row.size() * sizeof(float));
+            }
+            ops.sync(lc);
+            const auto got_grp = d_out_grp.download();
+            const auto got_ref = d_out_ref.download();
+            const parity_err p_t1  = compare_vec(got_grp.data(), t1_cat.data(), got_grp.size());
+            const parity_err p_ref = compare_vec(got_grp.data(), got_ref.data(), got_grp.size());
+            const std::string m_t1  = std::string("hy4 v202 grouped vs T=1 bit-exact ") + names[ti];
+            const std::string m_ref = std::string("hy4 v202 grouped vs canonical FP32 ") + names[ti];
+            CHECK(p_t1.non_fin == 0 && p_t1.max_abs == 0.0, m_t1.c_str());
+            CHECK(p_ref.non_fin == 0 && p_ref.l2_rel < 3e-2, m_ref.c_str());
+            std::printf("[PASS] test_hy4_v202_moe_gu_%s (T=%d grouped vs T=1 max_abs=%.3e, vs FP32 l2_rel=%.3e)\n",
+                        names[ti], T, p_t1.max_abs, p_ref.l2_rel);
+        }
+    }
+
+    // 2. DFly2 MLA mode==2 dynamic sliding window (d_pos + N_SWA=2048 beyond 2048 rows) vs static g0.
+    {
+        const int KL = 512, ROT = 64, KR = KL + ROT, H = 4, B = 4, P = 2100, CAP = 2120;
+        const int win = 2048;
+        rng_t     rng(0x202700u);
+        std::vector<float> h_q((size_t) B * (size_t) H * (size_t) KR);
+        std::vector<float> h_kv((size_t) CAP * (size_t) KR);
+        rng.fill(h_q, -0.5f, 0.5f);
+        rng.fill(h_kv, -0.5f, 0.5f);
+        std::vector<int32_t> h_pos = {P};
+        dev_arr<float>   d_q(ops, 0, h_q);
+        dev_arr<float>   d_kv(ops, 0, h_kv);
+        dev_arr<int32_t> d_pos(ops, 0, h_pos);
+        dev_arr<float>   d_o_dyn(ops, 0, (size_t) B * (size_t) H * (size_t) KL);
+        dev_arr<float>   d_o_ref(ops, 0, (size_t) B * (size_t) H * (size_t) KL);
+
+        q4_launch l{};
+        l.dev       = 0;
+        l.mode.fast = 1;
+        q4a_hy4 ma{};
+        ma.op         = q4_hy4_mla_attn;
+        ma.T          = B;
+        ma.H          = H;
+        ma.KM         = 256;
+        ma.KL         = KL;
+        ma.ROT        = ROT;
+        ma.kv_fmt     = 0;
+        ma.kv_cap     = CAP;
+        ma.mode       = 2;
+        ma.attn_scale = 1.0f / std::sqrt(256.0f);
+        ma.x          = d_q.p;
+        ma.state      = d_kv.p;
+
+        // Dynamic d_pos + N_SWA=2048, g0=0 (graph-capturable past 2048 rows)
+        ma.pos0  = 0;
+        ma.d_pos = d_pos.p;
+        ma.g0    = 0;
+        ma.N_SWA = win;
+        ma.out   = d_o_dyn.p;
+        ops.hy4_ext(l, ma);
+
+        // Static reference: explicit g0 = P - 2048 = 52, N_SWA = 0, d_pos = nullptr
+        ma.pos0  = P;
+        ma.d_pos = nullptr;
+        ma.g0    = P - win;
+        ma.N_SWA = 0;
+        ma.out   = d_o_ref.p;
+        ops.hy4_ext(l, ma);
+        ops.sync(l);
+
+        const auto o_dyn = d_o_dyn.download();
+        const auto o_ref = d_o_ref.download();
+        const parity_err pm = compare_vec(o_dyn.data(), o_ref.data(), o_ref.size());
+        CHECK(pm.non_fin == 0 && pm.max_abs == 0.0, "hy4 v202 dfly2 mode==2 dynamic N_SWA>2048 bit-exact");
+        std::printf("[PASS] test_hy4_v202_dfly2_mla_window (P=%d N_SWA=%d vs static g0=%d max_abs=%.3e)\n",
+                    P, win, P - win, pm.max_abs);
+    }
+
+    // 3. Device-side DFly2 confidence head (mode=0) and top-1 softmax probability (mode=1).
+    {
+        const int E = 3072, LC_R = 128, V = 4096;
+        rng_t     rng(0x202800u);
+        std::vector<float> h_h(E), h_lc(LC_R), h_w(E + LC_R), h_b(1, -0.35f), h_lg(V);
+        rng.fill(h_h, -0.5f, 0.5f);
+        rng.fill(h_lc, -0.5f, 0.5f);
+        rng.fill(h_w, -0.1f, 0.1f);
+        rng.fill(h_lg, -2.0f, 2.0f);
+        h_lg[1337] = 6.5f;
+
+        dev_arr<float>   d_h(ops, 0, h_h);
+        dev_arr<float>   d_lc(ops, 0, h_lc);
+        dev_arr<float>   d_w(ops, 0, h_w);
+        dev_arr<float>   d_b(ops, 0, h_b);
+        dev_arr<float>   d_lg(ops, 0, h_lg);
+        dev_arr<float>   d_max(ops, 0, 1);
+        dev_arr<int32_t> d_tok(ops, 0, 1);
+        dev_arr<float>   d_c0(ops, 0, 1);
+        dev_arr<float>   d_c1(ops, 0, 1);
+
+        q4_launch l{};
+        l.dev = 0;
+
+        q4a_hy4 am{};
+        am.op      = q4_hy4_argmax_val;
+        am.T       = 1;
+        am.E       = V;
+        am.x       = d_lg.p;
+        am.out     = d_max.p;
+        am.sel_idx = d_tok.p;
+        ops.hy4_ext(l, am);
+
+        q4a_hy4 cf0{};
+        cf0.op      = q4_hy4_dfly_conf;
+        cf0.T       = 1;
+        cf0.mode    = 0;
+        cf0.E       = E;
+        cf0.KL      = LC_R;
+        cf0.KM      = E + LC_R;
+        cf0.x       = d_h.p;
+        cf0.x2      = d_lc.p;
+        cf0.w       = d_w.p;
+        cf0.w2      = d_b.p;
+        cf0.sel_idx = d_tok.p;
+        cf0.out     = d_c0.p;
+        ops.hy4_ext(l, cf0);
+
+        q4a_hy4 cf1{};
+        cf1.op      = q4_hy4_dfly_conf;
+        cf1.T       = 1;
+        cf1.mode    = 1;
+        cf1.E       = V;
+        cf1.x       = d_lg.p;
+        cf1.x2      = d_max.p;
+        cf1.sel_idx = d_tok.p;
+        cf1.out     = d_c1.p;
+        ops.hy4_ext(l, cf1);
+        ops.sync(l);
+
+        double acc = (double) h_b[0];
+        for (int i = 0; i < E; ++i) acc += (double) h_w[i] * (double) h_h[i];
+        for (int i = 0; i < LC_R; ++i) acc += (double) h_w[E + i] * (double) h_lc[i];
+        const float ref_c0 = (float) (1.0 / (1.0 + std::exp(-acc)));
+
+        double denom = 0.0;
+        for (int v = 0; v < V; ++v) denom += std::exp((double) h_lg[v] - 6.5);
+        const float ref_c1 = (float) (1.0 / denom);
+
+        const auto got_tok = d_tok.download();
+        const auto got_c0  = d_c0.download();
+        const auto got_c1  = d_c1.download();
+        CHECK(got_tok[0] == 1337, "hy4 v202 argmax_val exact id");
+        CHECK(std::fabs(got_c0[0] - ref_c0) < 1e-5f, "hy4 v202 dfly_conf mode=0 parity");
+        CHECK(std::fabs(got_c1[0] - ref_c1) < 1e-5f, "hy4 v202 dfly_conf mode=1 parity");
+        std::printf("[PASS] test_hy4_v202_dfly_conf (c0_err=%.3e, c1_err=%.3e)\n",
+                    (double) std::fabs(got_c0[0] - ref_c0), (double) std::fabs(got_c1[0] - ref_c1));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -1913,6 +2150,7 @@ int main(int argc, char ** argv) {
         test_w4_nvfp4_iq_rdna_decode(*ops);
         test_w3_dfly2_and_w4_dspark_drafters(*ops);
         test_multilayer_w3_w4_forward(*ops);
+        test_hy4_v202_dfly_and_iq_fast_verify(*ops);
 
         std::printf("=== Summary (%s): %d checks passed, %d failed ===\n", di.arch.c_str(), g_pass, g_fail);
         return g_fail == 0 ? 0 : 1;

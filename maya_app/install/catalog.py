@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/modules.md
 """Strict 6-model catalog, memory estimator, and retired-model v1.2.48 guidance.
 
 Only the 6 approved MayaEngine v2.0.0 models are selectable:
@@ -130,27 +131,23 @@ RETIRED_MODELS: Mapping[str, RetiredModelNotice] = {
 }
 
 _RETIRED_ALIAS_MAP: Dict[str, str] = {
-    "mm3": "mm3",
+    **{model_id: model_id for model_id in RETIRED_MODELS},
     "minimax": "mm3",
     "minimax_m3": "mm3",
     "minimax-m3": "mm3",
     "minimax-m3.1": "mm3",
     "minimax-m3.1-flash": "mm3",
-    "ling": "ling",
     "ling3_2": "ling",
     "ling3.2": "ling",
     "ling-3.2-air": "ling",
-    "qwen38": "qwen38",
     "qwen3.8": "qwen38",
     "qwen3_8": "qwen38",
     "qwen-3.8-flash-next": "qwen38",
     "cyber-frost": "qwen38",
     "glm-dsa": "glm53-744b",
-    "glm53-744b": "glm53-744b",
     "glm53_744b": "glm53-744b",
     "glm-5.3-744b": "glm53-744b",
     "glm744b": "glm53-744b",
-    "ik2-small": "ik2-small",
     "ik2_small": "ik2-small",
     "ik2-594b": "ik2-small",
     "inkling2-small": "ik2-small",
@@ -291,6 +288,8 @@ def resolve_catalog_model(
 def canonicalize_quant_id(
     entry: Optional[ModelCatalogEntry],
     quant_id: Optional[str],
+    *,
+    local: bool = False,
 ) -> Optional[str]:
     """Canonicalise an explicit quantisation ID case-insensitively and reject unsupported values (L4)."""
     if quant_id is None:
@@ -299,6 +298,9 @@ def canonicalize_quant_id(
     if not q_clean:
         return None
     q_low = q_clean.lower()
+    # S24 is a local Flash IQ2 variant. There is no pinned S24 download.
+    if local and entry is not None and entry.model_id == "glm53" and q_low == "maya-s24":
+        return "Maya-S"
     if entry is not None:
         for q in entry.quants:
             if q.quant_id.lower() == q_low:

@@ -5230,6 +5230,27 @@ void parse_module_split_summary_fields(const std::string &summary,
     //    and device-set agreement for `hy4-expert-helper(lead=gpu<d>[...],helper=gpu<d>[...])`.
     //    In hy4-expert-helper mode, `devs=[lead]` may list only the lead trunk GPU while
     //    `split=[hy4-expert-helper(lead=gpu<L>[...],helper=gpu<H>[...])]` declares both lead and helper.
+    //    For non-contiguous physical device lists (e.g. `--gpus 0,3` -> `devs=[0,3]`), module split
+    //    strings may report 0-based logical ordinals `[0..N-1]` relative to `devs=[...]`; reconcile
+    //    those through `devs_ords` while still rejecting count mismatches, order mismatches, and
+    //    genuine physical-ordinal mismatches (#2498).
+    auto is_logical_perm_of = [](const std::vector<int> &ords, size_t n) -> bool {
+        if (ords.size() != n || n == 0u) return false;
+        std::vector<int> s = ords;
+        std::sort(s.begin(), s.end());
+        for (size_t i = 0; i < n; ++i) {
+            if (s[i] != static_cast<int>(i)) return false;
+        }
+        return true;
+    };
+    auto is_logical_seq_of = [](const std::vector<int> &ords, size_t n) -> bool {
+        if (ords.size() != n || n == 0u) return false;
+        for (size_t i = 0; i < n; ++i) {
+            if (ords[i] != static_cast<int>(i)) return false;
+        }
+        return true;
+    };
+    const bool devs_is_contiguous_0based = is_logical_perm_of(devs_ords, devs_ords.size());
     bool hy4_eh_lead_only_devs = false;
     if (hy4_expert_helper_split) {
         if (has_devs) {
@@ -5238,7 +5259,9 @@ void parse_module_split_summary_fields(const std::string &summary,
             std::sort(s_devs.begin(), s_devs.end());
             std::sort(s_eh.begin(), s_eh.end());
             if (s_devs != s_eh) {
-                if (devs_ords.size() == 1u && !hy4_eh_ords.empty() && devs_ords[0] == hy4_eh_ords[0]) {
+                if (!devs_is_contiguous_0based && is_logical_perm_of(hy4_eh_ords, devs_ords.size())) {
+                    // 0-based logical [0..N-1] ordinals reconcile through non-contiguous devs_ords.
+                } else if (devs_ords.size() == 1u && !hy4_eh_ords.empty() && devs_ords[0] == hy4_eh_ords[0]) {
                     hy4_eh_lead_only_devs = true;
                 } else {
                     parse_err_out = "module summary devs=[...] disagrees with hy4-expert-helper device list";
@@ -5254,13 +5277,20 @@ void parse_module_split_summary_fields(const std::string &summary,
             std::sort(s_devs.begin(), s_devs.end());
             std::sort(s_lh.begin(), s_lh.end());
             if (s_devs != s_lh) {
-                parse_err_out = "module summary devs=[...] disagrees with lead-helper device list";
-                return;
+                if (!devs_is_contiguous_0based && is_logical_perm_of(lh_ords, devs_ords.size())) {
+                    // 0-based logical [0..N-1] ordinals reconcile through non-contiguous devs_ords.
+                } else {
+                    parse_err_out = "module summary devs=[...] disagrees with lead-helper device list";
+                    return;
+                }
             }
         }
     }
     if (has_devs && !split_ords.empty()) {
-        if (devs_ords.size() != split_ords.size() || devs_ords != split_ords) {
+        const bool direct_match = (devs_ords.size() == split_ords.size() && devs_ords == split_ords);
+        const bool logical_match =
+            (!devs_is_contiguous_0based && is_logical_seq_of(split_ords, devs_ords.size()));
+        if (!direct_match && !logical_match) {
             parse_err_out = "module summary devs=[...] order disagrees with split=[gpu<d>:<N>L,...] device list";
             return;
         }

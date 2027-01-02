@@ -4262,6 +4262,125 @@ void test_nemochonk_tp2_tp4_and_gdp_head_split() {
     std::cout << "  PASS  h9/nemochonk_tp2_tp4_and_gdp_head_split\n";
 }
 
+void test_noncontiguous_gpu_split_reconciliation() {
+    using namespace maya::exec;
+
+    auto make_planned = [](const std::vector<int> &dev_indices, const std::vector<int> &layers) {
+        EffectiveExecutionPlan p{};
+        p.backend       = "hip";
+        p.gpu_count     = static_cast<int32_t>(dev_indices.size());
+        p.n_ctx         = 8192;
+        p.batch_seq_max = 1;
+        p.kv_k_type     = "f16";
+        p.kv_v_type     = "f16";
+        p.layer_counts  = layers;
+        for (int idx : dev_indices) {
+            CalibrationDeviceIdentity d{};
+            d.index   = idx;
+            d.backend = "hip";
+            p.devices.push_back(d);
+        }
+        return p;
+    };
+
+    auto check_case = [&](const std::string &tag,
+                          const std::vector<int> &plan_devs,
+                          const std::vector<int> &plan_layers,
+                          const std::string &desc,
+                          bool expect_match,
+                          const std::string &expect_err_substr = {}) {
+        q4::backend_info bi{};
+        bi.name        = "hip";
+        bi.gpus        = static_cast<int32_t>(plan_devs.size());
+        bi.n_ctx       = 8192;
+        bi.n_seq_max   = 1;
+        bi.kv_type     = "f16";
+        bi.description = desc;
+
+        const EffectiveExecutionPlan obs =
+            extract_observed_execution_plan(bi, "hip", -1, 0, /*allow_unpopulated_module_vram=*/true);
+        const EffectiveExecutionPlan planned = make_planned(plan_devs, plan_layers);
+        std::string why;
+        const PlanReconcileOutcome out = reconcile_execution_plans_ex(planned, obs, why);
+        if (expect_match) {
+            require(out == PlanReconcileOutcome::exact_match,
+                    tag + ": expected exact_match, got mismatch: " + why);
+            require(obs.module_observed_ordinals == plan_devs,
+                    tag + ": observed ordinals must preserve physical devs=[...]");
+        } else {
+            require(out == PlanReconcileOutcome::mismatch,
+                    tag + ": expected mismatch, but reconciled cleanly");
+            if (!expect_err_substr.empty()) {
+                require(why.find(expect_err_substr) != std::string::npos,
+                        tag + ": expected error containing '" + expect_err_substr + "', got '" + why + "'");
+            }
+        }
+    };
+
+    // 1. Non-contiguous --gpus 0,3 lead-helper with 0-based logical [0, 1] -> reconciles cleanly.
+    check_case("lh_noncontig_03_logical_01", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs "
+               "[devs=[0,3] split=[lead-helper[head=tail](lead=gpu0:20L[embed+kv], helper=gpu1:20L[8GiB])] exec=gpu]",
+               true);
+
+    // 2. Non-contiguous --gpus 0,3 lead-helper with reversed logical [1, 0] -> reconciles cleanly.
+    check_case("lh_noncontig_03_logical_10", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs "
+               "[devs=[0,3] split=[lead-helper[head=lead](lead=gpu1:20L[embed+head+kv], helper=gpu0:20L[8GiB])] exec=gpu]",
+               true);
+
+    // 3. Non-contiguous --gpus 0,2,3 lead-helper with helper_tp=2 using logical [0, 1, 2] -> reconciles cleanly.
+    check_case("lh_noncontig_023_helper_tp_logical", {0, 2, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 3 hip GPUs "
+               "[devs=[0,2,3] split=[lead-helper[head=lead,ds4_rhelper_tp=2(auto)]"
+               "(lead=gpu0:20L[embed+head+kv], helper_tp=2(gpu1+gpu2):20L[16GiB])] exec=gpu]",
+               true);
+
+    // 4. Non-contiguous --gpus 0,3 hy4-expert-helper with logical [0, 1] -> reconciles cleanly.
+    check_case("hy4_eh_noncontig_03_logical_01", {0, 3}, {},
+               "module hy4 (hy_v4_flash, 42 layers) on 2 hip GPUs "
+               "[devs=[0,3] split=[hy4-expert-helper(lead=gpu0[42L dense+kv+hot-exp],helper=gpu1[cold-exp])] exec=gpu]",
+               true);
+
+    // 5. Non-contiguous --gpus 0,3 ordered split=[gpu0:20L,gpu1:20L] (logical) and [gpu0:20L,gpu3:20L] (physical).
+    check_case("split_noncontig_03_logical_01", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs [devs=[0,3] split=[gpu0:20L,gpu1:20L] exec=gpu]",
+               true);
+    check_case("split_noncontig_03_physical_03", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs [devs=[0,3] split=[gpu0:20L,gpu3:20L] exec=gpu]",
+               true);
+
+    // 6. Reject genuine physical-ordinal mismatches on non-contiguous devs=[0,3].
+    check_case("lh_noncontig_03_bad_phys_02", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs "
+               "[devs=[0,3] split=[lead-helper[head=tail](lead=gpu0:20L[embed+kv], helper=gpu2:20L[8GiB])] exec=gpu]",
+               false, "disagrees with lead-helper device list");
+    check_case("hy4_eh_noncontig_03_bad_phys_02", {0, 3}, {},
+               "module hy4 (hy_v4_flash, 42 layers) on 2 hip GPUs "
+               "[devs=[0,3] split=[hy4-expert-helper(lead=gpu0[42L dense+kv+hot-exp],helper=gpu2[cold-exp])] exec=gpu]",
+               false, "disagrees with hy4-expert-helper device list");
+    check_case("split_noncontig_03_bad_phys_02", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs [devs=[0,3] split=[gpu0:20L,gpu2:20L] exec=gpu]",
+               false, "order disagrees with split");
+
+    // 7. Reject count mismatch (devs=[0,3] vs 3 devices in lead-helper).
+    check_case("lh_noncontig_03_count_mismatch", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs "
+               "[devs=[0,3] split=[lead-helper[head=lead,ds4_rhelper_tp=2(auto)]"
+               "(lead=gpu0:20L[embed+head+kv], helper_tp=2(gpu1+gpu2):20L[16GiB])] exec=gpu]",
+               false, "disagrees with lead-helper device list");
+
+    // 8. Reject reversed ordered split on both non-contiguous devs=[0,3] and contiguous devs=[1,0].
+    check_case("split_noncontig_03_reversed_10", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs [devs=[0,3] split=[gpu1:20L,gpu0:20L] exec=gpu]",
+               false, "order disagrees with split");
+    check_case("split_contig_10_reversed_01", {1, 0}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs [devs=[1,0] split=[gpu0:20L,gpu1:20L] exec=gpu]",
+               false, "order disagrees with split");
+
+    std::cout << "  PASS  h9/noncontiguous_gpu_split_reconciliation\n";
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -4315,6 +4434,7 @@ int main(int argc, char **argv) {
             }
         }
         test_nemochonk_tp2_tp4_and_gdp_head_split();
+        test_noncontiguous_gpu_split_reconciliation();
 
         std::string exe;
         std::string self_dir_str;

@@ -62,7 +62,7 @@ from .hf_models import plan_download
 from .local_gguf import companion_kind, detect_quant, is_gguf, selected_files
 from .manager import InstallManager, ModelImportError, PendingTransactionError
 
-DEFAULT_WINDOW_TITLE: str = "MayaEngine v2.0.1 Setup"
+DEFAULT_WINDOW_TITLE: str = "MayaEngine v2.0.3 Setup"
 
 # Maya dark-violet theme tokens (strictly no green).
 THEME: Dict[str, str] = {
@@ -84,6 +84,13 @@ def has_gui_display() -> bool:
     """Return True when Tkinter is importable and a graphical display is likely available."""
     if os.environ.get("MAYA_HEADLESS", "").strip().lower() in ("1", "true", "yes"):
         return False
+    if os.name == "nt":
+        # Services and SSH logins in session 0 can import Tk but cannot show a window.
+        import ctypes
+
+        session = ctypes.c_ulong()
+        if ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)) and not session.value:
+            return False
     if os.name != "nt" and sys.platform != "darwin":
         if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
             return False
@@ -246,7 +253,9 @@ def normalize_wizard_options(opts: BootstrapOptions) -> BootstrapOptions:
                 "(cannot apply a quantisation with no target model selected)"
             )
     canon_quant_id = (
-        canonicalize_quant_id(selected_entry, opts.quant_id)
+        canonicalize_quant_id(
+            selected_entry, opts.quant_id, local=opts.model_dir is not None and not opts.download_weights
+        )
         if (opts.quant_id is not None and str(opts.quant_id).strip())
         else None
     )
@@ -1265,6 +1274,8 @@ class MayaSetupWizard:
             allow_cpu=eff_allow_cpu,
             vram_gb=self.opts.vram_gb,
             context_tokens=self.opts.context_tokens,
+            gpus=self.opts.gpus,
+            model_settings=self.opts.model_settings,
             include_vision=self.opts.include_vision,
             download_weights=bool(not is_off and not mdir_raw and not confirmed_saved),
             include_drafter=state.get("include_drafter"),
@@ -1668,7 +1679,7 @@ class MayaSetupWizard:
         header_top.pack(fill="x")
         tk.Label(
             header_top,
-            text="MayaEngine v2.0.1",
+            text="MayaEngine v2.0.3",
             font=("Segoe UI", 16, "bold"),
             fg=THEME["fg"],
             bg=THEME["surface"],
