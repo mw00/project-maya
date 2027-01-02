@@ -217,7 +217,7 @@ def _stage_six_family_configs(root: Path) -> Dict[str, Path]:
             )
             cfg["draft_model_path"] = str(drafter_file)
 
-        cfg_path = configs_dir / f"maya-{model}.json"
+        cfg_path = configs_dir / f"family-{model}.json"
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         paths[model] = cfg_path
     return paths
@@ -573,7 +573,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                 configs_dir=root / "configs",
                 models_dir=root / "models",
                 settings_file=root / "settings.json",
-                active_config_file="maya-qwen4moe.json",
+                active_config_file=cfg_paths["qwen4moe"].name,
                 max_body_mib=64,
             )
 
@@ -636,13 +636,13 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                         # Open Models page, click "Switch to this" on the family's card, and confirm.
                         browser.eval_js("location.hash = '#models'; window.dispatchEvent(new HashChangeEvent('hashchange'));", await_promise=False)
                         browser.wait_for(
-                            f"[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes('maya-{family}.json'))",
-                            desc=f"model card maya-{family}.json",
+                            f"[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes('family-{family}.json'))",
+                            desc=f"model card family-{family}.json",
                         )
                         clicked = browser.eval_js(
                             f"""(() => {{
                                 const card = [...document.querySelectorAll('.mdl-card')]
-                                    .find(c => c.textContent.includes('maya-{family}.json'));
+                                    .find(c => c.textContent.includes('family-{family}.json'));
                                 const btn = card && [...card.querySelectorAll('button')]
                                     .find(b => b.textContent.includes('Switch to this'));
                                 if (!btn) return false;
@@ -655,7 +655,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                         browser.wait_for("!!document.querySelector('.dialog .btn--primary')", desc=f"confirm switch {family}")
                         browser.eval_js("document.querySelector('.dialog .btn--primary').click()", await_promise=False)
                         browser.wait_for(
-                            f"window.maya && window.maya.S && window.maya.S.health && window.maya.S.health.model === {json.dumps(family)} && [...document.querySelectorAll('.mdl-card.is-running')].some(c => c.textContent.includes('maya-{family}.json'))",
+                            f"window.maya && window.maya.S && window.maya.S.health && window.maya.S.health.model === {json.dumps(family)} && [...document.querySelectorAll('.mdl-card.is-running')].some(c => c.textContent.includes('family-{family}.json'))",
                             desc=f"{family} active health & running card",
                         )
                         # Return to Chat view to check thinking levels for this family.
@@ -729,7 +729,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                     ok = browser.eval_js(
                         f"""(() => {{
                             const card = [...document.querySelectorAll('.mdl-card')]
-                                .find(c => c.textContent.includes('maya-{family_id}.json'));
+                                .find(c => c.textContent.includes('family-{family_id}.json'));
                             const btn = card && [...card.querySelectorAll('button')]
                                 .find(b => b.textContent.includes('Engine settings'));
                             if (!btn) return false;
@@ -848,7 +848,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                 browser.eval_js("document.querySelector('.mdl-edit__foot .btn--primary').click()", await_promise=False)
                 browser.wait_for("!document.querySelector('.mdl-sheet')", desc="sheet closed after save")
 
-                # Verify persisted maya-ds4.json on disk!
+                # Verify the persisted ds4 family config on disk.
                 saved_ds4 = json.loads(cfg_paths["ds4"].read_text(encoding="utf-8"))
                 self.assertEqual(saved_ds4["env"].get("MAYA_MULTI_GPU_MODE"), "tp")
                 self.assertEqual(saved_ds4["env"].get("MAYA_Q4_CPU_RAM_LANE"), "1")
