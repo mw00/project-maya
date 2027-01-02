@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/model-template.md
 """Clean-room Byte-level BPE and SentencePiece BPE tokenizers.
 
 Implements:
@@ -497,6 +498,7 @@ class ByteLevelBPETokenizer(BaseTokenizer):
         pretokenize_pattern: str | None = DEFAULT_BPE_PRETOKENIZE_PATTERN,
         pretokenize_rules: Sequence[PreTokRule] | None = None,
         add_prefix_space: bool = False,
+        ignore_merges: bool = False,
         chat_template: str | None = None,
         normalizer_steps: Sequence[tuple[str, Any]] = (),
     ) -> None:
@@ -522,6 +524,10 @@ class ByteLevelBPETokenizer(BaseTokenizer):
             tuple(pretokenize_rules) if pretokenize_rules is not None else None
         )
         self.add_prefix_space = bool(add_prefix_space)
+        # Whole-piece vocab bypass (Tekken / Mistral-style ignore_merges): when enabled,
+        # an exact non-special vocabulary hit for the byte-mapped pre-token piece is emitted
+        # directly without running BPE merges; only misses go through _bpe().
+        self.ignore_merges = bool(ignore_merges)
         self._piece_cache: dict[str, tuple[str, ...]] = {}
 
     def _bpe(self, token_str: str) -> tuple[str, ...]:
@@ -566,6 +572,11 @@ class ByteLevelBPETokenizer(BaseTokenizer):
             if not piece:
                 continue
             byte_str = "".join(b2u[b] for b in piece.encode("utf-8"))
+            if self.ignore_merges:
+                whole_id = vocab.get(byte_str)
+                if whole_id is not None and whole_id not in self.special_ids_set:
+                    out.append(whole_id)
+                    continue
             for sym in self._bpe(byte_str):
                 tid = vocab.get(sym)
                 if tid is not None:

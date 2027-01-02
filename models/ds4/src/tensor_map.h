@@ -135,9 +135,13 @@ struct real_config {
     std::vector<uint32_t> engram_layers;
     std::vector<uint32_t> kv_source_layers;
     std::vector<uint32_t> indexer_source_layers;
-    std::vector<int64_t> engram_embd_rows;  // aligned with engram_layers (0 if absent)
-    int64_t engram_kv_in = 0;               // detected from tensor if present
-    int64_t engram_kv_out = 0;              // detected from tensor if present
+    std::vector<int64_t> engram_embd_rows;     // aligned with engram_layers (partition rows; 0 if external side table)
+    std::vector<int64_t> engram_base_offsets;  // aligned with engram_layers (row offset added to hash index)
+    bool engram_shared_table = false;          // true when per_layer_token_embd.weight is shared across engram_layers
+    bool engram_offsets_global = true;         // true when head_offsets are global [0..total_rows), false if per-layer
+    int64_t engram_shared_rows = 0;            // total rows of shared per_layer_token_embd.weight
+    int64_t engram_kv_in = 0;                  // detected from tensor if present
+    int64_t engram_kv_out = 0;                 // detected from tensor if present
 
     bool has_engram(uint32_t il) const {
         return std::find(engram_layers.begin(), engram_layers.end(), il) != engram_layers.end();
@@ -201,6 +205,36 @@ inline std::vector<uint32_t> read_u32_list(const maya_gguf_view & g, const std::
     return out;
 }
 
+inline std::vector<uint64_t> read_u64_list(const maya_gguf_view & g, const std::string & key) {
+    std::vector<uint64_t> out;
+    if (!g.meta_array) return out;
+    uint32_t cnt = 0;
+    if (g.meta_array(g.context, key.c_str(), nullptr, 0, &cnt) != 1 || cnt == 0) return out;
+    out.resize(cnt);
+    if (g.meta_array(g.context, key.c_str(), out.data(), cnt, &cnt) != 1) {
+        out.clear();
+        return out;
+    }
+    out.resize(cnt);
+    return out;
+}
+
+inline bool has_meta_key_prefix(const maya_gguf_view & g, const char * prefix) {
+    if (g.struct_size >= offsetof(maya_gguf_view, has_key_prefix) + sizeof(g.has_key_prefix) && g.has_key_prefix) {
+        return g.has_key_prefix(g.context, prefix) == 1;
+    }
+    return false;
+}
+
+inline bool has_tensor_named(const maya_gguf_view & g, const std::string & name, maya_gguf_tensor * out = nullptr) {
+    if (!g.tensor) return false;
+    maya_gguf_tensor local{};
+    local.struct_size = sizeof local;
+    maya_gguf_tensor * dst = out ? out : &local;
+    dst->struct_size = sizeof(*dst);
+    return g.tensor(g.context, name.c_str(), dst) == 1;
+}
+
 inline real_config parse_real_metadata(const maya_gguf_view & g) {
     real_config cfg{};
     const std::string p = "deepseek41.";
@@ -230,10 +264,15 @@ inline real_config parse_real_metadata(const maya_gguf_view & g) {
     cfg.hc_mult = read_u32_or(g, p + "hyper_connection.count", 4, false);
     cfg.hc_sinkhorn_iters = read_u32_or(g, p + "hyper_connection.sinkhorn_iterations", 20, false);
     cfg.hc_eps = read_f32_or(g, p + "hyper_connection.epsilon", 1e-6f);
-    cfg.engram_max_ngram = read_u32_or(g, p + "engram.max_ngram_size", 4, false);
-    cfg.engram_heads = read_u32_or(g, p + "engram.head_count", 8, false);
-    cfg.engram_head_dim = read_u32_or(g, p + "engram.head_dim", 256, false);
-    cfg.engram_pad_token_id = read_u32_or(g, p + "engram.pad_token_id", 2, false);
+    cfg.engram_max_ngram = read_u32_or(g, p + "engram.max_ngram_size", 0, false);
+    if (cfg.engram_max_ngram == 0) cfg.engram_max_ngram = read_u32_or(g, p + "ple.ngram_size", 4, false);
+    cfg.engram_heads = read_u32_or(g, p + "engram.head_count", 0, false);
+    if (cfg.engram_heads == 0) cfg.engram_heads = read_u32_or(g, p + "ple.heads_per_ngram", 8, false);
+    cfg.engram_head_dim = read_u32_or(g, p + "engram.head_dim", 0, false);
+    if (cfg.engram_head_dim == 0) cfg.engram_head_dim = read_u32_or(g, p + "embedding_length_per_layer_input", 0, false);
+    if (cfg.engram_head_dim == 0) cfg.engram_head_dim = read_u32_or(g, p + "ple.head_dim", 0, false);
+    cfg.engram_pad_token_id = read_u32_or(g, p + "engram.pad_token_id", UINT32_MAX, false);
+    if (cfg.engram_pad_token_id == UINT32_MAX) cfg.engram_pad_token_id = read_u32_or(g, p + "ple.pad_token_id", 2, false);
     cfg.rms_eps = read_f32_or(g, p + "attention.layer_norm_rms_epsilon", 1e-20f);
     cfg.rope_theta = read_f32_or(g, p + "rope.freq_base", 10000.0f);
     cfg.compress_rope_theta = read_f32_or(g, p + "attention.compress_rope_freq_base", cfg.rope_theta);
@@ -245,33 +284,237 @@ inline real_config parse_real_metadata(const maya_gguf_view & g) {
 
     cfg.compress_ratios = read_u32_list(g, p + "attention.compress_ratios");
     cfg.engram_layers = read_u32_list(g, p + "engram.layers");
+    const std::vector<uint32_t> ple_layers = read_u32_list(g, p + "ple.layers");
+    if (cfg.engram_layers.empty()) {
+        cfg.engram_layers = ple_layers;
+    } else if (!ple_layers.empty() && cfg.engram_layers != ple_layers) {
+        throw std::runtime_error("deepseek41: conflicting deepseek41.engram.layers and deepseek41.ple.layers");
+    }
     cfg.kv_source_layers = read_u32_list(g, p + "attention.kv_source_layers");
     cfg.indexer_source_layers = read_u32_list(g, p + "attention.indexer.source_layers");
 
-    // Inspect optional Engram tensor shapes from the GGUF header (without touching data)
-    // so both real multi-shard checkpoints ([6144, 25600] + [256, ~384M]) and compact
-    // synthetic GGUFs bind cleanly with 0 unmapped tensors.
-    cfg.engram_embd_rows.assign(cfg.engram_layers.size(), 0);
-    if (g.tensor) {
-        for (size_t i = 0; i < cfg.engram_layers.size(); ++i) {
-            const std::string ep = "blk." + std::to_string(cfg.engram_layers[i]) + ".";
-            maya_gguf_tensor gt{};
-            gt.struct_size = sizeof gt;
-            if (g.tensor(g.context, (ep + "engram_embd.weight").c_str(), &gt) == 1 && gt.n_dims == 2 &&
-                gt.ne[0] == static_cast<int64_t>(cfg.engram_head_dim) && gt.ne[1] > 0) {
-                cfg.engram_embd_rows[i] = gt.ne[1];
-            }
-            if (cfg.engram_kv_in == 0) {
-                maya_gguf_tensor kvt{};
-                kvt.struct_size = sizeof kvt;
-                if (g.tensor(g.context, (ep + "engram_kv.weight").c_str(), &kvt) == 1 && kvt.n_dims == 2 &&
-                    kvt.ne[0] > 0 && kvt.ne[1] > 0) {
-                    cfg.engram_kv_in = kvt.ne[0];
-                    cfg.engram_kv_out = kvt.ne[1];
-                }
+    // Validate engram_layers bounds and uniqueness.
+    for (size_t i = 0; i < cfg.engram_layers.size(); ++i) {
+        if (cfg.engram_layers[i] >= cfg.n_layer) {
+            throw std::runtime_error("deepseek41: Engram/PLE layer index " + std::to_string(cfg.engram_layers[i]) +
+                                     " out of range for block_count " + std::to_string(cfg.n_layer));
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (cfg.engram_layers[i] == cfg.engram_layers[j]) {
+                throw std::runtime_error("deepseek41: duplicate Engram/PLE layer index " +
+                                         std::to_string(cfg.engram_layers[i]));
             }
         }
     }
+
+    // Detect any Engram / PLE metadata or tensors so partial/unbound Engram checkpoints
+    // fail loudly instead of silently binding 0 Engram layers.
+    maya_gguf_tensor shared_ple{};
+    const bool has_shared_ple = has_tensor_named(g, "per_layer_token_embd.weight", &shared_ple);
+    std::vector<uint32_t> tensor_engram_layers;
+    if (g.tensor) {
+        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+            const std::string ep = "blk." + std::to_string(il) + ".";
+            if (has_tensor_named(g, ep + "engram_kv.weight") || has_tensor_named(g, ep + "engram_gate.weight") ||
+                has_tensor_named(g, ep + "engram_embd.weight")) {
+                tensor_engram_layers.push_back(il);
+            }
+        }
+    }
+    auto read_u64_fallback = [&](const std::string & primary, const std::string & fallback) {
+        auto v = read_u64_list(g, primary);
+        if (v.empty()) v = read_u64_list(g, fallback);
+        return v;
+    };
+    const auto eg_mult = read_u64_fallback(p + "engram.multipliers", p + "ple.layer_multipliers");
+    const auto eg_offs = read_u64_fallback(p + "engram.offsets", p + "ple.head_offsets");
+    const auto eg_primes = read_u64_fallback(p + "engram.primes", p + "ple.head_vocab_sizes");
+    const bool has_hash_meta = !eg_mult.empty() || !eg_offs.empty() || !eg_primes.empty();
+    const bool has_engram_meta =
+        has_meta_key_prefix(g, "deepseek41.engram.") || has_meta_key_prefix(g, "deepseek41.ple.") || has_hash_meta;
+
+    if (cfg.engram_layers.empty()) {
+        if (has_shared_ple || !tensor_engram_layers.empty() || has_engram_meta) {
+            throw std::runtime_error(
+                "deepseek41: Engram/PLE tensors or metadata present, but neither deepseek41.engram.layers "
+                "nor deepseek41.ple.layers declared any Engram layers");
+        }
+    } else {
+        if (cfg.engram_max_ngram < 2u || cfg.engram_max_ngram > 8u || cfg.engram_heads == 0u) {
+            throw std::runtime_error("deepseek41: invalid Engram/PLE ngram_size or head_count");
+        }
+        // Infer engram_head_dim from table tensor when not explicitly stored in metadata.
+        if (cfg.engram_head_dim == 0u) {
+            if (has_shared_ple && shared_ple.n_dims == 2 && shared_ple.ne[0] > 0) {
+                cfg.engram_head_dim = static_cast<uint32_t>(shared_ple.ne[0]);
+            } else if (g.tensor) {
+                for (uint32_t il : cfg.engram_layers) {
+                    maya_gguf_tensor gt{};
+                    if (has_tensor_named(g, "blk." + std::to_string(il) + ".engram_embd.weight", &gt) &&
+                        gt.n_dims == 2 && gt.ne[0] > 0) {
+                        cfg.engram_head_dim = static_cast<uint32_t>(gt.ne[0]);
+                        break;
+                    }
+                }
+            }
+            if (cfg.engram_head_dim == 0u) cfg.engram_head_dim = 256u;
+        }
+        // Every layer carrying Engram tensors must be declared in engram_layers.
+        for (uint32_t il : tensor_engram_layers) {
+            if (!cfg.has_engram(il)) {
+                throw std::runtime_error("deepseek41: layer " + std::to_string(il) +
+                                         " carries Engram tensors but is missing from engram.layers / ple.layers");
+            }
+        }
+    }
+
+    // Inspect Engram tensor shapes from the GGUF header (without touching data)
+    // so both Unsloth shared PLE checkpoints (per_layer_token_embd.weight + blk.{1,14}.engram_{kv,gate})
+    // and layer-local checkpoints (blk.N.engram_embd.weight) bind cleanly with 0 unmapped tensors.
+    cfg.engram_embd_rows.assign(cfg.engram_layers.size(), 0);
+    cfg.engram_base_offsets.assign(cfg.engram_layers.size(), 0);
+    if (g.tensor && !cfg.engram_layers.empty()) {
+        size_t local_embd_count = 0;
+        for (size_t i = 0; i < cfg.engram_layers.size(); ++i) {
+            const std::string ep = "blk." + std::to_string(cfg.engram_layers[i]) + ".";
+            maya_gguf_tensor kvt{};
+            if (!has_tensor_named(g, ep + "engram_kv.weight", &kvt) || kvt.n_dims != 2 || kvt.ne[0] <= 0 ||
+                kvt.ne[1] <= 0) {
+                throw std::runtime_error("deepseek41: missing or invalid " + ep + "engram_kv.weight for Engram layer " +
+                                         std::to_string(cfg.engram_layers[i]));
+            }
+            if (!has_tensor_named(g, ep + "engram_gate.weight")) {
+                throw std::runtime_error("deepseek41: missing " + ep + "engram_gate.weight for Engram layer " +
+                                         std::to_string(cfg.engram_layers[i]));
+            }
+            if (cfg.engram_kv_in == 0) {
+                cfg.engram_kv_in = kvt.ne[0];
+                cfg.engram_kv_out = kvt.ne[1];
+            }
+            maya_gguf_tensor gt{};
+            if (has_tensor_named(g, ep + "engram_embd.weight", &gt)) {
+                if (gt.n_dims != 2 || gt.ne[0] != static_cast<int64_t>(cfg.engram_head_dim) || gt.ne[1] <= 0) {
+                    throw std::runtime_error("deepseek41: invalid shape for " + ep + "engram_embd.weight");
+                }
+                cfg.engram_embd_rows[i] = gt.ne[1];
+                ++local_embd_count;
+            }
+        }
+
+        const size_t n_eg = cfg.engram_layers.size();
+        const size_t cols = static_cast<size_t>(cfg.engram_max_ngram - 1u) * static_cast<size_t>(cfg.engram_heads);
+        if (has_shared_ple) {
+            if (local_embd_count > 0) {
+                throw std::runtime_error(
+                    "deepseek41: ambiguous Engram tables (both per_layer_token_embd.weight and blk.N.engram_embd.weight present)");
+            }
+            if (shared_ple.n_dims != 2 || shared_ple.ne[0] != static_cast<int64_t>(cfg.engram_head_dim) ||
+                shared_ple.ne[1] <= 0) {
+                throw std::runtime_error("deepseek41: invalid shape for per_layer_token_embd.weight");
+            }
+            if (eg_mult.size() != n_eg * cfg.engram_max_ngram || eg_offs.size() != n_eg * cols ||
+                eg_primes.size() != n_eg * cols) {
+                throw std::runtime_error(
+                    "deepseek41: incomplete PLE/Engram hash metadata for shared per_layer_token_embd.weight "
+                    "(expected multipliers=" + std::to_string(n_eg * cfg.engram_max_ngram) +
+                    ", offsets/vocab_sizes=" + std::to_string(n_eg * cols) + ")");
+            }
+            std::vector<int64_t> min_off(n_eg, INT64_MAX);
+            std::vector<int64_t> max_end(n_eg, 0);
+            for (size_t li = 0; li < n_eg; ++li) {
+                for (size_t c = 0; c < cols; ++c) {
+                    const uint64_t off_u = eg_offs[li * cols + c];
+                    const uint64_t pr_u = eg_primes[li * cols + c];
+                    if (pr_u == 0 || off_u > static_cast<uint64_t>(INT64_MAX) ||
+                        pr_u > static_cast<uint64_t>(INT64_MAX) - off_u) {
+                        throw std::runtime_error("deepseek41: invalid PLE/Engram head_offsets or head_vocab_sizes");
+                    }
+                    const int64_t off = static_cast<int64_t>(off_u);
+                    const int64_t end = off + static_cast<int64_t>(pr_u);
+                    if (off < min_off[li]) min_off[li] = off;
+                    if (end > max_end[li]) max_end[li] = end;
+                }
+            }
+            bool offsets_global = true;
+            if (n_eg > 1u) {
+                if (min_off[1] >= max_end[0]) {
+                    offsets_global = true;
+                    for (size_t li = 1; li < n_eg; ++li) {
+                        if (min_off[li] < max_end[li - 1]) {
+                            throw std::runtime_error(
+                                "deepseek41: non-monotonic global PLE head_offsets across Engram layers");
+                        }
+                    }
+                } else if (min_off[1] == 0) {
+                    offsets_global = false;
+                    for (size_t li = 0; li < n_eg; ++li) {
+                        if (min_off[li] != 0) {
+                            throw std::runtime_error(
+                                "deepseek41: inconsistent per-layer PLE head_offsets (expected base 0 per layer)");
+                        }
+                    }
+                } else {
+                    throw std::runtime_error(
+                        "deepseek41: ambiguous PLE head_offsets (layer 1 overlaps layer 0 partition)");
+                }
+            }
+            cfg.engram_shared_table = true;
+            cfg.engram_offsets_global = offsets_global;
+            cfg.engram_shared_rows = shared_ple.ne[1];
+            int64_t total_required = 0;
+            if (offsets_global) {
+                for (size_t li = 0; li < n_eg; ++li) {
+                    cfg.engram_embd_rows[li] = max_end[li] - min_off[li];
+                    cfg.engram_base_offsets[li] = 0;
+                    if (max_end[li] > total_required) total_required = max_end[li];
+                }
+            } else {
+                int64_t cursor = 0;
+                for (size_t li = 0; li < n_eg; ++li) {
+                    cfg.engram_embd_rows[li] = max_end[li];
+                    cfg.engram_base_offsets[li] = cursor;
+                    if (max_end[li] > INT64_MAX - cursor) {
+                        throw std::runtime_error("deepseek41: PLE partition row count overflow");
+                    }
+                    cursor += max_end[li];
+                }
+                total_required = cursor;
+            }
+            if (total_required <= 0 || total_required > cfg.engram_shared_rows) {
+                throw std::runtime_error(
+                    "deepseek41: PLE partitions require " + std::to_string(total_required) +
+                    " rows, exceeding per_layer_token_embd.weight (" + std::to_string(cfg.engram_shared_rows) +
+                    " rows)");
+            }
+        } else if (local_embd_count > 0) {
+            if (local_embd_count != n_eg) {
+                throw std::runtime_error(
+                    "deepseek41: incomplete Engram embedding tables (some Engram layers lack blk.N.engram_embd.weight)");
+            }
+            if (has_hash_meta) {
+                if (eg_mult.size() != n_eg * cfg.engram_max_ngram || eg_offs.size() != n_eg * cols ||
+                    eg_primes.size() != n_eg * cols) {
+                    throw std::runtime_error("deepseek41: incomplete Engram hash metadata for layer-local tables");
+                }
+                for (size_t li = 0; li < n_eg; ++li) {
+                    for (size_t c = 0; c < cols; ++c) {
+                        const uint64_t off_u = eg_offs[li * cols + c];
+                        const uint64_t pr_u = eg_primes[li * cols + c];
+                        if (pr_u == 0 || off_u > static_cast<uint64_t>(cfg.engram_embd_rows[li]) ||
+                            pr_u > static_cast<uint64_t>(cfg.engram_embd_rows[li]) - off_u) {
+                            throw std::runtime_error("deepseek41: Engram offsets/primes exceed blk." +
+                                                     std::to_string(cfg.engram_layers[li]) + ".engram_embd.weight rows");
+                        }
+                    }
+                }
+            }
+        } else if (has_hash_meta) {
+            throw std::runtime_error(
+                "deepseek41: Engram/PLE hash metadata present but neither per_layer_token_embd.weight "
+                "nor blk.N.engram_embd.weight was found");
+        }
+    }
+    if (cfg.engram_head_dim == 0u) cfg.engram_head_dim = 256u;
 
     uint32_t vocab = read_u32_or(g, p + "vocab_size", 0, false);
     if (vocab == 0 && g.meta_array) {
@@ -400,8 +643,8 @@ inline int bind_real_layer(const real_config & c, maya_binder & b) {
         if (req2(w_indexer_attn_q_b, p + "indexer.attn_q_b.weight", QR, IH * ID, req) < 0) return -1;
     }
 
-    // Engram layer projections. engram_embd.weight is bound as a lazy descriptor only
-    // (never decoded whole into RAM or uploaded to VRAM; rows stream on demand).
+    // Engram layer projections. engram_embd.weight / per_layer_token_embd.weight stays a
+    // lazy descriptor only (never decoded whole into RAM or uploaded to VRAM; rows stream on demand).
     if (c.has_engram(il)) {
         const uint32_t ngram_orders = c.engram_max_ngram > 1 ? (c.engram_max_ngram - 1u) : 1u;
         const int64_t def_in = static_cast<int64_t>(ngram_orders) * static_cast<int64_t>(c.engram_heads) *
@@ -409,14 +652,20 @@ inline int bind_real_layer(const real_config & c, maya_binder & b) {
         const int64_t def_out = (HC + 1) * E;
         const int64_t engram_in = c.engram_kv_in > 0 ? c.engram_kv_in : def_in;
         const int64_t engram_out = c.engram_kv_out > 0 ? c.engram_kv_out : def_out;
-        if (req2(w_engram_kv, p + "engram_kv.weight", engram_in, engram_out, 0, 1) < 0) return -1;
-        if (req2(w_engram_gate, p + "engram_gate.weight", E, HC, 0, 1) < 0) return -1;
-        for (size_t i = 0; i < c.engram_layers.size(); ++i) {
-            if (c.engram_layers[i] == il && i < c.engram_embd_rows.size() && c.engram_embd_rows[i] > 0) {
-                if (req2(w_engram_embd, p + "engram_embd.weight", static_cast<int64_t>(c.engram_head_dim),
-                         c.engram_embd_rows[i], 0, 0) < 0)
-                    return -1;
-                break;
+        if (req2(w_engram_kv, p + "engram_kv.weight", engram_in, engram_out, req, 1) < 0) return -1;
+        if (req2(w_engram_gate, p + "engram_gate.weight", E, HC, req, 1) < 0) return -1;
+        if (c.engram_shared_table) {
+            if (req2(w_engram_embd, "per_layer_token_embd.weight", static_cast<int64_t>(c.engram_head_dim),
+                     c.engram_shared_rows, req, 0) < 0)
+                return -1;
+        } else {
+            for (size_t i = 0; i < c.engram_layers.size(); ++i) {
+                if (c.engram_layers[i] == il && i < c.engram_embd_rows.size() && c.engram_embd_rows[i] > 0) {
+                    if (req2(w_engram_embd, p + "engram_embd.weight", static_cast<int64_t>(c.engram_head_dim),
+                             c.engram_embd_rows[i], req, 0) < 0)
+                        return -1;
+                    break;
+                }
             }
         }
     }

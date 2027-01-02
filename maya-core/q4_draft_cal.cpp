@@ -13,6 +13,7 @@
 #include "q4_cal.h"
 #include "q4_check.h"
 #include "q4_sampler.h"
+#include "src/exec/runtime_policy.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1913,6 +1914,19 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
                                 log << "maya-core: WARNING - " << c.why << '\n';
                                 return c;
                             }
+                            if (disk_choice.mtp && !rq.require_mtp) {
+                                const auto sguard = maya::policy::evaluate_staged_verify_window_draft_guard(
+                                    rq.mode, rq.require_mtp, hit_be->info().verify_window, hit_be->info().gpus);
+                                if (!sguard.allow_mtp) {
+                                    disk_choice.mtp = false;
+                                    if (!disk_choice.lookup && !disk_choice.trained) {
+                                        disk_choice.window = 0;
+                                    }
+                                    disk_choice.used_cache_or_measurement = true;
+                                    disk_choice.why = "--drafting auto: " + sguard.reason;
+                                    return disk_choice;
+                                }
+                            }
                             if (rq.adopted_backend_out) {
                                 *rq.adopted_backend_out = std::move(hit_be);
                             }
@@ -2191,6 +2205,7 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
     std::vector<std::vector<int32_t>> ref_tokens;
     bool                              measured_plan_uncertain = false;
     std::string                       measured_plan_uncertain_why;
+    std::string                       staged_mtp_disabled_reason;
     try {
         std::unique_ptr<backend> be;
         std::unique_ptr<drafter> tr_drafter;
@@ -2203,6 +2218,16 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
                 be         = (cs[i].trained && rq.make_trained_backend) ? rq.make_trained_backend() : make(cs[i].mtp);
                 be_mtp     = cs[i].mtp;
                 be_trained = cs[i].trained;
+                if (i == 0 && be && !rq.require_mtp) {
+                    const auto sguard = maya::policy::evaluate_staged_verify_window_draft_guard(
+                        rq.mode, rq.require_mtp, be->info().verify_window, be->info().gpus);
+                    if (!sguard.allow_mtp) {
+                        staged_mtp_disabled_reason = sguard.reason;
+                        cs.erase(std::remove_if(cs.begin() + 1, cs.end(),
+                                                [](const cand &k) { return k.mtp; }),
+                                 cs.end());
+                    }
+                }
                 if (be && cs[i].trained && rq.make_trained_drafter) {
                     tr_drafter = rq.make_trained_drafter(*be);
                 }
@@ -2304,7 +2329,11 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
                                     : base_name;
         all += std::string(all.empty() ? "" : ", ") + tag + " " + fmt("%.2f", k.tok_s) + " tok/s";
     }
-    c.why = "--drafting auto: measured " + all;
+    if (!staged_mtp_disabled_reason.empty()) {
+        c.why = "--drafting auto: " + staged_mtp_disabled_reason + " (measured " + all + ")";
+    } else {
+        c.why = "--drafting auto: measured " + all;
+    }
     log << "maya-core: measured this PC once in " << fmt("%.0f", secs_since(t0)) << " s: drafting - " << c.name()
         << " (" << all << ")\n";
     log.flush();

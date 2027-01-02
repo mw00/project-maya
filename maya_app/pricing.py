@@ -32,8 +32,8 @@ SUPPORTED_QUANT_IDS: Mapping[str, Tuple[str, ...]] = {
     "ik2": ("Maya-L", "UD-Q4_K_XL"),
     "nemochonk": ("Maya-XS", "Maya-S", "Maya-M", "Maya-L"),
     "glm53": ("Maya-S", "Maya-M"),
-    "ds4": ("Maya-XS", "Maya-S"),
-    "hy4": ("Maya-XS-8GB", "Maya-S", "Maya-M"),
+    "ds4": ("Maya-XS", "Maya-S", "Maya-M"),
+    "hy4": ("Maya-XS-8GB", "Maya-S", "Maya-M", "Maya-L"),
 }
 
 # Single canonical 6-model specification generating both installer catalog and web UI catalog.
@@ -158,7 +158,8 @@ CANONICAL_MODEL_SPECS: Tuple[Dict[str, Any], ...] = (
         "description": "DeepSeek-V4.1-Flash with MLA FP4 KV, Engram direct I/O, DSpark, and vision.",
         "quants": (
             {"quant_id": "Maya-XS", "display_name": "Maya-XS IQ1_S", "format": "gguf", "weights_gb": 62.0, "drafter_gb": 1.6, "vision_gb": 1.5, "kv_per_32k_gb": 1.2, "min_vram_gb": 16.0, "min_ram_gb": 64.0, "recommended": True},
-            {"quant_id": "Maya-S", "display_name": "Maya-S", "format": "gguf", "weights_gb": 94.0, "drafter_gb": 1.6, "vision_gb": 1.5, "kv_per_32k_gb": 1.2, "min_vram_gb": 24.0, "min_ram_gb": 128.0, "recommended": False},
+            {"quant_id": "Maya-S", "display_name": "Maya-S IQ2_XXS", "format": "gguf", "weights_gb": 94.0, "drafter_gb": 1.6, "vision_gb": 1.5, "kv_per_32k_gb": 1.2, "min_vram_gb": 24.0, "min_ram_gb": 128.0, "recommended": False},
+            {"quant_id": "Maya-M", "display_name": "Maya-M IQ3_XXS", "format": "gguf", "quant_type": "IQ3_XXS", "weights_gb": 177.0, "drafter_gb": 4.3, "vision_gb": 1.5, "kv_per_32k_gb": 1.2, "min_vram_gb": 24.0, "min_ram_gb": 192.0, "recommended": False},
         ),
     },
     {
@@ -180,6 +181,7 @@ CANONICAL_MODEL_SPECS: Tuple[Dict[str, Any], ...] = (
             {"quant_id": "Maya-XS-8GB", "display_name": "Maya-XS-8GB (Recommended for 8 GB+ GPU)", "format": "gguf", "weights_gb": 48.0, "drafter_gb": 1.8, "vision_gb": 1.2, "kv_per_32k_gb": 1.5, "min_vram_gb": 8.0, "min_ram_gb": 64.0, "recommended": True},
             {"quant_id": "Maya-S", "display_name": "Maya-S", "format": "gguf", "weights_gb": 76.0, "drafter_gb": 1.8, "vision_gb": 1.2, "kv_per_32k_gb": 1.5, "min_vram_gb": 16.0, "min_ram_gb": 96.0, "recommended": False},
             {"quant_id": "Maya-M", "display_name": "Maya-M", "format": "gguf", "weights_gb": 112.0, "drafter_gb": 1.8, "vision_gb": 1.2, "kv_per_32k_gb": 1.5, "min_vram_gb": 24.0, "min_ram_gb": 128.0, "recommended": False},
+            {"quant_id": "Maya-L", "display_name": "Maya-L IQ4_XS", "format": "gguf", "quant_type": "IQ4_XS", "weights_gb": 153.0, "drafter_gb": 1.8, "vision_gb": 1.2, "kv_per_32k_gb": 1.5, "min_vram_gb": 24.0, "min_ram_gb": 128.0, "recommended": False},
         ),
     },
 )

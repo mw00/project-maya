@@ -21,6 +21,14 @@
 #include <thread>
 #if defined(__linux__)
 #    include <sys/mman.h>
+#elif defined(_WIN32)
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
 #endif
 #if defined(_WIN32)
 #    include <malloc.h>
@@ -99,6 +107,15 @@ void drop_src_cache(const uint8_t * src, uint64_t n) {
 #    ifdef MADV_PAGEOUT
         (void) ::madvise(reinterpret_cast<void *>(p0), (size_t) (p1 - p0), MADV_PAGEOUT);
 #    endif
+    }
+#elif defined(_WIN32)
+    if (src == nullptr || n < 8192) {
+        return;
+    }
+    const uintptr_t p0 = ((uintptr_t) src + 4095u) & ~(uintptr_t) 4095u;
+    const uintptr_t p1 = ((uintptr_t) src + (uintptr_t) n) & ~(uintptr_t) 4095u;
+    if (p1 > p0) {
+        (void) ::VirtualUnlock(reinterpret_cast<LPVOID>(p0), static_cast<SIZE_T>(p1 - p0));
     }
 #else
     (void) src;
@@ -467,8 +484,13 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     // pass 1: every expert in VRAM; what the weights take besides the routed experts, and the experts as slots
     const bool is_pascal    = (di.backend == "cuda" && di.cc >= 60 && di.cc < 70);
     const bool is_wsl2_sycl = (mi.wsl == 2 && di.backend == "sycl");
+#if defined(_WIN32)
+    const bool is_win_hip   = (di.backend == "hip" && !di.integrated);
+#else
+    const bool is_win_hip   = false;
+#endif
     wo.pin_mtp_vram         = (k.mtp_vram >= 0) ? (k.mtp_vram == 1) : is_pascal;
-    wo.drop_mmap            = (k.drop_mmap >= 0) ? (k.drop_mmap == 1) : (is_pascal || is_wsl2_sycl);
+    wo.drop_mmap            = (k.drop_mmap >= 0) ? (k.drop_mmap == 1) : (is_pascal || is_wsl2_sycl || is_win_hip);
     wo.budget.clear();
     wo.ram_experts = UINT64_MAX;
     wo.hot.clear();
@@ -671,6 +693,13 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
         any_integrated       = any_integrated || dis[(size_t) d].integrated;
     }
 
+#if defined(_WIN32)
+    if (k.drop_mmap < 0 && n_dev > 0 && !any_integrated && dis[0].backend == "hip") {
+        wo.drop_mmap = true;
+    } else if (k.drop_mmap >= 0) {
+        wo.drop_mmap = (k.drop_mmap == 1);
+    }
+#endif
     // Pass 1: every expert in VRAM on its assigned device; measure per-device fixed and expert weight bytes.
     wo.budget.clear();
     wo.ram_experts   = UINT64_MAX;
@@ -932,7 +961,13 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
     const bool   force_unpin = (unp_env != nullptr && std::atoi(unp_env) != 0);
     // SYCL Level Zero on WSL2 supports full multi-GiB pinned host USM (aligned_alloc_host) with zero-copy GPU reads
     // and full cached CPU bandwidth, so it stays on the standard pinned RAM tier unless MAYA_Q4_WSL2_UNPIN=1 is set.
-    const bool   wsl2_unpin  = q4_stream_pins::plain_experts(is_wsl2, sycl_be, force_unpin, test_cap);
+#if defined(_WIN32)
+    const bool   win_hip_unpin = (plan.n_dev > 0 && ops_.info(0).backend == "hip" && !ops_.info(0).integrated &&
+                                  test_cap == UINT64_MAX && (unp_env == nullptr || std::atoi(unp_env) != 0));
+#else
+    const bool   win_hip_unpin = false;
+#endif
+    const bool   wsl2_unpin  = q4_stream_pins::plain_experts(is_wsl2, sycl_be, force_unpin, test_cap) || win_hip_unpin;
     use_swap_pin_            = (is_wsl2 && sycl_be && plan_.drop_mmap);
     if (wsl2_unpin) {
         unpinned_.assign(n_all, 0);
@@ -941,7 +976,7 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
     std::vector<std::pair<uint8_t *, uint64_t>> chunks;  // the RAM tier's chunks, in hot order
     uint64_t                                    used = 0, cap = 0, left = 0;
     bool                                        pin_ok = true;
-    const uint64_t chunk_lim = is_wsl2 ? (256ull << 20) : k_chunk;
+    const uint64_t chunk_lim = (is_wsl2 || win_hip_unpin) ? (256ull << 20) : k_chunk;
     for (uint32_t x : order) {
         left += tier_[x] == q4w_tier::ram ? ex_ram_bytes(x / n_expert_, x % n_expert_) : 0;
     }
@@ -2200,7 +2235,7 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
             slot_used_[(size_t) best]  = calls_;
             where_[x0 + (size_t) e]    = best;
         }
-        run_copies(jobs, threads_, plan_.drop_mmap);
+        run_copies(jobs, threads_, plan_.drop_mmap && unpinned_.empty());
     }
     for (size_t ti = 0; ti < tabs_.size(); ++ti) {
         if (dirty[ti]) {

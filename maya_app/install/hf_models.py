@@ -126,7 +126,10 @@ def download_model(plan: ModelPlan, models_dir: Path, *,
                     raise DownloadError(f"Unsafe download destination: {target.name}")
             if not dest.exists():
                 offset = part.stat().st_size if part.exists() else 0
-                needed += asset.size - (offset if offset <= asset.size else 0)
+                if offset > asset.size:
+                    part.unlink()
+                    offset = 0
+                needed += asset.size - offset
         free = shutil.disk_usage(folder).free
         if needed > free:
             raise DownloadError(f"Insufficient disk space: need {needed:,} more bytes, {free:,} free.")
@@ -173,18 +176,35 @@ def register_download(receipt: DownloadedModel, data_dir: Path, configs_dir: Pat
     if any(_is_reparse_or_link_path(p) for p in (data_dir, configs_dir, config)):
         raise InstallError("Refusing a linked managed configuration path")
     manager = InstallManager(data_dir, cancel_controller=controller)
-    imported = manager.import_model_dir(root, model_id=plan.model, commit=False)
+    # A per-quant library ID is a custom label, so the importer skips its catalog family check.
+    imported = manager.import_model_dir(root, model_id=config.stem, commit=False)
+    family = imported["model_identity"].get("canonical_family")
+    if family != plan.model:
+        raise InstallError(f"Downloaded model family {family!r} does not match {plan.model!r}.")
     receipt.bind_import(imported)
     entry = resolve_catalog_model(plan.model)
     weight = Path(BootstrapRunner._select_weight_path_for_quant(
         imported, quant_id=plan.quant, selected_entry=entry,
     ))
     group, shards = BootstrapRunner._select_shard_group_for_model(imported, weight)
-    doc = {
+    from .. import registry as _reg
+
+    v1_defs = _reg.resolve_model_defaults(plan.model, quant_id=plan.quant, backend="cuda")
+    init_settings: dict[str, Any] = {
+        "ctx_max": int(v1_defs.get("ctx_default") or entry.default_context),
+        "kv": str(v1_defs.get("kv") or "auto"),
+        "drafting": str(v1_defs.get("drafting") or "auto"),
+        "ablate_default": str(v1_defs.get("ablate_default") or "off"),
+        "reasoning_effort": str(v1_defs.get("reasoning_effort") or "high"),
+        **{k: v for k, v in (v1_defs.get("sampling") or {}).items() if v is not None},
+        **receipt.settings(),
+    }
+    doc: dict[str, Any] = {
         "schema": 1, "model_id": plan.model, "library_id": imported["id"],
         "model_path": str(weight), "import_root": str(root), "model_identity": imported["model_identity"],
         "format": imported["format"], "quant": plan.quant, "backend": "auto",
-        "display_name": entry.display_name, "settings": {"ctx_max": entry.default_context, **receipt.settings()},
+        "display_name": entry.display_name, "settings": init_settings,
+        "server": {"thinking_budget": int(v1_defs["thinking_budget"])},
         "verified_revisions": receipt.digests, "require_verified_revisions": True,
     }
     if group:

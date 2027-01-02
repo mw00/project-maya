@@ -191,6 +191,7 @@ struct HybridMoEArgs {
     bool           allow_rebalance = true;
     uint32_t       max_swaps       = 2;
     uint64_t       min_lead        = 2;
+    double         min_heat_margin = 2.0;
     // Optional batched GPU MoE callback for VRAM-resident experts (zero host syncs).
     // If d_sel_vram != nullptr, RAM-resident slots are masked to -1 (for T>8 prefill bucketing).
     std::function<void(int32_t *d_sel_vram)> gpu_vram_batch_fn;
@@ -200,6 +201,22 @@ struct HybridMoEArgs {
     bool           gpu_needs_masked_sel_prefill = false;
     // True when h_sel may contain -1 masked slots (e.g. remote TP/EP rank experts to skip).
     bool           allow_masked_sel             = false;
+    // Optional per-slot CPU-vs-PCIe split override mask [T * k_used]: when non-null, slots
+    // with cpu_only_mask[i] != 0 run on CPU SIMD while slots with cpu_only_mask[i] == 0 run
+    // on GPU (VRAM or 2-bank async PCIe H2D staging).
+    const uint8_t *cpu_only_mask                = nullptr;
+    // Optional device pointer to selection indices [T * k_used] for staged GPU dispatch.
+    const int32_t *d_sel                        = nullptr;
+    // Optional multi-wave / 2-bank async DMA batch callback matching ExpertPool's
+    // run_gpu_disk_staged_masked / run_gpu_dma_split contract.
+    std::function<void(const int32_t *d_sel_use, const std::vector<q4_wdesc> &wdescs, bool accumulate)>
+                   gpu_staged_batch_fn;
+    // When true and gpu_staged_batch_fn is set, execute GPU-assigned RAM picks via
+    // ExpertPool::run_gpu_dma_split overlapped with CpuRamExpertLane CPU execution.
+    bool           use_gpu_dma_split            = false;
+    // True when caller already synced `launch` after copying `h_x_pre`/`h_sel`/`h_wts`,
+    // eliminating a redundant second host sync on `pending_launch_` when same ops/dev/queue.
+    bool           caller_synced_launch         = false;
 };
 
 class CpuRamExpertLane {
@@ -257,10 +274,10 @@ private:
                                     LocalScratch &scr, float *out_rows) const;
     void matvec_parallel(const q4::cpu::wmat_view &w, const float *x, float *y, bool allow_parallel) const;
 
-    const q4::cpu::lane              &lane_;
-    int                               n_threads_ = 1;
-    std::string                       simd_lane_;
-    std::unique_ptr<ExpertWorkerPool> worker_pool_;
+    const q4::cpu::lane               &lane_;
+    int                                n_threads_ = 1;
+    std::string                        simd_lane_;
+    std::shared_ptr<ExpertWorkerPool>  worker_pool_;
 
     // #2113 Atomic telemetry counters (safe under concurrent --parallel / multi-GPU callers).
     std::atomic<uint64_t> total_steps_{0};
@@ -308,9 +325,16 @@ private:
     std::vector<q4::cpu::HybridActPack> cpu_dn_packs_;
     std::unordered_map<const void *, int> ram_numa_cache_;
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
     struct alignas(64) PaddedAtomicInt {
         std::atomic<int> v{0};
     };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     // Reusable grow-only host scratch buffers for zero-alloc EXL3 trellis CPU lane (H42c3 / RC1 Flow DAG).
     std::mutex                         exl3_exec_mtx_;

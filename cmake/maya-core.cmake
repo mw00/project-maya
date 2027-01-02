@@ -18,10 +18,8 @@
 # gfx950 (not on Windows); gfx1030;gfx1031;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows),
 # Q4_SYCL_TARGETS (default spir64;intel_gpu_bmg_g21;intel_gpu_bmg_g31;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests
 # under ASan and UBSan).
-# -DCMAKE_CUDA_ARCHITECTURES counts both in a full Maya build (after the top-level CMakeLists.txt resolves it) and
-# in engine-only / standalone builds; Q4_CUDA_ARCHITECTURES wins over it. -DCMAKE_HIP_ARCHITECTURES counts when this
-# file enables HIP itself (the compile gates); in a full Maya HIP build the q4 HIP defaults apply. Nothing is cached,
-# so a build directory re-reads these on reconfigure.
+# Q4_CUDA_ARCHITECTURES overrides explicit or inherited CMAKE_CUDA_ARCHITECTURES.
+# -DCMAKE_HIP_ARCHITECTURES counts only when this file enables HIP itself.
 #
 # Windows (docs/maya-core/GPU_DESIGN.md 1.4; .github/workflows/qwen4moe-windows-build.yml): the same sources with MSVC
 # + nvcc, the AMD HIP SDK for Windows, or icx. CUDA links CUDA::cudart_static there (no cudart DLL beside the exe) and
@@ -288,21 +286,27 @@ if(MAYA_QWEN4MOE)
   file(GLOB _q4_gpu_sources CONFIGURE_DEPENDS "${_q4_src}/gpu/*.cu")
   list(REMOVE_ITEM _q4_gpu_sources "${_q4_src}/gpu/q4g_p4.cu" "${_q4_src}/gpu/q4g_sm120a.cu")
   if(_q4_gpu_sources AND MAYA_ENABLE_CUDA)
-    set(_q4_cuda_parent_loaded "${CMAKE_CUDA_COMPILER_LOADED}")
-    set(_q4_cuda_archs_given "")
-    if(_q4_cuda_parent_loaded)
-      # Full Maya build: top-level CMakeLists.txt already enabled CUDA and resolved CMAKE_CUDA_ARCHITECTURES
-      # (from -DCMAKE_CUDA_ARCHITECTURES, CUDAARCHS, or filtered native GPUs). Inherit that choice (#1597).
-      set(_q4_cuda_archs_given "${CMAKE_CUDA_ARCHITECTURES}")
-    else()
-      # Standalone / MAYA_QWEN4MOE_ONLY build: honor an explicit -DCMAKE_CUDA_ARCHITECTURES on the command line
-      # (CMake marks command-line values UNINITIALIZED before enable_language turns them into STRING).
-      get_property(_q4_cuda_archs_type CACHE CMAKE_CUDA_ARCHITECTURES PROPERTY TYPE)
-      if(_q4_cuda_archs_type STREQUAL "UNINITIALIZED")
-        set(_q4_cuda_archs_given "${CMAKE_CUDA_ARCHITECTURES}")
+    set(_q4_cuda_archs_given "${CMAKE_CUDA_ARCHITECTURES}")
+    if(NOT CMAKE_CUDA_COMPILER_LOADED)
+      # Even a same-value -D replaces the cache help. Older build trees have only CMake's compiler help.
+      get_property(_q4_cuda_help CACHE CMAKE_CUDA_ARCHITECTURES PROPERTY HELPSTRING)
+      if("${_q4_cuda_archs_given}" STREQUAL "")
+        unset(CMAKE_CUDA_ARCHITECTURES CACHE)  # CUDA rejects a defined but empty value.
+        unset(CMAKE_CUDA_ARCHITECTURES)
+      elseif(_q4_cuda_archs_auto STREQUAL "${_q4_cuda_archs_given}:${_q4_cuda_help}" OR
+             (NOT DEFINED _q4_cuda_archs_auto AND _q4_cuda_help STREQUAL "CUDA architectures" AND
+              EXISTS "${CMAKE_BINARY_DIR}/CMakeCache.txt"))
+        set(_q4_cuda_archs_given "")
+      elseif(DEFINED CACHE{CMAKE_CUDA_ARCHITECTURES})
+        unset(_q4_cuda_archs_auto CACHE)
+        set(CMAKE_CUDA_ARCHITECTURES "${_q4_cuda_archs_given}" CACHE STRING "Explicit CUDA architectures")
       endif()
     endif()
     enable_language(CUDA)
+    if("${_q4_cuda_archs_given}" STREQUAL "" AND DEFINED CACHE{CMAKE_CUDA_ARCHITECTURES})
+      get_property(_q4_cuda_help CACHE CMAKE_CUDA_ARCHITECTURES PROPERTY HELPSTRING)
+      set(_q4_cuda_archs_auto "${CMAKE_CUDA_ARCHITECTURES}:${_q4_cuda_help}" CACHE INTERNAL "Detected CUDA architectures")
+    endif()
     find_package(CUDAToolkit REQUIRED)
     add_library(q4_gpu STATIC ${_q4_gpu_sources} "${_q4_src}/gpu/q4g_tp_host_sum.cpp" "${_q4_src}/src/backend/static_host.cpp")
     target_include_directories(q4_gpu PUBLIC "${_q4_src}" "${_q4_src}/gpu")
@@ -337,10 +341,9 @@ if(MAYA_QWEN4MOE)
       list(REMOVE_ITEM _q4_cuda_all 60 61 70)  # CUDA 13 dropped Volta
     endif()
     # Precedence: Q4_CUDA_ARCHITECTURES > explicit/parent CMAKE_CUDA_ARCHITECTURES > $ENV{CUDAARCHS} > local GPUs.
-    set(_q4_cuda_raw "")
     if(Q4_CUDA_ARCHITECTURES)
       set(_q4_cuda_raw "${Q4_CUDA_ARCHITECTURES}")
-    elseif(_q4_cuda_archs_given)
+    elseif(NOT "${_q4_cuda_archs_given}" STREQUAL "")
       set(_q4_cuda_raw "${_q4_cuda_archs_given}")
     elseif(NOT "$ENV{CUDAARCHS}" STREQUAL "")
       set(_q4_cuda_raw "$ENV{CUDAARCHS}")
@@ -474,8 +477,7 @@ if(MAYA_QWEN4MOE)
   elseif(_q4_gpu_sources AND MAYA_ENABLE_HIP)
     set(_q4_hip_archs_given "")
     if(NOT CMAKE_HIP_COMPILER_LOADED)
-      # -DCMAKE_HIP_ARCHITECTURES, but only a choice of this configure (see the CUDA branch above: CMake keeps a
-      # command-line value UNINITIALIZED). Otherwise use the engine defaults below.
+      # An untyped -DCMAKE_HIP_ARCHITECTURES is UNINITIALIZED before enabling HIP.
       get_property(_q4_hip_archs_type CACHE CMAKE_HIP_ARCHITECTURES PROPERTY TYPE)
       if(_q4_hip_archs_type STREQUAL "UNINITIALIZED")
         set(_q4_hip_archs_given "${CMAKE_HIP_ARCHITECTURES}")
@@ -525,10 +527,7 @@ if(MAYA_QWEN4MOE)
     if(WIN32)
       target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-Wall -Wextra -Werror>)
     endif()
-    # Q4_HIP_ARCHITECTURES: the list of docs/maya-core/GPU_DESIGN.md 1.4, plus the wave64 gfx9 targets on Linux only
-    # (gfx906, gfx90a, gfx942, and gfx950 once the compiler knows it; the Windows HIP SDK has no gfx9 runtime),
-    # filtered by what the compiler accepts (gfx12 needs ROCm 6.3 or newer). -DCMAKE_HIP_ARCHITECTURES counts when
-    # this build enables the language itself, as the gates configure. Neither value is cached (see the CUDA branch).
+    # Filter GPU_DESIGN.md 1.4 defaults by compiler support (gfx12 needs ROCm 6.3+, wave64 gfx9 is Linux-only).
     if(NOT Q4_HIP_ARCHITECTURES)
       if(_q4_hip_archs_given)
         set(Q4_HIP_ARCHITECTURES "${_q4_hip_archs_given}")
@@ -1019,7 +1018,7 @@ if(MAYA_QWEN4MOE)
   if(MAYA_BUILD_TESTS OR Q4_STANDALONE)
     # CUDA/HIP-only dispatch is absent from the emulation. Match the backend's architecture list.
     if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu)
-      foreach(_name kvarn_gpu packed_attn w1_w2_gpu w3_w4_gpu w5_w6_w7_gpu)
+      foreach(_name kvarn_gpu packed_attn w1_w2_gpu w3_w4_gpu w5_w6_w7_gpu win_hip_wddm_contracts)
         set(_tg q4_test_${_name})
         add_executable(${_tg} "${_q4_root}/tests/maya-core/test_${_name}.cu")
         if(MAYA_ENABLE_CUDA)
@@ -1034,7 +1033,7 @@ if(MAYA_QWEN4MOE)
         add_test(NAME ${_tg} COMMAND ${_tg})
         set_tests_properties(${_tg} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
       endforeach()
-      if(MAYA_ENABLE_CUDA)
+      if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
         target_compile_definitions(q4_test_packed_attn PRIVATE Q4_TEST_PACKED_PF=1)
       endif()
     endif()

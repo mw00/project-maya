@@ -34,6 +34,8 @@ NEMOCHONK_VISION = ("peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF", "f8
 GLM53_WEIGHT = ("peasantsmith/GLM-5.3-Flash-Maya-GGUF", "5e03901b041cb83facbf323b906751039062fbcd")
 GLM53_DRAFTER = ("Anbeeld/GLM-5.3-Flash-DFlash2-GGUF", "f3569acb7f9cee95e66d24442d75536eb00ab842")
 DS4_WEIGHT = ("peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF", "44a69fda788a7faacb54b71e49fdbe35244bcbaa")
+DS4_WEIGHT_S = ("peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF", "318f8d53de5c915e23bdbf1c9cb1d5e7336a256e")
+DS4_WEIGHT_M = ("peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF", "75dcbe9759e3632d0d36cc6a437942a9d284c213")
 HY4_WEIGHT = ("peasantsmith/Hy4.1-Flash-Maya-GGUF", "d6f9a0ef1fe3d755888ebb8c3c2ece3e3e753e9d")
 HY4_DRAFTER = ("peasantsmith/Hy4.1-Flash-Maya-GGUF", "0c76cf2bd643eb5106d80df41575f5f74373b809")
 
@@ -164,17 +166,35 @@ CATALOG: dict[str, dict[str, tuple[Asset, ...]]] = {
                   "56d47ad12d6548a8d3d50a79be96451411f18d5b77064de7b8544bb2da22988f", "drafter"),
         ),
         "Maya-S": (
-            Asset(DS4_WEIGHT, "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00001-of-00006.gguf", 47502366464,
+            Asset(DS4_WEIGHT_S, "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00001-of-00006.gguf", 47502366464,
                   "75cd5c01adbb889bb8c47654c4abadfa6db3cf59137e6f1f3a2220379f033b10", "weight"),
-            Asset(DS4_WEIGHT, "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00002-of-00006.gguf", 47964269056,
+            Asset(DS4_WEIGHT_S, "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00002-of-00006.gguf", 47964269056,
                   "d02610e6190d5d9c3c5479d39f7d812904a994dd8e3d0d77e0d932f32f565bb0", "weight"),
-            Asset(DS4_WEIGHT, "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00003-of-00006.gguf", 47955645344,
+            Asset(DS4_WEIGHT_S, "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00003-of-00006.gguf", 47955645344,
                   "6c7606e90bc4e247f4b432dbda2c15c9fe79d25720e229774e9e9621795708a3", "weight"),
-            Asset(DS4_WEIGHT, "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00004-of-00006.gguf", 5893087808,
+            Asset(DS4_WEIGHT_S, "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00004-of-00006.gguf", 5893087808,
                   "3ba2b18527180c9205ef79946f184ad86cd5c3e9c2321e1e3acea43938a36405", "weight"),
-            Asset(DS4_WEIGHT, "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00005-of-00006.gguf", 80641295472,
+            Asset(DS4_WEIGHT_S, "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00005-of-00006.gguf", 80641295472,
                   "8eed2ce41ba40ac28459bbecb7973ed6b4fb3973a1900cad31e9baa29eec3e71", "weight"),
-            Asset(DS4_WEIGHT, "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00006-of-00006.gguf", 80643503412,
+            Asset(DS4_WEIGHT_S, "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00006-of-00006.gguf", 80643503412,
+                  "98b00639b9d132890c37f01d899e9461d1fc5467e42601022d9840c19055ef2d", "weight"),
+            Asset(DS4_WEIGHT, "dspark/dspark-xs2.bin", 4251725568,
+                  "eaed5796673b77b0b59fec15c05fa29e85dbecebbe6c8251cad0cf51043e8b9b", "drafter"),
+            Asset(DS4_WEIGHT, "dspark/dspark-xs2.json", 99146,
+                  "56d47ad12d6548a8d3d50a79be96451411f18d5b77064de7b8544bb2da22988f", "drafter"),
+        ),
+        "Maya-M": (
+            Asset(DS4_WEIGHT_M, "Maya-M/DeepSeek-V4.1-Flash-1214-Maya-M-IQ3_XXS-00001-of-00006.gguf", 47707670112,
+                  "b7787adac89be66b6b41f4234ab53c241d0fc6f1fba74a50ff972e22ae365a66", "weight"),
+            Asset(DS4_WEIGHT_M, "Maya-M/DeepSeek-V4.1-Flash-1214-Maya-M-IQ3_XXS-00002-of-00006.gguf", 47979694464,
+                  "3aae760d3bdd7c6189537c9f295926e2e071bccfbba22d5d14cd826e266c6fc4", "weight"),
+            Asset(DS4_WEIGHT_M, "Maya-M/DeepSeek-V4.1-Flash-1214-Maya-M-IQ3_XXS-00003-of-00006.gguf", 47976969120,
+                  "fde31aecc348d2b5f94686c198a265d8c65652a2b9d03ce93a6926a3548cbcd2", "weight"),
+            Asset(DS4_WEIGHT_M, "Maya-M/DeepSeek-V4.1-Flash-1214-Maya-M-IQ3_XXS-00004-of-00006.gguf", 28300276576,
+                  "90e0486655b8154022f6c8c33dfce18d3c3bcdd1824a4f405c7e4e7ceeb6961e", "weight"),
+            Asset(DS4_WEIGHT_M, "Maya-M/DeepSeek-V4.1-Flash-1214-Maya-M-IQ3_XXS-00005-of-00006.gguf", 80641295472,
+                  "8eed2ce41ba40ac28459bbecb7973ed6b4fb3973a1900cad31e9baa29eec3e71", "weight"),
+            Asset(DS4_WEIGHT_M, "Maya-M/DeepSeek-V4.1-Flash-1214-Maya-M-IQ3_XXS-00006-of-00006.gguf", 80643503412,
                   "98b00639b9d132890c37f01d899e9461d1fc5467e42601022d9840c19055ef2d", "weight"),
             Asset(DS4_WEIGHT, "dspark/dspark-xs2.bin", 4251725568,
                   "eaed5796673b77b0b59fec15c05fa29e85dbecebbe6c8251cad0cf51043e8b9b", "drafter"),
@@ -200,6 +220,10 @@ CATALOG: dict[str, dict[str, tuple[Asset, ...]]] = {
         "Maya-M": (
             Asset(HY4_WEIGHT, "Maya-M/Hy4.1-Flash-Maya-M-IQ3_XXS-00001-of-00002.gguf", 68391812128,
                   "74345fbd36f7fc3fdf744f73ec8384d1b63e1390287a8c41e52f37fa2194d1f8", "weight"),
+        ),
+        "Maya-L": (
+            Asset(HY4_WEIGHT, "Maya-L/Hy4.1-Flash-Maya-L-IQ4_XS-00001-of-00002.gguf", 89512229920,
+                  "d5ba87e833d55151d1281e9ad7952263551362dfbeb1c456395b0d91f087cccb", "weight"),
         ),
         "common": (
             Asset(HY4_WEIGHT, "Engram/Hy4.1-Flash-engram-00002-of-00002.gguf_file", 63360616160,

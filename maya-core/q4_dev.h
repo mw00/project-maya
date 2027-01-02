@@ -748,6 +748,98 @@ class q4_arena {
     size_t             cur_ = 0;
 };
 
+#if defined(_WIN32)
+// Synchronous single-worker-thread Windows WDDM Runtime D0 keepalive for discrete HIP GPUs.
+// Headless secondary PCI adapters (e.g. dual Radeon PRO W7900D) enter WDDM Runtime D3 power sleep
+// after ~15-20s of inactivity when EnableRuntimePowerManagement is active, deadlocking cross-GPU
+// PAL fences on the next post-idle submission. Pulsing a 64-byte H2D + D2D + sync on the owning
+// worker thread while serve_session waits cleanly between turns keeps all discrete HIP adapters in D0
+// with zero background threads and zero concurrent HIP calls during load or active inference.
+struct q4_win_hip_d0_keepalive {
+    bool                 probed = false;
+    std::vector<uint8_t> eligible;
+    std::vector<void *>  dev_bufs;
+    std::vector<void *>  pin_bufs;
+    uint64_t             pulses = 0;
+
+    bool pulse(q4_dev_ops & ops) noexcept {
+        try {
+            const int n = ops.n_devices();
+            if (n <= 0) return false;
+            if (!probed || (int) eligible.size() != n) {
+                release(&ops);
+                eligible.assign((size_t) n, 0u);
+                dev_bufs.assign((size_t) n, nullptr);
+                pin_bufs.assign((size_t) n, nullptr);
+                for (int d = 0; d < n; ++d) {
+                    const q4_dev_info di = ops.info(d);
+                    if (di.backend == std::string("hip") && !di.integrated) {
+                        void * db = ops.alloc(d, 128u, q4_mem::device);
+                        void * pb = ops.alloc(d, 64u, q4_mem::host_pinned);
+                        if (db != nullptr && pb != nullptr) {
+                            std::memset(pb, 0x5A, 64u);
+                            dev_bufs[(size_t) d] = db;
+                            pin_bufs[(size_t) d] = pb;
+                            eligible[(size_t) d] = 1u;
+                        } else {
+                            if (pb != nullptr) ops.release(d, pb, q4_mem::host_pinned);
+                            if (db != nullptr) ops.release(d, db, q4_mem::device);
+                        }
+                    }
+                }
+                probed = true;
+            }
+            bool any_ok = false;
+            for (int d = 0; d < n; ++d) {
+                if (!eligible[(size_t) d]) continue;
+                auto * db = static_cast<uint8_t *>(dev_bufs[(size_t) d]);
+                void * pb = pin_bufs[(size_t) d];
+                if (db == nullptr || pb == nullptr) continue;
+                const q4_launch lc{d, q4_queue_compute};
+                ops.copy(lc, db, pb, 64u);
+                ops.copy(lc, db + 64u, db, 64u);
+                ops.sync(lc);
+                const q4_launch lcp{d, q4_queue_copy};
+                ops.copy(lcp, db, pb, 64u);
+                ops.sync(lcp);
+                any_ok = true;
+            }
+            if (any_ok) {
+                ++pulses;
+            }
+            return any_ok;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void release(q4_dev_ops * ops) noexcept {
+        if (ops != nullptr) {
+            for (size_t d = 0; d < dev_bufs.size(); ++d) {
+                if (pin_bufs[d] != nullptr) {
+                    try {
+                        ops->release((int) d, pin_bufs[d], q4_mem::host_pinned);
+                    } catch (...) {
+                    }
+                    pin_bufs[d] = nullptr;
+                }
+                if (dev_bufs[d] != nullptr) {
+                    try {
+                        ops->release((int) d, dev_bufs[d], q4_mem::device);
+                    } catch (...) {
+                    }
+                    dev_bufs[d] = nullptr;
+                }
+            }
+        }
+        eligible.clear();
+        dev_bufs.clear();
+        pin_bufs.clear();
+        probed = false;
+    }
+};
+#endif
+
 namespace q4 {
 
 // The GPU backend's options (design 3.10). q4_backend.h has only make_cpu_backend; these are declared here until its

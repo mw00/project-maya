@@ -437,7 +437,7 @@ class SetupApp(App):
         if kind == "yn" and event.key in ("y", "n"):
             event.stop()
             self.answer(0 if event.key == "y" else 1)
-        elif kind == "choose" and event.key.isdigit() and 1 <= int(event.key) <= n:
+        elif kind == "choose" and event.key.isdecimal() and 1 <= int(event.key) <= n:
             event.stop()
             self.answer(int(event.key) - 1)
 

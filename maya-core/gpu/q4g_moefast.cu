@@ -27,6 +27,12 @@ __global__ void Q4_CUDA_LB(NT, 8) q4k_moevf_down_cu_entry(const q4a_moevf g) {
 }
 
 template <int NT, uint32_t TYPE, int P>
+__global__ void Q4_CUDA_LB(NT, 8) q4k_moevf_down_cu_r2_entry(const q4a_moevf g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_moevf_down_cu_r2<NT, TYPE, P>(q4_item(), lds, g);
+}
+
+template <int NT, uint32_t TYPE, int P>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_moevf_down_k8_entry(const q4a_moevf g) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_moevf_down_k8<NT, TYPE, P>(q4_item(), lds, g);
@@ -131,6 +137,32 @@ void q4g_moef_down_cu(q4g_stream_t s, const q4a_moevf & g, int prec) {
             const size_t   k8_lds = (size_t) g.k_il * sizeof(float);
 #endif
             Q4_LAUNCH(kp, dim3(k8_gx, (unsigned) g.mm.T, 1u), dim3(nt), k8_lds, s, g);
+            Q4G_CHECK(Q4G(GetLastError)());
+            return;
+        }
+    }
+    // Fast 2-row-per-group direct path for top-k > 8 (e.g. top-16) and T > 8 batches.
+    // For Q4_K on narrow T=1 shapes (n_out < 4096) and IQ4_XS outside small verify batches,
+    // 1-row down_cu keeps 2x more WGs active with lower VGPR pressure.
+    const bool r2_type_ok = (g.mm.w.type != q4::T_Q4_K || g.mm.T >= 2 || g.mm.w.n_out >= 4096) &&
+                            (g.mm.w.type != q4::T_IQ4_XS || (g.mm.T >= 2 && g.mm.T <= 4));
+    const bool r2_ok = g.k_il > 8 && g.k_il <= 16 && g.mm.w.n_out >= 128 && r2_type_ok;
+    if (r2_ok) {
+        const unsigned gx2 = (unsigned) ((g.mm.w.n_out + 7) / 8);
+        const unsigned gy2 = (unsigned) g.mm.T;
+        void (*kr2)(const q4a_moevf) = nullptr;
+        switch (g.mm.w.type) {
+#define Q4_CASE_R2(T)                                                                                                   \
+    case q4::T_##T:                                                                                                     \
+        kr2 = prec == 2 ? &q4k_moevf_down_cu_r2_entry<q4k_moef_down_cu_nt, q4::T_##T, 2>                                \
+                        : &q4k_moevf_down_cu_r2_entry<q4k_moef_down_cu_nt, q4::T_##T, 1>;                               \
+        break;
+            Q4_MOEF_TYPES(Q4_CASE_R2) Q4_MOEF_EXTRA_TYPES(Q4_CASE_R2) Q4_MOEF_WIDE_TYPES(Q4_CASE_R2)
+#undef Q4_CASE_R2
+            default: break;
+        }
+        if (kr2 != nullptr) {
+            Q4_LAUNCH(kr2, dim3(gx2, gy2, 1u), dim3((unsigned) q4k_moef_down_cu_nt), 0u, s, g);
             Q4G_CHECK(Q4G(GetLastError)());
             return;
         }
@@ -302,6 +334,10 @@ void q4g_moef_check() {
                      "q4k_moevf_down_cu<64, " #T ", 1>");                                                               \
     q4g_check_kernel(&q4k_moevf_down_cu_entry<q4k_moef_down_cu_nt, q4::T_##T, 2>, q4k_moef_down_cu_nt,                  \
                      "q4k_moevf_down_cu<64, " #T ", 2>");                                                               \
+    q4g_check_kernel(&q4k_moevf_down_cu_r2_entry<q4k_moef_down_cu_nt, q4::T_##T, 1>, q4k_moef_down_cu_nt,               \
+                     "q4k_moevf_down_cu_r2<64, " #T ", 1>");                                                            \
+    q4g_check_kernel(&q4k_moevf_down_cu_r2_entry<q4k_moef_down_cu_nt, q4::T_##T, 2>, q4k_moef_down_cu_nt,               \
+                     "q4k_moevf_down_cu_r2<64, " #T ", 2>");                                                            \
     q4g_check_kernel(&q4k_moevf_down_k8_entry<64, q4::T_##T, 1>, 64,                                                    \
                      "q4k_moevf_down_k8<64, " #T ", 1>");                                                               \
     q4g_check_kernel(&q4k_moevf_down_k8_entry<64, q4::T_##T, 2>, 64,                                                    \

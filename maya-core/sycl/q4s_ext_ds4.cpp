@@ -202,6 +202,42 @@ Q4_DEV void q4s_ds4_finish_vec_body(const q4_item & it, unsigned char * lds, con
                 dst_u8[p_pad] = 0u;
             }
         }
+    } else if (a.kv_fmt == 4) {
+        // MAYA_KV_MLA_FP4: NVFP4 compressed latent [0 .. D - rd) + FP16 k_pe [D - rd .. D).
+        const int32_t   lat    = (a.rd > 0 && a.rd < a.D) ? (a.D - a.rd) : a.D;
+        const int32_t   rpd    = (a.rd > 0 && a.rd < a.D) ? a.rd : 0;
+        const size_t    rbytes = q4ds4_mla_fp4_row_bytes(a.D, a.rd);
+        uint8_t * const dst_u8 = reinterpret_cast<uint8_t *>(a.out) + (size_t) dst_row * rbytes;
+        if (a.to_bf16 != 0) {
+            for (int32_t e = it.tid(); e < a.D; e += NT) {
+                buf[e] = q4ds4_bf16_round(buf[e]);
+            }
+            q4_sync(it);
+        }
+        const int32_t nb = lat >> 4;
+        for (int32_t bi = it.tid(); bi < nb; bi += NT) {
+            q4ds4_encode_nvfp4_block(buf + (size_t) bi * 16u, dst_u8 + (size_t) bi * 9u);
+        }
+        uint8_t * const kpe_u8 = dst_u8 + (size_t) nb * 9u;
+        for (int32_t i = it.tid(); i < rpd; i += NT) {
+            const uint16_t h  = q4_f32_to_f16(buf[lat + i]);
+            kpe_u8[2 * i]     = (uint8_t) (h & 0xffu);
+            kpe_u8[2 * i + 1] = (uint8_t) ((h >> 8) & 0xffu);
+        }
+    } else if (a.kv_fmt == 2) {
+        // MAYA_KV_FP8 (MXFP8: 33B per 32 vals).
+        const int32_t   nb     = a.D >> 5;
+        const size_t    rbytes = (size_t) nb * 33u;
+        uint8_t * const dst_u8 = reinterpret_cast<uint8_t *>(a.out) + (size_t) dst_row * rbytes;
+        if (a.to_bf16 != 0) {
+            for (int32_t e = it.tid(); e < a.D; e += NT) {
+                buf[e] = q4ds4_bf16_round(buf[e]);
+            }
+            q4_sync(it);
+        }
+        for (int32_t bi = it.tid(); bi < nb; bi += NT) {
+            q4ds4_encode_mxfp8_block(buf + (size_t) bi * 32u, dst_u8 + (size_t) bi * 33u);
+        }
     } else if (a.kv_fmt == 1) {
         uint16_t * const dst16 = reinterpret_cast<uint16_t *>(a.out) + (size_t) dst_row * (size_t) a.D;
         for (int32_t e = it.tid(); e < a.D; e += NT) {
@@ -813,7 +849,7 @@ void q4s_ds4_ext(sycl::queue & q, const q4a_ds4 & a, const q4s_ext_ctx * ctx) {
                                         : 0u;
                 if (buf == nullptr || have < out_bytes || q4s_ranges_overlap(buf, out_bytes, a.out, out_bytes) ||
                     q4s_ranges_overlap(buf, out_bytes, a.x, x_bytes) ||
-                    q4s_ranges_overlap(buf, out_bytes, a.sel_in, sel_bytes)) {
+                    (a.sel_in != nullptr && q4s_ranges_overlap(buf, out_bytes, a.sel_in, sel_bytes))) {
                     throw q4::error("ds4_ext: moe_gu_clamp overlapping input/output requires disjoint scratch");
                 }
                 stage_out = static_cast<float *>(buf);
@@ -834,7 +870,7 @@ void q4s_ds4_ext(sycl::queue & q, const q4a_ds4 & a, const q4s_ext_ctx * ctx) {
         }
         case q4_ds4_moe_proj: {
             if (a.T <= 0 || a.top_k <= 0 || a.n_expert <= 0 || a.w_g.n_in <= 0 || a.w_g.n_out <= 0 || !a.x ||
-                !a.sel_in || !a.out) {
+                (a.mode != 2 && !a.sel_in) || !a.out) {
                 throw q4::error("ds4_ext: moe_proj invalid args");
             }
             size_t slots_sz = 0u, out_bytes = 0u, x_bytes = 0u, sel_bytes = 0u;
@@ -852,7 +888,7 @@ void q4s_ds4_ext(sycl::queue & q, const q4a_ds4 & a, const q4s_ext_ctx * ctx) {
             const bool out_ovl = q4s_matrix_2d_overlap(a.out, slots_sz, (size_t) a.w_g.n_out, (size_t) a.w_g.n_out,
                                                        sizeof(float), a.x, x_rows, (size_t) a.w_g.n_in,
                                                        (size_t) a.w_g.n_in, sizeof(float)) ||
-                                 q4s_ranges_overlap(a.out, out_bytes, a.sel_in, sel_bytes);
+                                 (a.sel_in != nullptr && q4s_ranges_overlap(a.out, out_bytes, a.sel_in, sel_bytes));
             if (ctx != nullptr && ctx->prompt_fast && ctx->get_scratch != nullptr) {
                 if (a.mode == 2 && !out_ovl && a.w_g.data != nullptr && a.T >= q4s_xmx_head_min_t(q)) {
                     const size_t need = q4s_xmx_head_mm_tc_bytes(a.w_g, a.top_k, a.T);
@@ -890,7 +926,7 @@ void q4s_ds4_ext(sycl::queue & q, const q4a_ds4 & a, const q4s_ext_ctx * ctx) {
                                         : 0u;
                 if (buf == nullptr || have < out_bytes || q4s_ranges_overlap(buf, out_bytes, a.out, out_bytes) ||
                     q4s_ranges_overlap(buf, out_bytes, a.x, x_bytes) ||
-                    q4s_ranges_overlap(buf, out_bytes, a.sel_in, sel_bytes)) {
+                    (a.sel_in != nullptr && q4s_ranges_overlap(buf, out_bytes, a.sel_in, sel_bytes))) {
                     throw q4::error("ds4_ext: moe_proj overlapping input/output requires disjoint scratch");
                 }
                 stage_out = static_cast<float *>(buf);

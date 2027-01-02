@@ -69,6 +69,7 @@
     "kv_default": "f16",
     "kv_allowed": [
       "f16",
+      "q8",
       "f32"
     ],
     "rope": "nope",

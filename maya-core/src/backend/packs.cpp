@@ -86,9 +86,16 @@ Packs discover_packs(const std::string &vendor, bool allow_pack_v1) {
     Packs result;
     if (vendor == "cpu") return result;
 #ifdef MAYA_MONOLITH
+    const auto is_gpu_vendor = [](const std::string &v) {
+        return v == "cuda" || v == "hip" || v == "sycl";
+    };
     const auto wanted = [&](const std::string &kind) {
-        return vendor.empty() || vendor == kind ||
-               (vendor == "cuda+sycl" && (kind == "cuda" || kind == "sycl"));
+        if (vendor.empty() || vendor == kind) return true;
+        const size_t plus = vendor.find('+');
+        if (plus == std::string::npos || vendor.find('+', plus + 1u) != std::string::npos) return false;
+        const std::string a = vendor.substr(0u, plus);
+        const std::string b = vendor.substr(plus + 1u);
+        return a != b && is_gpu_vendor(a) && is_gpu_vendor(b) && (kind == a || kind == b);
     };
     (void)allow_pack_v1;
     for (const auto &item : std::vector<Pack>{

@@ -61,20 +61,9 @@ q4_launch make_launch(int dev, bool repeatable) {
     return l;
 }
 
-bool peer_disabled_by_env() {
-    const char *peer_env = std::getenv("MAYA_Q4_GPU_PEER");
-    return peer_env != nullptr && (std::strcmp(peer_env, "0") == 0 || std::strcmp(peer_env, "off") == 0);
-}
-
-TpAllReduceTransport env_override_transport(TpAllReduceTransport requested) {
-    if (requested == TpAllReduceTransport::ExactFp64) return requested;
-    if (peer_disabled_by_env()) return TpAllReduceTransport::HostBf16;
-    if (requested != TpAllReduceTransport::Auto) return requested;
-    const char *env = std::getenv("MAYA_TP_ALLREDUCE_MODE");
-    if (env != nullptr && env[0] != '\0') {
-        return parse_tp_allreduce_transport(env);
-    }
-    return TpAllReduceTransport::Auto;
+TpAllReduceTransport env_override_transport(TpAllReduceTransport requested, bool repeatable) {
+    const char *mode = requested == TpAllReduceTransport::Auto ? std::getenv("MAYA_TP_ALLREDUCE_MODE") : nullptr;
+    return resolve_tp_allreduce_transport(requested, repeatable, std::getenv("MAYA_Q4_GPU_PEER"), mode);
 }
 
 // Convert our transport enum to maya::tp::AllReduceMode wire value:
@@ -351,20 +340,101 @@ const char *tp_allreduce_transport_name(TpAllReduceTransport t) {
 }
 
 TpAllReduceTransport parse_tp_allreduce_transport(const std::string &name) {
-    if (name.empty() || name == "auto") return TpAllReduceTransport::Auto;
-    if (name == "direct" || name == "p2p-bf16-direct" || name == "p2p_direct") {
-        return TpAllReduceTransport::P2pBf16Direct;
+    return tp_allreduce_mode(name);
+}
+
+std::vector<std::vector<int>> partition_tp_device_groups(const std::vector<int> &devices,
+                                                         const std::vector<uint64_t> &total_vram_bytes) {
+    std::vector<std::vector<int>> groups;
+    const size_t n = devices.size();
+    if (n == 0u) return groups;
+    if (total_vram_bytes.size() != n) {
+        groups.push_back(devices);
+        return groups;
     }
-    if (name == "copy" || name == "p2p-bf16-copy" || name == "p2p_copy") {
-        return TpAllReduceTransport::P2pBf16Copy;
+    std::vector<uint8_t> assigned(n, 0u);
+    for (size_t i = 0u; i < n; ++i) {
+        if (assigned[i] != 0u) continue;
+        assigned[i] = 1u;
+        std::vector<int> grp;
+        grp.push_back(devices[i]);
+        const size_t ref_bytes = static_cast<size_t>(total_vram_bytes[i]);
+        for (size_t j = i + 1u; j < n; ++j) {
+            if (assigned[j] != 0u) continue;
+            if (tp_same_kind(ref_bytes, static_cast<size_t>(total_vram_bytes[j]))) {
+                assigned[j] = 1u;
+                grp.push_back(devices[j]);
+            }
+        }
+        groups.push_back(std::move(grp));
     }
-    if (name == "host" || name == "host-bf16" || name == "host_bf16") {
-        return TpAllReduceTransport::HostBf16;
+    return groups;
+}
+
+int ds4_ar_zc_max_env() noexcept {
+    const char *e = std::getenv("MAYA_DS4_AR_ZC");
+    if (!e || !e[0]) e = std::getenv("DS4_AR_ZC");
+    if (!e || !e[0]) return 4;
+    const int v = std::atoi(e);
+    return (v >= 0) ? v : 4;
+}
+
+ChunkArTransport chunk_ar_transport(const ChunkArConfig &cfg) noexcept {
+    if (cfg.nm <= 1) return ChunkArTransport::kNone;
+    if (cfg.peer_arb_on) return ChunkArTransport::kPeer;
+    if (cfg.dma && cfg.has_hred) return ChunkArTransport::kHost;
+    if (cfg.dma && cfg.nm >= 2 && cfg.has_sums && cfg.has_bflags) {
+        if (!cfg.ar_f16) return ChunkArTransport::kDmaF32;
+        const int zc_lim = std::min(8, cfg.zc_max);
+        return (cfg.nm <= zc_lim) ? ChunkArTransport::kDmaF16Zc : ChunkArTransport::kDmaF16Stage;
     }
-    if (name == "fp64" || name == "host-fp64" || name == "repeatable") {
-        return TpAllReduceTransport::ExactFp64;
+    return ChunkArTransport::kGeneric;
+}
+
+const char *chunk_ar_transport_name(ChunkArTransport t) noexcept {
+    switch (t) {
+        case ChunkArTransport::kNone:        return "none";
+        case ChunkArTransport::kPeer:        return "peer";
+        case ChunkArTransport::kHost:        return "host";
+        case ChunkArTransport::kDmaF32:      return "dma-f32";
+        case ChunkArTransport::kDmaF16Zc:    return "dma-f16-zc";
+        case ChunkArTransport::kDmaF16Stage: return "dma-f16-stage";
+        case ChunkArTransport::kGeneric:     return "generic";
     }
-    return TpAllReduceTransport::Auto;
+    return "unknown";
+}
+
+size_t chunk_ar_scratch_raw_bytes(const ChunkArConfig &cfg, size_t n_floats) noexcept {
+    if (n_floats == 0u) return 0u;
+    const size_t n4 = (n_floats + 3u) / 4u;
+    switch (chunk_ar_transport(cfg)) {
+        case ChunkArTransport::kHost:
+        case ChunkArTransport::kDmaF16Zc:
+            return 8u * n4;
+        case ChunkArTransport::kDmaF16Stage: {
+            const size_t nm = static_cast<size_t>(std::max(1, cfg.nm));
+            const size_t cq = (n4 + nm - 1u) / nm;
+            return 8u * (n4 + nm * cq);
+        }
+        case ChunkArTransport::kNone:
+        case ChunkArTransport::kPeer:
+        case ChunkArTransport::kDmaF32:
+        case ChunkArTransport::kGeneric:
+            return 0u;
+    }
+    return 0u;
+}
+
+size_t chunk_ar_slot_bytes(const ChunkArConfig &cfg, size_t n_floats) noexcept {
+    const size_t raw = chunk_ar_scratch_raw_bytes(cfg, n_floats);
+    return (raw > 0u) ? ((raw + 128u + 255u) & ~size_t(255u)) : 0u;
+}
+
+size_t chunk_ar_reserve_bytes(const ChunkArConfig &cfg, size_t n_floats, int fd_slots) noexcept {
+    const size_t slot = chunk_ar_slot_bytes(cfg, n_floats);
+    if (slot == 0u) return 0u;
+    const int n_slots = (chunk_ar_transport(cfg) == ChunkArTransport::kHost && fd_slots >= 2) ? fd_slots : 1;
+    return static_cast<size_t>(n_slots) * slot;
 }
 
 // =============================================================================
@@ -404,8 +474,8 @@ MultiGpuAllReduce::MultiGpuAllReduce(q4_dev_ops &ops, std::vector<int> devices, 
     if (root_rank_ < 0 || static_cast<size_t>(root_rank_) >= devices_.size()) {
         throw std::invalid_argument("MultiGpuAllReduce: root_rank out of range");
     }
-    const TpAllReduceTransport req_init = env_override_transport(preferred_transport_);
-    if (repeatable_ || req_init == TpAllReduceTransport::ExactFp64) {
+    const TpAllReduceTransport req_init = env_override_transport(preferred_transport_, repeatable_);
+    if (req_init == TpAllReduceTransport::ExactFp64) {
         effective_transport_ = TpAllReduceTransport::ExactFp64;
     } else if (devices_.size() > 1u && devices_.size() <= 8u) {
         ensure_tp_comm(max_floats > 0u ? max_floats : 8192u);
@@ -426,6 +496,7 @@ MultiGpuAllReduce::~MultiGpuAllReduce() {
     coordinators_.clear();
     fp64_reduce_pool_.reset();
     release_fp64_pinned_pool();
+    release_f16_zc_pool();
     destroy_tp_comm(/*rethrow_errors=*/false);
 }
 
@@ -538,8 +609,8 @@ void MultiGpuAllReduce::destroy_tp_comm(bool rethrow_errors) {
 }
 
 void MultiGpuAllReduce::ensure_tp_comm(size_t n_floats) {
-    const TpAllReduceTransport req = env_override_transport(preferred_transport_);
-    if (repeatable_ || req == TpAllReduceTransport::ExactFp64) {
+    const TpAllReduceTransport req = env_override_transport(preferred_transport_, repeatable_);
+    if (req == TpAllReduceTransport::ExactFp64) {
         effective_transport_ = TpAllReduceTransport::ExactFp64;
         return;
     }
@@ -731,6 +802,146 @@ void MultiGpuAllReduce::all_reduce_bf16(const std::vector<const float *> &rank_i
     }
 
     run_cpu_bf16_host_summer(rank_in, rank_out, n_floats, rank_residual, nullptr, /*broadcast=*/true);
+}
+
+ChunkArTransport MultiGpuAllReduce::chunk_ar_transport_tier() const noexcept {
+    const int nm = static_cast<int>(devices_.size());
+    if (nm <= 1) return ChunkArTransport::kNone;
+    ChunkArConfig cfg{};
+    cfg.nm          = nm;
+    cfg.dma         = true;
+    cfg.peer_arb_on = full_p2p_ && (effective_transport_ == TpAllReduceTransport::P2pBf16Direct ||
+                                    effective_transport_ == TpAllReduceTransport::P2pBf16Copy);
+    cfg.has_hred    = (effective_transport_ == TpAllReduceTransport::ExactFp64);
+    cfg.has_sums    = !repeatable_ && !f16_zc_disabled_;
+    cfg.has_bflags  = !repeatable_ && !f16_zc_disabled_;
+    cfg.ar_f16      = !repeatable_;
+    cfg.zc_max      = ds4_ar_zc_max_env();
+    return chunk_ar_transport(cfg);
+}
+
+bool MultiGpuAllReduce::ensure_f16_zc_pool(size_t n_floats) {
+    if (f16_zc_disabled_ || n_floats == 0u || devices_.empty()) return false;
+    if (f16_zc_cap_floats_ >= n_floats && f16_zc_out_ != nullptr && f16_zc_in_.size() == devices_.size()) {
+        return true;
+    }
+    release_f16_zc_pool();
+    const size_t cap    = std::max<size_t>(n_floats, 4096u);
+    const size_t bytes  = cap * sizeof(uint16_t);
+    const size_t nranks = devices_.size();
+    f16_zc_in_.assign(nranks, nullptr);
+    try {
+        for (size_t r = 0u; r < nranks; ++r) {
+            f16_zc_in_[r] = static_cast<uint16_t *>(ops_.alloc(devices_[r], bytes, q4_mem::host_mapped));
+            if (!f16_zc_in_[r]) {
+                release_f16_zc_pool();
+                f16_zc_disabled_ = true;
+                return false;
+            }
+        }
+        f16_zc_out_ = static_cast<uint16_t *>(ops_.alloc(devices_[static_cast<size_t>(root_rank_)], bytes,
+                                                         q4_mem::host_mapped));
+        if (!f16_zc_out_) {
+            release_f16_zc_pool();
+            f16_zc_disabled_ = true;
+            return false;
+        }
+        f16_zc_cap_floats_ = cap;
+        return true;
+    } catch (...) {
+        release_f16_zc_pool();
+        f16_zc_disabled_ = true;
+        return false;
+    }
+}
+
+void MultiGpuAllReduce::release_f16_zc_pool() noexcept {
+    for (size_t r = 0u; r < f16_zc_in_.size(); ++r) {
+        if (f16_zc_in_[r] != nullptr && r < devices_.size()) {
+            try { ops_.release(devices_[r], f16_zc_in_[r], q4_mem::host_mapped); } catch (...) {}
+            f16_zc_in_[r] = nullptr;
+        }
+    }
+    f16_zc_in_.clear();
+    if (f16_zc_out_ != nullptr && static_cast<size_t>(root_rank_) < devices_.size()) {
+        try {
+            ops_.release(devices_[static_cast<size_t>(root_rank_)], f16_zc_out_, q4_mem::host_mapped);
+        } catch (...) {}
+        f16_zc_out_ = nullptr;
+    }
+    f16_zc_cap_floats_ = 0u;
+}
+
+void MultiGpuAllReduce::all_reduce_f16_zc(const std::vector<const float *> &rank_in,
+                                          const std::vector<float *> &rank_out,
+                                          uint64_t n_floats,
+                                          const std::vector<const float *> &rank_residual) {
+    const size_t n_ranks = devices_.size();
+    if (rank_in.size() != n_ranks || rank_out.size() != n_ranks) {
+        throw std::invalid_argument("all_reduce_f16_zc: rank_in/rank_out size mismatch");
+    }
+    if (!rank_residual.empty() && rank_residual.size() != n_ranks) {
+        throw std::invalid_argument("all_reduce_f16_zc: rank_residual size mismatch");
+    }
+    if (n_floats == 0u) return;
+
+    const int zc_lim = std::min(8, ds4_ar_zc_max_env());
+    if (repeatable_ || n_ranks <= 1u || static_cast<int>(n_ranks) > zc_lim ||
+        !ensure_f16_zc_pool(static_cast<size_t>(n_floats))) {
+        all_reduce_bf16(rank_in, rank_out, n_floats, rank_residual, false);
+        return;
+    }
+
+    ++stats_.all_reduce_calls;
+    const size_t nf    = static_cast<size_t>(n_floats);
+    const size_t f32_b = nf * sizeof(float);
+    const size_t f16_b = nf * sizeof(uint16_t);
+
+    h_partials_.resize(n_ranks);
+    for (size_t r = 0u; r < n_ranks; ++r) {
+        h_partials_[r].resize(nf);
+        ops_.copy(make_launch(devices_[r], false), h_partials_[r].data(), rank_in[r], f32_b);
+        ops_.sync(make_launch(devices_[r], false));
+        uint16_t *dst_zc = f16_zc_in_[r];
+        for (size_t i = 0u; i < nf; ++i) {
+            dst_zc[i] = q4::fp32_to_fp16(h_partials_[r][i]);
+        }
+        if (static_cast<int>(r) != root_rank_) {
+            ++stats_.peer_copies;
+            stats_.peer_bytes += f16_b;
+        }
+    }
+
+    // Fixed ascending rank-order FP32 accumulation over zero-copy FP16 wire values.
+    h_reduced_.resize(nf);
+    for (size_t i = 0u; i < nf; ++i) {
+        float acc = 0.0f;
+        for (size_t r = 0u; r < n_ranks; ++r) {
+            acc += q4::fp16_to_fp32(f16_zc_in_[r][i]);
+        }
+        const uint16_t h16 = q4::fp32_to_fp16(acc);
+        f16_zc_out_[i]     = h16;
+        h_reduced_[i]      = q4::fp16_to_fp32(h16);
+    }
+
+    for (size_t r = 0u; r < n_ranks; ++r) {
+        if (!rank_residual.empty() && rank_residual[r] != nullptr) {
+            h_res_tmp_.resize(nf);
+            ops_.copy(make_launch(devices_[r], false), h_res_tmp_.data(), rank_residual[r], f32_b);
+            ops_.sync(make_launch(devices_[r], false));
+            for (size_t i = 0u; i < nf; ++i) {
+                h_res_tmp_[i] = h_reduced_[i] + h_res_tmp_[i];
+            }
+            ops_.copy(make_launch(devices_[r], false), rank_out[r], h_res_tmp_.data(), f32_b);
+        } else {
+            ops_.copy(make_launch(devices_[r], false), rank_out[r], h_reduced_.data(), f32_b);
+        }
+        if (static_cast<int>(r) != root_rank_) {
+            ++stats_.peer_copies;
+            stats_.peer_bytes += f16_b;
+        }
+    }
+    stats_.wire_bytes += 2ull * static_cast<uint64_t>(n_ranks) * static_cast<uint64_t>(f16_b);
 }
 
 void MultiGpuAllReduce::all_reduce_bf16_graphed(const std::vector<const float *> &rank_in,
@@ -1148,7 +1359,7 @@ void MultiGpuAllReduce::all_reduce_sum(const std::vector<float *> &rank_bufs, ui
     if (rank_bufs.size() != n_ranks) throw std::invalid_argument("all_reduce_sum: rank_bufs size mismatch");
     if (n_ranks <= 1u || n_floats == 0u) return;
 
-    if (repeatable_ || env_override_transport(preferred_transport_) == TpAllReduceTransport::ExactFp64) {
+    if (env_override_transport(preferred_transport_, repeatable_) == TpAllReduceTransport::ExactFp64) {
         // Exact deterministic FP64 host all-reduce in fixed rank order via fast pinned double-buffered pool.
         all_reduce_fp64_impl(rank_bufs, n_floats, broadcast, active_mask, nullptr);
         return;

@@ -120,16 +120,19 @@ void hybrid_gemm_q6_k(const void * w, size_t rb, int64_t n_in, int64_t n_out, co
                       float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
 
 void hybrid_gemm_iq2_xxs(const void * w, size_t rb, int64_t n_in, int64_t n_out, const float * x, int64_t xs, int64_t T,
-                         float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
+                         float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto,
+                         bool fast_vec_acc = false);
 
 void hybrid_gemm_iq2_xs(const void * w, size_t rb, int64_t n_in, int64_t n_out, const float * x, int64_t xs, int64_t T,
                         float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
 
 void hybrid_gemm_iq2_s(const void * w, size_t rb, int64_t n_in, int64_t n_out, const float * x, int64_t xs, int64_t T,
-                       float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
+                       float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto,
+                       bool fast_vec_acc = false);
 
 void hybrid_gemm_iq3_xxs(const void * w, size_t rb, int64_t n_in, int64_t n_out, const float * x, int64_t xs, int64_t T,
-                         float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
+                         float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto,
+                         bool fast_vec_acc = false);
 
 void hybrid_gemm_iq3_s(const void * w, size_t rb, int64_t n_in, int64_t n_out, const float * x, int64_t xs, int64_t T,
                        float * y, int64_t ys, thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
@@ -149,7 +152,7 @@ void hybrid_gemm_fitq(const fitq_matrix_desc & m, const float * x, int64_t xs, i
 // Unified dispatcher over wmat_view for Q4_0, Q8_0, MXFP4, Q4_K, Q6_K, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S,
 // IQ1_S, IQ1_M, and FITQ (T_FITQ with w.fq != nullptr).
 void hybrid_gemm(const wmat_view & w, const float * x, int64_t xs, int64_t T, float * y, int64_t ys,
-                 thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
+                 thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto, bool fast_vec_acc = false);
 
 // Pre-quantized int8 activation pack (quantize once, read by many row-slice GEMMs).
 //
@@ -183,7 +186,7 @@ void hybrid_pack_activations(int32_t block, const float * x, int64_t xs, int64_t
 // hybrid_act_block_elems(w.type) and ap.n must equal w.n_in. Bit-identical to hybrid_gemm(w, x, ...) for the x the
 // pack was built from. Throws std::invalid_argument on a mismatched pack or an unsupported weight type.
 void hybrid_gemm_prepacked(const wmat_view & w, const HybridActPack & ap, float * y, int64_t ys,
-                           thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto);
+                           thread_pool * pool = nullptr, SprintIsa isa = SprintIsa::Auto, bool fast_vec_acc = false);
 
 // ===============================================================================================================
 // 3. CpuRamExpertLane GB/s ceiling microbenchmark & JSON emitter

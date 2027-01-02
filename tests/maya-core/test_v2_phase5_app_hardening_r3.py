@@ -442,6 +442,14 @@ class _WordTok:
 
 
 class TestP006ImmutableMetadataAndVerification(unittest.TestCase):
+    def setUp(self) -> None:
+        for patcher in (
+            mock.patch.object(manager.InstallManager, "_detect_gpu_vendors", return_value={"cuda"}),
+            mock.patch.object(manager.InstallManager, "_detect_cuda_pack", return_value="cuda13"),
+            mock.patch.object(manager.InstallManager, "_linux_rocm_available", return_value=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
     def test_same_payload_reinstall_from_new_source_and_historic_key_reuse_preserve_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -655,6 +663,14 @@ class TestP001PathsAndProdBinaryVerification(unittest.TestCase):
 
 
 class TestP004P005P007InstallSecurity(unittest.TestCase):
+    def setUp(self) -> None:
+        for patcher in (
+            mock.patch.object(manager.InstallManager, "_detect_gpu_vendors", return_value={"cuda"}),
+            mock.patch.object(manager.InstallManager, "_detect_cuda_pack", return_value="cuda13"),
+            mock.patch.object(manager.InstallManager, "_linux_rocm_available", return_value=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
     def test_missing_pack_manifest_and_empty_compat_maps_and_extra_zip_members_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

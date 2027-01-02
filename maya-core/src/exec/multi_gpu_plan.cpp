@@ -438,15 +438,24 @@ LayerSplitPlan plan_layer_split(const std::vector<DeviceBudget> &devs, const Lay
     };
 
     // Determine whether devices are homogeneous (similar speed & VRAM, e.g. 3x homogeneous discrete GPUs).
-    double min_spd = devs[0].speed_score, max_spd = devs[0].speed_score;
-    bool any_integrated = false, any_discrete = false;
+    double   min_spd = devs[0].speed_score, max_spd = devs[0].speed_score;
+    uint64_t min_vram = UINT64_MAX, max_vram = 0ull;
+    bool     all_vram_known = true;
+    bool     any_integrated = false, any_discrete = false;
     for (const auto &d : devs) {
         min_spd = std::min(min_spd, std::max(1e-6, d.speed_score));
         max_spd = std::max(max_spd, std::max(1e-6, d.speed_score));
         any_integrated = any_integrated || d.integrated;
         any_discrete   = any_discrete || !d.integrated;
+        if (has_known_vram(d)) {
+            min_vram = std::min(min_vram, d.usable_vram);
+            max_vram = std::max(max_vram, d.usable_vram);
+        } else {
+            all_vram_known = false;
+        }
     }
-    const bool homogeneous = (!any_integrated || !any_discrete) && (max_spd <= 1.15 * min_spd);
+    const bool homogeneous     = (!any_integrated || !any_discrete) && (max_spd <= 1.15 * min_spd);
+    const bool vram_unbalanced = all_vram_known && max_vram > 0ull && (min_vram * 100ull < max_vram * 90ull);
 
     std::vector<uint32_t> gcnt(n_dev, 0u);
     if (homogeneous) {
@@ -565,7 +574,7 @@ LayerSplitPlan plan_layer_split(const std::vector<DeviceBudget> &devs, const Lay
     // Relieve any device that exceeds its runtime-safe weight ceiling (safe_vram) when another
     // device still fits comfortably within its own safe_vram, preventing hot-GPU expert spills
     // during p512+ prefill and KV cache growth while sibling GPUs sit under-utilized.
-    if (!homogeneous) {
+    if (!homogeneous || vram_unbalanced) {
         for (uint32_t iter = 0; iter < n_grp * n_dev; ++iter) {
             int tight_d = -1;
             uint64_t max_excess = 0;
@@ -1508,6 +1517,9 @@ std::vector<TpStageGroup> plan_ds4_tp_stage_groups(const std::vector<DeviceBudge
         //   - For 8 GPUs: use 2x TP4 when model exceeds 4-GPU VRAM (e.g. 240 GiB DS4) or n_head % 8 != 0;
         //     otherwise keep 1x TP8 so homogeneous TP=8 contracts stay intact.
         //   - For 4 GPUs: 1x TP4. For 2 GPUs: 1x TP2. For 6 GPUs: 3x TP2.
+        //   - For 12 or 16 GPUs: prefer TP4 x (n_dev / 4) when model exceeds 4-GPU VRAM (or VRAM unknown),
+        //     else fall through to TP2 x (n_dev / 2).
+        //   - For any even n_dev <= 16 (including 10 -> 5x TP2, 14 -> 7x TP2): TP2 x (n_dev / 2).
         uint64_t total_model_bytes = in.layer_in.embed_bytes + in.layer_in.head_bytes;
         for (uint64_t lb : in.layer_in.layer_bytes) total_model_bytes += lb;
         uint32_t tp_deg = 0u;
@@ -1523,7 +1535,12 @@ std::vector<TpStageGroup> plan_ds4_tp_stage_groups(const std::vector<DeviceBudge
         } else if (n_dev == 4u && (n_head % 4u) == 0u && ds4_tp_ok(4u)) {
             tp_deg = 4u;
             n_grp  = 1u;
-        } else if ((n_dev % 2u) == 0u && n_dev <= 8u && (n_head % 2u) == 0u && n_layer >= (n_dev / 2u) &&
+        } else if ((n_dev == 12u || n_dev == 16u) && (n_head % 4u) == 0u && n_layer >= (n_dev / 4u) &&
+                   ds4_tp_ok(4u) &&
+                   (!all_vram_known || total_model_bytes > checked_mul_u64(4ull, min_vram))) {
+            tp_deg = 4u;
+            n_grp  = n_dev / 4u;
+        } else if ((n_dev % 2u) == 0u && n_dev <= 16u && (n_head % 2u) == 0u && n_layer >= (n_dev / 2u) &&
                    ds4_tp_ok(2u)) {
             tp_deg = 2u;
             n_grp  = n_dev / 2u;
@@ -1586,10 +1603,11 @@ std::vector<TpStageGroup> plan_ds4_tp_stage_groups(const std::vector<DeviceBudge
     }
 
     const uint64_t l0_bytes = in.layer_in.layer_bytes.empty() ? 0ull : in.layer_in.layer_bytes[0];
+    const uint64_t head_fixed_bytes = checked_add_u64(in.layer_in.head_bytes, in.head_extra_bytes);
     const bool lead_fits_head =
         (!is_homog && S > 1u && in.allow_lm_head_on_lead) &&
         (!group_vram_known[0] ||
-         checked_add_u64(checked_add_u64(in.layer_in.embed_bytes, in.layer_in.head_bytes), l0_bytes) <=
+         checked_add_u64(checked_add_u64(in.layer_in.embed_bytes, head_fixed_bytes), l0_bytes) <=
              groups[0].vram_bytes);
     for (uint32_t s = 0; s < S; ++s) {
         groups[s].stage_idx  = s;
@@ -1601,8 +1619,8 @@ std::vector<TpStageGroup> plan_ds4_tp_stage_groups(const std::vector<DeviceBudge
     double w_sum = 0.0;
     for (uint32_t s = 0; s < S; ++s) {
         uint64_t fixed = 0ull;
-        if (s == 0u) fixed += in.layer_in.embed_bytes;
-        if (groups[s].holds_head) fixed += in.layer_in.head_bytes;
+        if (s == 0u) fixed = checked_add_u64(fixed, in.layer_in.embed_bytes);
+        if (groups[s].holds_head) fixed = checked_add_u64(fixed, head_fixed_bytes);
         const uint64_t net_v =
             !group_vram_known[s]
                 ? (16ull << 30)
@@ -1655,8 +1673,8 @@ std::vector<TpStageGroup> plan_ds4_tp_stage_groups(const std::vector<DeviceBudge
         groups[s].layer_end   = cur + counts[s];
         cur += counts[s];
         uint64_t sb = 0ull;
-        if (s == 0u) sb += in.layer_in.embed_bytes;
-        if (groups[s].holds_head) sb += in.layer_in.head_bytes;
+        if (s == 0u) sb = checked_add_u64(sb, in.layer_in.embed_bytes);
+        if (groups[s].holds_head) sb = checked_add_u64(sb, head_fixed_bytes);
         for (uint32_t il = groups[s].layer_begin; il < groups[s].layer_end && il < in.layer_in.layer_bytes.size(); ++il) {
             sb += in.layer_in.layer_bytes[il];
         }

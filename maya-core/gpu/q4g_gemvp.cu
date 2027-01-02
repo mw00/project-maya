@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // gpu/q4g_gemvp.cu - the CUDA / HIP / emulation entry point and launcher of two or three independent fast GEMVs in
@@ -78,6 +80,51 @@ q4k_gemvm_direct_q6k_r2_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c, co
         q4k_gemvf_direct_q6k_r2<NT, P, TC, G>(it, d, s0 + s1 + s2);
     }
 }
+template <int NT, int P, int TC, int G>
+__global__ void Q4_CUDA_LB(NT, 4)
+q4k_gemvm_direct_q6k_r2_lds_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c, const q4a_mm d, int s0, int s1, int s2) {
+    const q4_item it;
+    const int     bx = it.bx();
+    if (bx < s0) {
+        q4k_gemvf_direct_q6k_r2_lds<NT, P, TC, G>(it, a, 0);
+    } else if (bx < s0 + s1) {
+        q4k_gemvf_direct_q6k_r2_lds<NT, P, TC, G>(it, b, s0);
+    } else if (bx < s0 + s1 + s2) {
+        q4k_gemvf_direct_q6k_r2_lds<NT, P, TC, G>(it, c, s0 + s1);
+    } else {
+        q4k_gemvf_direct_q6k_r2_lds<NT, P, TC, G>(it, d, s0 + s1 + s2);
+    }
+}
+
+namespace {
+struct q4g_gemvp_caps_t {
+    int n_cu      = 0;
+    int warp_size = 32;
+};
+
+q4g_gemvp_caps_t q4g_gemvp_dev_caps() {
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0 || dev >= 64) {
+        return {};
+    }
+    static q4g_gemvp_caps_t cache[64] = {};
+    if (cache[dev].n_cu > 0) {
+        return cache[dev];
+    }
+    q4g_device_prop_t p{};
+    q4g_gemvp_caps_t  c{};
+    if (Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success)) {
+        c.n_cu      = p.multiProcessorCount > 0 ? p.multiProcessorCount : 40;
+        c.warp_size = p.warpSize > 0 ? p.warpSize : 32;
+    } else {
+        (void) Q4G(GetLastError)();
+        c.n_cu      = 40;
+        c.warp_size = 32;
+    }
+    cache[dev] = c;
+    return c;
+}
+}  // namespace
 #endif
 
 namespace {
@@ -126,16 +173,15 @@ void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec, int scale
             total_rows += a[i].w.n_out;
             sp[i] = (a[i].w.n_out + 3) / 4;
         }
-#if defined(Q4_GPU_HIP)
         if (a[0].w.type == q4::T_Q6_K && total_rows >= 512) {
-            const int    tc = q4_gemv_tc(a[0].T);
-            const q4a_mm b2 = n >= 3 ? a[2] : q4a_mm{};
-            const q4a_mm b3 = n == 4 ? a[3] : q4a_mm{};
-            const bool g2_q6k = (a[0].w.n_in <= 2048) ? (total_rows <= 12288 && a[0].w.n_in >= 512)
-                                                        : (total_rows <= 16384 && a[0].w.n_in >= 512);
+            const int              tc     = q4_gemv_tc(a[0].T);
+            const q4a_mm           b2     = n >= 3 ? a[2] : q4a_mm{};
+            const q4a_mm           b3     = n == 4 ? a[3] : q4a_mm{};
+            const q4g_gemvp_caps_t dc     = q4g_gemvp_dev_caps();
+            const bool             g2_q6k = q4f_q6k_use_g2(total_rows, a[0].w.n_in, scale_cu, dc.n_cu, dc.warp_size);
             if (tc == 1) {
                 if (a[0].w.n_in <= 16384) {
-                    const int  rpb = g2_q6k ? 8 : 16;
+                    const int  rpb   = g2_q6k ? 8 : 16;
                     int        s4[4] = {0, 0, 0, 0};
                     for (int i = 0; i < n; ++i) s4[i] = (a[i].w.n_out + rpb - 1) / rpb;
                     const unsigned gr = (unsigned) (s4[0] + s4[1] + s4[2] + s4[3]);
@@ -144,7 +190,7 @@ void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec, int scale
                         : (prec == 2 ? &q4k_gemvm_direct_q6k_r4_entry<64, 2, 1> : &q4k_gemvm_direct_q6k_r4_entry<64, 1, 1>);
                     Q4_LAUNCH(k4, dim3(gr), dim3(64u), 0u, s, a[0], a[1], b2, b3, s4[0], s4[1], s4[2]);
                 } else {
-                    const int  rpb = g2_q6k ? 4 : 8;
+                    const int  rpb   = g2_q6k ? 4 : 8;
                     int        s4[4] = {0, 0, 0, 0};
                     for (int i = 0; i < n; ++i) s4[i] = (a[i].w.n_out + rpb - 1) / rpb;
                     const unsigned gr = (unsigned) (s4[0] + s4[1] + s4[2] + s4[3]);
@@ -156,31 +202,29 @@ void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec, int scale
                 Q4G_CHECK(Q4G(GetLastError)());
                 return;
             } else {
-                const bool g2 = g2_q6k;
-                const int  rpb = g2 ? 4 : 8;
+                const int  rpb   = g2_q6k ? 8 : 16;
                 int        s4[4] = {0, 0, 0, 0};
                 for (int i = 0; i < n; ++i) s4[i] = (a[i].w.n_out + rpb - 1) / rpb;
                 const unsigned gr = (unsigned) (s4[0] + s4[1] + s4[2] + s4[3]);
-                void (*k2)(const q4a_mm, const q4a_mm, const q4a_mm, const q4a_mm, int, int, int) = nullptr;
+                void (*kl)(const q4a_mm, const q4a_mm, const q4a_mm, const q4a_mm, int, int, int) = nullptr;
                 if (tc == 2) {
-                    k2 = g2
-                        ? (prec == 2 ? &q4k_gemvm_direct_q6k_r2_entry<64, 2, 2, 2> : &q4k_gemvm_direct_q6k_r2_entry<64, 1, 2, 2>)
-                        : (prec == 2 ? &q4k_gemvm_direct_q6k_r2_entry<64, 2, 2, 1> : &q4k_gemvm_direct_q6k_r2_entry<64, 1, 2, 1>);
+                    kl = g2_q6k
+                        ? (prec == 2 ? &q4k_gemvm_direct_q6k_r2_lds_entry<128, 2, 2, 2> : &q4k_gemvm_direct_q6k_r2_lds_entry<128, 1, 2, 2>)
+                        : (prec == 2 ? &q4k_gemvm_direct_q6k_r2_lds_entry<128, 2, 2, 1> : &q4k_gemvm_direct_q6k_r2_lds_entry<128, 1, 2, 1>);
                 } else if (tc == 4) {
-                    k2 = g2
-                        ? (prec == 2 ? &q4k_gemvm_direct_q6k_r2_entry<64, 2, 4, 2> : &q4k_gemvm_direct_q6k_r2_entry<64, 1, 4, 2>)
-                        : (prec == 2 ? &q4k_gemvm_direct_q6k_r2_entry<64, 2, 4, 1> : &q4k_gemvm_direct_q6k_r2_entry<64, 1, 4, 1>);
+                    kl = g2_q6k
+                        ? (prec == 2 ? &q4k_gemvm_direct_q6k_r2_lds_entry<128, 2, 4, 2> : &q4k_gemvm_direct_q6k_r2_lds_entry<128, 1, 4, 2>)
+                        : (prec == 2 ? &q4k_gemvm_direct_q6k_r2_lds_entry<128, 2, 4, 1> : &q4k_gemvm_direct_q6k_r2_lds_entry<128, 1, 4, 1>);
                 } else {
-                    k2 = g2
-                        ? (prec == 2 ? &q4k_gemvm_direct_q6k_r2_entry<64, 2, 8, 2> : &q4k_gemvm_direct_q6k_r2_entry<64, 1, 8, 2>)
-                        : (prec == 2 ? &q4k_gemvm_direct_q6k_r2_entry<64, 2, 8, 1> : &q4k_gemvm_direct_q6k_r2_entry<64, 1, 8, 1>);
+                    kl = g2_q6k
+                        ? (prec == 2 ? &q4k_gemvm_direct_q6k_r2_lds_entry<128, 2, 8, 2> : &q4k_gemvm_direct_q6k_r2_lds_entry<128, 1, 8, 2>)
+                        : (prec == 2 ? &q4k_gemvm_direct_q6k_r2_lds_entry<128, 2, 8, 1> : &q4k_gemvm_direct_q6k_r2_lds_entry<128, 1, 8, 1>);
                 }
-                Q4_LAUNCH(k2, dim3(gr), dim3(64u), 0u, s, a[0], a[1], b2, b3, s4[0], s4[1], s4[2]);
+                Q4_LAUNCH(kl, dim3(gr), dim3(128u), 0u, s, a[0], a[1], b2, b3, s4[0], s4[1], s4[2]);
                 Q4G_CHECK(Q4G(GetLastError)());
                 return;
             }
         }
-#endif
         if (n <= 3 && total_rows >= 512) {
             const int    tc = q4_gemv_tc(a[0].T);
             const q4a_mm b2 = n == 3 ? a[2] : q4a_mm{};
@@ -300,11 +344,29 @@ void q4g_gemv_multi_check() {
     q4g_check_kernel(&q4k_gemvm_direct_q6k_r4_entry<64, 2, 1>, 64, "q4k_gemvm_direct_q6k_r4<64, 2, 1>");
     q4g_check_kernel(&q4k_gemvm_direct_q6k_r4_entry<64, 1, 2>, 64, "q4k_gemvm_direct_q6k_r4<64, 1, 2>");
     q4g_check_kernel(&q4k_gemvm_direct_q6k_r4_entry<64, 2, 2>, 64, "q4k_gemvm_direct_q6k_r4<64, 2, 2>");
-    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_entry<64, 1, 2, 1>, 64, "q4k_gemvm_direct_q6k_r2<64, 1, 2, 1>");
-    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_entry<64, 2, 2, 1>, 64, "q4k_gemvm_direct_q6k_r2<64, 2, 2, 1>");
-    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_entry<64, 1, 4, 1>, 64, "q4k_gemvm_direct_q6k_r2<64, 1, 4, 1>");
-    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_entry<64, 2, 4, 1>, 64, "q4k_gemvm_direct_q6k_r2<64, 2, 4, 1>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_entry<64, 1, 1, 1>, 64, "q4k_gemvm_direct_q6k_r2<64, 1, 1, 1>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_entry<64, 2, 1, 1>, 64, "q4k_gemvm_direct_q6k_r2<64, 2, 1, 1>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_entry<64, 1, 1, 2>, 64, "q4k_gemvm_direct_q6k_r2<64, 1, 1, 2>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_entry<64, 2, 1, 2>, 64, "q4k_gemvm_direct_q6k_r2<64, 2, 1, 2>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_lds_entry<128, 1, 2, 1>, 128, "q4k_gemvm_direct_q6k_r2_lds<128, 1, 2, 1>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_lds_entry<128, 2, 2, 1>, 128, "q4k_gemvm_direct_q6k_r2_lds<128, 2, 2, 1>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_lds_entry<128, 1, 4, 1>, 128, "q4k_gemvm_direct_q6k_r2_lds<128, 1, 4, 1>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_lds_entry<128, 2, 4, 1>, 128, "q4k_gemvm_direct_q6k_r2_lds<128, 2, 4, 1>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_lds_entry<128, 1, 8, 1>, 128, "q4k_gemvm_direct_q6k_r2_lds<128, 1, 8, 1>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_lds_entry<128, 2, 8, 1>, 128, "q4k_gemvm_direct_q6k_r2_lds<128, 2, 8, 1>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_lds_entry<128, 1, 2, 2>, 128, "q4k_gemvm_direct_q6k_r2_lds<128, 1, 2, 2>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_lds_entry<128, 2, 2, 2>, 128, "q4k_gemvm_direct_q6k_r2_lds<128, 2, 2, 2>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_lds_entry<128, 1, 4, 2>, 128, "q4k_gemvm_direct_q6k_r2_lds<128, 1, 4, 2>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_lds_entry<128, 2, 4, 2>, 128, "q4k_gemvm_direct_q6k_r2_lds<128, 2, 4, 2>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_lds_entry<128, 1, 8, 2>, 128, "q4k_gemvm_direct_q6k_r2_lds<128, 1, 8, 2>");
+    q4g_check_kernel(&q4k_gemvm_direct_q6k_r2_lds_entry<128, 2, 8, 2>, 128, "q4k_gemvm_direct_q6k_r2_lds<128, 2, 8, 2>");
     q4g_check_kernel(&q4k_gemvm_direct_q8_r2_entry<64, 1, 1>, 64, "q4k_gemvm_direct_q8_r2<64, 1, 1>");
     q4g_check_kernel(&q4k_gemvm_direct_q8_r2_entry<64, 2, 1>, 64, "q4k_gemvm_direct_q8_r2<64, 2, 1>");
+    q4g_check_kernel(&q4k_gemvm_direct_q8_r2_entry<64, 1, 2>, 64, "q4k_gemvm_direct_q8_r2<64, 1, 2>");
+    q4g_check_kernel(&q4k_gemvm_direct_q8_r2_entry<64, 2, 2>, 64, "q4k_gemvm_direct_q8_r2<64, 2, 2>");
+    q4g_check_kernel(&q4k_gemvm_direct_q8_r2_entry<64, 1, 4>, 64, "q4k_gemvm_direct_q8_r2<64, 1, 4>");
+    q4g_check_kernel(&q4k_gemvm_direct_q8_r2_entry<64, 2, 4>, 64, "q4k_gemvm_direct_q8_r2<64, 2, 4>");
+    q4g_check_kernel(&q4k_gemvm_direct_q8_r2_entry<64, 1, 8>, 64, "q4k_gemvm_direct_q8_r2<64, 1, 8>");
+    q4g_check_kernel(&q4k_gemvm_direct_q8_r2_entry<64, 2, 8>, 64, "q4k_gemvm_direct_q8_r2<64, 2, 8>");
 #endif
 }

@@ -775,9 +775,16 @@ InstalledPacksDiscovery inspect_installed_packs_root(
     }
     out.root_ok = true;
 
+    const auto is_gpu_vendor = [](const std::string &v) {
+        return v == "cuda" || v == "hip" || v == "sycl";
+    };
     const auto wanted = [&](const std::string &kind) {
-        return vendor_filter.empty() || vendor_filter == kind ||
-               (vendor_filter == "cuda+sycl" && (kind == "cuda" || kind == "sycl"));
+        if (vendor_filter.empty() || vendor_filter == kind) return true;
+        const size_t plus = vendor_filter.find('+');
+        if (plus == std::string::npos || vendor_filter.find('+', plus + 1u) != std::string::npos) return false;
+        const std::string a = vendor_filter.substr(0u, plus);
+        const std::string b = vendor_filter.substr(plus + 1u);
+        return a != b && is_gpu_vendor(a) && is_gpu_vendor(b) && (kind == a || kind == b);
     };
 
     std::map<std::string, std::vector<std::string>> candidates;

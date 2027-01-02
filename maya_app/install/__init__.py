@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/packs.md
 """Maya Goal-3 Fast Installer Core package."""
 
 from __future__ import annotations
@@ -72,7 +73,7 @@ from .manager import (
     validate_module_manifest,
     verify_sha256_any,
 )
-from . import bootstrap, catalog, gui, release_index, repo_identity
+from . import bootstrap, calibration, catalog, gui, release_index, repo_identity
 
 __all__ = [
     "ABSENT",
@@ -106,6 +107,7 @@ __all__ = [
     "atomic_write_bytes",
     "atomic_write_json",
     "bootstrap",
+    "calibration",
     "canonical_json_bytes",
     "catalog",
     "create_bundle",

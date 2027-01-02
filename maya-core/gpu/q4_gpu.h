@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // q4_gpu.h - the portability layer of the Maya-Core GPU kernels. A kernel body is written once, against this header
@@ -979,6 +981,12 @@ using q4g_event_t  = Q4G(Event_t);
 inline q4g_error_t q4g_malloc_host(void ** p, size_t n) {
 #    if defined(Q4_GPU_CUDA)
     return cudaHostAlloc(p, n, cudaHostAllocPortable);
+#    elif defined(_WIN32) && defined(Q4_GPU_HIP)
+    // Windows WDDM AMD HIP (amdhip64_7.dll): hipHostMallocPortable locks and cross-maps
+    // D3DKMTMakeResident across every active adapter's paging fence, which can deadlock
+    // after multi-GiB VRAM slab allocation. Device-scoped host_pinned buffers never query
+    // a device pointer (zero-copy uses q4g_malloc_host_mapped).
+    return hipHostMalloc(p, n, hipHostMallocDefault);
 #    else
     return hipHostMalloc(p, n, hipHostMallocPortable);
 #    endif

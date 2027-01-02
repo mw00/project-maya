@@ -354,9 +354,9 @@ class Lexer:
             return None
         return Op(word.decode("latin-1"))
 
-    def value(self, tok=None):
+    def value(self, tok=...):
         """One object: arrays and dictionaries whole, `n g R` folded into a Ref."""
-        if tok is None:
+        if tok is ...:
             tok = self.token()
         if isinstance(tok, Op):
             if tok == "[":

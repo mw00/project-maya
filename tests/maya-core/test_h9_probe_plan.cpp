@@ -206,7 +206,7 @@ void test_six_in_scope_models_topologies() {
         req.model_id  = mid;
         req.context   = 32768;
         req.parallel  = 1;
-        req.kv_format = (mid == "nemochonk") ? "auto" : "q8";
+        req.kv_format = "q8";
         const auto plan = maya::exec::plan_model_fit(req, single_80g);
         verify_fit_plan_json_schema(plan, false);
         require(plan.in_scope, mid + " single: in_scope");
@@ -230,7 +230,7 @@ void test_six_in_scope_models_topologies() {
         req.model_id  = mid;
         req.context   = 65536;
         req.parallel  = 2;
-        req.kv_format = (mid == "nemochonk") ? "auto" : "q8";
+        req.kv_format = "q8";
         const auto plan = maya::exec::plan_model_fit(req, quad_5060ti);
         verify_fit_plan_json_schema(plan, false);
         require(plan.in_scope, mid + " 4xTP: in_scope");
@@ -254,7 +254,7 @@ void test_six_in_scope_models_topologies() {
         req.model_id  = mid;
         req.context   = 65536;
         req.parallel  = 2;
-        req.kv_format = (mid == "nemochonk") ? "auto" : "q8";
+        req.kv_format = "q8";
         const auto plan = maya::exec::plan_model_fit(req, asym_rig);
         verify_fit_plan_json_schema(plan, false);
         require(plan.in_scope, mid + " asym: in_scope");
@@ -570,10 +570,18 @@ void test_cli_probe_and_plan(const std::string &exe) {
         require(jm.get("draft_kv_row_bytes") && jm.get("draft_kv_row_bytes")->i == 1280, "cli plan nc mtp draft row == 1280 B");
         require(jm.get("draft_kv_mib") && jm.get("draft_kv_mib")->i == 40, "cli plan nc mtp 32k draft == 40 MiB");
 
-        for (const std::string &bad_kv : std::vector<std::string>{"--kv q8", "--k q8", "--v q8", "--k f16 --v f32"}) {
+        const auto r_q8 = run_cli_cmd(qexe + " --plan nemochonk --kv q8 --drafting mtp --context 32768 --parallel 1 --json");
+        require(r_q8.exit_code == 0 || r_q8.exit_code == 1, "--plan nemochonk q8 exit 0/1");
+        const auto jq8 = q4::fitq_parse_json(r_q8.stdout_text.data(), r_q8.stdout_text.size(), "cli_plan_nc_q8");
+        require(jq8.get("kv_format") && jq8.get("kv_format")->s == "q8", "cli plan nc q8 -> q8");
+        require(jq8.get("kv_row_bytes") && jq8.get("kv_row_bytes")->i == 680, "cli plan nc q8 row == 680 B");
+        require(jq8.get("draft_kv_format") && jq8.get("draft_kv_format")->s == "q8", "cli plan nc mtp draft format q8");
+        require(jq8.get("draft_kv_row_bytes") && jq8.get("draft_kv_row_bytes")->i == 680, "cli plan nc mtp q8 draft row == 680 B");
+
+        for (const std::string &bad_kv : std::vector<std::string>{"--kv q4_0", "--kv fp8", "--k q8 --v f16", "--k f16 --v f32"}) {
             const auto rq = run_cli_cmd(qexe + " --plan nemochonk " + bad_kv + " --json");
             require(rq.exit_code == 2, "--plan nemochonk " + bad_kv + " must exit 2");
-            const auto jq = q4::fitq_parse_json(rq.stdout_text.data(), rq.stdout_text.size(), "cli_plan_nc_q8");
+            const auto jq = q4::fitq_parse_json(rq.stdout_text.data(), rq.stdout_text.size(), "cli_plan_nc_bad_kv");
             require(jq.get("error") && jq.get("error")->is_str() && !jq.get("error")->s.empty(),
                     "--plan nemochonk " + bad_kv + " structured error");
         }
@@ -629,11 +637,26 @@ void test_nemochonk_kv_planning_agreement() {
         require(p.draft_kv_mib == 40u && p.kv_mib == 360u, "nc mtp draft 40 MiB, total KV 360 MiB");
     }
 
-    // Explicit Q8 and asymmetric K/V must fail cleanly with error.
+    // Explicit Q8 is supported on NemoChonk (680 B/row: 272 K + 272 V + 136 KI).
+    {
+        maya::exec::FitPlanRequest req{};
+        req.model_id   = "nemochonk";
+        req.context    = 32768;
+        req.parallel   = 1;
+        req.kv_format  = "q8";
+        req.mtp_active = true;
+        const auto p = maya::exec::plan_model_fit(req, big_gpu);
+        require(p.fits && p.kv_format == "q8" && p.draft_kv_active && p.draft_kv_format == "q8",
+                "nc mtp active q8");
+        require(p.kv_row_bytes == 680u && p.draft_kv_row_bytes == 680u, "nc mtp q8 row sizes 680/680");
+        require(p.draft_kv_mib == 22u && p.kv_mib == 192u, "nc mtp q8 draft 22 MiB, total KV 192 MiB");
+    }
+
+    // Unsupported formats and asymmetric K/V must fail cleanly with error.
     for (const auto &bad : std::vector<std::tuple<std::string, std::string, std::string>>{
-             {"q8", "", ""},
-             {"auto", "q8", ""},
-             {"auto", "", "q8"},
+             {"q4_0", "", ""},
+             {"fp8", "", ""},
+             {"auto", "q8", "f16"},
              {"auto", "f16", "f32"},
          }) {
         maya::exec::FitPlanRequest req{};
@@ -1453,8 +1476,19 @@ void test_r3_device_memory_ledger_and_oversubscription() {
                 "P1-1: 8 GiB discrete GPU reserve margin must align with runtime 1024 MiB driver margin");
 
         // P1-3: Canonical fp8 label round-trip on glm53 (must stay fp8, not collapse into f16;
-        // nemochonk enforces strict f16/f32-only KV via Track #12 resolve_nemochonk_kv_format).
+        // nemochonk enforces f16/q8/f32 KV via Track #12 resolve_nemochonk_kv_format).
         const auto hw_big = make_host(131072, {make_gpu(0, "nvidia", "Big GPU", "sm_120", 98304, 96000, 1000.0)});
+        {
+            maya::exec::FitPlanRequest req_nc_q8{};
+            req_nc_q8.model_id  = "nemochonk";
+            req_nc_q8.context   = 262144;
+            req_nc_q8.parallel  = 1;
+            req_nc_q8.kv_format = "q8";
+            const auto p_nc_q8  = maya::exec::plan_model_fit(req_nc_q8, hw_big);
+            require(p_nc_q8.fits && p_nc_q8.kv_format == "q8" && p_nc_q8.kv_row_bytes == 680,
+                    "nemochonk q8 KV must plan cleanly with kv_format=q8 and kv_row_bytes=680 (got " +
+                        p_nc_q8.kv_format + ", row_bytes=" + std::to_string(p_nc_q8.kv_row_bytes) + ")");
+        }
         maya::exec::FitPlanRequest req_fp8{};
         req_fp8.model_id  = "glm53";
         req_fp8.context   = 32768;

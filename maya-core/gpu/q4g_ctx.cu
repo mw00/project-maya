@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // gpu/q4g_ctx.cu - the CUDA/HIP device contexts (q4g_ctx.h; docs/maya-core/GPU_DESIGN.md 3.2 and 3.8): per device the
@@ -36,10 +38,242 @@
 #include <utility>
 #if defined(__linux__) && defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#endif
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <dxgi1_4.h>
 #endif
 
 namespace {
+
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+// Query Windows WDDM per-adapter local VRAM headroom via DXGI (dynamically loaded so zero link changes are needed).
+// WDDM Budget already subtracts DWM/desktop and other processes' VRAM usage, preventing silent shared-memory spill
+// across 1/2/4/8+ GPU rigs and reporting real free/usable VRAM during --probe without creating a HIP context.
+bool q4g_win_pdh_adapter_ded_bytes(const LUID & luid, uint64_t & out_used) {
+    out_used = 0ull;
+    if (luid.LowPart == 0 && luid.HighPart == 0) {
+        return false;
+    }
+    using PdhOpenQueryAFn     = long(WINAPI *)(const char *, DWORD_PTR, HANDLE *);
+    using PdhAddEngCounterAFn = long(WINAPI *)(HANDLE, const char *, DWORD_PTR, HANDLE *);
+    using PdhCollectFn        = long(WINAPI *)(HANDLE);
+    using PdhGetFmtValFn      = long(WINAPI *)(HANDLE, DWORD, LPDWORD, void *);
+    struct PdhFmtVal {
+        long     CStatus;
+        long     pad;
+        LONGLONG largeValue;
+    };
+    struct PdhCache {
+        std::mutex                        mu;
+        bool                              init_tried = false;
+        PdhOpenQueryAFn                   p_open     = nullptr;
+        PdhAddEngCounterAFn               p_add      = nullptr;
+        PdhCollectFn                      p_collect  = nullptr;
+        PdhGetFmtValFn                    p_get      = nullptr;
+        HANDLE                            query      = nullptr;
+        std::map<uint64_t, HANDLE>        counters;
+    };
+    static PdhCache cache;
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (!cache.init_tried) {
+        cache.init_tried = true;
+        if (HMODULE h = ::LoadLibraryA("pdh.dll")) {
+            auto load_fn = [h](auto & dst, const char * sym) {
+                if (const FARPROC p = ::GetProcAddress(h, sym)) {
+                    std::memcpy(&dst, &p, sizeof(dst));
+                }
+            };
+            load_fn(cache.p_open, "PdhOpenQueryA");
+            load_fn(cache.p_add, "PdhAddEnglishCounterA");
+            load_fn(cache.p_collect, "PdhCollectQueryData");
+            load_fn(cache.p_get, "PdhGetFormattedCounterValue");
+            if (cache.p_open && cache.p_add && cache.p_collect && cache.p_get) {
+                if (cache.p_open(nullptr, 0, &cache.query) != 0) {
+                    cache.query = nullptr;
+                }
+            }
+        }
+    }
+    if (!cache.query) return false;
+    const uint64_t key =
+        (static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) << 32) | static_cast<uint64_t>(luid.LowPart);
+    HANDLE hc = nullptr;
+    auto it = cache.counters.find(key);
+    if (it == cache.counters.end()) {
+        char path[160] = {};
+        std::snprintf(path, sizeof(path), "\\GPU Adapter Memory(luid_0x%08lx_0x%08lx_phys_0)\\Dedicated Usage",
+                      static_cast<unsigned long>(static_cast<uint32_t>(luid.HighPart)),
+                      static_cast<unsigned long>(luid.LowPart));
+        if (cache.p_add(cache.query, path, 0, &hc) != 0 || hc == nullptr) {
+            cache.counters.emplace(key, nullptr);
+            return false;
+        }
+        cache.counters.emplace(key, hc);
+    } else {
+        hc = it->second;
+        if (hc == nullptr) return false;
+    }
+    if (cache.p_collect(cache.query) != 0) return false;
+    PdhFmtVal val{};
+    if (cache.p_get(hc, 0x00000400u /*PDH_FMT_LARGE*/, nullptr, &val) != 0 || val.largeValue < 0) {
+        return false;
+    }
+    out_used = static_cast<uint64_t>(val.largeValue);
+    return true;
+}
+
+}  // namespace
+
+bool q4g_win_pdh_luid_ded_bytes(const char luid_bytes[8], uint64_t & out_used) {
+    out_used = 0ull;
+    if (luid_bytes == nullptr) return false;
+    LUID luid{};
+    std::memcpy(&luid, luid_bytes, sizeof(luid));
+    return q4g_win_pdh_adapter_ded_bytes(luid, out_used);
+}
+
+bool q4g_win_dxgi_local_free_bytes(int rt_dev, const char luid_bytes[8], uint64_t total_mem, bool integrated,
+                                   uint64_t & out_free) {
+    out_free = 0ull;
+    using CreateDXGIFactory1Fn = HRESULT(WINAPI *)(REFIID, void **);
+    static const CreateDXGIFactory1Fn p_create = []() -> CreateDXGIFactory1Fn {
+        HMODULE h = ::LoadLibraryA("dxgi.dll");
+        if (!h) return nullptr;
+        const FARPROC proc = ::GetProcAddress(h, "CreateDXGIFactory1");
+        CreateDXGIFactory1Fn fn = nullptr;
+        if (proc != nullptr) {
+            std::memcpy(&fn, &proc, sizeof(fn));
+        }
+        return fn;
+    }();
+    if (!p_create) return false;
+
+    struct dxgi_rel {
+        void operator()(IUnknown * p) const noexcept {
+            if (p != nullptr) p->Release();
+        }
+    };
+    using fac1_ptr = std::unique_ptr<IDXGIFactory1, dxgi_rel>;
+    using ad1_ptr  = std::unique_ptr<IDXGIAdapter1, dxgi_rel>;
+    using ad3_ptr  = std::unique_ptr<IDXGIAdapter3, dxgi_rel>;
+
+    IDXGIFactory4 * raw_fac4 = nullptr;
+    IDXGIFactory1 * raw_fac1 = nullptr;
+    if (SUCCEEDED(p_create(__uuidof(IDXGIFactory4), reinterpret_cast<void **>(&raw_fac4))) && raw_fac4 != nullptr) {
+        raw_fac1 = raw_fac4;
+    } else if (FAILED(p_create(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&raw_fac1))) || raw_fac1 == nullptr) {
+        return false;
+    }
+    fac1_ptr fac1(raw_fac1);
+
+    ad3_ptr ad3;
+    bool has_luid = false;
+    if (luid_bytes != nullptr) {
+        for (int b = 0; b < 8; ++b) {
+            if (luid_bytes[b] != 0) {
+                has_luid = true;
+                break;
+            }
+        }
+    }
+    if (has_luid && raw_fac4 != nullptr) {
+        LUID luid{};
+        std::memcpy(&luid, luid_bytes, sizeof(luid));
+        IDXGIAdapter3 * by_luid = nullptr;
+        if (SUCCEEDED(raw_fac4->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter3), reinterpret_cast<void **>(&by_luid))) &&
+            by_luid != nullptr) {
+            ad3.reset(by_luid);
+        }
+    }
+
+    if (!ad3) {
+        std::vector<ad3_ptr> all_amd;
+        std::vector<size_t>  exact_idx;
+        for (UINT idx = 0;; ++idx) {
+            IDXGIAdapter1 * raw_ad1 = nullptr;
+            if (fac1->EnumAdapters1(idx, &raw_ad1) == DXGI_ERROR_NOT_FOUND || raw_ad1 == nullptr) break;
+            ad1_ptr ad1(raw_ad1);
+            DXGI_ADAPTER_DESC1 desc{};
+            if (!SUCCEEDED(ad1->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
+                desc.VendorId != 0x1002u) {
+                continue;
+            }
+            if (!integrated && desc.DedicatedVideoMemory < (512ULL << 20)) continue;
+            IDXGIAdapter3 * cand = nullptr;
+            if (SUCCEEDED(ad1->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void **>(&cand))) &&
+                cand != nullptr) {
+                const uint64_t dv = static_cast<uint64_t>(desc.DedicatedVideoMemory);
+                if (total_mem > 0u && dv * 5u >= total_mem * 4u && dv * 4u <= total_mem * 5u) {
+                    exact_idx.push_back(all_amd.size());
+                }
+                all_amd.emplace_back(cand);
+            }
+        }
+        if (rt_dev >= 0) {
+            if (!exact_idx.empty()) {
+                const size_t pick =
+                    (static_cast<size_t>(rt_dev) < exact_idx.size()) ? static_cast<size_t>(rt_dev) : (exact_idx.size() - 1u);
+                ad3 = std::move(all_amd[exact_idx[pick]]);
+            } else if (!all_amd.empty()) {
+                const size_t pick =
+                    (static_cast<size_t>(rt_dev) < all_amd.size()) ? static_cast<size_t>(rt_dev) : (all_amd.size() - 1u);
+                ad3 = std::move(all_amd[pick]);
+            }
+        }
+    }
+    if (!ad3) return false;
+
+    DXGI_ADAPTER_DESC1 ad_desc{};
+    const bool have_desc = SUCCEEDED(ad3->GetDesc1(&ad_desc));
+    DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
+    if (!SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi)) || vmi.Budget == 0u) {
+        return false;
+    }
+    uint64_t raw_free = (vmi.Budget > vmi.CurrentUsage) ? (vmi.Budget - vmi.CurrentUsage) : 0ull;
+    bool     pdh_ok   = false;
+    if (have_desc) {
+        uint64_t global_ded_used = 0ull;
+        const uint64_t phys_ded  = (ad_desc.DedicatedVideoMemory > 0u)
+                                       ? static_cast<uint64_t>(ad_desc.DedicatedVideoMemory)
+                                       : total_mem;
+        if (phys_ded > 0u && q4g_win_pdh_adapter_ded_bytes(ad_desc.AdapterLuid, global_ded_used)) {
+            // DXGI vmi.CurrentUsage only tracks the calling process, while vmi.Budget can transiently
+            // contract under heavy host DDR pressure even when gigabytes of physical GDDR remain free.
+            // Derive physical pool directly from DedicatedVideoMemory minus proportional WDDM kernel guard
+            // and live system-wide PDH Dedicated Usage (DWM + peer ranks + external apps).
+            const uint64_t os_kguard = std::min<uint64_t>(phys_ded / 32u, 768ULL << 20);
+            const uint64_t phys_pool = (phys_ded > os_kguard) ? (phys_ded - os_kguard) : phys_ded;
+            raw_free                 = (phys_pool > global_ded_used) ? (phys_pool - global_ded_used) : 0ull;
+            pdh_ok                   = true;
+        }
+    }
+    uint64_t wddm_margin = pdh_ok
+                         ? ((vmi.Budget >= (4ULL << 30)) ? (256ULL << 20) : 0ull)
+                         : ((vmi.Budget >= (32ULL << 30)) ? (1024ULL << 20)
+                          : (vmi.Budget >= (8ULL << 30))  ? (512ULL << 20)
+                          : (vmi.Budget >= (4ULL << 30))  ? (256ULL << 20) : 0ull);
+    if (const char * env = std::getenv("MAYA_WDDM_RESERVE_MIB"); env && env[0]) {
+        char * end = nullptr;
+        const long long mb = std::strtoll(env, &end, 10);
+        if (end != env && mb >= 0 && mb <= 32768) {
+            wddm_margin = static_cast<uint64_t>(mb) << 20;
+        }
+    }
+    out_free = (raw_free > wddm_margin) ? (raw_free - wddm_margin) : 0ull;
+    return true;
+}
+
+namespace {
+#endif
 
 std::atomic<int>      g_nostall_override{-1};
 std::atomic<uint64_t> g_nostall_mmap_ok{0};
@@ -74,6 +308,55 @@ size_t q4g_nostall_align_pages(size_t n) {
     }();
     const size_t rem = n % page_sz;
     return rem == 0 ? n : (n + (page_sz - rem));
+}
+
+// Multi-socket NUMA page-interleaving mask for large (>= 16 MiB) host_mapped allocations on Linux CUDA.
+// Uses raw SYS_mbind(MPOL_INTERLEAVE) so zero libnuma dependency is introduced and DDR4/DDR5 channels across
+// all allowed NUMA sockets share host read bandwidth evenly without starving remote sockets over UPI/xGMI.
+uint64_t q4g_numa_interleave_mask() noexcept {
+    if (const char * env = std::getenv("MAYA_NUMA_INTERLEAVE_PINNED"); env != nullptr && env[0] != '\0') {
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) {
+            return 0u;
+        }
+    }
+    q4::os::cpu_list allowed;
+    const bool       has_allowed = q4::os::thread_affinity(allowed);
+    uint64_t         mask        = 0u;
+    int              n_active    = 0;
+    for (const auto & nd : q4::os::numa_nodes()) {
+        if (nd.id < 0 || nd.id >= 64) continue;
+        bool active = !has_allowed;
+        if (has_allowed) {
+            for (int c : nd.cpus) {
+                if (std::binary_search(allowed.begin(), allowed.end(), c)) {
+                    active = true;
+                    break;
+                }
+            }
+        }
+        if (active) {
+            mask |= (1ULL << static_cast<unsigned>(nd.id));
+            ++n_active;
+        }
+    }
+    return (n_active >= 2) ? mask : 0u;
+}
+
+void q4g_mbind_interleave_touch(void * mp, size_t mmap_n, uint64_t nodemask) noexcept {
+    if (mp == nullptr || mmap_n == 0u || nodemask == 0u) return;
+#ifdef SYS_mbind
+    unsigned long mask = static_cast<unsigned long>(nodemask);
+    // mode 3 = MPOL_INTERLEAVE; flags = 0 (policy applies on first-touch page faults below).
+    (void) ::syscall(SYS_mbind, mp, static_cast<unsigned long>(mmap_n), 3UL, &mask, 64UL, 0UL);
+#endif
+    static const size_t page_sz = []() -> size_t {
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        return (ps > 0) ? static_cast<size_t>(ps) : 4096u;
+    }();
+    volatile uint8_t * vp = static_cast<volatile uint8_t *>(mp);
+    for (size_t off = 0u; off < mmap_n; off += page_sz) {
+        vp[off] = 0u;
+    }
 }
 #endif
 
@@ -213,6 +496,7 @@ struct q4g_quarantined_resource {
     void *                     ptr              = nullptr;
     size_t                     bytes            = 0;
     size_t                     nostall_bytes    = 0;
+    bool                       nostall_counted  = false;
     q4_mem                     kind             = q4_mem::device;
     bool                       is_registered_kv = false;
     q4g_stream_t               stream           = nullptr;
@@ -500,6 +784,9 @@ struct q4g_ops_base::impl {
         int                                         rt = 0;  // the runtime's id
         q4_dev_info                                 info;
         std::string                                 sysfs;  // Linux: the device's PCI directory in sysfs (an integrated GPU's carve-out figures)
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        char                                        win_luid[8] = {};
+#endif
         q4g_stream_t                                q[q4_n_queues]                = {};
         q4g_quarantined_resource *                  q_qnode[q4_n_queues]          = {};
         uint64_t                                    queue_sync_epoch[q4_n_queues] = {0u, 0u};
@@ -519,6 +806,13 @@ struct q4g_ops_base::impl {
         q4g_quarantined_resource *                  stage_d2h_qnode[2] = {};
         q4g_event_t                                 stage_h2d_ev[2]    = {};
         q4g_quarantined_resource *                  stage_h2d_qnode[2] = {};
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        void *                                      win_stage_buf[2]   = {};
+        size_t                                      win_stage_bytes    = 0;
+        void *                                      win_xdev_copy_buf  = nullptr;
+        size_t                                      win_xdev_copy_cap  = 0;
+        std::unique_ptr<std::mutex>                 win_xdev_copy_mu;
+#endif
         bool                                        replay_armed       = false;
         bool                                        replay_failed      = false;
         uint32_t                                    failed_queues_mask = 0u;
@@ -572,6 +866,7 @@ struct q4g_ops_base::impl {
         void *                     registered_base = nullptr;  // unregister the original address, never its device alias
         uintptr_t                  end             = 0;        // one past the last byte
         size_t                     nostall_bytes   = 0;        // non-zero when allocated via Linux mmap + MADV_NOHUGEPAGE + HostRegister
+        bool                       nostall_counted = false;    // true when accounted in g_nostall_live_bytes
         q4_mem                     kind            = q4_mem::device;
         int                        dev             = 0;
         q4g_quarantined_resource * qnode           = nullptr;  // A03: pre-allocated quarantine node for noexcept retention
@@ -1268,7 +1563,25 @@ struct q4g_ops_base::impl {
                     }
                     delete d.stage_h2d_qnode[sl];
                     d.stage_h2d_qnode[sl] = nullptr;
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                    if (d.win_stage_buf[sl] != nullptr) {
+                        if (!peer_stage_quarantined[sl] && all_streams_synced) {
+                            (void) q4g_free_host(d.win_stage_buf[sl]);
+                        }
+                        d.win_stage_buf[sl] = nullptr;
+                    }
+#endif
                 }
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                if (d.win_xdev_copy_buf != nullptr) {
+                    if (all_streams_synced) {
+                        (void) q4g_free_host(d.win_xdev_copy_buf);
+                    }
+                    d.win_xdev_copy_buf = nullptr;
+                }
+                d.win_xdev_copy_cap = 0;
+                d.win_stage_bytes   = 0;
+#endif
                 for (int k = 0; k < q4_n_queues; ++k) {
                     if (d.q[k] != nullptr) {
                         (void) Q4G(StreamDestroy)(d.q[k]);
@@ -1377,6 +1690,7 @@ struct q4g_ops_base::impl {
                                              ? (size_t) (ae.end - static_cast<uintptr_t>(addr))
                                              : 0u;
             ae.qnode->nostall_bytes    = ae.nostall_bytes;
+            ae.qnode->nostall_counted  = ae.nostall_counted;
             ae.qnode->kind             = ae.kind;
             ae.qnode->is_registered_kv = (ae.registered_base != nullptr);
             q4g_quarantine_push_resource_node(ae.qnode);
@@ -1410,7 +1724,9 @@ struct q4g_ops_base::impl {
                 const q4g_error_t ue = Q4G(HostUnregister)(ptr);
                 if (ue == Q4G(Success)) {
                     ::munmap(ptr, entry.second.nostall_bytes);
-                    g_nostall_live_bytes.fetch_sub(entry.second.nostall_bytes, std::memory_order_relaxed);
+                    if (entry.second.nostall_counted) {
+                        g_nostall_live_bytes.fetch_sub(entry.second.nostall_bytes, std::memory_order_relaxed);
+                    }
                     delete entry.second.qnode;
                     if (entry.second.on_reclaimed != nullptr) {
                         entry.second.on_reclaimed(entry.second.on_reclaimed_user);
@@ -1419,12 +1735,13 @@ struct q4g_ops_base::impl {
                     // R52: NEVER munmap pages if HostUnregister failed! Retain in quarantine permanently.
                     (void) Q4G(GetLastError)();
                     if (entry.second.qnode != nullptr) {
-                        entry.second.qnode->rt_dev        = devs[(size_t) entry.second.dev].rt;
-                        entry.second.qnode->ptr           = ptr;
-                        entry.second.qnode->bytes         = entry.second.nostall_bytes;
-                        entry.second.qnode->nostall_bytes = entry.second.nostall_bytes;
-                        entry.second.qnode->kind          = entry.second.kind;
-                        entry.second.qnode->proof_missing = true;
+                        entry.second.qnode->rt_dev          = devs[(size_t) entry.second.dev].rt;
+                        entry.second.qnode->ptr             = ptr;
+                        entry.second.qnode->bytes           = entry.second.nostall_bytes;
+                        entry.second.qnode->nostall_bytes   = entry.second.nostall_bytes;
+                        entry.second.qnode->nostall_counted = entry.second.nostall_counted;
+                        entry.second.qnode->kind            = entry.second.kind;
+                        entry.second.qnode->proof_missing   = true;
                         q4g_quarantine_push_resource_node(entry.second.qnode);
                         entry.second.qnode = nullptr;
                     }
@@ -1534,6 +1851,9 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             di.l2_bytes      = gi.l2_bytes;
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
             di.clock_khz     = pr.clockRate > 0 ? (uint32_t) pr.clockRate : 0u;
+#if defined(_WIN32)
+            std::memcpy(d.win_luid, pr.luid, sizeof(d.win_luid));
+#endif
 #endif
             di.caps          = gi.caps;
             set_caps(di, pr.major, pr.minor);
@@ -1554,6 +1874,22 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             for (int k = 0; k < q4_n_queues; ++k) {
                 Q4G_CTX(Q4G(StreamCreateWithFlags)(&d.q[k], Q4G(StreamNonBlocking)));
             }
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+            // Pre-allocate each adapter's own 4 MiB WDDM aperture staging buffer at context creation so
+            // post-idle pageable (e.g. upload_pages_dev std::vector) and cross-device host_pinned copies
+            // bounce via explicit MemcpyHostToDevice/MemcpyDeviceToHost without lazy hipHostMalloc churn.
+            d.win_xdev_copy_mu = std::make_unique<std::mutex>();
+            {
+                static constexpr size_t k_win_init_stage_bytes = 4ull << 20;
+                void * stage_alloc = nullptr;
+                if (q4g_malloc_host(&stage_alloc, k_win_init_stage_bytes) == Q4G(Success) && stage_alloc != nullptr) {
+                    d.win_xdev_copy_buf = stage_alloc;
+                    d.win_xdev_copy_cap = k_win_init_stage_bytes;
+                } else {
+                    (void) Q4G(GetLastError)();
+                }
+            }
+#endif
 
             // the probe: the warp the kernels were compiled for must be the device's, plus compiled ISA feature bits
             int * dout = nullptr;
@@ -1672,6 +2008,15 @@ q4_dev_info q4g_ops_base::info(int dev) const {
     size_t fr = 0, tot = 0;
     Q4G_CTX(Q4G(MemGetInfo)(&fr, &tot));
     di.mem_free = fr;
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (!di.integrated) {
+        uint64_t wddm_free = 0;
+        if (q4g_win_dxgi_local_free_bytes(p_->devs[(size_t) dev].rt, p_->devs[(size_t) dev].win_luid,
+                                          di.mem_total, di.integrated, wddm_free)) {
+            di.mem_free = std::min<uint64_t>(di.mem_free, wddm_free);
+        }
+    }
+#endif
 #if !defined(Q4_GPU_EMU)
     // an integrated GPU (a 192 GB gfx1151 with a 512 MiB carve-out: the runtime reports 176 GiB that the GPU may map)
     if (di.integrated) {
@@ -1736,11 +2081,12 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
 
     // F6.1.2: Scoped owner guards native pages and mapped-byte charges until map publication succeeds.
     struct NativeAllocGuard {
-        void *  ptr           = nullptr;
-        q4_mem  kind          = q4_mem::device;
-        size_t  nostall_bytes = 0u;
-        int     rt_dev        = -1;
-        bool    armed         = false;
+        void *  ptr             = nullptr;
+        q4_mem  kind            = q4_mem::device;
+        size_t  nostall_bytes   = 0u;
+        bool    nostall_counted = false;
+        int     rt_dev          = -1;
+        bool    armed           = false;
         ~NativeAllocGuard() noexcept {
             if (!armed || ptr == nullptr) return;
             if (rt_dev >= 0) (void) Q4G(SetDevice)(rt_dev);
@@ -1751,7 +2097,9 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
             else if (nostall_bytes > 0u) {
                 if (Q4G(HostUnregister)(ptr) == Q4G(Success)) {
                     ::munmap(ptr, nostall_bytes);
-                    g_nostall_live_bytes.fetch_sub(nostall_bytes, std::memory_order_relaxed);
+                    if (nostall_counted) {
+                        g_nostall_live_bytes.fetch_sub(nostall_bytes, std::memory_order_relaxed);
+                    }
                 }
             }
 #endif
@@ -1780,11 +2128,13 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
                         (ns_mode == 2) ? Q4G(ErrorMemoryAllocation)
                                        : Q4G(HostRegister)(mp, mmap_n, Q4G(HostRegisterPortable));
                     if (re == Q4G(Success)) {
-                        p                   = mp;
-                        a.nostall_bytes     = mmap_n;
-                        guard.ptr           = mp;
-                        guard.nostall_bytes = mmap_n;
-                        guard.armed         = true;
+                        p                     = mp;
+                        a.nostall_bytes       = mmap_n;
+                        a.nostall_counted     = true;
+                        guard.ptr             = mp;
+                        guard.nostall_bytes   = mmap_n;
+                        guard.nostall_counted = true;
+                        guard.armed           = true;
                         g_nostall_mmap_ok.fetch_add(1, std::memory_order_relaxed);
                         g_nostall_live_bytes.fetch_add(mmap_n, std::memory_order_relaxed);
                         break;
@@ -1808,16 +2158,24 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
 #    ifdef MADV_NOHUGEPAGE
                     (void) ::madvise(mp, mmap_n, MADV_NOHUGEPAGE);
 #    endif
+                    if (n >= (16ull << 20)) {
+                        const uint64_t nodemask = q4g_numa_interleave_mask();
+                        if (nodemask != 0u) {
+                            q4g_mbind_interleave_touch(mp, mmap_n, nodemask);
+                        }
+                    }
                     const q4g_error_t re =
                         (ns_mode == 2)
                             ? Q4G(ErrorMemoryAllocation)
                             : Q4G(HostRegister)(mp, mmap_n, Q4G(HostRegisterMapped) | Q4G(HostRegisterPortable));
                     if (re == Q4G(Success)) {
-                        p                   = mp;
-                        a.nostall_bytes     = mmap_n;
-                        guard.ptr           = mp;
-                        guard.nostall_bytes = mmap_n;
-                        guard.armed         = true;
+                        p                     = mp;
+                        a.nostall_bytes       = mmap_n;
+                        a.nostall_counted     = true;
+                        guard.ptr             = mp;
+                        guard.nostall_bytes   = mmap_n;
+                        guard.nostall_counted = true;
+                        guard.armed           = true;
                         g_nostall_mmap_ok.fetch_add(1, std::memory_order_relaxed);
                         g_nostall_live_bytes.fetch_add(mmap_n, std::memory_order_relaxed);
                         break;
@@ -1827,6 +2185,32 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
                     ::munmap(mp, mmap_n);
                 } else {
                     g_nostall_mmap_fb.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else if (n >= (16ull << 20)) {
+                const uint64_t nodemask = q4g_numa_interleave_mask();
+                if (nodemask != 0u) {
+                    const size_t mmap_n = q4g_nostall_align_pages(n);
+                    void * mp = ::mmap(nullptr, mmap_n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    if (mp != MAP_FAILED) {
+#    ifdef MADV_NOHUGEPAGE
+                        (void) ::madvise(mp, mmap_n, MADV_NOHUGEPAGE);
+#    endif
+                        q4g_mbind_interleave_touch(mp, mmap_n, nodemask);
+                        const q4g_error_t re =
+                            Q4G(HostRegister)(mp, mmap_n, Q4G(HostRegisterMapped) | Q4G(HostRegisterPortable));
+                        if (re == Q4G(Success)) {
+                            p                     = mp;
+                            a.nostall_bytes       = mmap_n;
+                            a.nostall_counted     = false;
+                            guard.ptr             = mp;
+                            guard.nostall_bytes   = mmap_n;
+                            guard.nostall_counted = false;
+                            guard.armed           = true;
+                            break;
+                        }
+                        (void) Q4G(GetLastError)();
+                        ::munmap(mp, mmap_n);
+                    }
                 }
             }
 #endif
@@ -1963,9 +2347,10 @@ q4_release_outcome q4g_ops_base::release_checked(int dev, void * p, q4_mem kind,
     const uint64_t addr_key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
     if (dev_unsafe || host_unsafe) {
         // A03 / R36 / R52: Transfer pre-allocated quarantine node without heap allocation; never free live unsafe memory.
-        q4g_quarantined_resource * qn            = nullptr;
-        size_t                     bytes         = 0;
-        size_t                     nostall_bytes = 0;
+        q4g_quarantined_resource * qn              = nullptr;
+        size_t                     bytes           = 0;
+        size_t                     nostall_bytes   = 0;
+        bool                       nostall_counted = false;
         {
             std::lock_guard<std::mutex> lk(p_->mu);
             const auto it = p_->allocs.find(addr_key);
@@ -1975,6 +2360,7 @@ q4_release_outcome q4g_ops_base::release_checked(int dev, void * p, q4_mem kind,
                                        ? (size_t) (it->second.end - static_cast<uintptr_t>(it->first))
                                        : 0u;
                 nostall_bytes    = it->second.nostall_bytes;
+                nostall_counted  = it->second.nostall_counted;
                 it->second.qnode = nullptr;
                 p_->allocs.erase(it);
             }
@@ -1985,27 +2371,30 @@ q4_release_outcome q4g_ops_base::release_checked(int dev, void * p, q4_mem kind,
             } else {
                 p_->attach_dev_watches(qn, dev, p_->devs[(size_t) dev].q);
             }
-            qn->ptr           = p;
-            qn->bytes         = bytes;
-            qn->nostall_bytes = nostall_bytes;
-            qn->kind          = kind;
+            qn->ptr             = p;
+            qn->bytes           = bytes;
+            qn->nostall_bytes   = nostall_bytes;
+            qn->nostall_counted = nostall_counted;
+            qn->kind            = kind;
             q4g_quarantine_push_resource_node(qn);
         }
         return {true, false, false};
     }
     // R36 / R47: Move this exact allocation into retiring_allocs via zero-allocation C++17 std::map::extract
     // + node-handle insertion BEFORE releasing p_->mu and calling native Free!
-    uint64_t retiring_id   = 0u;
+    uint64_t retiring_id     = 0u;
 #if defined(__linux__) && defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    size_t   nostall_bytes = 0u;
+    size_t   nostall_bytes   = 0u;
+    bool     nostall_counted = false;
 #endif
     {
         std::lock_guard<std::mutex> lk(p_->mu);
         const auto it = p_->allocs.find(addr_key);
         if (it != p_->allocs.end()) {
-            retiring_id   = it->second.alloc_id;
+            retiring_id     = it->second.alloc_id;
 #if defined(__linux__) && defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-            nostall_bytes = it->second.nostall_bytes;
+            nostall_bytes   = it->second.nostall_bytes;
+            nostall_counted = it->second.nostall_counted;
 #endif
             auto nh       = p_->allocs.extract(it);
             nh.key()      = retiring_id;
@@ -2022,12 +2411,15 @@ q4_release_outcome q4g_ops_base::release_checked(int dev, void * p, q4_mem kind,
         fe = Q4G(HostUnregister)(p);
         if (fe == Q4G(Success)) {
             ::munmap(p, nostall_bytes);
-            g_nostall_live_bytes.fetch_sub(nostall_bytes, std::memory_order_relaxed);
+            if (nostall_counted) {
+                g_nostall_live_bytes.fetch_sub(nostall_bytes, std::memory_order_relaxed);
+            }
         }
 #endif
     } else {
 #if defined(__linux__) && defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         (void) nostall_bytes;
+        (void) nostall_counted;
 #endif
         fe = q4g_free_host(p);
     }
@@ -2134,6 +2526,13 @@ void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_
 #if !defined(Q4_GPU_CUDA)
     bool            dst_pageable      = true;
 #endif
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    bool            win_xdev_pinned   = false;
+    bool            win_xdev_synced   = false;
+    bool            win_dst_is_dev    = false;
+    bool            win_src_is_dev    = false;
+    std::mutex *    win_copy_mu_ptr   = nullptr;
+#endif
     bool            src_pageable      = true;
     bool            dst_small_dev     = false;
     size_t          dst_total         = 0u;
@@ -2147,6 +2546,14 @@ void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_
             if (da < dit->second.end) {
 #if !defined(Q4_GPU_CUDA)
                 dst_pageable = false;
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                if (dit->second.kind == q4_mem::host_pinned && dit->second.dev != l.dev) {
+                    win_xdev_pinned = true;
+                }
+                if (dit->second.kind == q4_mem::device) {
+                    win_dst_is_dev = true;
+                }
+#endif
 #endif
                 if (dit->second.kind == q4_mem::device) {
                     const size_t total = static_cast<size_t>(dit->second.end - dit->first);
@@ -2165,6 +2572,14 @@ void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_
             --sit;
             if (sa < sit->second.end) {
                 src_pageable = false;
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                if (sit->second.kind == q4_mem::host_pinned && sit->second.dev != l.dev) {
+                    win_xdev_pinned = true;
+                }
+                if (sit->second.kind == q4_mem::device) {
+                    win_src_is_dev = true;
+                }
+#endif
                 if (!in_cap && sit->second.kind == q4_mem::host_pinned) {
                     // R1.1: Pinned host memory is verified only if EVERY queue that wrote it has synced past its write.
                     src_verified_host = !p_->host_write_pending_locked(sit->second);
@@ -2176,6 +2591,15 @@ void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_
         if (src_pageable && !in_cap) {
             src_verified_host = true;
         }
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        if ((win_xdev_pinned || dst_pageable || src_pageable) && l.dev >= 0 && (size_t) l.dev < p_->devs.size()) {
+            auto & dc = p_->devs[(size_t) l.dev];
+            if (!dc.win_xdev_copy_mu) {
+                dc.win_xdev_copy_mu = std::make_unique<std::mutex>();
+            }
+            win_copy_mu_ptr = dc.win_xdev_copy_mu.get();
+        }
+#endif
     }
 
     std::vector<uint8_t> tmp_shadow;
@@ -2192,7 +2616,93 @@ void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_
         }
     }
 
-    Q4G_CTX(Q4G(MemcpyAsync)(dst, src, n, Q4G(MemcpyDefault), s));
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    // Windows WDDM AMD HIP eliminates two driver deadlock paths in q4g_ops_base::copy:
+    //   1. q4_mem::host_pinned uses hipHostMallocDefault (scoped exclusively to alloc.dev's WDDM aperture).
+    //   2. Passing pageable host pointers (e.g. upload_pages_dev std::vector<int32_t>) with hipMemcpyDefault
+    //      enters amdhip64's implicit pointer-probe and temporary WDDM host-lock path, which deadlocks inside
+    //      D3DKMTWaitForSynchronizationObjectFromCpu on multi-GPU setups after an idle window.
+    // Route ALL pageable and cross-device host_pinned H2D/D2H transfers through l.dev's pre-allocated
+    // hipHostMallocDefault staging buffer with explicit MemcpyHostToDevice / MemcpyDeviceToHost directions
+    // (and pure host memcpy for H2H), and pass explicit MemcpyKind for same-device tracked transfers.
+    if (win_xdev_pinned && in_cap) {
+        throw q4::error("GPU backend: cross-device host_pinned copy cannot be graph-captured on Windows HIP");
+    }
+    const bool win_need_host_stage = !in_cap && (win_xdev_pinned || dst_pageable || src_pageable);
+    if (win_need_host_stage) {
+        if (!win_dst_is_dev && !win_src_is_dev) {
+            p_->use(l.dev);
+            Q4G_CTX(Q4G(StreamSynchronize)(s));
+            if (dst != src) {
+                std::memcpy(dst, src, n);
+            }
+            win_xdev_synced = true;
+        } else if (win_copy_mu_ptr != nullptr && (win_dst_is_dev != win_src_is_dev)) {
+            static constexpr size_t k_win_xdev_stage_bytes = 4ull << 20;
+            std::lock_guard<std::mutex> xlk(*win_copy_mu_ptr);
+            auto & dc = p_->devs[(size_t) l.dev];
+            if (dc.win_xdev_copy_buf == nullptr) {
+                p_->use(l.dev);
+                void * stage_alloc = nullptr;
+                if (q4g_malloc_host(&stage_alloc, k_win_xdev_stage_bytes) == Q4G(Success) && stage_alloc != nullptr) {
+                    dc.win_xdev_copy_buf = stage_alloc;
+                    dc.win_xdev_copy_cap = k_win_xdev_stage_bytes;
+                } else {
+                    (void) Q4G(GetLastError)();
+                }
+            }
+            uint8_t * stage_ptr = static_cast<uint8_t *>(dc.win_xdev_copy_buf);
+            size_t    stage_cap = dc.win_xdev_copy_cap;
+            if (stage_ptr != nullptr && stage_cap > 0u) {
+                for (size_t off = 0; off < n; off += stage_cap) {
+                    const size_t len = std::min(n - off, stage_cap);
+                    p_->use(l.dev);
+                    if (win_dst_is_dev) {
+                        std::memcpy(stage_ptr, static_cast<const uint8_t *>(src) + off, len);
+                        Q4G_CTX(Q4G(MemcpyAsync)(static_cast<uint8_t *>(dst) + off, stage_ptr, len,
+                                                 Q4G(MemcpyHostToDevice), s));
+                        Q4G_CTX(Q4G(StreamSynchronize)(s));
+                    } else {
+                        Q4G_CTX(Q4G(MemcpyAsync)(stage_ptr, static_cast<const uint8_t *>(src) + off, len,
+                                                 Q4G(MemcpyDeviceToHost), s));
+                        Q4G_CTX(Q4G(StreamSynchronize)(s));
+                        std::memcpy(static_cast<uint8_t *>(dst) + off, stage_ptr, len);
+                    }
+                }
+                win_xdev_synced = true;
+            } else {
+                p_->use(l.dev);
+                Q4G_CTX(Q4G(MemcpyAsync)(dst, src, n,
+                                         win_dst_is_dev ? Q4G(MemcpyHostToDevice) : Q4G(MemcpyDeviceToHost), s));
+            }
+        } else {
+            p_->use(l.dev);
+            const auto win_kind = (win_dst_is_dev && win_src_is_dev) ? Q4G(MemcpyDeviceToDevice)
+                                  : win_dst_is_dev                   ? Q4G(MemcpyHostToDevice)
+                                  : win_src_is_dev                   ? Q4G(MemcpyDeviceToHost)
+                                                                     : Q4G(MemcpyHostToHost);
+            Q4G_CTX(Q4G(MemcpyAsync)(dst, src, n, win_kind, s));
+        }
+    } else if (!in_cap && !win_dst_is_dev && !win_src_is_dev) {
+        p_->use(l.dev);
+        Q4G_CTX(Q4G(StreamSynchronize)(s));
+        if (dst != src) {
+            std::memcpy(dst, src, n);
+        }
+        win_xdev_synced = true;
+    } else {
+        p_->use(l.dev);
+        const auto win_kind = (win_dst_is_dev && win_src_is_dev) ? Q4G(MemcpyDeviceToDevice)
+                              : win_dst_is_dev                   ? Q4G(MemcpyHostToDevice)
+                              : win_src_is_dev                   ? Q4G(MemcpyDeviceToHost)
+                                                                 : Q4G(MemcpyHostToHost);
+        Q4G_CTX(Q4G(MemcpyAsync)(dst, src, n, win_kind, s));
+    }
+#else
+    {
+        Q4G_CTX(Q4G(MemcpyAsync)(dst, src, n, Q4G(MemcpyDefault), s));
+    }
+#endif
 
     // All host metadata updates below are strictly noexcept so HIP pageable sync always executes.
     {
@@ -2244,7 +2754,11 @@ void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_
     // pageable host memory on either side (q4_dev.h: synchronous). CUDA returns only once a pageable source is staged
     // or a pageable destination is written; HIP documents such a copy as synchronous, which the stream wait makes
     // certain whatever the release does (not yet seen on hardware). The emulation takes this path too.
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (!win_xdev_synced && (dst_pageable || src_pageable || win_xdev_pinned) && !in_cap) {
+#else
     if ((dst_pageable || src_pageable) && !in_cap) {
+#endif
         Q4G_CTX(Q4G(StreamSynchronize)(s));
     }
 #endif
@@ -2856,6 +3370,31 @@ void q4g_ops_base::copy_peer(int dst_dev, void * dst, int src_dev, const void * 
                 ddst.stage_h2d_qnode[sl] = qn.release();
             }
         }
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        auto ensure_win_dev_stage = [&](int ldev, impl::dev_ctx & dctx) {
+            if (dctx.win_stage_bytes >= p_->peer_stage_bytes &&
+                (p_->peer_stage_quarantined[0] || dctx.win_stage_buf[0] != nullptr) &&
+                (p_->peer_stage_quarantined[1] || dctx.win_stage_buf[1] != nullptr)) {
+                return;
+            }
+            p_->use(ldev);
+            for (int sl = 0; sl < 2; ++sl) {
+                if (p_->peer_stage_quarantined[sl]) continue;
+                if (dctx.stage_d2h_ev[sl] != nullptr) (void) Q4G(EventSynchronize)(dctx.stage_d2h_ev[sl]);
+                if (dctx.stage_h2d_ev[sl] != nullptr) (void) Q4G(EventSynchronize)(dctx.stage_h2d_ev[sl]);
+                if (dctx.win_stage_buf[sl] != nullptr) {
+                    Q4G_CTX(q4g_free_host(dctx.win_stage_buf[sl]));
+                    dctx.win_stage_buf[sl] = nullptr;
+                }
+                Q4G_CTX(q4g_malloc_host(&dctx.win_stage_buf[sl], p_->peer_stage_bytes));
+            }
+            dctx.win_stage_bytes = p_->peer_stage_bytes;
+        };
+        ensure_win_dev_stage(src_dev, dsrc);
+        if (dst_dev != src_dev) {
+            ensure_win_dev_stage(dst_dev, ddst);
+        }
+#endif
         const uint8_t * s_bytes = static_cast<const uint8_t *>(src);
         uint8_t *       d_bytes = static_cast<uint8_t *>(dst);
         size_t          off     = 0;
@@ -2872,15 +3411,33 @@ void q4g_ops_base::copy_peer(int dst_dev, void * dst, int src_dev, const void * 
             p_->use(src_dev);
             if (p_->peer_stage_busy[slot]) {
                 if (p_->peer_stage_dst_dev[slot] >= 0) {
-                    const q4g_event_t prev_h2d = p_->devs[(size_t) p_->peer_stage_dst_dev[slot]].stage_h2d_ev[slot];
+                    const int         ld_prev  = p_->peer_stage_dst_dev[slot];
+                    const q4g_event_t prev_h2d = p_->devs[(size_t) ld_prev].stage_h2d_ev[slot];
                     if (prev_h2d != nullptr) {
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                        if (ld_prev != src_dev) {
+                            p_->use(ld_prev);
+                            Q4G_CTX(Q4G(EventSynchronize)(prev_h2d));
+                            p_->use(src_dev);
+                        } else {
+                            Q4G_CTX(Q4G(StreamWaitEvent)(ss, prev_h2d, 0));
+                        }
+#else
                         Q4G_CTX(Q4G(StreamWaitEvent)(ss, prev_h2d, 0));
+#endif
                     }
                 }
                 if (p_->peer_stage_src_dev[slot] >= 0 && p_->peer_stage_src_dev[slot] != src_dev) {
-                    const q4g_event_t prev_d2h = p_->devs[(size_t) p_->peer_stage_src_dev[slot]].stage_d2h_ev[slot];
+                    const int         ls_prev  = p_->peer_stage_src_dev[slot];
+                    const q4g_event_t prev_d2h = p_->devs[(size_t) ls_prev].stage_d2h_ev[slot];
                     if (prev_d2h != nullptr) {
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                        p_->use(ls_prev);
+                        Q4G_CTX(Q4G(EventSynchronize)(prev_d2h));
+                        p_->use(src_dev);
+#else
                         Q4G_CTX(Q4G(StreamWaitEvent)(ss, prev_d2h, 0));
+#endif
                     }
                 }
             }
@@ -2889,16 +3446,35 @@ void q4g_ops_base::copy_peer(int dst_dev, void * dst, int src_dev, const void * 
             p_->peer_stage_src_dev[slot] = src_dev;
             p_->peer_stage_dst_dev[slot] = dst_dev;
             try {
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                void * const src_stage = (dsrc.win_stage_buf[slot] != nullptr) ? dsrc.win_stage_buf[slot] : p_->peer_stage_buf[slot];
+                void * const dst_stage = (ddst.win_stage_buf[slot] != nullptr) ? ddst.win_stage_buf[slot] : p_->peer_stage_buf[slot];
+                Q4G_CTX(Q4G(MemcpyAsync)(src_stage, s_bytes + off, len, Q4G(MemcpyDeviceToHost), ss));
+                Q4G_CTX((fail_stage == 1 || fail_stage == 6) ? inj_stage_err
+                                                             : Q4G(EventRecord)(dsrc.stage_d2h_ev[slot], ss));
+                // Windows WDDM AMD HIP: synchronize D2H on owning src_dev, bounce between device-pinned
+                // hipHostMallocDefault slabs on CPU, then submit true pinned H2D on owning dst_dev.
+                Q4G_CTX((fail_stage == 2) ? inj_stage_err : Q4G(EventSynchronize)(dsrc.stage_d2h_ev[slot]));
+                if (dst_stage != src_stage) {
+                    std::memcpy(dst_stage, src_stage, len);
+                }
+                p_->use(dst_dev);
+                Q4G_CTX(Q4G(MemcpyAsync)(d_bytes + off, dst_stage, len, Q4G(MemcpyHostToDevice), sd));
+#else
                 Q4G_CTX(Q4G(MemcpyAsync)(p_->peer_stage_buf[slot], s_bytes + off, len, Q4G(MemcpyDeviceToHost), ss));
                 Q4G_CTX((fail_stage == 1 || fail_stage == 6) ? inj_stage_err
                                                              : Q4G(EventRecord)(dsrc.stage_d2h_ev[slot], ss));
                 p_->use(dst_dev);
                 Q4G_CTX((fail_stage == 2) ? inj_stage_err : Q4G(StreamWaitEvent)(sd, dsrc.stage_d2h_ev[slot], 0));
                 Q4G_CTX(Q4G(MemcpyAsync)(d_bytes + off, p_->peer_stage_buf[slot], len, Q4G(MemcpyHostToDevice), sd));
+#endif
                 Q4G_CTX((fail_stage == 3) ? inj_stage_err : Q4G(EventRecord)(ddst.stage_h2d_ev[slot], sd));
             } catch (...) {
                 // A03: Drain BOTH endpoint streams first, and latch quarantine + unsafe endpoint state BEFORE any
                 // potentially allocating cleanup (edge invalidation or fault-message logging).
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                (void) Q4G(GetLastError)();
+#endif
                 bool drain_ok = (fail_stage != 6);
                 if (Q4G(SetDevice)(rt_src) != Q4G(Success) || Q4G(StreamSynchronize)(ss) != Q4G(Success)) {
                     drain_ok = false;
@@ -2962,6 +3538,9 @@ void q4g_ops_base::copy_peer(int dst_dev, void * dst, int src_dev, const void * 
         event_wait(ld, ev);
     } catch (...) {
         // A03: Drain BOTH endpoint streams and latch unsafe endpoint state BEFORE releasing lease / invalidating.
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        (void) Q4G(GetLastError)();
+#endif
         bool drain_ok = (fail_stage != 7);
         if (Q4G(SetDevice)(rt_src) != Q4G(Success) || Q4G(StreamSynchronize)(ss) != Q4G(Success)) {
             drain_ok = false;
@@ -3008,7 +3587,13 @@ void q4g_ops_base::fill(const q4_launch & l, void * dst, int byte, size_t n) {
             --dit;
             if (da < dit->second.end) {
 #if !defined(Q4_GPU_CUDA)
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                if (!(dit->second.kind == q4_mem::host_pinned && dit->second.dev != l.dev)) {
+                    dst_pageable = false;
+                }
+#else
                 dst_pageable = false;
+#endif
 #endif
                 if (dit->second.kind == q4_mem::device) {
                     const size_t total = static_cast<size_t>(dit->second.end - dit->first);
@@ -3037,7 +3622,19 @@ void q4g_ops_base::fill(const q4_launch & l, void * dst, int byte, size_t n) {
         }
     }
 
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    bool win_host_filled = false;
+    if (dst_pageable && !in_cap) {
+        p_->use(l.dev);
+        Q4G_CTX(Q4G(StreamSynchronize)(s));
+        std::memset(dst, byte, n);
+        win_host_filled = true;
+    } else {
+        Q4G_CTX(Q4G(MemsetAsync)(dst, byte, n, s));
+    }
+#else
     Q4G_CTX(Q4G(MemsetAsync)(dst, byte, n, s));
+#endif
     {
         std::lock_guard<std::mutex> lk(p_->mu);
         auto dit = p_->allocs.upper_bound(da);
@@ -3084,7 +3681,11 @@ void q4g_ops_base::fill(const q4_launch & l, void * dst, int byte, size_t n) {
         }
     }
     // pageable host memory (a runtime with heterogeneous memory management takes it): synchronous, as copy
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (!win_host_filled && dst_pageable && !in_cap) {
+#else
     if (dst_pageable && !in_cap) {
+#endif
         Q4G_CTX(Q4G(StreamSynchronize)(s));
     }
 }
@@ -3159,8 +3760,33 @@ void q4g_ops_base::check_expert_table_backing(const q4_launch & l, const uint8_t
         }
         std::vector<const uint8_t *> readback(static_cast<size_t>(n_expert), nullptr);
         p_->use(l.dev);
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        bool staged_ok = false;
+        if (l.dev >= 0 && (size_t) l.dev < p_->devs.size()) {
+            auto & dc = p_->devs[(size_t) l.dev];
+            if (dc.win_xdev_copy_mu && dc.win_xdev_copy_buf != nullptr && dc.win_xdev_copy_cap > 0u) {
+                std::lock_guard<std::mutex> xlk(*dc.win_xdev_copy_mu);
+                uint8_t *       dst_bytes = reinterpret_cast<uint8_t *>(readback.data());
+                const uint8_t * src_bytes = reinterpret_cast<const uint8_t *>(d_tbl);
+                const size_t    tot_bytes = static_cast<size_t>(need_tbl);
+                for (size_t off = 0; off < tot_bytes; off += dc.win_xdev_copy_cap) {
+                    const size_t len = std::min(tot_bytes - off, dc.win_xdev_copy_cap);
+                    p_->use(l.dev);
+                    Q4G_CTX(Q4G(MemcpyAsync)(dc.win_xdev_copy_buf, src_bytes + off, len, Q4G(MemcpyDeviceToHost), s));
+                    Q4G_CTX(Q4G(StreamSynchronize)(s));
+                    std::memcpy(dst_bytes + off, dc.win_xdev_copy_buf, len);
+                }
+                staged_ok = true;
+            }
+        }
+        if (!staged_ok) {
+            Q4G_CTX(Q4G(MemcpyAsync)(readback.data(), d_tbl, static_cast<size_t>(need_tbl), Q4G(MemcpyDeviceToHost), s));
+            Q4G_CTX(Q4G(StreamSynchronize)(s));
+        }
+#else
         Q4G_CTX(Q4G(MemcpyAsync)(readback.data(), d_tbl, static_cast<size_t>(need_tbl), Q4G(MemcpyDeviceToHost), s));
         Q4G_CTX(Q4G(StreamSynchronize)(s));
+#endif
         entries.reserve(static_cast<size_t>(n_expert));
         for (const uint8_t * ep : readback) {
             if (ep != nullptr) entries.push_back(ep);
@@ -3296,6 +3922,10 @@ int q4g_ops_base::event_record(const q4_launch & l) {
 void q4g_ops_base::event_wait(const q4_launch & l, int ev) {
     const q4g_stream_t s           = p_->native(l);
     q4g_event_t        ev_obj      = nullptr;
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    int                ev_dev      = -1;
+    bool               dst_in_cap  = false;
+#endif
     bool               ev_from_cap = false;
     uint64_t           ev_cap_id   = 0u;
     bool               ev_cap_unk  = false;
@@ -3303,11 +3933,26 @@ void q4g_ops_base::event_wait(const q4_launch & l, int ev) {
         std::lock_guard<std::mutex> lk(p_->mu);
         const impl::ev_entry & en = p_->event(ev);
         ev_obj      = en.e;
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        ev_dev      = en.dev;
+        dst_in_cap  = p_->devs[(size_t) l.dev].queue_capturing[l.queue];
+#endif
         ev_from_cap = en.from_cap;
         ev_cap_id   = en.cap_id;
         ev_cap_unk  = en.cap_unknown;
     }
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (ev_dev >= 0 && ev_dev != l.dev && !ev_from_cap && !dst_in_cap) {
+        p_->use(ev_dev);
+        const q4g_error_t sync_err = Q4G(EventSynchronize)(ev_obj);
+        p_->use(l.dev);
+        Q4G_CTX(sync_err);
+    } else {
+        Q4G_CTX(Q4G(StreamWaitEvent)(s, ev_obj, 0));
+    }
+#else
     Q4G_CTX(Q4G(StreamWaitEvent)(s, ev_obj, 0));
+#endif
     // P2.1: Propagate capture identity across event-joined streams so writes submitted on a joined
     // queue are merged into the enclosing capture's recorded write list.
     if (ev_from_cap || ev_cap_id != 0u || ev_cap_unk) {
@@ -3423,6 +4068,11 @@ bool q4g_ops_base::event_done(int ev) {
         Q4G_CTX(se);
         return false;
     }
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (ev_dev >= 0) {
+        p_->use(ev_dev);
+    }
+#endif
     const q4g_error_t e = Q4G(EventQuery)(ev_obj);
     if (e == Q4G(Success)) {
         return true;
@@ -4473,6 +5123,14 @@ std::vector<q4_dev_info> q4g_probe_devices() {
         di.mem_total  = (uint64_t) pr.totalGlobalMem;
         di.mem_free   = 0;  // left 0 to avoid creating a runtime context on devices that will not be used
         di.integrated = pr.integrated != 0;
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        if (!di.integrated) {
+            uint64_t wddm_free = 0;
+            if (q4g_win_dxgi_local_free_bytes(i, pr.luid, di.mem_total, di.integrated, wddm_free)) {
+                di.mem_free = wddm_free;
+            }
+        }
+#endif
         di.cc         = pr.major * 10 + pr.minor;
 #if defined(Q4_GPU_CUDA)
         di.arch       = "sm_" + std::to_string(pr.major) + std::to_string(pr.minor);
@@ -4549,7 +5207,13 @@ void q4g_clear_first_fault() noexcept {
 
 bool q4g_peer_disabled_by_env() {
     const char * v = std::getenv("MAYA_Q4_GPU_PEER");
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    // Windows WDDM AMD HIP lacks reliable discrete-to-discrete PCIe P2P BAR DMA; default to host-staged
+    // multi-GPU transport unless MAYA_Q4_GPU_PEER=1/on/yes/true explicitly opts in.
+    if (v == nullptr || *v == '\0') return true;
+#else
     if (v == nullptr || *v == '\0') return false;
+#endif
     return q4g_ctx_ascii_ieq(v, "0") || q4g_ctx_ascii_ieq(v, "off") || q4g_ctx_ascii_ieq(v, "no") ||
            q4g_ctx_ascii_ieq(v, "false");
 }
@@ -5053,9 +5717,12 @@ size_t q4g_ctx_reclaim_quarantined_resources() {
                 if ((n->rt_dev < 0 || Q4G(SetDevice)(n->rt_dev) == Q4G(Success)) &&
                     Q4G(HostUnregister)(n->ptr) == Q4G(Success)) {
                     ::munmap(n->ptr, n->nostall_bytes);
-                    g_nostall_live_bytes.fetch_sub(n->nostall_bytes, std::memory_order_relaxed);
-                    n->ptr           = nullptr;
-                    n->nostall_bytes = 0u;
+                    if (n->nostall_counted) {
+                        g_nostall_live_bytes.fetch_sub(n->nostall_bytes, std::memory_order_relaxed);
+                    }
+                    n->ptr             = nullptr;
+                    n->nostall_bytes   = 0u;
+                    n->nostall_counted = false;
                 } else {
                     all_ok = false;
                 }

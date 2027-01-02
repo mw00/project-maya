@@ -60,13 +60,17 @@
     "min_cuda_cc": 60
   },
   "policy": {
-    "kv_default": "f16",
+    "kv_default": "fp8",
+    "kv_cpu_default": "f16",
     "kv_allowed": [
+      "fp8",
       "f16",
-      "fp8"
+      "f32"
     ],
     "expert_parallel": true,
     "rope": "none_relative_bias",
+    "drafter_default": "dspark",
+    "draft_resident_vram_only": true,
     "drafter_formats": [
       "dflash_gguf",
       "mtp_safetensors"
@@ -161,7 +165,14 @@
   ],
   "defaults": {
     "temperature": 1.0,
-    "top_p": 0.95,
+    "top_p": 1.0,
+    "reasoning_effort": "high",
+    "thinking_budget": 0,
+    "ablate_default": "off",
+    "kv": "fp8",
+    "drafting": "auto",
+    "ctx_default": 32768,
+    "ctx_recommended_24g": 262144,
     "ctx_max": 1048576
   },
   "chat": {

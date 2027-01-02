@@ -2133,9 +2133,9 @@ void test_kv_raii_ram_gb_and_cpu_gdp(const TempDir &dir, const std::string &nc_p
     constexpr uint64_t kMiB = 1ull << 20;
     constexpr uint64_t kGiB = 1ull << 30;
 
-    // 4a. Finding 03: NemoChonk strictly rejects --kv q8 and asymmetric K/V before allocation.
+    // 4a. Finding 03 / #2516: NemoChonk supports --kv q8/f16/f32 and rejects unsupported or asymmetric K/V before allocation.
     {
-        for (const char *bad_kv : {"q8", "q4_0", "fp8"}) {
+        for (const char *bad_kv : {"q4_0", "fp8"}) {
             maya::exec::module_backend_options opt;
             opt.model_path   = nc_path;
             opt.backend_name = "cpu";
@@ -2143,6 +2143,14 @@ void test_kv_raii_ram_gb_and_cpu_gdp(const TempDir &dir, const std::string &nc_p
             bool threw = false;
             try { (void) maya::exec::make_module_backend(opt); } catch (const std::exception &) { threw = true; }
             CHECK(threw, std::string("nemochonk rejects unsupported --kv ") + bad_kv + " before allocation");
+        }
+        {
+            maya::exec::module_backend_options opt;
+            opt.model_path   = nc_path;
+            opt.backend_name = "cpu";
+            opt.kv_type      = "q8";
+            auto be = maya::exec::make_module_backend(opt);
+            CHECK(be->info().kv_type == "q8", "nemochonk CPU accepts --kv q8 and reports truthful kv_type=q8");
         }
         {
             maya::exec::module_backend_options opt;
@@ -2237,10 +2245,16 @@ void test_kv_raii_ram_gb_and_cpu_gdp(const TempDir &dir, const std::string &nc_p
         const auto nc_rep = maya::policy::resolve_nemochonk_kv_format("auto", "", "", /*repeatable=*/true);
         CHECK(nc_rep.ok && nc_rep.format == "f32" && nc_rep.total_row_bytes == 2560u,
               "resolve_nemochonk_kv_format(auto, repeatable=true) -> f32, 2560 B/row");
-        CHECK(!maya::policy::resolve_nemochonk_kv_format("q8", "", "", false).ok,
-              "resolve_nemochonk_kv_format refuses q8");
+        const auto nc_q8 = maya::policy::resolve_nemochonk_kv_format("q8", "", "", false);
+        CHECK(nc_q8.ok && nc_q8.format == "q8" && nc_q8.k_row_bytes == 272u && nc_q8.v_row_bytes == 272u &&
+                  nc_q8.ki_row_bytes == 136u && nc_q8.total_row_bytes == 680u,
+              "resolve_nemochonk_kv_format(q8) -> q8, 272/272/136 = 680 B/row");
+        CHECK(!maya::policy::resolve_nemochonk_kv_format("fp4", "", "", false).ok,
+              "resolve_nemochonk_kv_format refuses unsupported fp4");
         CHECK(!maya::policy::resolve_nemochonk_kv_format("auto", "f16", "f32", false).ok,
               "resolve_nemochonk_kv_format refuses asymmetric K/V");
+        CHECK(!maya::policy::resolve_nemochonk_kv_format("auto", "q8", "f16", false).ok,
+              "resolve_nemochonk_kv_format refuses asymmetric q8/f16");
 
         uint64_t bytes = 0;
         std::string err;
@@ -2285,7 +2299,7 @@ void test_kv_raii_ram_gb_and_cpu_gdp(const TempDir &dir, const std::string &nc_p
         if (maya_core_bin && maya_core_bin[0] != '\0') {
             auto run_cli_rc = [&](const std::string &cmd_args) -> int {
 #if defined(_WIN32)
-                const std::string full = std::string("\"") + maya_core_bin + "\" " + cmd_args + " >NUL 2>&1";
+                const std::string full = std::string("\"\"") + maya_core_bin + "\" " + cmd_args + " >NUL 2>&1\"";
                 return std::system(full.c_str());
 #else
                 const std::string full = std::string("\"") + maya_core_bin + "\" " + cmd_args + " >/dev/null 2>&1";

@@ -677,18 +677,18 @@ const ModelFitProfile *find_in_scope_profile(const std::string &id) {
     static const std::array<ModelFitProfile, 6> kProfiles = {{
         // 1. Qwen4 MoE (Qwen4-35B-A3B Q4_K_M representative: 40L, 10 attn + 30 GDN, 256E top-8; native 1M GGUF ctx)
         {"qwen4moe", "Qwen4 MoE", 40, 10, 0, 0, 16, 2, 256, 8, 1024, 151936, 1024, 0, 32768, 1048576, "q8", 21504, 0.14, 60},
-        // 2. Inkling 2 Mini (26B: 24L, 6 global/MLA + 18 SWA w=1024, 128E top-8; native 1M GGUF ctx)
-        {"ik2", "Inkling 2 Mini", 24, 6, 18, 1024, 24, 8, 128, 8, 1024, 131072, 2048, 2048, 65536, 1048576, "f16", 15360, 0.16, 24},
+        // 2. Inkling 2 Mini (26B: 24L, 6 global/MLA + 18 SWA w=1024, 128E top-8; V1 default fp8 KV; native 1M GGUF ctx)
+        {"ik2", "Inkling 2 Mini", 24, 6, 18, 1024, 24, 8, 128, 8, 1024, 131072, 2048, 2048, 32768, 1048576, "fp8", 15360, 0.16, 24},
         // 3. NemoChonk / Mistral 5 Nano (95B-A7B: 72L, 8 DSA sparse trunk layers + 1 optional MTP sparse layer,
-        //    512E top-10; per active sparse layer per row = 256 K + 256 V + 128 index = 640 elems -> 1,280 B F16 / 2,560 B F32)
-        {"nemochonk", "NemoChonk (Mistral 5 Nano)", 72, 8, 0, 0, 16, 1, 512, 10, 2048, 131072, 640, 0, 131072, 1048576, "f16", 53248,
+        //    512E top-10; per active sparse layer per row = 256 K + 256 V + 128 index = 640 elems -> 1,280 B F16 / 680 B Q8 at >=512K)
+        {"nemochonk", "NemoChonk (Mistral 5 Nano)", 72, 8, 0, 0, 16, 1, 512, 10, 2048, 131072, 640, 0, 32768, 1048576, "f16", 53248,
          0.12, 96},
-        // 4. GLM-5.3-Flash (45L, 12 MLA/DSA + 33 KDA, 288E top-8, routed n_ff=1536; native 1M GGUF ctx)
-        {"glm53", "GLM-5.3-Flash", 45, 12, 0, 0, 32, 1, 288, 8, 1536, 151552, 576, 0, 131072, 1048576, "q8", 24576, 0.15, 64},
-        // 5. DeepSeek-V4.1-Flash (40L, 4 KV-source MLA + indexer -> 8 equiv MLA layers, 384E top-6; native 1M GGUF ctx)
-        {"ds4", "DeepSeek-V4.1-Flash", 40, 8, 0, 0, 64, 1, 384, 6, 2048, 129280, 576, 0, 131072, 1048576, "fp4", 32768, 0.14, 32},
-        // 6. Hy4-Flash (48L, 12 MLA/global + 36 SWA w=1024, 128E top-8; native 1M GGUF ctx)
-        {"hy4", "Hy4-Flash", 48, 12, 36, 1024, 32, 4, 128, 8, 2048, 131072, 1024, 1024, 131072, 1048576, "q8", 18432, 0.18, 48},
+        // 4. GLM-5.3-Flash (45L, 12 MLA/DSA + 33 KDA, 288E top-8, routed n_ff=1536; V1 default 32K ctx, q8 upgraded to f16 until kernel ready)
+        {"glm53", "GLM-5.3-Flash", 45, 12, 0, 0, 32, 1, 288, 8, 1536, 151552, 576, 0, 32768, 1048576, "q8", 24576, 0.15, 64},
+        // 5. DeepSeek-V4.1-Flash (40L, 4 KV-source MLA + indexer -> 8 equiv MLA layers, 384E top-6; V1 default 64K ctx, fp4 KV)
+        {"ds4", "DeepSeek-V4.1-Flash", 40, 8, 0, 0, 64, 1, 384, 6, 2048, 129280, 576, 0, 65536, 1048576, "fp4", 32768, 0.14, 32},
+        // 6. Hy4-Flash (48L, 12 MLA/global + 36 SWA w=1024, 128E top-8; V1 default 64K ctx, auto f16<128K / q8>=128K)
+        {"hy4", "Hy4-Flash", 48, 12, 36, 1024, 32, 4, 128, 8, 2048, 131072, 1024, 1024, 65536, 1048576, "q8", 18432, 0.18, 48},
     }};
     for (const auto &p : kProfiles) {
         if (id == p.id) return &p;
@@ -724,9 +724,9 @@ bool parse_kv_format_bytes(const std::string &raw,
         return true;
     }
     if (fmt == "q8" || fmt == "int8") {
-        // Align with runtime gpu_model.cpp: ik2, nemochonk, and glm53 upgrade MAYA_KV_Q8 -> F16 (P1-3).
+        // Align with runtime gpu_model.cpp: ik2 and glm53 upgrade MAYA_KV_Q8 -> F16 (P1-3).
         const bool upgrades_q8 =
-            (model_id == "ik2" || model_id == "nemochonk" || model_id == "glm53");
+            (model_id == "ik2" || model_id == "glm53");
         if (upgrades_q8) {
             canonical      = "f16";
             bytes_per_elem = 2.0;
@@ -1291,7 +1291,7 @@ PlacementEval evaluate_placement(const ModelFitProfile &prof,
                     const int rk = lh.stage_order[s];
                     if (rk < 0 || static_cast<size_t>(rk) >= gpus.size()) continue;
                     const uint32_t stage_layers =
-                        (s < lh.layer_plan.tp.shards.size()) ? lh.layer_plan.tp.shards[s].count() : 0u;
+                        (s < lh.layer_plan.tp.shards.size()) ? static_cast<uint32_t>(lh.layer_plan.tp.shards[s].count()) : 0u;
                     const bool has_embed = (s == 0u);
                     const bool has_head  = lh.lm_head_on_lead ? (s == 0u) : (s + 1u == n_stages);
                     if (rhelper_tp_on && s == 1u) {
@@ -1343,7 +1343,7 @@ PlacementEval evaluate_placement(const ModelFitProfile &prof,
                     (lh.ds4_rhelper_tp.tp_degree >= 2u && !lh.ds4_rhelper_tp.helper_tp_ranks.empty());
                 for (size_t s = 0; s < lh.stage_order.size(); ++s) {
                     const uint32_t s_layers =
-                        (s < lh.layer_plan.tp.shards.size()) ? lh.layer_plan.tp.shards[s].count() : 0u;
+                        (s < lh.layer_plan.tp.shards.size()) ? static_cast<uint32_t>(lh.layer_plan.tp.shards[s].count()) : 0u;
                     const double frac = (prof.n_layer > 0u) ? (static_cast<double>(s_layers) / prof.n_layer) : 0.0;
                     const int64_t sg_stream = static_cast<int64_t>(std::ceil(static_cast<double>(stream_kv_mib) * frac));
                     const int64_t sg_tp = (rhelper_tp_on && s == 1u)
@@ -1419,7 +1419,7 @@ PlacementEval evaluate_placement(const ModelFitProfile &prof,
         int64_t exp_rem    = dense_only_base ? expert_mib : 0;
         for (size_t d = 0; d < gpus.size(); ++d) {
             const uint32_t stage_layers =
-                (d < mgp.layer_plan.tp.shards.size()) ? mgp.layer_plan.tp.shards[d].count() : 0u;
+                (d < mgp.layer_plan.tp.shards.size()) ? static_cast<uint32_t>(mgp.layer_plan.tp.shards[d].count()) : 0u;
             const bool has_embed = (d == 0u);
             const bool has_head  = (d + 1u == gpus.size());
             const bool stage_active = (stage_layers > 0u || has_embed || has_head);
@@ -2081,7 +2081,7 @@ FitPlanResult plan_model_fit(const FitPlanRequest &req, const HardwareProbe &hw)
     bool     q8_upgraded        = false;
     if (res.model_id == "nemochonk") {
         const auto nc_kv = maya::policy::resolve_nemochonk_kv_format(
-            req.kv_format, req.kv_k_format, req.kv_v_format, req.repeatable);
+            req.kv_format, req.kv_k_format, req.kv_v_format, req.repeatable, 256ull, 256ull, 128ull, req.context);
         if (!nc_kv.ok) {
             return fail_closed(nc_kv.error);
         }
@@ -2091,10 +2091,14 @@ FitPlanResult plan_model_fit(const FitPlanRequest &req, const HardwareProbe &hw)
         res.draft_kv_active    = req.mtp_active;
         res.draft_kv_format    = req.mtp_active ? nc_kv.format : std::string("none");
         res.draft_kv_row_bytes = req.mtp_active ? static_cast<int64_t>(nc_kv.total_row_bytes) : 0;
-        kv_bpe                 = (nc_kv.format == "f32") ? 4.0 : 2.0;
+        kv_bpe                 = (nc_kv.format == "f32") ? 4.0 : ((nc_kv.format == "q8") ? (34.0 / 32.0) : 2.0);
         extra_draft_layers     = req.mtp_active ? 1u : 0u;
     } else {
-        const std::string eff_default = req.repeatable ? std::string("f32") : std::string(prof->default_kv_format);
+        const std::string hy4_auto_def =
+            (res.model_id == "hy4")
+                ? ((req.context >= maya::policy::kHy4KvAutoQ8CtxThreshold) ? std::string("q8") : std::string("f16"))
+                : std::string(prof->default_kv_format);
+        const std::string eff_default = req.repeatable ? std::string("f32") : hy4_auto_def;
         std::string       c_k, c_v;
         double            k_bpe = 0.0, v_bpe = 0.0;
         bool              k_up = false, v_up = false;

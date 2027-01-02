@@ -61,7 +61,7 @@ struct q4a_nc {
     int32_t n_expert  = 0;  // total routed experts
     int32_t mode      = 0;  // aux mode (accum_add: 0=dst+=scale*src, 1=dst+=wt[k]*src; moe_route: 0=score, 1=logit)
     int32_t   slot       = 0;  // MoE slot index for accum_add
-    int32_t   kv_fmt     = 0;  // KV cache element format: 0 = F32, 1 = F16
+    int32_t   kv_fmt     = 0;  // KV cache element format: 0 = F32, 1 = F16, 3 = Q8 (block-32 int8 + FP16 scales)
 
     float eps          = 1e-5f;
     float clamp_scale  = 16.0f;

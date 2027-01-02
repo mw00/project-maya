@@ -21,7 +21,32 @@ uint64_t mix64(uint64_t z) {
 
 bool valid_family(uint32_t f) { return f >= mtp && f <= dflash2; }
 
+constexpr size_t   kMaxLookupHistory  = 4096u;
+constexpr uint32_t kMinSuffixMatchLen = 2u;
+constexpr uint32_t kMaxSuffixMatchLen = 16u;
+
 }  // namespace
+
+// V1 q4_draft.cpp:544,778-779,1353 dynamic MTP + Lookup trust-rate selection helpers.
+// Laplace-smoothed acceptance rate prevents early 0/0 or 1/1 oscillation.
+double source_accept_rate(uint64_t kept, uint64_t offered) {
+    return (static_cast<double>(kept) + 1.0) / (static_cast<double>(offered) + 2.0);
+}
+
+// V1 q4_draft.cpp:1353: suffix-copy lookup activates on greedy multi-token windows (window > 1 && temperature <= 0).
+bool lookup_enabled_for_window(uint32_t window, float temperature) {
+    return window > 1u && std::isfinite(temperature) && temperature <= 0.0f;
+}
+
+// V1 q4_draft.cpp:778-779: prefer suffix-copy lookup over MTP when lookup has a proposal and either
+// lookup_trust is forced, MTP is disabled, or lookup's running acceptance rate >= MTP's rate.
+bool choose_lookup_first(bool have_lk, bool lookup_trust, bool mtp_enabled,
+                         uint64_t lk_kept, uint64_t lk_offered,
+                         uint64_t mtp_kept, uint64_t mtp_offered) {
+    if (!have_lk) return false;
+    return lookup_trust || !mtp_enabled ||
+           source_accept_rate(lk_kept, lk_offered) >= source_accept_rate(mtp_kept, mtp_offered);
+}
 
 const char *family_name(family f) {
     switch (f) {
@@ -64,12 +89,58 @@ struct Drafter::impl {
     std::vector<uint32_t> taps;
     std::vector<uint8_t> has_tap;
     std::vector<float> tap_values;
+    std::vector<uint32_t> history;
     bool began = false;
+    bool base_token_observed = false;
     uint32_t base_token = 0;
     uint32_t position = 0;
+    bool has_position = false;
     bool has_token = false;
     uint32_t last_token = 0;
+    family last_prop_source = mtp;
+    uint64_t lk_kept = 0;
+    uint64_t lk_offered = 0;
+    uint64_t mtp_kept = 0;
+    uint64_t mtp_offered = 0;
     metrics m{};
+
+    void append_history(uint32_t tok) {
+        if (tok >= cfg.vocab) return;
+        history.push_back(tok);
+        if (history.size() > kMaxLookupHistory) {
+            const size_t drop = history.size() - kMaxLookupHistory;
+            history.erase(history.begin(), history.begin() + static_cast<std::ptrdiff_t>(drop));
+        }
+    }
+
+    // Finds the longest suffix match (>= 2 tokens, preferring most recent on tie) in history
+    // and copies up to k continuation tokens into out. Returns number of tokens copied.
+    uint32_t find_suffix_match(uint32_t k, uint32_t * out) const {
+        const size_t n = history.size();
+        if (k == 0 || n < static_cast<size_t>(kMinSuffixMatchLen) + 1u) return 0u;
+        const size_t max_len = std::min<size_t>(static_cast<size_t>(kMaxSuffixMatchLen), n - 1u);
+        size_t best_len = 0u;
+        size_t best_end = 0u;
+        // Scan backwards from the most recent valid match end position (< n - 1 so >= 1 continuation token exists).
+        for (size_t end = n - 1u; end >= static_cast<size_t>(kMinSuffixMatchLen); --end) {
+            const size_t lim = std::min<size_t>(max_len, end);
+            size_t len = 0u;
+            while (len < lim && history[end - 1u - len] == history[n - 1u - len]) {
+                ++len;
+            }
+            if (len >= static_cast<size_t>(kMinSuffixMatchLen) && len > best_len) {
+                best_len = len;
+                best_end = end;
+                if (best_len == max_len) break;
+            }
+        }
+        if (best_len == 0u || best_end >= n) return 0u;
+        const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(static_cast<size_t>(k), n - best_end));
+        for (uint32_t i = 0; i < avail; ++i) {
+            out[i] = history[best_end + i];
+        }
+        return avail;
+    }
 
     bool is_tapped(uint32_t layer) const {
         return std::find(taps.begin(), taps.end(), layer) != taps.end();
@@ -164,12 +235,20 @@ Drafter::~Drafter() = default;
 
 void Drafter::begin(uint32_t base_token, uint32_t position) {
     if (base_token >= p_->cfg.vocab) throw std::invalid_argument("drafter: base token out of range");
+    if (p_->has_position && position < p_->position) {
+        p_->history.clear();
+    }
     p_->began = true;
+    p_->base_token_observed = false;
     p_->base_token = base_token;
     p_->position = position;
+    p_->has_position = true;
     p_->has_token = false;
     p_->last_token = 0;
-    std::fill(p_->has_tap.begin(), p_->has_tap.end(), 0);
+    std::fill(p_->has_tap.begin(), p_->has_tap.end(), uint8_t{0});
+    if (p_->history.empty() || p_->history.back() != base_token) {
+        p_->append_history(base_token);
+    }
 }
 
 void Drafter::observe_layer(uint32_t layer, const float * hidden) {
@@ -185,12 +264,26 @@ void Drafter::observe_token(uint32_t token) {
     if (token >= p_->cfg.vocab) throw std::invalid_argument("drafter: token out of range");
     p_->has_token = true;
     p_->last_token = token;
+    if (p_->began && !p_->base_token_observed && token == p_->base_token &&
+        !p_->history.empty() && p_->history.back() == token) {
+        p_->base_token_observed = true;
+        return;
+    }
+    p_->base_token_observed = true;
+    p_->append_history(token);
 }
 
 void Drafter::reset() {
     p_->began = false;
+    p_->base_token_observed = false;
+    p_->has_position = false;
     p_->has_token = false;
-    std::fill(p_->has_tap.begin(), p_->has_tap.end(), 0);
+    p_->history.clear();
+    p_->lk_kept = 0;
+    p_->lk_offered = 0;
+    p_->mtp_kept = 0;
+    p_->mtp_offered = 0;
+    std::fill(p_->has_tap.begin(), p_->has_tap.end(), uint8_t{0});
     ++p_->m.resets;
 }
 
@@ -200,6 +293,29 @@ uint32_t Drafter::propose(uint32_t k, uint32_t * tokens, float * confidence) {
     if (!tokens || !confidence) throw std::invalid_argument("drafter: null proposal buffer");
     if (!p_->evidence()) return 0;
     ++p_->m.proposer_calls;
+
+    const family fam = static_cast<family>(p_->cfg.family);
+    const bool lk_win_ok = lookup_enabled_for_window(p_->cfg.max_drafts + 1u, p_->cfg.temperature);
+    if (fam == lookup || (fam == mtp && lk_win_ok)) {
+        uint32_t lk_buf[32] = {};
+        const uint32_t lk_n = p_->find_suffix_match(k, lk_buf);
+        const bool have_lk  = lk_n > 0u;
+        const bool use_lk   = (fam == lookup)
+                                  ? have_lk
+                                  : choose_lookup_first(have_lk, /*lookup_trust=*/false, /*mtp_enabled=*/true,
+                                                        p_->lk_kept, p_->lk_offered, p_->mtp_kept, p_->mtp_offered);
+        if (use_lk) {
+            for (uint32_t i = 0; i < lk_n; ++i) {
+                tokens[i] = lk_buf[i];
+                confidence[i] = p_->confidence_for(i);
+            }
+            p_->last_prop_source = lookup;
+            p_->m.proposed += lk_n;
+            return lk_n;
+        }
+    }
+
+    p_->last_prop_source = fam;
     const uint64_t h = p_->base_hash();
     uint32_t produced = 0;
     uint32_t guard = 0;
@@ -255,6 +371,18 @@ uint32_t Drafter::verify(const uint32_t * drafts, uint32_t n, const int32_t * mo
     if (!mismatch && model_argmax[n] >= 0) {
         emitted[out++] = static_cast<uint32_t>(model_argmax[n]);
         ++p_->m.bonus_emitted;
+    }
+    if (n > 0u) {
+        if (p_->last_prop_source == lookup) {
+            p_->lk_kept += accepted;
+            p_->lk_offered += n;
+        } else if (p_->last_prop_source == mtp) {
+            p_->mtp_kept += accepted;
+            p_->mtp_offered += n;
+        }
+    }
+    for (uint32_t i = 0; i < out; ++i) {
+        p_->append_history(emitted[i]);
     }
     p_->m.accepted += accepted;
     if (n > accepted) p_->m.rejected += n - accepted;

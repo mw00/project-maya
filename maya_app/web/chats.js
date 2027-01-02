@@ -3,7 +3,8 @@
 // maya_app/web/chats.js - the chats (kept in this browser), their folders and pins, and the chat itself: sending, an answer
 // streamed (and taken back up from the server after a reload or a dropped connection), stopping, editing, regenerating,
 // attachments, the context meter and the Markdown export.
-import {getSessionToken, hasControl, isDisconnected, onDisconnect, storeDel, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
+import {authedFetch, getSessionToken, hasControl, isDisconnected, onDisconnect, storeDel, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
+const auth = {fetch: authedFetch};
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, prefsKey, promptDialog, toast} from "./state.js";
 import {mcpOn, refreshMetrics} from "./server.js";
 
@@ -249,8 +250,8 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
       const imgs = (m.images || []).filter((i) => i.url);
       const text = userText(m);
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
-        ...imgs.map((i) => i.kind === "video" ? {type: "video_url", video_url: {url: i.url}}
-                                              : {type: "image_url", image_url: {url: i.url}})] : text});
+        ...imgs.map((i) => i.kind === "video" ? {type: "video_url", video_url: {url: light ? "data:," : i.url}}
+                                              : {type: "image_url", image_url: {url: light ? "data:," : i.url}})] : text});
     } else if (!m.error) {
       out.push(...assistantMessages(m));
     }
@@ -612,8 +613,8 @@ export async function answer(resumeJob = null) {
     for (;;) {
       if (controller.signal.aborted) throw new DOMException("stopped", "AbortError");
       try {
-        const r2 = await fetch(`v1/maya/stream?id=${encodeURIComponent(jobId)}&from=${nRecv}`,
-                               {headers: headers(false), signal: controller.signal});
+        const r2 = await auth.fetch(`v1/maya/stream?id=${encodeURIComponent(jobId)}&from=${nRecv}`,
+                                    {signal: controller.signal});
         if ([401, 403, 404].includes(r2.status)) throw gone;
         if (r2.ok) {
           setHint("");
@@ -640,8 +641,8 @@ export async function answer(resumeJob = null) {
     if (resumeJob) {
       await follow(new Error("This answer was cut off when the page was reloaded, and the server no longer has it."));
     } else {
-      const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
-                                                     signal: controller.signal});
+      const r = await auth.fetch("v1/chat/completions", {method: "POST", json: true, body: JSON.stringify(body),
+                                                         signal: controller.signal});
       if (!r.ok) throw await failed(r);
       jobId = r.headers.get("X-Maya-Job-Id");
       if (jobId) {
@@ -765,7 +766,7 @@ export function stopAnswer() {
   const b = S.busy;
   if (!b) return;
   // the server runs a dropped answer on, so Stop says so explicitly (then the stream ends with it)
-  if (b.job) fetch("v1/maya/cancel", {method: "POST", headers: headers(true), body: JSON.stringify({id: b.job})}).catch(() => {});
+  if (b.job) auth.fetch("v1/maya/cancel", {method: "POST", json: true, body: JSON.stringify({id: b.job})}).catch(() => {});
   b.controller.abort();
 }
 
@@ -836,9 +837,9 @@ export async function addViaServer(f) {
   let j;
   try {
     if (!hasControl()) { S.settings = "connect"; emit(); return; }
-    const r = await fetch("attach", {method: "POST", headers: {...headers(), "Content-Type": "application/octet-stream",
-                                                               "X-File-Name": encodeURIComponent(f.name || "file")},
-                                     body: await f.arrayBuffer()});
+    const r = await auth.fetch("attach", {method: "POST", headers: {"Content-Type": "application/octet-stream",
+                                                                    "X-File-Name": encodeURIComponent(f.name || "file")},
+                                          body: await f.arrayBuffer()});
     j = await r.json();
   } catch (e) { toast("error", "The file could not be read", `${f.name}: ${e.message || e}.`); return; }
   if (!j || j.error) { toast("error", `Not attached: ${f.name}`, (j && j.error && j.error.message) || "the server did not say why", 9000); return; }

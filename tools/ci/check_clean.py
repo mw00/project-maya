@@ -2801,7 +2801,7 @@ sstream stack stdexcept stop_token streambuf string string_view syncstream syste
 typeinfo unordered_map unordered_set utility variant vector version assert.h ctype.h errno.h float.h inttypes.h limits.h
 math.h signal.h stdarg.h stdbool.h stddef.h stdint.h stdio.h stdlib.h string.h time.h cpuid.h dirent.h dlfcn.h fcntl.h
 immintrin.h intrin.h io.h malloc.h process.h pthread.h sched.h shellapi.h spawn.h ucontext.h unistd.h windows.h winioctl.h
-winreg.h omp.h arm_neon.h x86intrin.h link.h pwd.h linux/fs.h metal_stdlib IOKit/IOKitLib.h
+winreg.h dxgi1_4.h omp.h arm_neon.h x86intrin.h link.h pwd.h linux/fs.h metal_stdlib IOKit/IOKitLib.h
 """.split())
 SYSTEM_PREFIXES = ("sys/", "hip/", "sycl/", "oneapi/", "level_zero/", "Metal/", "Foundation/", "mach/")
 

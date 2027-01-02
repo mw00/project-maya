@@ -399,6 +399,14 @@ class dev_backend final : public q4::backend {
             if (di.backend != "hip" || di.arch.rfind("gfx1", 0) != 0) {
                 return true;
             }
+#if defined(_WIN32)
+            // Windows WDDM AMD HIP (amdhip64_7.dll): hipGraphLaunch exhibits command-buffer replay
+            // races across multi-GPU fences, host-RAM expert swap-in, and gfx1151 temp > 0 sampling
+            // (#2470); keep graphs off by default on Windows HIP unless overridden via MAYA_Q4_GPU_GRAPHS=1.
+            if (n_dev_ >= 1) {
+                return false;
+            }
+#endif
             if (di.integrated) {
                 return n_dev_ == 1 && di.arch.compare(0, 7, "gfx1151") == 0;
             }
@@ -900,6 +908,14 @@ class dev_backend final : public q4::backend {
             }
             spare_kv_sync();
             setup_ram_experts();
+#if defined(_WIN32)
+            if (info_.name == "hip") {
+                sync_all();
+                for (const dev_part & pt : parts_) {
+                    ops_->sync(q4_launch{pt.L.dev, q4_queue_copy});
+                }
+            }
+#endif
         } catch (...) {
             free_all();
             throw;
@@ -1151,6 +1167,9 @@ class dev_backend final : public q4::backend {
             return;
         }
         sync_all_noexcept();
+#if defined(_WIN32)
+        win_d0_ka_.release(ops_.get());
+#endif
         drop_graphs();
         release_steer();
         for (uint8_t *& p : rec_pin_) {
@@ -2517,6 +2536,14 @@ class dev_backend final : public q4::backend {
         return ops_.get();
     }
 
+#if defined(_WIN32)
+    void win_idle_keepalive() override {
+        if (ops_ && !pipeline_faulted_) {
+            (void) win_d0_ka_.pulse(*ops_);
+        }
+    }
+#endif
+
     bool tap_read(int32_t seq, std::vector<float> & out) override {
         check_seq(seq);
         out.clear();
@@ -2644,11 +2671,11 @@ class dev_backend final : public q4::backend {
                     lane_note(1, 1, took);
                     use_step_mtp(hp_dev, took);
                 } else {
-                    uint8_t * const slot_draft_pin = draft_pin_for(st.slot);
-                    if (slot_draft_pin != nullptr) {
-                        ops_->copy(hp_dev.L, slot_draft_pin, slot_draft_buf, sizeof(res_h));
+                    uint8_t * const draft_pin_else = draft_pin_for(st.slot);
+                    if (draft_pin_else != nullptr) {
+                        ops_->copy(hp_dev.L, draft_pin_else, slot_draft_buf, sizeof(res_h));
                         ops_->sync(hp_dev.L);
-                        std::memcpy(res_h, slot_draft_pin, sizeof(res_h));
+                        std::memcpy(res_h, draft_pin_else, sizeof(res_h));
                     } else {
                         ops_->copy(hp_dev.L, res_h, slot_draft_buf, sizeof(res_h));
                     }
@@ -6595,6 +6622,20 @@ class dev_backend final : public q4::backend {
         // Parallel submission copies directly between device addresses. A
         // mixed split must go through the host-staged copy_peer path below.
         const std::string & be = info_.name;
+#if defined(_WIN32)
+        if (be == "hip") {
+            const char * ep = std::getenv("MAYA_Q4_GPU_PEER");
+            auto ieq = [](const char * a, const char * b) noexcept {
+                for (; *a && *b; ++a, ++b) {
+                    if (std::tolower(static_cast<unsigned char>(*a)) != static_cast<unsigned char>(*b)) return false;
+                }
+                return *a == *b;
+            };
+            if (!ep || (!ieq(ep, "1") && !ieq(ep, "on") && !ieq(ep, "yes") && !ieq(ep, "true"))) {
+                return run_pipelined_single(seq, S, in, opt, done, seg_end, mb, rows, argmax_rows, want_argmax, res);
+            }
+        }
+#endif
         if (be == "cuda" || be == "hip") {
             return run_pipelined_parallel(seq, S, in, opt, done, seg_end, mb, rows, argmax_rows, want_argmax, res);
         }
@@ -7715,6 +7756,9 @@ class dev_backend final : public q4::backend {
     std::string                      pipeline_fault_reason_;
     std::vector<int>                 retained_inflight_events_;
     std::string                      ram_note_;    // what was decided, for the start line
+#if defined(_WIN32)
+    q4_win_hip_d0_keepalive          win_d0_ka_;
+#endif
 };
 
 }  // namespace

@@ -6,7 +6,7 @@ import {uiText, t} from "./i18n.js";
 import {html, useRef, useState} from "./preact.js";
 import {GIB, ago, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
-import {fetchReport, liveRows, nemochonkOnCpu, qwen4moeOnCpu, reqAll, speculationView, tierShares} from "./server.js";
+import {fetchReport, liveRows, nemochonkOnCpu, qwen4moeOnCpu, refreshMetrics, reqAll, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
 import {Icon} from "./ui.js";
@@ -35,6 +35,9 @@ function Banners({m}) {
     out.push(["info", `Reloading the model with a ${ctxfmt(rl.to)} context${rl.state === "waiting" ? ", after the answer being written" : ""}. Requests wait until it is back.`]);
   } else if (rl && rl.state === "failed" && rl.ended && Date.now() / 1000 - rl.ended < 600) {
     out.push(["danger", `The context change did not work: ${rl.error || "the engine did not start"}. It runs with ${ctxfmt(rl.context)} again.`]);
+  } else if (m.running === false || (m.load && m.load.loaded === false)) {
+    if (m.load && m.load.loading) out.push(["info", "Model is loading..."]);
+    else out.push(["warn", t("web.modelUnloaded")]);
   }
   const eng = m.engine || {};
   if (eng.gpu_commit_capped_gb > 0) {   // (DeepSeek on a Windows APU: the page file kept experts off the GPU)
@@ -688,7 +691,7 @@ function Hardware({m, gpuEach}) {
       ? [t("web.builtIn"), "", t("web.sharedMem")]
       : [gen ? `Gen${gen}` : null, hw.gpu_pcie_width ? `x${hw.gpu_pcie_width}` : "",
          each ? per((g) => `${sameLink ? "" : `${link(g)} `}${g.pcie_rx_mb == null ? "" : rate(g.pcie_rx_mb)}`.trim())
-              : [tbLabel, hw.gpu_pcie_rx_mb == null ? "" : t("web.toGpu", {rate: rate(hw.gpu_pcie_rx_mb)}) + (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? " · " + t("web.idleLink", {n: hw.gpu_pcie_gen}) : "")].filter(Boolean).join(" · ")],
+              : [tbLabel, hw.gpu_pcie_width && hw.gpu_pcie_width_max && hw.gpu_pcie_width < hw.gpu_pcie_width_max ? `max x${hw.gpu_pcie_width_max}` : "", hw.gpu_pcie_rx_mb == null ? "" : t("web.toGpu", {rate: rate(hw.gpu_pcie_rx_mb)}) + (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? " · " + t("web.idleLink", {n: hw.gpu_pcie_gen}) : "")].filter(Boolean).join(" · ")],
     cpu: [hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? t("web.coreCount", {n: st.cores}) + " · " : ""}${t("web.threads", {n: st.threads})}` : ""],
     cputemp: [hw.cpu_temp == null ? null : fmt(hw.cpu_temp), "°C", hw.cpu_temp == null ? "no CPU sensor" : "the hottest sensor"],
     ram: [hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB", [ramUnifiedSub, eng.ram_gb ? t("web.pinned", {n: fmt(+eng.ram_gb, 1)}) : ""].filter(Boolean).join(" · ")],
@@ -739,8 +742,8 @@ function Requests({m}) {
   const rows = requests.slice(0, reqAll.on ? requests.length : 12);
   return html`<section class="card" aria-label=${uiText("Recent requests")}>
     <div class="card__head"><span class="card__title">${uiText("Recent requests")}</span>
-      ${kept > 12 ? html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => { reqAll.on = !reqAll.on; emit(); }}>
-        ${reqAll.on ? "Show fewer" : `Show all ${kept}`}</button>` : null}</div>
+      ${kept > 12 ? html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => { reqAll.on = !reqAll.on; emit(); refreshMetrics().then(() => emit()).catch(() => {}); }}>
+        ${reqAll.on ? t("web.showFewer") : t("web.showAll", {n: kept})}</button>` : null}</div>
     <div class=${`table-wrap${reqAll.on ? " is-all" : ""}`}><table class="table num">
       <thead><tr><th class="l">${uiText("Time")}</th><th class="l">${uiText("Status")}</th><th>${uiText("Prompt")}</th><th title="Prompt tokens the conversation cache already held">${uiText("Reused")}</th>
         <th title="Prompt tokens read per second (the reused ones not counted)">${uiText("Prefill")}</th><th>${uiText("Output")}</th>
@@ -753,7 +756,7 @@ function Requests({m}) {
         return html`<tr><td class="l">${t}</td><td class="l nowrap"><span class=${`badge badge--${tone}`}>${text}</span>
             ${r.api ? html` <span class="muted small">${API_NAMES[r.api] || r.api}</span>` : null}
             ${r.loop_guard && r.loop_guard.length   /* (what the loop guard did in this answer: on hover) */
-              ? html` <span class="badge badge--warn" title=${r.loop_guard.join("\n")}>Loop guard</span>` : null}</td>
+              ? html` <span class="badge badge--warn" title=${r.loop_guard.join("\n")}>${t("web.loopGuard")}</span>` : null}</td>
           <td>${fmt(r.prompt_tokens)}</td><td>${fmt(r.reused)}</td><td>${fmt(pre)}</td><td>${fmt(r.output_tokens)}</td>
           <td class="strong">${fmt(r.decode_tok_s, 1)}</td><td>${r.hit_rate == null ? "-" : `${(r.hit_rate * 100).toFixed(1)}%`}</td>
           <td>${fmt(r.duration_s, 1)} s</td></tr>`;
@@ -798,7 +801,8 @@ export function MonitorPage() {
         <${GpuMap} m=${m}/>
         <${Hardware} m=${m} gpuEach=${gpuEach}/>
         <${Requests} m=${m}/>`
-      : html`<div class="card mon__wait">${S.conn === "down" ? "The server is not reachable. It may be starting, or stopped."
+      : html`<div class="card mon__wait">${S.conn === "forbidden" ? t("web.controlAccessMonitor")
+                                        : S.conn === "down" ? "The server is not reachable. It may be starting, or stopped."
                                         : S.conn === "key" ? "This server needs its API key: add it in Settings › Connect your tools."
                                         : "Waiting for the first reading…"}</div>`}
     </div></div>

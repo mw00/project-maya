@@ -237,6 +237,7 @@ class BootstrapOptions:
     defer_selection_until_loaded: bool = False
     gpus: Optional[Tuple[int, ...]] = None
     model_settings: Mapping[str, Any] = field(default_factory=dict)
+    tokenizer_path: Optional[Path] = None
 
 
 @dataclass(frozen=True)
@@ -489,7 +490,11 @@ class BootstrapRunner:
         if selected_entry and weight.is_absolute() and is_gguf(weight):
             detected = detect_quant(weight, selected_entry.model_id)
             if detected:
-                return detected.lower() == q_clean
+                if detected.lower() == q_clean:
+                    return True
+                catalog_qids = {q.quant_id.lower() for q in selected_entry.quants}
+                if q_clean in catalog_qids:
+                    return False
         name = Path(str(path_or_rel).replace("\\", "/")).name.lower()
         if q_clean == "fitq" and name.endswith((".fitq", ".fitq.bin")):
             return True
@@ -1024,6 +1029,36 @@ class BootstrapRunner:
             # A29 / R6-2: Persist selected shard group, import_root, exact library_id, and verified revision evidence TOGETHER!
             import_root_str = str(import_root_path)
             shard_group_meta, selected_shard_rels = self._select_shard_group_for_model(imported, mp)
+            from .. import registry as _reg
+
+            v1_defs: Dict[str, Any] = {}
+            try:
+                v1_defs = _reg.resolve_model_defaults(
+                    mid,
+                    quant_id=quant_id,
+                    backend=eff_backend,
+                    context_tokens=context_tokens,
+                )
+            except Exception:
+                v1_defs = {}
+            eff_ctx = context_tokens or (
+                int(v1_defs["ctx_default"])
+                if v1_defs.get("ctx_default")
+                else (eff_entry.default_context if eff_entry else 32768)
+            )
+            init_settings: Dict[str, Any] = {"ctx_max": eff_ctx}
+            if v1_defs:
+                if v1_defs.get("kv"):
+                    init_settings["kv"] = str(v1_defs["kv"])
+                if v1_defs.get("drafting"):
+                    init_settings["drafting"] = str(v1_defs["drafting"])
+                if v1_defs.get("ablate_default"):
+                    init_settings["ablate_default"] = str(v1_defs["ablate_default"])
+                if v1_defs.get("reasoning_effort"):
+                    init_settings["reasoning_effort"] = str(v1_defs["reasoning_effort"])
+                for sk, sv in (v1_defs.get("sampling") or {}).items():
+                    if sv is not None:
+                        init_settings[sk] = sv
             cfg_doc: Dict[str, Any] = {
                 "schema": 1,
                 "model_id": mid,
@@ -1035,10 +1070,10 @@ class BootstrapRunner:
                 "format": ident.get("format") or fmt_kind or "gguf",
                 "model_identity": ident,
                 "quant": quant_id or "",
-                "settings": {
-                    "ctx_max": context_tokens or (eff_entry.default_context if eff_entry else 32768),
-                },
+                "settings": init_settings,
             }
+            if v1_defs and "thinking_budget" in v1_defs:
+                cfg_doc["server"] = {"thinking_budget": int(v1_defs["thinking_budget"])}
             if eff_gpus is not None:
                 cfg_doc["gpus"] = list(eff_gpus)
             if shard_group_meta is not None and selected_shard_rels:
@@ -1805,7 +1840,7 @@ class BootstrapRunner:
                     enforce_pack_membership=enforce,
                     probe_devices=opts.probe_binary,
                     context_tokens=opts.context_tokens,
-                    update_preferences=bool(opts.gpus or opts.model_settings),
+                    update_preferences=bool(opts.gpus or opts.model_settings or opts.tokenizer_path),
                     confirmed_saved_config=(opts.confirmed_saved_config if imported is None else None),
                     saved_cpu_consent_scope=opts.saved_cpu_consent_scope,
                 )
@@ -1820,6 +1855,8 @@ class BootstrapRunner:
                     if receipt:
                         cfg["settings"].update(receipt.settings())
                     config_store.apply_setup_settings(cfg, opts.model_settings)
+                    if opts.tokenizer_path is not None and str(opts.tokenizer_path).strip():
+                        cfg.setdefault("settings", {})["tokenizer"] = str(Path(opts.tokenizer_path).expanduser().resolve())
                 if need_usable_model and not (res_stage and res_stage.get("selection_doc")):
                     raise InstallError("setup cannot complete without a verified usable model selection")
                 if res_stage and res_stage.get("selection_doc") and opts.defer_selection_until_loaded:
