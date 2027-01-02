@@ -1,4 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
 // Project Maya - Maya-Core
+// Spec: docs/maya-core/spec/backend-table.md
 //
 // gpu/q4g_hcfast.cu - CUDA / HIP / emulation entry points and launchers for fast RMSNorm, fused HC combine +
 // RMSNorm, and coalesced Q4_K HC up-mix (gpu/q4k_hcfast.h).
@@ -478,8 +480,8 @@ void q4g_bf16_to_f32_rows(q4g_stream_t s, const uint16_t * src, int32_t lds16, f
 }
 #endif
 
-template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_bf16_row1_pf_entry(const q4a_mm a) {
-    q4k_bf16_row1_pf<NT>(q4_item(), a);
+template <int NT, bool IS_F32 = false> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_bf16_row1_pf_entry(const q4a_mm a) {
+    q4k_bf16_row1_pf<NT, IS_F32>(q4_item(), a);
 }
 
 void q4g_bf16_row1_pf(q4g_stream_t s, const q4a_mm & a) {
@@ -488,7 +490,18 @@ void q4g_bf16_row1_pf(q4g_stream_t s, const q4a_mm & a) {
         throw q4::error("q4g_bf16_row1_pf: invalid arguments");
     }
     const unsigned gx = (unsigned) ((a.T + 15) / 16);
-    auto *         k  = &q4k_bf16_row1_pf_entry<q4k_hcfast_nt>;
+    auto *         k  = &q4k_bf16_row1_pf_entry<q4k_hcfast_nt, false>;
+    Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 0u, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_f32_row1_pf(q4g_stream_t s, const q4a_mm & a) {
+    if (a.T <= 0 || a.w.n_out != 1 || a.w.n_in <= 0 || (a.w.n_in & 3) != 0 || a.w.type != q4::T_F32 ||
+        a.w.data == nullptr || a.x == nullptr || a.y == nullptr) {
+        throw q4::error("q4g_f32_row1_pf: invalid arguments");
+    }
+    const unsigned gx = (unsigned) ((a.T + 15) / 16);
+    auto *         k  = &q4k_bf16_row1_pf_entry<q4k_hcfast_nt, true>;
     Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 0u, s, a);
     Q4G_CHECK(Q4G(GetLastError)());
 }
@@ -532,7 +545,8 @@ void q4g_hcfast_check() {
     q4g_check_kernel(&q4k_moe_comb_hc_norm_v2_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_moe_comb_hc_norm_v2<256>");
     q4g_check_kernel(&q4k_res16_to_f32_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_res16_to_f32<256>");
 #endif
-    q4g_check_kernel(&q4k_bf16_row1_pf_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_bf16_row1_pf<256>");
+    q4g_check_kernel(&q4k_bf16_row1_pf_entry<q4k_hcfast_nt, false>, q4k_hcfast_nt, "q4k_bf16_row1_pf<256>");
+    q4g_check_kernel(&q4k_bf16_row1_pf_entry<q4k_hcfast_nt, true>, q4k_hcfast_nt, "q4k_f32_row1_pf<256>");
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4k_hc_norm_down_inj_i8g128_entry<1>, 256, "q4k_hc_norm_down_inj_i8g128<1>");
     q4g_check_kernel(&q4k_hc_norm_down_inj_i8g128_entry<2>, 256, "q4k_hc_norm_down_inj_i8g128<2>");

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/modules.md
 // Spec: docs/maya-core/SPEC.md
 // Project Maya - Maya-Core
 //
@@ -6,8 +7,8 @@
 //   - qwen4moe  ("qwen3vl_merger"): Qwen3-VL ViT with 2x2 spatial merger & M-RoPE
 //   - ik2       ("inkling2v"):      Inkling-2V ViT with split Q/K/V, LayerScale & 2x2 merger
 //   - nemochonk ("pixtral" / "nemochonk" / "patch_merge"): Pixtral ViT with RMSNorm, SwiGLU & adapter
-//   - glm53     ("glm4v" / "glm53_merger"): GLM-V / SigLIP ViT with 2x2 merger
-//   - ds4       ("moonvit" / "deepseek_vl" / "ds4_merger"): MoonViT / SigLIP ViT with 2x2 merger
+//   - glm53     ("glm4v" / "glm53_merger" / "glm5next" / "glm5-next" / "glm53" / "glm-dsa"): GLM-V / GLM-5.3 ViT
+//   - ds4       ("moonvit" / "deepseek_vl" / "ds4_merger" / vision.json): MoonViT / SigLIP ViT with spatial merger
 //   - hy4       ("hy_v4_flash"):    Hy4.1-Flash SigLIP ViT with RMSNorm, 2x2 conv & image_newline
 //
 // Weights remain mapped on host/disk (zero idle GPU VRAM) until VisionLender lends VRAM during encode_image.
@@ -47,9 +48,10 @@ struct mmproj_hparams {
     uint32_t      projection_dim = 0;   // clip.vision.projection_dim: the text width the converter saw (informative)
     float         eps            = 1e-6f;  // clip.vision.attention.layer_norm_epsilon
     float         rope_theta     = 10000.0f;  // 2D vision RoPE base frequency
+    float         ffn_clamp      = 0.0f;   // clip.vision.ffn_clamp (0 = disabled; glm5next uses 10.0)
     float         image_mean[3]  = {0.0f, 0.0f, 0.0f};
     float         image_std[3]   = {1.0f, 1.0f, 1.0f};
-    uint32_t      n_merge        = 2;   // clip.vision.spatial_merge_size (absent: 2; anything else is refused)
+    uint32_t      n_merge        = 2;   // clip.vision.spatial_merge_size (2 for GGUF towers, 3 for DS4 vision.json)
 
     // The picture's pixel budget: 8 and 4096 tokens of (patch_size * n_merge)^2 pixels; mmproj_options' token counts
     // override either end, as mtmd's --image-min-tokens / --image-max-tokens do. For hy_v4_flash, explicit
@@ -83,8 +85,10 @@ struct mmproj_hparams {
 struct mmproj_layer {
     const gguf_tensor * ln1_w  = nullptr;  // [n_embd]            optional
     const gguf_tensor * ln1_b  = nullptr;  // [n_embd]            optional
-    const gguf_tensor * qkv_w  = nullptr;  // [n_embd, 3*n_embd]  fused q | k | v (Qwen3-VL / GLM4V / MoonViT)
-    const gguf_tensor * qkv_b  = nullptr;  // [3*n_embd]          optional
+    const gguf_tensor * qkv_w    = nullptr;  // [n_embd, 3*n_embd]  fused q | k | v (Qwen3-VL / GLM4V / MoonViT)
+    const gguf_tensor * qkv_b    = nullptr;  // [3*n_embd]          optional
+    const gguf_tensor * q_norm_w = nullptr;  // [d_head]            optional per-head Q RMSNorm (glm5next)
+    const gguf_tensor * k_norm_w = nullptr;  // [d_head]            optional per-head K RMSNorm (glm5next)
     const gguf_tensor * q_w    = nullptr;  // [n_embd, n_embd]    split Q/K/V (Hy4 / Inkling2V / Pixtral / SigLIP)
     const gguf_tensor * q_b    = nullptr;  // [n_embd]            optional
     const gguf_tensor * k_w    = nullptr;  // [n_embd, n_embd]
@@ -117,12 +121,21 @@ struct mmproj_tensors {
     const gguf_tensor * post_ln_w      = nullptr;  // [n_embd] optional: merger's LayerNorm
     const gguf_tensor * post_ln_b      = nullptr;  // [n_embd] optional
     const gguf_tensor * mm_pre_norm_w  = nullptr;  // [n_embd] RMSNorm before 2x2 merge (hy_v4_flash / Pixtral)
-    const gguf_tensor * patch_merger_w = nullptr;  // [4*n_embd, n_embd] optional Pixtral/NemoChonk spatial merger
-    const gguf_tensor * mm0_w          = nullptr;  // [4*n_embd, n_mm_hidden], [n_embd, n_mm_hidden], or [2,2,E,H]
+    const gguf_tensor * patch_merger_w = nullptr;  // [4*n_embd, n_embd] or [2, 2, E, out] spatial merger
+    const gguf_tensor * patch_merger_b = nullptr;  // [n_out] optional downsample bias (glm5next)
+    const gguf_tensor * mm_fc_w        = nullptr;  // [n_out, n_out] optional merger linear (glm5next)
+    const gguf_tensor * mm_post_norm_w = nullptr;  // [n_out] optional merger post-projection norm weight (glm5next)
+    const gguf_tensor * mm_post_norm_b = nullptr;  // [n_out] optional merger post-projection norm bias (glm5next)
+    const gguf_tensor * mm_gate_w      = nullptr;  // [n_out, n_mm_hidden] optional SwiGLU merger gate (glm5next)
+    const gguf_tensor * mm_up_w        = nullptr;  // [n_out, n_mm_hidden] optional SwiGLU merger up (glm5next)
+    const gguf_tensor * mm_down_w      = nullptr;  // [n_mm_hidden, n_out] optional SwiGLU merger down (glm5next)
+    const gguf_tensor * mm0_w          = nullptr;  // [M*M*n_embd, n_mm_hidden], [n_embd, n_mm_hidden], or [2,2,E,H]
     const gguf_tensor * mm0_b          = nullptr;  // [n_mm_hidden] optional
     const gguf_tensor * mm2_w          = nullptr;  // [n_mm_hidden, n_out] or [1, 1, n_mm_hidden, n_out]
     const gguf_tensor * mm2_b          = nullptr;  // [n_out] optional
-    const gguf_tensor * image_newline  = nullptr;  // [n_out] per-block-row newline token (hy_v4_flash)
+    const gguf_tensor * image_start    = nullptr;  // [n_out] optional start marker embedding (DS4 vision.json)
+    const gguf_tensor * image_newline  = nullptr;  // [n_out] per-block-row newline token (hy_v4_flash / DS4 vision.json)
+    const gguf_tensor * image_end      = nullptr;  // [n_out] optional end marker embedding (DS4 vision.json)
     std::vector<mmproj_layer> layers;
 };
 
@@ -132,9 +145,19 @@ struct mmproj_options {
     int32_t  image_max_tokens = 0;  // > 0: its upper end (mtmd's --image-max-tokens)
 };
 
+// Validates a DeepSeek-V4.1 vision.json manifest against the exact byte size of its sibling vision.bin.
+// Enforces strict JSON syntax, duplicate-key rejection, bounded geometry, non-overlapping in-bounds
+// BF16/F32 byte ranges, and required MoonViT vision.* + aligner.* tensor shapes.
+bool validate_vision_json_manifest(const std::string & json_body,
+                                   uint64_t            vision_bin_bytes,
+                                   std::string &       err_out);
+
 class mmproj {
 public:
-    // Reads and checks an mmproj GGUF. Throws q4::error with a one-line message for the user.
+    ~mmproj();
+
+    // Reads and checks an mmproj GGUF or a DeepSeek-V4.1 vision.json (+ sibling vision.bin).
+    // Throws q4::error with a one-line message for the user.
     static std::unique_ptr<mmproj> load(const std::string & path, const mmproj_options & opt = {});
     // Loads directly from an already-opened (e.g. H3-verified handle) gguf_model_file without pathname re-open.
     static std::unique_ptr<mmproj> load_from_opened(std::unique_ptr<gguf_model_file> file,
@@ -143,6 +166,7 @@ public:
     const mmproj_hparams &  hp() const { return hp_; }
     const mmproj_tensors &  w() const { return w_; }
     const gguf_model_file & file() const { return *file_; }
+    bool                    has_gguf_file() const { return file_ != nullptr; }
 
     // Total weight bytes mapped on host/disk (0 bytes resident in GPU VRAM while idle).
     uint64_t weight_bytes() const;
@@ -153,11 +177,13 @@ public:
     std::string type_summary() const;
 
 private:
+    struct vision_bin_backing;
     mmproj() = default;
 
-    std::unique_ptr<gguf_model_file> file_;
-    mmproj_hparams                   hp_;
-    mmproj_tensors                   w_;
+    std::unique_ptr<gguf_model_file>    file_;
+    std::unique_ptr<vision_bin_backing> bin_backing_;
+    mmproj_hparams                      hp_;
+    mmproj_tensors                      w_;
 };
 
 }  // namespace q4

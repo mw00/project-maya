@@ -1,4 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
 // Project Maya - Maya-Core
+// Spec: docs/maya-core/spec/backend-table.md
 //
 // gpu/q4g_attn_pf.cu - CUDA entry points and launchers for tiled causal WMMA prompt Flash Attention (gpu/q4k_attn_pf.h).
 
@@ -12,19 +14,23 @@
 namespace {
 
 template <int NT, bool Q_SPLIT, bool FAST_P = false>
-__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_attn_pf_entry(const q4a_attn a, bool skip_dense) {
+__global__ void Q4_LAUNCH_BOUNDS(NT)
+    q4k_attn_pf_entry(const q4a_attn a, bool skip_dense, const uint16_t * kv_f16 = nullptr, int32_t cap_cells = 0) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     if (skip_dense && q4k_attnpf_fa2_dense(a, q4_item().bx() * Q4_ATTNPF_BQ)) {
         return;
     }
-    q4k_attn_pf<NT, Q_SPLIT, FAST_P>(q4_item(), lds, a);
+    q4k_attn_pf<NT, Q_SPLIT, FAST_P>(q4_item(), lds, a, kv_f16, cap_cells);
 }
 
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
 __global__ void Q4_LAUNCH_BOUNDS(Q4_ATTNPF_NT)
     q4k_attn_pf_deq_kv_entry(const q4a_attn a, uint16_t * kv_f16, int32_t cap_cells, int32_t gx) {
     q4k_attn_pf_deq_kv(q4_item(), a, kv_f16, cap_cells, gx);
 }
+#endif
+
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
 
 __global__ void Q4_LAUNCH_BOUNDS(Q4_ATTNPF_FA2_NT, 1)
     q4k_attn_pf_fa2_entry(const q4a_attn a, const uint16_t * kv_f16, int32_t cap_cells) {
@@ -66,7 +72,7 @@ bool q4g_attn_pf_fa2_sp_ok(const q4a_attn & a) {
 
 }  // namespace
 
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
 namespace {
 
 // Keep all decisions on the stream, including for captured prompt graphs.
@@ -123,9 +129,19 @@ void unpack(q4g_stream_t s, q4a_attn a, uint16_t * dst, int cells, int bits, int
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+__global__ void Q4_LAUNCH_BOUNDS(Q4_ATTNPF_NT)
+    q4k_attn_pf_packed_entry(const q4a_attn a, const uint16_t * kv_f16, int32_t cap_cells, int first, float2 * stats) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    if (a.pf_fallback && *a.pf_fallback) return;
+    q4k_attn_pf_amd_packed(q4_item(), lds, a, kv_f16, cap_cells, first, stats);
+}
+#endif
+
 } // namespace
 
 bool q4g_attn_pf_packed(q4g_stream_t s, const q4a_attn & in, uint16_t * scratch, int cells) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     if (in.kp != 4 || !scratch || cells <= 0 || !q4g_attn_pf_fa2_ok(in) || !q4g_attn_pf_fa2_sp_ok(in)) return false;
     if (!in.kv.k_bits && in.kv.tail % Q4_ATTNPF_FA2_SP_BQ) return false;
     auto a = in;
@@ -170,6 +186,49 @@ bool q4g_attn_pf_packed(q4g_stream_t s, const q4a_attn & in, uint16_t * scratch,
         if (!used) break;
     }
     return true;
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (in.kp != 4 || !scratch || cells <= 0 || !q4g_attn_pf_supported(in, false)) return false;
+    auto a = in;
+    int * fallback = reinterpret_cast<int *>(scratch);
+    a.pf_fallback = fallback;
+    auto * kv = scratch + 64;
+    const int words = 2 * a.kv.nkv * Q4_ATTNPF_HD;
+    const int bitmap = (a.kv.n_ctx + 127) / 128;
+    unsigned * used = nullptr;
+    float2 * stats = nullptr;
+    if (cells < a.kv.n_ctx) {
+        const int64_t extra = 4LL * a.seq.T_cap * a.nh + 2LL * bitmap;
+        const int window = int((int64_t(cells) * words - extra) / words / 1024) * 1024;
+        if (window > 0) {
+            cells = window;
+            stats = reinterpret_cast<float2 *>(kv + int64_t(cells) * words);
+            used = reinterpret_cast<unsigned *>(stats + int64_t(a.seq.T_cap) * a.nh);
+            Q4G_CHECK(Q4G(MemsetAsync)(used, 0, bitmap * sizeof(unsigned), s));
+        }
+    }
+    Q4G_CHECK(Q4G(MemsetAsync)(fallback, 0, sizeof(int), s));
+    Q4_LAUNCH(q4k_pf_validate, dim3((unsigned) a.seq.T_cap), dim3(128u), 0, s, a, cells, fallback, used);
+    Q4G_CHECK(Q4G(GetLastError)());
+    q4g_attn(s, a);
+    const unsigned heads = (unsigned) a.kv.nkv;
+    const unsigned qblks = (unsigned) ((a.seq.T_cap + Q4_ATTNPF_BQ - 1) / Q4_ATTNPF_BQ + 1);
+    const size_t lds = q4k_attn_pf_lds<false, false>();
+    for (int first = 0; first < a.kv.n_ctx; first += cells) {
+        unpack<false>(s, a, kv, cells, a.kv.k_bits, first, used);
+        unpack<true>(s, a, kv + int64_t(cells) * words / 2, cells, a.kv.v_bits, first, used);
+        Q4_LAUNCH(q4k_attn_pf_packed_entry, dim3(qblks, heads, 1u), dim3((unsigned) Q4_ATTNPF_NT), lds, s, a, kv,
+                  cells, first, stats);
+        Q4G_CHECK(Q4G(GetLastError)());
+        if (!used) break;
+    }
+    return true;
+#else
+    (void) s;
+    (void) in;
+    (void) scratch;
+    (void) cells;
+    return false;
+#endif
 }
 #endif
 
@@ -236,7 +295,8 @@ void q4g_attn_pf(q4g_stream_t s, const q4a_attn & a, bool kernels2, uint16_t * k
     if (a.kv.kv_type == q4a_kv_f32) {
         auto *       k   = &q4k_attn_pf_entry<Q4_ATTNPF_NT, true, false>;
         const size_t lds = q4k_attn_pf_lds<true, false>();
-        Q4_LAUNCH(k, dim3(n_qblk, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT), lds, s, a, false);
+        Q4_LAUNCH(k, dim3(n_qblk, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT), lds, s, a, false,
+                  nullptr, 0);
     } else if (kernels2) {
         bool skip_dense = false;
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
@@ -275,13 +335,43 @@ void q4g_attn_pf(q4g_stream_t s, const q4a_attn & a, bool kernels2, uint16_t * k
         (void) kv_f16_cap_cells;
         (void) n_cu;
 #endif
+        const uint16_t * hip_pre_kv   = nullptr;
+        int32_t          hip_pre_caps = 0;
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        if (kv_f16 != nullptr && kv_f16_cap_cells > 0 &&
+            (a.kv.kv_type == q4a_kv_q8_0 || a.kv.kv_type == q4a_kv_f16)) {
+            const int32_t  max_blks = (kv_f16_cap_cells + 15) / 16;
+            const int32_t  target_b = n_cu > 0 ? n_cu * 4 : 256;
+            const unsigned gx       = (unsigned) (max_blks < target_b ? max_blks : target_b);
+            Q4_LAUNCH(q4k_attn_pf_deq_kv_entry, dim3(gx, (unsigned) a.kv.nkv, 1u),
+                      dim3((unsigned) Q4_ATTNPF_NT), 0u, s, a, kv_f16, kv_f16_cap_cells, (int32_t) gx);
+            hip_pre_kv   = kv_f16;
+            hip_pre_caps = kv_f16_cap_cells;
+        }
+#endif
         auto *       k   = &q4k_attn_pf_entry<Q4_ATTNPF_NT, false, true>;
         const size_t lds = q4k_attn_pf_lds<false, true>();
-        Q4_LAUNCH(k, dim3(n_qblk, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT), lds, s, a, skip_dense);
+        Q4_LAUNCH(k, dim3(n_qblk, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT), lds, s, a, skip_dense,
+                  hip_pre_kv, hip_pre_caps);
     } else {
+        const uint16_t * hip_pre_kv   = nullptr;
+        int32_t          hip_pre_caps = 0;
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        if (kv_f16 != nullptr && kv_f16_cap_cells > 0 &&
+            (a.kv.kv_type == q4a_kv_q8_0 || a.kv.kv_type == q4a_kv_f16)) {
+            const int32_t  max_blks = (kv_f16_cap_cells + 15) / 16;
+            const int32_t  target_b = n_cu > 0 ? n_cu * 4 : 256;
+            const unsigned gx       = (unsigned) (max_blks < target_b ? max_blks : target_b);
+            Q4_LAUNCH(q4k_attn_pf_deq_kv_entry, dim3(gx, (unsigned) a.kv.nkv, 1u),
+                      dim3((unsigned) Q4_ATTNPF_NT), 0u, s, a, kv_f16, kv_f16_cap_cells, (int32_t) gx);
+            hip_pre_kv   = kv_f16;
+            hip_pre_caps = kv_f16_cap_cells;
+        }
+#endif
         auto *       k   = &q4k_attn_pf_entry<Q4_ATTNPF_NT, false, false>;
         const size_t lds = q4k_attn_pf_lds<false, false>();
-        Q4_LAUNCH(k, dim3(n_qblk, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT), lds, s, a, false);
+        Q4_LAUNCH(k, dim3(n_qblk, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT), lds, s, a, false,
+                  hip_pre_kv, hip_pre_caps);
     }
     Q4G_CHECK(Q4G(GetLastError)());
 }
@@ -341,6 +431,8 @@ void q4g_attn_pf_check() {
         q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, true, false>, Q4_ATTNPF_NT, "q4k_attn_pf<256, true, false>");
         q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false, false>, Q4_ATTNPF_NT, "q4k_attn_pf<256, false, false>");
         q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false, true>, Q4_ATTNPF_NT, "q4k_attn_pf<256, false, true>");
+        q4g_check_kernel(&q4k_attn_pf_deq_kv_entry, Q4_ATTNPF_NT, "q4k_attn_pf_deq_kv");
+        q4g_check_kernel(&q4k_attn_pf_packed_entry, Q4_ATTNPF_NT, "q4k_attn_pf_packed");
     }
 #endif
 }

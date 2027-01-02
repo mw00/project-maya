@@ -34,6 +34,64 @@ Q4_HD size_t q4k_exl3f_tile_bytes(uint32_t bits_x2) {
     return 4u + (size_t) bits_x2 * 16u;
 }
 
+Q4_DEV uint32_t q4k_exl3_ldg_u32(const uint32_t *p) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+Q4_DEV float q4k_exl3_ldg_f32(const float *p) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+Q4_DEV float4 q4k_exl3_ldg_f4(const float4 *p) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// #2008: Coherent 256-bit global load on Blackwell (sm_120+) for 32-byte aligned pre-rotated
+// activation tiles (emits LDG.E.ENL2.256, halving load instructions vs 2x float4).
+Q4_DEV void q4k_exl3_ld256_u32(const void *p, uint4 &lo, uint4 &hi) {
+    asm volatile("ld.global.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(p));
+}
+#endif
+
+Q4_DEV void q4k_exl3_load_f32x8(const float *p, float4 &lo, float4 &hi) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if (((uintptr_t) p & 31u) == 0u) {
+        uint4 u0, u1;
+        q4k_exl3_ld256_u32(p, u0, u1);
+        lo.x = __uint_as_float(u0.x); lo.y = __uint_as_float(u0.y);
+        lo.z = __uint_as_float(u0.z); lo.w = __uint_as_float(u0.w);
+        hi.x = __uint_as_float(u1.x); hi.y = __uint_as_float(u1.y);
+        hi.z = __uint_as_float(u1.z); hi.w = __uint_as_float(u1.w);
+        return;
+    }
+#endif
+    if (((uintptr_t) p & 15u) == 0u) {
+        lo = q4k_exl3_ldg_f4(reinterpret_cast<const float4 *>(p));
+        hi = q4k_exl3_ldg_f4(reinterpret_cast<const float4 *>(p + 4));
+    } else {
+        lo.x = q4k_exl3_ldg_f32(p + 0); lo.y = q4k_exl3_ldg_f32(p + 1);
+        lo.z = q4k_exl3_ldg_f32(p + 2); lo.w = q4k_exl3_ldg_f32(p + 3);
+        hi.x = q4k_exl3_ldg_f32(p + 4); hi.y = q4k_exl3_ldg_f32(p + 5);
+        hi.z = q4k_exl3_ldg_f32(p + 6); hi.w = q4k_exl3_ldg_f32(p + 7);
+    }
+}
+
 Q4_DEV uint32_t q4k_exl3f_read_bits(const uint8_t *bits, uint32_t bit_off, uint32_t width) {
     const uint32_t bp    = bit_off >> 3;
     const uint32_t shift = bit_off & 7u;
@@ -189,10 +247,9 @@ Q4_DEV void q4k_exl3_fast_gemv_plain(const q4_item & it, unsigned char * /*lds*/
                     if ((uint32_t) t < n_tok) {
                         const float * xr0 = x_base + (size_t) t * (size_t) a.n_in + x0;
                         const float * xr1 = x_base + (size_t) t * (size_t) a.n_in + x1;
-                        const float4 v0a = *reinterpret_cast<const float4 *>(xr0);
-                        const float4 v0b = *reinterpret_cast<const float4 *>(xr0 + 4);
-                        const float4 v1a = *reinterpret_cast<const float4 *>(xr1);
-                        const float4 v1b = *reinterpret_cast<const float4 *>(xr1 + 4);
+                        float4 v0a, v0b, v1a, v1b;
+                        q4k_exl3_load_f32x8(xr0, v0a, v0b);
+                        q4k_exl3_load_f32x8(xr1, v1a, v1b);
                         float s = ((float) ((w0 >> 0)  & 15u) - 7.5f) * v0a.x
                                 + ((float) ((w0 >> 4)  & 15u) - 7.5f) * v0a.y
                                 + ((float) ((w0 >> 8)  & 15u) - 7.5f) * v0a.z
@@ -235,10 +292,9 @@ Q4_DEV void q4k_exl3_fast_gemv_plain(const q4_item & it, unsigned char * /*lds*/
                     if ((uint32_t) t < n_tok) {
                         const float * xr0 = x_base + (size_t) t * (size_t) a.n_in + x0;
                         const float * xr1 = x_base + (size_t) t * (size_t) a.n_in + x1;
-                        const float4 v0a = *reinterpret_cast<const float4 *>(xr0);
-                        const float4 v0b = *reinterpret_cast<const float4 *>(xr0 + 4);
-                        const float4 v1a = *reinterpret_cast<const float4 *>(xr1);
-                        const float4 v1b = *reinterpret_cast<const float4 *>(xr1 + 4);
+                        float4 v0a, v0b, v1a, v1b;
+                        q4k_exl3_load_f32x8(xr0, v0a, v0b);
+                        q4k_exl3_load_f32x8(xr1, v1a, v1b);
                         const float s3 = ((float) ((bits3 >> 0)  & 7u) - 3.5f) * v0a.x
                                        + ((float) ((bits3 >> 3)  & 7u) - 3.5f) * v0a.y
                                        + ((float) ((bits3 >> 6)  & 7u) - 3.5f) * v0a.z
@@ -406,14 +462,6 @@ struct q4a_exl3_trellis {
     uint32_t         mode       = 0u;       // had128: 0=pre(suh+Had128+f16), 1=post(Had128+svh), 2=post+accum
     float            alpha      = 1.0f;     // post scale or accumulate weight
 };
-
-Q4_DEV uint32_t q4k_exl3_ldg_u32(const uint32_t *p) {
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    return __ldg(p);
-#else
-    return *p;
-#endif
-}
 
 Q4_DEV uint32_t q4k_exl3_fshr(uint32_t lo_w, uint32_t hi_w, uint32_t sh) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
@@ -734,10 +782,22 @@ Q4_DEV void q4k_exl3_trellis_gemv_warp_core(const q4_item & it, float * s_red,
             const uint32_t tg = t0 + (uint32_t) bt;
             if (tg < T) {
                 const float * xp = x_in + (size_t) tg * (size_t) K + k_off;
-                x0[bt] = xp[r0];
-                x1[bt] = xp[r1];
-                x8[bt] = xp[r8];
-                x9[bt] = xp[r9];
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+                if (((uintptr_t) xp & 7u) == 0u) {
+                    const float2 p0 = __ldg(reinterpret_cast<const float2 *>(xp + r0));
+                    const float2 p8 = __ldg(reinterpret_cast<const float2 *>(xp + r8));
+                    x0[bt] = p0.x;
+                    x1[bt] = p0.y;
+                    x8[bt] = p8.x;
+                    x9[bt] = p8.y;
+                } else
+#endif
+                {
+                    x0[bt] = q4k_exl3_ldg_f32(xp + r0);
+                    x1[bt] = q4k_exl3_ldg_f32(xp + r1);
+                    x8[bt] = q4k_exl3_ldg_f32(xp + r8);
+                    x9[bt] = q4k_exl3_ldg_f32(xp + r9);
+                }
             } else {
                 x0[bt] = 0.0f;
                 x1[bt] = 0.0f;
@@ -960,25 +1020,48 @@ Q4_DEV void q4k_exl3_trellis_mm_tc(const q4_item & it, unsigned char * lds, cons
         wm::fill_fragment(c1, 0.0f);
 
         for (uint32_t ks = 0; ks < K_tiles; ks += 2u) {
-            // 1. Vectorized float4 -> half2 load of 64x32 activations into s_x[64][40].
-            const size_t k_off = (size_t) (ks << 4) + (size_t) x_col4;
-            if (tg0 < a.T) {
-                const float4 v0 = *reinterpret_cast<const float4 *>(a.x + (size_t) tg0 * (size_t) a.K + k_off);
-                uint16_t * dp0  = s_x + x_row0 * 40u + x_col4;
-                dp0[0] = q4_f32_to_f16(v0.x); dp0[1] = q4_f32_to_f16(v0.y);
-                dp0[2] = q4_f32_to_f16(v0.z); dp0[3] = q4_f32_to_f16(v0.w);
-            } else {
-                uint16_t * dp0 = s_x + x_row0 * 40u + x_col4;
-                dp0[0] = 0u; dp0[1] = 0u; dp0[2] = 0u; dp0[3] = 0u;
-            }
-            if (tg1 < a.T) {
-                const float4 v1 = *reinterpret_cast<const float4 *>(a.x + (size_t) tg1 * (size_t) a.K + k_off);
-                uint16_t * dp1  = s_x + x_row1 * 40u + x_col4;
-                dp1[0] = q4_f32_to_f16(v1.x); dp1[1] = q4_f32_to_f16(v1.y);
-                dp1[2] = q4_f32_to_f16(v1.z); dp1[3] = q4_f32_to_f16(v1.w);
-            } else {
-                uint16_t * dp1 = s_x + x_row1 * 40u + x_col4;
-                dp1[0] = 0u; dp1[1] = 0u; dp1[2] = 0u; dp1[3] = 0u;
+            // 1. Vectorized load of 64x32 pre-rotated FP32 activations into s_x[64][40]:
+            //    on sm_120+ uses 256-bit ld.global.v8.u32 (1 load/thread across all 64 rows x 32 cols).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+            if (((uintptr_t) a.x & 31u) == 0u && (a.K & 7u) == 0u) {
+                const uint32_t x_row8 = tid >> 2;         // 0..63
+                const uint32_t x_col8 = (tid & 3u) << 3;  // 0, 8, 16, 24
+                const uint32_t tg8    = t0 + x_row8;
+                const size_t   k_off8 = (size_t) (ks << 4) + (size_t) x_col8;
+                uint16_t *     dp     = s_x + x_row8 * 40u + x_col8;
+                if (tg8 < a.T) {
+                    uint4 u0, u1;
+                    q4k_exl3_ld256_u32(a.x + (size_t) tg8 * (size_t) a.K + k_off8, u0, u1);
+                    dp[0] = q4_f32_to_f16(q4_as_f32(u0.x)); dp[1] = q4_f32_to_f16(q4_as_f32(u0.y));
+                    dp[2] = q4_f32_to_f16(q4_as_f32(u0.z)); dp[3] = q4_f32_to_f16(q4_as_f32(u0.w));
+                    dp[4] = q4_f32_to_f16(q4_as_f32(u1.x)); dp[5] = q4_f32_to_f16(q4_as_f32(u1.y));
+                    dp[6] = q4_f32_to_f16(q4_as_f32(u1.z)); dp[7] = q4_f32_to_f16(q4_as_f32(u1.w));
+                } else {
+                    dp[0] = 0u; dp[1] = 0u; dp[2] = 0u; dp[3] = 0u;
+                    dp[4] = 0u; dp[5] = 0u; dp[6] = 0u; dp[7] = 0u;
+                }
+            } else
+#endif
+            {
+                const size_t k_off = (size_t) (ks << 4) + (size_t) x_col4;
+                if (tg0 < a.T) {
+                    const float4 v0 = q4k_exl3_ldg_f4(reinterpret_cast<const float4 *>(a.x + (size_t) tg0 * (size_t) a.K + k_off));
+                    uint16_t * dp0  = s_x + x_row0 * 40u + x_col4;
+                    dp0[0] = q4_f32_to_f16(v0.x); dp0[1] = q4_f32_to_f16(v0.y);
+                    dp0[2] = q4_f32_to_f16(v0.z); dp0[3] = q4_f32_to_f16(v0.w);
+                } else {
+                    uint16_t * dp0 = s_x + x_row0 * 40u + x_col4;
+                    dp0[0] = 0u; dp0[1] = 0u; dp0[2] = 0u; dp0[3] = 0u;
+                }
+                if (tg1 < a.T) {
+                    const float4 v1 = q4k_exl3_ldg_f4(reinterpret_cast<const float4 *>(a.x + (size_t) tg1 * (size_t) a.K + k_off));
+                    uint16_t * dp1  = s_x + x_row1 * 40u + x_col4;
+                    dp1[0] = q4_f32_to_f16(v1.x); dp1[1] = q4_f32_to_f16(v1.y);
+                    dp1[2] = q4_f32_to_f16(v1.z); dp1[3] = q4_f32_to_f16(v1.w);
+                } else {
+                    uint16_t * dp1 = s_x + x_row1 * 40u + x_col4;
+                    dp1[0] = 0u; dp1[1] = 0u; dp1[2] = 0u; dp1[3] = 0u;
+                }
             }
 
             // 2. Warp-direct trellis load & decode (1 tile per warp, ZERO s_tr LDS, ZERO extra sync!).
@@ -1082,13 +1165,37 @@ Q4_DEV void q4k_exl3_trellis_mm_tc(const q4_item & it, unsigned char * lds, cons
     const uint32_t tr_wi = tid & 63u; // 0..63
 
     for (uint32_t ks = 0; ks < K_tiles; ++ks) {
-        const uint32_t x_t0 = tid >> 4;
-        const uint32_t x_k  = tid & 15u;
-        const uint32_t tg0  = t0 + x_t0;
-        const uint32_t tg1  = t0 + x_t0 + 16u;
-        const size_t   koff = (size_t) (ks << 4) + (size_t) x_k;
-        s_x[x_t0 * 24u + x_k]         = (tg0 < a.T) ? q4_f32_to_f16(a.x[(size_t) tg0 * (size_t) a.K + koff]) : 0u;
-        s_x[(x_t0 + 16u) * 24u + x_k] = (tg1 < a.T) ? q4_f32_to_f16(a.x[(size_t) tg1 * (size_t) a.K + koff]) : 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        if (((uintptr_t) a.x & 31u) == 0u && (a.K & 7u) == 0u) {
+            if (tid < 64u) {
+                const uint32_t r8   = tid >> 1;          // 0..31
+                const uint32_t c8   = (tid & 1u) << 3;   // 0, 8
+                const uint32_t tg8  = t0 + r8;
+                const size_t   koff = (size_t) (ks << 4) + (size_t) c8;
+                uint16_t *     dp   = s_x + r8 * 24u + c8;
+                if (tg8 < a.T) {
+                    uint4 u0, u1;
+                    q4k_exl3_ld256_u32(a.x + (size_t) tg8 * (size_t) a.K + koff, u0, u1);
+                    dp[0] = q4_f32_to_f16(q4_as_f32(u0.x)); dp[1] = q4_f32_to_f16(q4_as_f32(u0.y));
+                    dp[2] = q4_f32_to_f16(q4_as_f32(u0.z)); dp[3] = q4_f32_to_f16(q4_as_f32(u0.w));
+                    dp[4] = q4_f32_to_f16(q4_as_f32(u1.x)); dp[5] = q4_f32_to_f16(q4_as_f32(u1.y));
+                    dp[6] = q4_f32_to_f16(q4_as_f32(u1.z)); dp[7] = q4_f32_to_f16(q4_as_f32(u1.w));
+                } else {
+                    dp[0] = 0u; dp[1] = 0u; dp[2] = 0u; dp[3] = 0u;
+                    dp[4] = 0u; dp[5] = 0u; dp[6] = 0u; dp[7] = 0u;
+                }
+            }
+        } else
+#endif
+        {
+            const uint32_t x_t0 = tid >> 4;
+            const uint32_t x_k  = tid & 15u;
+            const uint32_t tg0  = t0 + x_t0;
+            const uint32_t tg1  = t0 + x_t0 + 16u;
+            const size_t   koff = (size_t) (ks << 4) + (size_t) x_k;
+            s_x[x_t0 * 24u + x_k]         = (tg0 < a.T) ? q4_f32_to_f16(q4k_exl3_ldg_f32(a.x + (size_t) tg0 * (size_t) a.K + koff)) : 0u;
+            s_x[(x_t0 + 16u) * 24u + x_k] = (tg1 < a.T) ? q4_f32_to_f16(q4k_exl3_ldg_f32(a.x + (size_t) tg1 * (size_t) a.K + koff)) : 0u;
+        }
 
         const uint32_t tc_l = tc_base + tr_ti;
         if (tr_wi < W && tc_l < N_tiles) {
@@ -1207,9 +1314,33 @@ Q4_DEV void q4k_exl3_trellis_mm_tc16_core(const q4_item & it, unsigned char * ld
     const uint32_t * tr_col   = trellis + (size_t) tc_l * (size_t) W;
 
     for (uint32_t ks = 0; ks < K_tiles; ++ks) {
-        const size_t koff = (size_t) (ks << 4) + (size_t) x_k;
-        s_x[x_t0 * 24u + x_k]        = (tg0 < T) ? q4_f32_to_f16(x_in[(size_t) tg0 * (size_t) K + koff]) : 0u;
-        s_x[(x_t0 + 8u) * 24u + x_k] = (tg1 < T) ? q4_f32_to_f16(x_in[(size_t) tg1 * (size_t) K + koff]) : 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        if (((uintptr_t) x_in & 31u) == 0u && (K & 7u) == 0u) {
+            if (tid < 32u) {
+                const uint32_t r8   = tid >> 1;         // 0..15
+                const uint32_t c8   = (tid & 1u) << 3;  // 0, 8
+                const uint32_t tg8  = t0 + r8;
+                const size_t   koff = (size_t) (ks << 4) + (size_t) c8;
+                uint16_t *     dp   = s_x + r8 * 24u + c8;
+                if (tg8 < T) {
+                    uint4 u0, u1;
+                    q4k_exl3_ld256_u32(x_in + (size_t) tg8 * (size_t) K + koff, u0, u1);
+                    dp[0] = q4_f32_to_f16(q4_as_f32(u0.x)); dp[1] = q4_f32_to_f16(q4_as_f32(u0.y));
+                    dp[2] = q4_f32_to_f16(q4_as_f32(u0.z)); dp[3] = q4_f32_to_f16(q4_as_f32(u0.w));
+                    dp[4] = q4_f32_to_f16(q4_as_f32(u1.x)); dp[5] = q4_f32_to_f16(q4_as_f32(u1.y));
+                    dp[6] = q4_f32_to_f16(q4_as_f32(u1.z)); dp[7] = q4_f32_to_f16(q4_as_f32(u1.w));
+                } else {
+                    dp[0] = 0u; dp[1] = 0u; dp[2] = 0u; dp[3] = 0u;
+                    dp[4] = 0u; dp[5] = 0u; dp[6] = 0u; dp[7] = 0u;
+                }
+            }
+        } else
+#endif
+        {
+            const size_t koff = (size_t) (ks << 4) + (size_t) x_k;
+            s_x[x_t0 * 24u + x_k]        = (tg0 < T) ? q4_f32_to_f16(q4k_exl3_ldg_f32(x_in + (size_t) tg0 * (size_t) K + koff)) : 0u;
+            s_x[(x_t0 + 8u) * 24u + x_k] = (tg1 < T) ? q4_f32_to_f16(q4k_exl3_ldg_f32(x_in + (size_t) tg1 * (size_t) K + koff)) : 0u;
+        }
 
         uint32_t cur_lo = 0u, cur_hi = 0u;
         if (tc_l < N_tiles) {

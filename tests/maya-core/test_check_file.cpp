@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/test-runner.md
 // Project Maya - qwen4moe
 //
 // Tests for maya-core --check-file (maya-core/q4_check.cpp, plan step 8.0).
@@ -1049,6 +1051,129 @@ int main(int argc, char ** argv) {
         CHECK(c2.str().find("an n-gram table (Q5_1) replacing the model's") != std::string::npos);
         std::ostringstream w;
         CHECK(qc::main_check_file({"--check-file", "--manifest", T + "nothing.json", "x.gguf"}, w, e) == qc::k_unreadable);
+    }
+
+    // 9. DeepSeek-V4.1 vision/vision.json + vision.bin companion validation in verify_local_model_files
+    {
+        const fs::path vroot = fs::path(tmp) / "ds4_vision_check";
+        const fs::path model_dir = vroot / "UD-IQ1_M";
+        const fs::path in_vis_dir = vroot / "vision";
+        const fs::path ext_vis_dir = fs::path(tmp) / "ds4_ext_vision";
+        std::error_code vec;
+        fs::create_directories(model_dir, vec);
+        fs::create_directories(in_vis_dir, vec);
+        fs::create_directories(ext_vis_dir, vec);
+
+        // Minimal valid model GGUF in UD-IQ1_M/
+        const stub base = S.get("UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+        stub solo = base;
+        solo.drop_key("split.no");
+        solo.drop_key("split.count");
+        solo.drop_key("split.tensors.count");
+        const fs::path model_p = model_dir / "ds4-test.gguf";
+        write_file(model_p.string(), solo.bytes_of());
+
+        // Minimal valid vision.json + vision.bin
+        const int64_t D = 16, I = 32, P = 2, M = 3, O = 24;
+        std::vector<uint8_t> vbin;
+        std::ostringstream tarr;
+        bool first_t = true;
+        auto add_vt = [&](const std::string & name, std::initializer_list<int64_t> shape) {
+            uint64_t n = 1;
+            for (int64_t d : shape) n *= static_cast<uint64_t>(d);
+            const uint64_t nb = n * 2u;
+            const uint64_t off = vbin.size();
+            vbin.resize(static_cast<size_t>(off + nb), 0x11u);
+            const size_t pad = (256u - (vbin.size() % 256u)) % 256u;
+            vbin.resize(vbin.size() + pad, 0u);
+            if (!first_t) tarr << ",";
+            first_t = false;
+            tarr << "[\"" << name << "\",\"BF16\"," << off << "," << nb << ",[";
+            size_t di = 0;
+            for (int64_t d : shape) {
+                if (di++) tarr << ",";
+                tarr << d;
+            }
+            tarr << "]]";
+        };
+        add_vt("aligner.w1.bias", {O});
+        add_vt("aligner.w1.weight", {O, D * M * M});
+        add_vt("aligner.w2.bias", {O});
+        add_vt("aligner.w2.weight", {O, O});
+        add_vt("vision.blocks.0.norm1.weight", {D});
+        add_vt("vision.blocks.0.norm2.weight", {D});
+        add_vt("vision.blocks.0.attn.wqkv.weight", {3 * D, D});
+        add_vt("vision.blocks.0.attn.wqkv.bias", {3 * D});
+        add_vt("vision.blocks.0.attn.wo.weight", {D, D});
+        add_vt("vision.blocks.0.attn.wo.bias", {D});
+        add_vt("vision.blocks.0.mlp.w1.weight", {2 * I, D});
+        add_vt("vision.blocks.0.mlp.w2.weight", {D, I});
+        add_vt("vision.norm.weight", {D});
+        add_vt("vision.patch_embed.proj.bias", {D});
+        add_vt("vision.patch_embed.proj.weight", {D, 3 * P * P});
+        add_vt("image_newline", {O});
+
+        const std::string vj_ok =
+            "{\"from\":\"test\",\"config\":{"
+            "\"vision.num_hidden_layers\":1,\"vision.hidden_size\":16,"
+            "\"vision.num_attention_heads\":2,\"vision.intermediate_size\":32,"
+            "\"vision.patch_size\":2,\"vision.downsample_ratio\":3,"
+            "\"vision.rope_theta\":10000,\"vision.max_image_tokens\":256,"
+            "\"image_token_id\":129264},\"tensors\":[" + tarr.str() + "]}";
+        const std::string vbin_str(reinterpret_cast<const char *>(vbin.data()), vbin.size());
+
+        // 9a. Valid in-root <pkg>/vision/vision.json + vision.bin
+        write_file((in_vis_dir / "vision.json").string(), vj_ok);
+        write_file((in_vis_dir / "vision.bin").string(), vbin_str);
+        {
+            const auto vs = qc::verify_local_model_files(
+                model_p.string(), {}, "", "", (in_vis_dir / "vision.json").string(), "ds4", "local", "", false, false);
+            CHECK(vs.ok);
+        }
+
+        // 9b. Valid external vision/vision.json + vision.bin
+        write_file((ext_vis_dir / "vision.json").string(), vj_ok);
+        write_file((ext_vis_dir / "vision.bin").string(), vbin_str);
+        {
+            const auto vs = qc::verify_local_model_files(
+                model_p.string(), {}, "", "", (ext_vis_dir / "vision.json").string(), "ds4", "local", "", false, false);
+            CHECK(vs.ok);
+        }
+
+        // 9c. External arbitrary JSON, malformed JSON, wrong filename, missing vision.bin, OOB offset MUST fail
+        {
+            const fs::path bad_dir = fs::path(tmp) / "ds4_ext_bad_json";
+            fs::create_directories(bad_dir, vec);
+            write_file((bad_dir / "vision.bin").string(), vbin_str);
+            write_file((bad_dir / "vision.json").string(), "{\"hello\":\"world\"}");
+            const auto v1 = qc::verify_local_model_files(
+                model_p.string(), {}, "", "", (bad_dir / "vision.json").string(), "ds4", "local", "", false, false);
+            CHECK(!v1.ok);
+
+            write_file((bad_dir / "vision.json").string(), "{malformed");
+            const auto v2 = qc::verify_local_model_files(
+                model_p.string(), {}, "", "", (bad_dir / "vision.json").string(), "ds4", "local", "", false, false);
+            CHECK(!v2.ok);
+
+            write_file((bad_dir / "other.json").string(), vj_ok);
+            const auto v3 = qc::verify_local_model_files(
+                model_p.string(), {}, "", "", (bad_dir / "other.json").string(), "ds4", "local", "", false, false);
+            CHECK(!v3.ok);
+
+            // Truncated vision.bin -> OOB offset rejected
+            write_file((bad_dir / "vision.json").string(), vj_ok);
+            write_file((bad_dir / "vision.bin").string(), vbin_str.substr(0, 64));
+            const auto v4 = qc::verify_local_model_files(
+                model_p.string(), {}, "", "", (bad_dir / "vision.json").string(), "ds4", "local", "", false, false);
+            CHECK(!v4.ok);
+
+            // Missing sibling vision.bin -> rejected
+            fs::remove(bad_dir / "vision.bin", vec);
+            const auto v5 = qc::verify_local_model_files(
+                model_p.string(), {}, "", "", (bad_dir / "vision.json").string(), "ds4", "local", "", false, false);
+            CHECK(!v5.ok);
+        }
+        std::printf("test_check_file: ds4 vision.json companion checks passed\n");
     }
 
     std::error_code ec;

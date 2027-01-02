@@ -243,8 +243,18 @@ export function modelLogo(name) {
   const p = name && name !== "maya" && familyProfile(name);
   return p ? {src: p.logo, mono: p.id === "glm53"} : null;
 }
-export function modelName(id) {
-  return id && id !== "maya" ? familyProfile(id).label : "Maya";
+const SHORT_LABELS = {
+  qwen4moe: "Qwen4-35B",
+  ik2: "Inkling 2",
+  nemochonk: "Mistral 5",
+  glm53: "GLM-5.3",
+  ds4: "DeepSeek V4.1",
+  hy4: "Hy4.1-Flash",
+};
+export function modelName(id, short = false) {
+  if (!id || id === "maya") return "Maya";
+  const p = familyProfile(id);
+  return short && SHORT_LABELS[p.id] ? SHORT_LABELS[p.id] : p.label;
 }
 
 // The chat API takes an effort name, including none for Off.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/modules.md
 // Project Maya - Maya-Core
 //
 // The compute backend: what the engine process (q4_serve, q4_main) asks of whatever holds the model and runs its
@@ -262,6 +264,10 @@ class backend {
         dev_out = 0;
         return nullptr;
     }
+#if defined(_WIN32)
+    // Synchronous worker-thread Windows WDDM Runtime D0 idle keepalive hook (no-op on CPU/non-HIP).
+    virtual void                 win_idle_keepalive() {}
+#endif
 
     // --- sequences ----------------------------------------------------------------------------------------------
     // A new empty sequence, its id. Throws when n_seq_max sequences exist.

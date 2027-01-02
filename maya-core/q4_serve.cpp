@@ -7,6 +7,7 @@
 
 #include "src/exec/parallel_batch.h"
 #include "src/exec/program.h"
+#include "src/exec/runtime_policy.h"
 #include "src/exec/state_tx_guards.h"
 #include "q4_serve.h"
 
@@ -1063,6 +1064,30 @@ struct channel {
         return true;
     }
 
+#if defined(_WIN32)
+    template <class IdleFn>
+    bool pop_with_idle(item & it, int idle_ms, IdleFn && on_idle) {
+        if (idle_ms <= 0) {
+            return pop(it);
+        }
+        std::unique_lock<std::mutex> lk(m);
+        while (q.empty() && !ended) {
+            if (cv.wait_for(lk, std::chrono::milliseconds(idle_ms), [&] { return !q.empty() || ended; })) {
+                break;
+            }
+            lk.unlock();
+            on_idle();
+            lk.lock();
+        }
+        if (q.empty()) {
+            return false;
+        }
+        it = std::move(q.front());
+        q.pop_front();
+        return true;
+    }
+#endif
+
     // Several conversations: the worker takes what waits without blocking while a conversation runs.
     bool try_pop(item & it) {
         std::lock_guard<std::mutex> lk(m);
@@ -1906,6 +1931,7 @@ struct serve_session::impl {
         enum class ph : uint8_t { free, prompt, decode } ph = ph::free;
         bool    prepared = false;           // cv.prepare has run
         int64_t n = 0, n_gen = 0, reused = 0, read = 0, off = 0;  // prompt length, written, reused, read, read here
+        int64_t eff_prefill_chunk = 0;  // adaptive prefill sub-chunk size (0: use opt.prefill_chunk)
         double  prompt_ms = 0.0, decode_ms = 0.0;
         clk::time_point  t0, t_dec;
         backend_counters c0, c0_dec;
@@ -3385,6 +3411,7 @@ struct serve_session::impl {
             s.rid       = -1;
             s.ph        = mslot::ph::free;
             s.prepared  = false;
+            s.eff_prefill_chunk = 0;
             s.pending   = -1;
             s.fresh     = false;
             s.err.clear();
@@ -3583,8 +3610,10 @@ struct serve_session::impl {
         if (pc == nullptr) {
             throw error(strf("serve: the prompt's plan does not cover input %lld", (long long) off));
         }
-        const int64_t chunk = std::min<int64_t>(std::max<int64_t>(1, opt.prefill_chunk),
-                                                std::min(total - s.off, pc->at + pc->n - off));
+        const int64_t base_chunk = std::max<int64_t>(1, opt.prefill_chunk);
+        const int64_t cur_chunk =
+            (s.eff_prefill_chunk > 0) ? std::min<int64_t>(base_chunk, s.eff_prefill_chunk) : base_chunk;
+        const int64_t chunk = std::min<int64_t>(cur_chunk, std::min(total - s.off, pc->at + pc->n - off));
         const auto slot_cancel = ch->cancel_flag_for_rid(s.rid);
         append_options ao;
         ao.logits     = logits_mode::last;
@@ -3610,11 +3639,14 @@ struct serve_session::impl {
             ao.snap_at.clear();
         }
         s.logits.clear();
+        const clk::time_point t_chunk0 = clk::now();
         const append_result ar = be.append(s.cv->seq(), pin, ao);
+        const double chunk_ms  = ms_between(t_chunk0, clk::now());
+        s.eff_prefill_chunk    = maya::policy::resolve_adaptive_prefill_chunk(base_chunk, cur_chunk, chunk_ms);
         s.cv->read(s.r.ids, off, ar.n_done, ar.snaps);
         s.cv->set_image_spans(to_convo_spans(s.plan.spans));
-        if (ar.n_done != pin.n && halted_rid(s.rid) != halt::none) {
-            s.stopped_by = halted_rid(s.rid);
+        if (const halt reason = ar.n_done != pin.n ? halted_rid(s.rid) : halt::none; reason != halt::none) {
+            s.stopped_by = reason;
             s.finish     = "cancel";
             slot_end(s);
             return;
@@ -4419,6 +4451,7 @@ struct serve_session::impl {
             s.off       = 0;
             s.reused    = 0;
             s.prepared  = false;
+            s.eff_prefill_chunk = 0;
             s.prompt_ms = 0.0;
             s.decode_ms = 0.0;
             s.t0        = clk::now();
@@ -4525,7 +4558,11 @@ struct serve_session::impl {
                     return out_broken ? 1 : 0;
                 }
                 channel::item w;
+#if defined(_WIN32)
+                if (!pop_idle(w)) {
+#else
                 if (!ch->pop(w)) {
+#endif
                     return out_broken ? 1 : 0;
                 }
                 handle_item(w);
@@ -4535,12 +4572,48 @@ struct serve_session::impl {
         }
     }
 
+#if defined(_WIN32)
+    static int resolve_win_hip_keepalive_ms() noexcept {
+        if (const char * v = std::getenv("MAYA_HIP_WDDM_KEEPALIVE_MS"); v != nullptr && v[0] != '\0') {
+            char * endp = nullptr;
+            const long ms = std::strtol(v, &endp, 10);
+            if (endp != v && *endp == '\0' && ms >= 0) {
+                return (int) std::min<long>(ms, 60000L);
+            }
+        }
+        if (const char * v = std::getenv("MAYA_HIP_WDDM_KEEPALIVE_S"); v != nullptr && v[0] != '\0') {
+            char * endp = nullptr;
+            const long sec = std::strtol(v, &endp, 10);
+            if (endp != v && *endp == '\0' && sec >= 0) {
+                return (int) (std::min<long>(sec, 60L) * 1000L);
+            }
+        }
+        return 6000;
+    }
+
+    const int win_hip_keepalive_ms = resolve_win_hip_keepalive_ms();
+
+    bool pop_idle(channel::item & it) {
+        const backend_info & bi = be.info();
+        if (win_hip_keepalive_ms <= 0 || bi.gpus <= 0 || bi.name != "hip") {
+            return ch->pop(it);
+        }
+        return ch->pop_with_idle(it, win_hip_keepalive_ms, [this]() {
+            be.win_idle_keepalive();
+        });
+    }
+#endif
+
     int work() {
         if (n_par > 1) {
             return work_multi();
         }
         channel::item it;
+#if defined(_WIN32)
+        while (!out_broken && pop_idle(it)) {
+#else
         while (!out_broken && ch->pop(it)) {
+#endif
             if (it.index > 0) {
                 try {
                     if (be.vision_lend_cap() > 0) be.vision_reclaim(0);

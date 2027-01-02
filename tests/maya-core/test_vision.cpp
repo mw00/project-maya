@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/test-runner.md
 // Project Maya - qwen4moe
 // Specification: llama.cpp PR #33626 (commit c1ba741d), MIT - tools/mtmd/mtmd-image.cpp (smart_resize, the bicubic
 // resampler), tools/mtmd/mtmd-subcontext.cpp (the vision positions), tools/mtmd/mtmd.cpp (the text positions),
@@ -1244,7 +1246,259 @@ void part_mmproj() {
         std::ofstream(p) << "hello";
         CHECK(one_line(refusal([&] { q4::mmproj::load(p); })));
     }
-    std::printf("mmproj: loads; %d malformed files refused with one line\n", n_refused);
+    // GLM-5.3-Flash (glm5next / glm5-next / glm53 / glm-dsa) mmproj support
+    {
+        const int64_t gE = 32, gH = 2, gD = 16, gF = 64, gO = 48, gHm = 96, gPs = 2;
+        const int     gL = 2;
+        auto make_glm5next = [&](const std::string & proj_name) {
+            gguf_out g;
+            g.str("general.architecture", "clip");
+            g.boolean("clip.has_vision_encoder", true);
+            g.str("clip.projector_type", proj_name);
+            g.boolean("clip.use_silu", true);
+            g.u32("clip.vision.image_size", 28);
+            g.u32("clip.vision.patch_size", static_cast<uint32_t>(gPs));
+            g.u32("clip.vision.embedding_length", static_cast<uint32_t>(gE));
+            g.u32("clip.vision.feed_forward_length", static_cast<uint32_t>(gF));
+            g.u32("clip.vision.projection_dim", static_cast<uint32_t>(gO));
+            g.u32("clip.vision.block_count", static_cast<uint32_t>(gL));
+            g.u32("clip.vision.attention.head_count", static_cast<uint32_t>(gH));
+            g.f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+            g.u32("clip.vision.spatial_merge_size", 2);
+            g.f32_arr("clip.vision.image_mean", { k_mean[0], k_mean[1], k_mean[2] });
+            g.f32_arr("clip.vision.image_std", { k_std[0], k_std[1], k_std[2] });
+            g.f32("clip.vision.ffn_clamp", 10.0f);
+            g.u32("clip.vision.image_min_tokens", 16);
+            g.u32("clip.vision.image_max_tokens", 256);
+
+            g.add("v.patch_embd.weight", { gPs, gPs, 3, gE }, vecf(static_cast<size_t>(gPs * gPs * 3 * gE), 0.05f), q4::T_F16);
+            g.add("v.patch_embd.weight.1", { gPs, gPs, 3, gE }, vecf(static_cast<size_t>(gPs * gPs * 3 * gE), 0.05f), q4::T_F16);
+            g.add("v.patch_embd.bias", { gE }, vecf(static_cast<size_t>(gE), 0.0f), q4::T_F32);
+            for (int il = 0; il < gL; ++il) {
+                const std::string p = "v.blk." + std::to_string(il) + ".";
+                g.add(p + "ln1.weight", { gE }, vecf(static_cast<size_t>(gE), 1.0f), q4::T_F32);
+                g.add(p + "ln2.weight", { gE }, vecf(static_cast<size_t>(gE), 1.0f), q4::T_F32);
+                g.add(p + "attn_qkv.weight", { gE, 3 * gE }, vecf(static_cast<size_t>(gE * 3 * gE), 0.02f), q4::T_F16);
+                g.add(p + "attn_qkv.bias", { 3 * gE }, vecf(static_cast<size_t>(3 * gE), 0.0f), q4::T_F32);
+                g.add(p + "attn_q_norm.weight", { gD }, vecf(static_cast<size_t>(gD), 1.0f), q4::T_F32);
+                g.add(p + "attn_k_norm.weight", { gD }, vecf(static_cast<size_t>(gD), 1.0f), q4::T_F32);
+                g.add(p + "attn_out.weight", { gE, gE }, vecf(static_cast<size_t>(gE * gE), 0.02f), q4::T_F16);
+                g.add(p + "attn_out.bias", { gE }, vecf(static_cast<size_t>(gE), 0.0f), q4::T_F32);
+                g.add(p + "ffn_gate.weight", { gE, gF }, vecf(static_cast<size_t>(gE * gF), 0.02f), q4::T_F16);
+                g.add(p + "ffn_gate.bias", { gF }, vecf(static_cast<size_t>(gF), 0.0f), q4::T_F32);
+                g.add(p + "ffn_up.weight", { gE, gF }, vecf(static_cast<size_t>(gE * gF), 0.02f), q4::T_F16);
+                g.add(p + "ffn_up.bias", { gF }, vecf(static_cast<size_t>(gF), 0.0f), q4::T_F32);
+                g.add(p + "ffn_down.weight", { gF, gE }, vecf(static_cast<size_t>(gF * gE), 0.02f), q4::T_F16);
+                g.add(p + "ffn_down.bias", { gE }, vecf(static_cast<size_t>(gE), 0.0f), q4::T_F32);
+            }
+            g.add("v.post_ln.weight", { gE }, vecf(static_cast<size_t>(gE), 1.0f), q4::T_F32);
+            g.add("mm.patch_merger.weight", { 2, 2, gE, gO }, vecf(static_cast<size_t>(4 * gE * gO), 0.02f), q4::T_F16);
+            g.add("mm.patch_merger.bias", { gO }, vecf(static_cast<size_t>(gO), 0.0f), q4::T_F32);
+            g.add("mm.model.fc.weight", { gO, gO }, vecf(static_cast<size_t>(gO * gO), 0.02f), q4::T_F16);
+            g.add("mm.post_norm.weight", { gO }, vecf(static_cast<size_t>(gO), 1.0f), q4::T_F32);
+            g.add("mm.post_norm.bias", { gO }, vecf(static_cast<size_t>(gO), 0.0f), q4::T_F32);
+            g.add("mm.gate.weight", { gO, gHm }, vecf(static_cast<size_t>(gO * gHm), 0.02f), q4::T_F16);
+            g.add("mm.up.weight", { gO, gHm }, vecf(static_cast<size_t>(gO * gHm), 0.02f), q4::T_F16);
+            g.add("mm.down.weight", { gHm, gO }, vecf(static_cast<size_t>(gHm * gO), 0.02f), q4::T_F16);
+            return g;
+        };
+        for (const char * alias : { "glm5next", "glm5-next", "glm53", "glm-dsa" }) {
+            const std::string p = make_glm5next(alias).save(std::string("mmproj-") + alias + ".gguf");
+            q4::mmproj_options mo;
+            mo.n_embd_text = static_cast<uint32_t>(gO);
+            const auto mp = q4::mmproj::load(p, mo);
+            CHECK(mp->hp().family == q4::mmproj_family::glm4v);
+            CHECK(mp->hp().projector == alias);
+            CHECK(mp->hp().use_rms_norm && mp->hp().use_swiglu_ffn && mp->hp().use_erf_gelu);
+            CHECK(mp->hp().ffn_clamp == 10.0f);
+            CHECK(mp->hp().n_out == static_cast<uint32_t>(gO) && mp->hp().n_mm_hidden == static_cast<uint32_t>(gHm));
+            CHECK(mp->hp().image_min_pixels == 16 * 16 && mp->hp().image_max_pixels == 256 * 16);
+            CHECK(mp->w().layers.size() == static_cast<size_t>(gL));
+            CHECK(mp->w().layers[0].q_norm_w != nullptr && mp->w().layers[0].k_norm_w != nullptr);
+            CHECK(mp->w().patch_merger_w != nullptr && mp->w().patch_merger_b != nullptr);
+            CHECK(mp->w().mm_fc_w != nullptr && mp->w().mm_post_norm_w != nullptr && mp->w().mm_post_norm_b != nullptr);
+            CHECK(mp->w().mm_gate_w != nullptr && mp->w().mm_up_w != nullptr && mp->w().mm_down_w != nullptr);
+            mo.n_embd_text = static_cast<uint32_t>(gO + 16);
+            CHECK(one_line(refusal([&] { q4::mmproj::load(p, mo); })));
+        }
+    }
+
+    // DeepSeek-V4.1-Flash vision.json + sibling vision.bin -> mmproj_family::moonvit
+    {
+        const std::filesystem::path vdir = std::filesystem::path(tmp_dir()) / "ds4_vision_ok";
+        std::error_code ec;
+        std::filesystem::create_directories(vdir, ec);
+
+        const int64_t D = 16, H = 2, I = 32, P = 2, M = 3, O = 24, nL = 2;
+        std::vector<uint8_t> bin;
+        struct vj_rec {
+            std::string          name;
+            std::string          dtype;
+            uint64_t             off;
+            uint64_t             nb;
+            std::vector<int64_t> shape;
+        };
+        std::vector<vj_rec> recs;
+        auto put_t = [&](const std::string & name, const std::string & dtype, std::vector<int64_t> shape, uint8_t fill) {
+            const uint64_t elem_b = (dtype == "F32") ? 4u : 2u;
+            uint64_t n = 1;
+            for (int64_t d : shape) n *= static_cast<uint64_t>(d);
+            const uint64_t nb = n * elem_b;
+            const uint64_t off = bin.size();
+            bin.resize(static_cast<size_t>(off + nb), fill);
+            const size_t pad = (256u - (bin.size() % 256u)) % 256u;
+            bin.resize(bin.size() + pad, 0u);
+            recs.push_back({ name, dtype, off, nb, std::move(shape) });
+        };
+
+        put_t("aligner.w1.bias", "BF16", { O }, 0x11);
+        put_t("aligner.w1.weight", "BF16", { O, D * M * M }, 0x12);
+        put_t("aligner.w2.bias", "BF16", { O }, 0x13);
+        put_t("aligner.w2.weight", "F32", { O, O }, 0x14);
+        for (int64_t il = 0; il < nL; ++il) {
+            const std::string b = "vision.blocks." + std::to_string(il) + ".";
+            put_t(b + "norm1.weight", "BF16", { D }, 0x21);
+            put_t(b + "norm2.weight", "BF16", { D }, 0x22);
+            put_t(b + "attn.wqkv.weight", "BF16", { 3 * D, D }, 0x23);
+            put_t(b + "attn.wqkv.bias", "BF16", { 3 * D }, 0x24);
+            put_t(b + "attn.wo.weight", "BF16", { D, D }, 0x25);
+            put_t(b + "attn.wo.bias", "BF16", { D }, 0x26);
+            put_t(b + "mlp.w1.weight", "BF16", { 2 * I, D }, 0x27);
+            put_t(b + "mlp.w2.weight", "BF16", { D, I }, 0x28);
+        }
+        put_t("vision.norm.weight", "BF16", { D }, 0x31);
+        put_t("vision.patch_embed.proj.bias", "BF16", { D }, 0x32);
+        put_t("vision.patch_embed.proj.weight", "BF16", { D, 3 * P * P }, 0x33);
+        put_t("image_start", "BF16", { O }, 0x41);
+        put_t("image_newline", "BF16", { O }, 0x42);
+        put_t("image_end", "BF16", { O }, 0x43);
+
+        {
+            std::ofstream bf(vdir / "vision.bin", std::ios::binary);
+            bf.write(reinterpret_cast<const char *>(bin.data()), static_cast<std::streamsize>(bin.size()));
+        }
+        auto build_vj = [&](const std::vector<vj_rec> & list, const std::string & extra_cfg = "") {
+            std::ostringstream os;
+            os << "{\"from\":\"test-ds4\",\"config\":{"
+               << "\"vision.num_hidden_layers\":" << nL
+               << ",\"vision.hidden_size\":" << D
+               << ",\"vision.num_attention_heads\":" << H
+               << ",\"vision.intermediate_size\":" << I
+               << ",\"vision.patch_size\":" << P
+               << ",\"vision.rope_theta\":10000"
+               << ",\"vision.downsample_ratio\":" << M
+               << ",\"vision.max_image_tokens\":512"
+               << ",\"vision.min_pixels\":576"
+               << ",\"image_token_id\":129264"
+               << extra_cfg
+               << "},\"tensors\":[";
+            for (size_t i = 0; i < list.size(); ++i) {
+                if (i) os << ",";
+                os << "[\"" << list[i].name << "\",\"" << list[i].dtype << "\","
+                   << list[i].off << "," << list[i].nb << ",[";
+                for (size_t d = 0; d < list[i].shape.size(); ++d) {
+                    if (d) os << ",";
+                    os << list[i].shape[d];
+                }
+                os << "]]";
+            }
+            os << "]}";
+            return os.str();
+        };
+        const std::string valid_json = build_vj(recs);
+        {
+            std::ofstream jf(vdir / "vision.json", std::ios::binary);
+            jf << valid_json;
+        }
+
+        q4::mmproj_options mo;
+        mo.n_embd_text = static_cast<uint32_t>(O);
+        for (const std::string & load_arg : { (vdir / "vision.json").string(), vdir.string() }) {
+            const auto mp = q4::mmproj::load(load_arg, mo);
+            CHECK(mp->hp().family == q4::mmproj_family::moonvit);
+            CHECK(!mp->has_gguf_file());
+            CHECK(mp->hp().n_layer == static_cast<uint32_t>(nL) && mp->hp().n_embd == static_cast<uint32_t>(D));
+            CHECK(mp->hp().n_merge == static_cast<uint32_t>(M) && mp->hp().n_out == static_cast<uint32_t>(O));
+            CHECK(mp->hp().image_token_id == 129264);
+            CHECK(mp->hp().use_rms_norm && mp->hp().use_swiglu_ffn && mp->hp().use_2d_rope);
+            CHECK(mp->w().patch_w0 != nullptr && mp->w().patch_w0->data != nullptr);
+            CHECK(mp->w().mm0_w != nullptr && mp->w().mm0_w->ne[0] == D * M * M && mp->w().mm0_w->ne[1] == O);
+            CHECK(mp->w().mm2_w != nullptr && mp->w().mm2_w->type == q4::T_F32);
+            CHECK(mp->w().image_start != nullptr && mp->w().image_newline != nullptr && mp->w().image_end != nullptr);
+            CHECK(mp->w().layers.size() == static_cast<size_t>(nL));
+            CHECK(mp->w().layers[0].gate_w != nullptr && mp->w().layers[0].up_w != nullptr);
+            CHECK(mp->w().layers[0].up_w->data == mp->w().layers[0].gate_w->data + mp->w().layers[0].gate_w->nbytes);
+            CHECK(mp->weight_bytes() > 0u);
+            CHECK(mp->describe().size() == 4u);
+            CHECK(mp->type_summary().find("bf16") != std::string::npos);
+            CHECK(mp->type_summary().find("f32") != std::string::npos);
+        }
+
+        // Width mismatch refusal
+        mo.n_embd_text = static_cast<uint32_t>(O + 8);
+        CHECK(one_line(refusal([&] { q4::mmproj::load((vdir / "vision.json").string(), mo); })));
+
+        // Path traversal refusal
+        {
+            const std::filesystem::path sub = vdir / "sub";
+            std::filesystem::create_directories(sub, ec);
+            const std::string trav = sub.string() + "/../vision.json";
+            const std::string err = refusal([&] { q4::mmproj::load(trav); });
+            CHECKF(one_line(err) && err.find("..") != std::string::npos, "traversal: %s", err.c_str());
+        }
+
+        // Malformed JSON, arbitrary JSON, duplicate key, duplicate tensor, OOB offset, overlap, bad dtype, missing tensor
+        auto check_bad_vj = [&](const std::string & tag, const std::string & body, bool write_bin = true) {
+            const std::filesystem::path bd = std::filesystem::path(tmp_dir()) / ("ds4_bad_" + tag);
+            std::filesystem::create_directories(bd, ec);
+            std::filesystem::remove(bd / "vision.bin", ec);
+            if (write_bin) {
+                std::ofstream bf(bd / "vision.bin", std::ios::binary);
+                bf.write(reinterpret_cast<const char *>(bin.data()), static_cast<std::streamsize>(bin.size()));
+            }
+            {
+                std::ofstream jf(bd / "vision.json", std::ios::binary);
+                jf << body;
+            }
+            const std::string err = refusal([&] { q4::mmproj::load((bd / "vision.json").string()); });
+            CHECKF(one_line(err), "bad vision.json %s was not refused: %s", tag.c_str(), err.c_str());
+        };
+        check_bad_vj("malformed", "{not valid json");
+        check_bad_vj("arbitrary", "{\"hello\":\"world\"}");
+        check_bad_vj("dup_key", build_vj(recs, ",\"vision.patch_size\":2"));
+        check_bad_vj("missing_bin", valid_json, false);
+        {
+            auto r2 = recs;
+            r2.push_back(recs[0]);
+            check_bad_vj("dup_tensor", build_vj(r2));
+        }
+        {
+            auto r2 = recs;
+            r2[0].off = static_cast<uint64_t>(bin.size()) - 4u;
+            check_bad_vj("oob_offset", build_vj(r2));
+        }
+        {
+            auto r2 = recs;
+            r2[1].off = r2[0].off;
+            check_bad_vj("overlap", build_vj(r2));
+        }
+        {
+            auto r2 = recs;
+            r2[0].dtype = "Q4_K";
+            check_bad_vj("bad_dtype", build_vj(r2));
+        }
+        {
+            auto r2 = recs;
+            r2[0].nb += 2u;
+            check_bad_vj("bad_nbytes", build_vj(r2));
+        }
+        {
+            auto r2 = recs;
+            r2.erase(r2.begin() + 3);  // drop aligner.w2.weight
+            check_bad_vj("missing_tensor", build_vj(r2));
+        }
+    }
+    std::printf("mmproj: loads (including glm5next and ds4 vision.json); %d malformed files refused with one line\n", n_refused);
 }
 
 // =====================================================================================================================

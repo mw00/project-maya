@@ -3005,7 +3005,7 @@ Q4_DEV void q4k_ik2_attn_wmma_rdna(const q4_item & it, unsigned char * lds, cons
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU) && (defined(__GFX11__) || defined(__GFX12__))
     static_assert(NT == 128, "q4k_ik2_attn_wmma_rdna: NT == 128");
     typedef _Float16 q4ik_h16 __attribute__((ext_vector_type(16)));
-    typedef _Float16 q4ik_h8  __attribute__((ext_vector_type(8)));
+    typedef _Float16 q4ik_h8  __attribute__((ext_vector_type(8), unused));
     typedef float    q4ik_f8  __attribute__((ext_vector_type(8)));
 
     const int h      = it.bx();

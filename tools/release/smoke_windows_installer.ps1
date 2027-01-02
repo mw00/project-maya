@@ -292,28 +292,41 @@ try {
         $ChatScript = @"
 import json, os, sys, urllib.request
 from pathlib import Path
-app_dir, data_dir, model_path, is_sycl = sys.argv[1], sys.argv[2], sys.argv[3], (sys.argv[4] == "1")
+app_dir, data_dir, core_bin, model_path, is_sycl = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], (sys.argv[5] == "1")
+)
 sys.path.insert(0, app_dir)
 os.environ["MAYA_DATA_DIR"] = data_dir
+from maya_app import paths as maya_paths
 from maya_app.cli import create_unified_runtime_server
 env_overrides = None
 if is_sycl:
     from maya_app.runtime_parity import build_sycl_env
     env_overrides = build_sycl_env([0], base_env=os.environ)
-srv = create_unified_runtime_server(
-    model_path=Path(model_path),
+srv, eng, _mcp, _spec = create_unified_runtime_server(
+    core_path=Path(core_bin),
+    opts={"model_path": str(Path(model_path)), "ctx_max": 32768},
+    paths=maya_paths.resolve_paths(data_dir=data_dir),
     host="127.0.0.1",
     port=0,
-    max_context=32768,
+    base_env=env_overrides,
+    ready_timeout=180.0,
     auto_restart=False,
-    serve_web_ui=False,
+    enable_web_ui=False,
     env=env_overrides,
+    production=True,
+    require_existing_companions=False,
 )
 try:
-    srv.start(wait_ready=True, timeout=180)
-    port = srv.bound_port
+    _, port = srv.start_background()
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=180) as mresp:
+        assert mresp.status == 200, f"/v1/models HTTP {mresp.status}"
+        models_payload = json.loads(mresp.read().decode("utf-8"))
+    model_entries = models_payload.get("data") or []
+    assert model_entries and model_entries[0].get("id"), f"Missing model_id in /v1/models: {models_payload}"
+    model_id = str(model_entries[0]["id"])
     body = json.dumps({
-        "model": "local",
+        "model": model_id,
         "messages": [{"role": "user", "content": "What is 17 * 23? Answer briefly."}],
         "max_tokens": 32,
         "temperature": 0.0,
@@ -329,14 +342,17 @@ try:
         data = json.loads(resp.read().decode("utf-8"))
     content = (data["choices"][0]["message"].get("content") or "").strip()
     assert content, f"Empty chat completion: {data}"
-    print("[smoke-win] live chat HTTP 200:", repr(content))
+    print(f"[smoke-win] live chat HTTP 200 (model={model_id}):", repr(content))
 finally:
-    srv.stop()
+    try:
+        srv.stop()
+    finally:
+        eng.close()
 "@
         $ChatPy = Join-Path $ScratchDir "live_chat_smoke.py"
         [System.IO.File]::WriteAllText($ChatPy, $ChatScript, (New-Object System.Text.UTF8Encoding($false)))
         $SyclFlag = if ($IsSycl) { "1" } else { "0" }
-        & $TuiPy -B -I -X utf8 $ChatPy $AppDir $InstallDir $ModelPath $SyclFlag
+        & $TuiPy -B -I -X utf8 $ChatPy $AppDir $InstallDir $InstalledCore $ModelPath $SyclFlag
         if ($LASTEXITCODE -ne 0) {
             throw "1-turn live chat failed (exit $LASTEXITCODE)."
         }

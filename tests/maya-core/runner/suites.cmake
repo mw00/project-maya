@@ -120,7 +120,8 @@ if(Q4_BUILD_CPU_TESTS OR (UNIX AND Q4_BUILD_EMU_TESTS))
          OR stem STREQUAL "test_h32_longctx_soak" OR stem STREQUAL "test_h27_vision_live"
          OR stem STREQUAL "test_h26_ik2_coldkv_live"
          OR stem STREQUAL "test_p5b_state_tx_parallel"
-         OR stem STREQUAL "test_v202_dspark_xs2_kv_plan")
+         OR stem STREQUAL "test_v202_dspark_xs2_kv_plan"
+         OR stem STREQUAL "test_v205_wave3b_nemochonk")
         continue()
       endif()
       add_entry(q4_${stem} "${stem}.cpp")

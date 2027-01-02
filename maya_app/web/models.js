@@ -140,7 +140,7 @@ const shortGpu = (n) => (n || "").replace(/^NVIDIA /, "").replace(/^GeForce /, "
 async function watchRestart(r) {
   MS.restart = r;
   emit();
-  let down = false;
+  let sawReload = false;
   for (let i = 0; i < 450; i++) {                      // (15 minutes: a big model's first load can take a while)
     await new Promise((ok) => setTimeout(ok, 2000));
     let h = null;
@@ -148,10 +148,22 @@ async function watchRestart(r) {
       const res = await fetch("health", {cache: "no-store"});
       h = res.ok ? await res.json() : null;
     } catch (e) { h = null; }
-    if (!h) { down = true; continue; }
-    if (down && h.status === "ok") {                   // back: the page starts over with the model that runs now
-      toast("success", r.why === "switch" ? `${r.name} is running` : "Maya is back", "Reloading the page…", 3000);
-      setTimeout(() => location.reload(), 900);
+    if (!h || h.status === "reloading" || h.loaded === false) { sawReload = true; continue; }
+    if (h.reload && h.reload.state === "failed") {
+      MS.restart = null;
+      await loadHealth();
+      await loadModels();
+      emit();
+      toast("error", "The settings did not apply", h.reload.error || "the engine did not start with them", 9000);
+      return;
+    }
+    if ((sawReload || i >= 1) && h.status === "ok") {
+      MS.restart = null;
+      await loadHealth();
+      await loadModels();
+      emit();
+      toast("success", r.why === "switch" ? `${r.name} is running` : "Maya is back",
+            r.why === "settings" ? `${r.name} restarted with the new settings.` : "Model reloaded.", 4000);
       return;
     }
   }

@@ -111,9 +111,9 @@ __global__ void __launch_bounds__(256, 4) q4g_h41i_hy4_moe_gu_t1_iq2xxs_rdna_ent
     q4k_hy4_moe_gu_t1_iq2xxs_rdna_body<256>(q4_item(), a);
 }
 
-template <int NT, uint32_t TYPE, bool GROUPED = (TYPE == q4::T_IQ2_XXS)>
-__global__ void __launch_bounds__(NT, 3) q4g_h41i_hy4_moe_gu_rdna_entry(const q4a_hy4 a) {
-    q4k_hy4_moe_gu_clamp_rdna_body<NT, TYPE, GROUPED>(q4_item(), a);
+template <int NT, uint32_t TYPE, bool GROUPED = (TYPE == q4::T_IQ2_XXS), int MAX_NB = 128>
+__global__ void __launch_bounds__(NT, (!GROUPED && MAX_NB == 64) ? 4 : 3) q4g_h41i_hy4_moe_gu_rdna_entry(const q4a_hy4 a) {
+    q4k_hy4_moe_gu_clamp_rdna_body<NT, TYPE, GROUPED, MAX_NB>(q4_item(), a);
 }
 
 template <int NT, uint32_t TYPE>
@@ -125,8 +125,14 @@ __global__ void Q4_LAUNCH_BOUNDS(256) q4g_h41i_hy4_mla_window_wmma_entry(const q
     q4k_hy4_mla_window_wmma_rdna_body(q4_item(), a);
 }
 
+template <int KV_FMT>
+__global__ void __launch_bounds__(256, 2) q4g_h41i_hy4_mla_window_heads16_wmma_entry(const q4a_hy4 a) {
+    q4k_hy4_mla_window_heads16_wmma_rdna_body<KV_FMT>(q4_item(), a);
+}
+
+template <int KV_FMT>
 __global__ void __launch_bounds__(256, 2) q4g_h41i_hy4_mla_indexed_wmma_entry(const q4a_hy4 a) {
-    q4k_hy4_mla_indexed_wmma_rdna_body(q4_item(), a);
+    q4k_hy4_mla_indexed_wmma_rdna_body<KV_FMT>(q4_item(), a);
 }
 
 __global__ void Q4_LAUNCH_BOUNDS(256) q4g_h41i_hy4_mla_splitkv_entry(const q4a_hy4 a) {
@@ -300,7 +306,12 @@ bool device_is_coherent_apu(int device_id) noexcept {
 void q4g_h41i_check() {
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4g_h41i_hy4_mla_window_wmma_entry, 256, "q4g_h41i_hy4_mla_window_wmma<256>");
-    q4g_check_kernel(&q4g_h41i_hy4_mla_indexed_wmma_entry, 256, "q4g_h41i_hy4_mla_indexed_wmma<256>");
+    q4g_check_kernel(&q4g_h41i_hy4_mla_window_heads16_wmma_entry<0>, 256, "q4g_h41i_hy4_mla_window_heads16_wmma<0>");
+    q4g_check_kernel(&q4g_h41i_hy4_mla_window_heads16_wmma_entry<1>, 256, "q4g_h41i_hy4_mla_window_heads16_wmma<1>");
+    q4g_check_kernel(&q4g_h41i_hy4_mla_window_heads16_wmma_entry<3>, 256, "q4g_h41i_hy4_mla_window_heads16_wmma<3>");
+    q4g_check_kernel(&q4g_h41i_hy4_mla_indexed_wmma_entry<0>, 256, "q4g_h41i_hy4_mla_indexed_wmma<0>");
+    q4g_check_kernel(&q4g_h41i_hy4_mla_indexed_wmma_entry<1>, 256, "q4g_h41i_hy4_mla_indexed_wmma<1>");
+    q4g_check_kernel(&q4g_h41i_hy4_mla_indexed_wmma_entry<3>, 256, "q4g_h41i_hy4_mla_indexed_wmma<3>");
     q4g_check_kernel(&q4g_h41i_hy4_mla_splitkv_entry, 256, "q4g_h41i_hy4_mla_splitkv<256>");
     q4g_check_kernel(&q4g_h41i_hy4_head_mm_wmma_entry<q4::T_Q8_0>, 256, "q4g_h41i_hy4_head_mm_wmma<Q8_0>");
     q4g_check_kernel(&q4g_h41i_hy4_head_mm_wmma_entry<q4::T_Q6_K>, 256, "q4g_h41i_hy4_head_mm_wmma<Q6_K>");
@@ -312,8 +323,18 @@ void q4g_h41i_check() {
     q4g_check_kernel(&q4g_h41i_ds4_woa_q6k_r4_rdna_entry, 64, "q4g_h41i_ds4_woa_q6k_r4_rdna<64>");
     q4g_check_kernel(&q4g_h41i_hy4_moe_gu_t1_iq2xxs_rdna_entry, 256, "q4g_h41i_hy4_moe_gu_t1_iq2xxs_rdna<256>");
     q4g_check_kernel(&q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q4_0>, 256, "q4g_h41i_hy4_moe_gu_rdna<Q4_0>");
+    q4g_check_kernel(&q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q4_0, false, 64>, 256, "q4g_h41i_hy4_moe_gu_rdna<Q4_0,64>");
     q4g_check_kernel(&q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q8_0>, 256, "q4g_h41i_hy4_moe_gu_rdna<Q8_0>");
+    q4g_check_kernel(&q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q8_0, false, 64>, 256, "q4g_h41i_hy4_moe_gu_rdna<Q8_0,64>");
+    q4g_check_kernel(&q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q4_K, false, 64>, 256, "q4g_h41i_hy4_moe_gu_rdna<Q4_K,64>");
+    q4g_check_kernel(&q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q6_K, false, 64>, 256, "q4g_h41i_hy4_moe_gu_rdna<Q6_K,64>");
+    q4g_check_kernel(&q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ4_XS, false, 64>, 256, "q4g_h41i_hy4_moe_gu_rdna<IQ4_XS,64>");
+    q4g_check_kernel(&q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ1_S, false, 64>, 256, "q4g_h41i_hy4_moe_gu_rdna<IQ1_S,64>");
     q4g_check_kernel(&q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ2_XXS>, 256, "q4g_h41i_hy4_moe_gu_rdna<IQ2_XXS>");
+    q4g_check_kernel(&q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ2_S, false, 64>, 256, "q4g_h41i_hy4_moe_gu_rdna<IQ2_S,64>");
+    q4g_check_kernel(&q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ3_XXS>, 256, "q4g_h41i_hy4_moe_gu_rdna<IQ3_XXS>");
+    q4g_check_kernel(&q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ3_XXS, false, 64>, 256, "q4g_h41i_hy4_moe_gu_rdna<IQ3_XXS,64>");
+    q4g_check_kernel(&q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ3_S, false, 64>, 256, "q4g_h41i_hy4_moe_gu_rdna<IQ3_S,64>");
     q4g_check_kernel(&q4g_h41i_hy4_moe_down_rdna_entry<256, q4::T_Q8_0>, 256, "q4g_h41i_hy4_moe_down_rdna<Q8_0>");
     q4g_check_kernel(&q4g_h41i_hy4_moe_down_rdna_entry<256, q4::T_IQ2_XXS>, 256, "q4g_h41i_hy4_moe_down_rdna<IQ2_XXS>");
     q4g_check_kernel(&q4g_h41i_nc_coherent_handshake_entry<256>, 256, "q4g_h41i_nc_coherent_handshake<256>");
@@ -426,38 +447,75 @@ bool try_hy4_moe_gu_clamp_rdna(void * stream, const q4a_hy4 & a, bool fast_mode)
     }
     void (*kf)(const q4a_hy4) = nullptr;
     const bool k256           = ((a.w_g.n_in & 255) == 0);
+    const bool nb64           = (a.w_g.n_in <= 2048);
     switch (a.w_g.type) {
-        case q4::T_Q4_0:    kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q4_0>; break;
-        case q4::T_Q8_0:    kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q8_0>; break;
-        case q4::T_Q4_K:    if (k256) kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q4_K>; break;
-        case q4::T_Q6_K:    if (k256) kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q6_K>; break;
-        case q4::T_IQ4_XS:
+        case q4::T_Q4_0:
+            kf = nb64 ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q4_0, false, 64>
+                      : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q4_0, false, 128>;
+            break;
+        case q4::T_Q8_0:
+            kf = nb64 ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q8_0, false, 64>
+                      : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q8_0, false, 128>;
+            break;
+        case q4::T_Q4_K:
             if (k256) {
-                kf = (a.T > 1 && a.T <= 16 && a.top_k <= 16 && a.w_g.n_in <= 2048)
-                         ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ4_XS, true>
-                         : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ4_XS, false>;
+                kf = nb64 ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q4_K, false, 64>
+                          : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q4_K, false, 128>;
             }
             break;
-        case q4::T_IQ1_S:   if (k256) kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ1_S>; break;
+        case q4::T_Q6_K:
+            if (k256) {
+                kf = nb64 ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q6_K, false, 64>
+                          : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_Q6_K, false, 128>;
+            }
+            break;
+        case q4::T_IQ4_XS:
+            if (k256) {
+                kf = (a.T > 1 && a.T <= 16 && a.top_k <= 16 && nb64)
+                         ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ4_XS, true, 128>
+                         : (nb64 ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ4_XS, false, 64>
+                                 : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ4_XS, false, 128>);
+            }
+            break;
+        case q4::T_IQ1_S:
+            if (k256) {
+                kf = nb64 ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ1_S, false, 64>
+                          : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ1_S, false, 128>;
+            }
+            break;
         case q4::T_IQ2_XXS:
             if (k256) {
-                kf = (a.T == 1 && a.w_g.n_in <= 2048) ? &q4g_h41i_hy4_moe_gu_t1_iq2xxs_rdna_entry
-                                                      : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ2_XXS>;
+                kf = (a.T == 1 && nb64) ? &q4g_h41i_hy4_moe_gu_t1_iq2xxs_rdna_entry
+                                        : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ2_XXS>;
             }
             break;
         case q4::T_IQ2_S:
             if (k256) {
-                kf = (a.T > 1 && a.T <= 16 && a.top_k <= 16 && a.w_g.n_in <= 2048)
-                         ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ2_S, true>
-                         : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ2_S, false>;
+                kf = (a.T > 1 && a.T <= 16 && a.top_k <= 16 && nb64)
+                         ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ2_S, true, 128>
+                         : (nb64 ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ2_S, false, 64>
+                                 : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ2_S, false, 128>);
             }
             break;
-        case q4::T_IQ3_XXS: if (k256) kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ3_XXS>; break;
-        case q4::T_IQ3_S:   if (k256) kf = &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ3_S>; break;
+        case q4::T_IQ3_XXS:
+            if (k256) {
+                kf = nb64 ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ3_XXS, false, 64>
+                          : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ3_XXS, false, 128>;
+            }
+            break;
+        case q4::T_IQ3_S:
+            if (k256) {
+                kf = nb64 ? &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ3_S, false, 64>
+                          : &q4g_h41i_hy4_moe_gu_rdna_entry<256, q4::T_IQ3_S, false, 128>;
+            }
+            break;
         default: break;
     }
     if (kf == nullptr) return false;
-    Q4_LAUNCH(kf, dim3(static_cast<unsigned>(gx64), static_cast<unsigned>(a.top_k), static_cast<unsigned>(a.T)),
+    const uint64_t launch_gx = (kf == &q4g_h41i_hy4_moe_gu_t1_iq2xxs_rdna_entry)
+                                   ? ((static_cast<uint64_t>(a.w_g.n_out) + 63ull) / 64ull)
+                                   : gx64;
+    Q4_LAUNCH(kf, dim3(static_cast<unsigned>(launch_gx), static_cast<unsigned>(a.top_k), static_cast<unsigned>(a.T)),
               dim3(256u), 0u, reinterpret_cast<q4g_stream_t>(stream), a);
     Q4G_CHECK(Q4G(GetLastError)());
     return true;
@@ -780,15 +838,14 @@ bool try_hy4_head_mm_wmma_rdna(void * stream, const q4a_hy4 & a, bool fast_mode)
 bool try_hy4_mla_attn_rdna(void * stream, const q4a_hy4 & a, bool allow_fast, bool prompt_fast) {
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     if (!allow_fast || a.H <= 0 || a.T <= 0 || a.KL != 512 || a.ROT < 0 || a.ROT > 64 || a.kv_cap <= 0 ||
-        (a.kv_fmt != 0 && a.kv_fmt != 1) || (a.mode != 0 && a.mode != 1 && a.mode != 2) ||
+        (a.kv_fmt != 0 && a.kv_fmt != 1 && a.kv_fmt != 3) || (a.mode != 0 && a.mode != 1 && a.mode != 2) ||
         !current_device_is_rdna_wmma()) {
         return false;
     }
     q4g_stream_t s = reinterpret_cast<q4g_stream_t>(stream);
-    // One-pass RDNA WMMA sliding-window prefill for mode == 0 (SWA), T > 16, static valid pos0.
-    // Keep verify windows (T <= 16 or prompt_fast == false) on the exact FP32 split-KV decode path.
-    if (prompt_fast && a.mode == 0 && a.T > 16 && a.d_pos == nullptr && a.pos0 >= 0 &&
-        (int64_t) a.pos0 + (int64_t) a.T <= (int64_t) a.kv_cap) {
+    // One-pass RDNA WMMA sliding-window prefill (BQ=16) for mode == 0 (SWA), T > 16, F32/F16/Q8 KV.
+    if (prompt_fast && a.mode == 0 && a.T > 16 &&
+        (a.d_pos != nullptr || (a.pos0 >= 0 && (int64_t) a.pos0 + (int64_t) a.T <= (int64_t) a.kv_cap))) {
         const uint64_t gy64 = (static_cast<uint64_t>(a.T) + 15ull) / 16ull;
         if (gy64 > 0ull && gy64 <= 65535ull && static_cast<uint64_t>(a.H) <= 2147483647ull) {
             Q4_LAUNCH(q4g_h41i_hy4_mla_window_wmma_entry,
@@ -797,17 +854,34 @@ bool try_hy4_mla_attn_rdna(void * stream, const q4a_hy4 & a, bool allow_fast, bo
             return true;
         }
     }
-    // One-pass 16-head shared-KV RDNA WMMA for indexed layers (mode == 1, T > 16, prompt_fast).
-    if (prompt_fast && a.mode == 1 && a.T > 16 && a.sel_idx != nullptr && a.sel_nk != nullptr) {
+    // One-pass 16-head shared-KV RDNA WMMA for window/SWA decode (T=1..3) and DFly2.1 verify (T<=16)
+    // as well as mode==2: shares each 16-key KV load across 16 heads with exact per-token spans so T=1
+    // decode and T=2..16 verify stay bit-identical.
+    if ((a.mode == 0 || a.mode == 2) && a.H >= 8) {
         const uint64_t gx64 = (static_cast<uint64_t>(a.H) + 15ull) / 16ull;
         if (gx64 > 0ull && gx64 <= 2147483647ull && static_cast<uint64_t>(a.T) <= 65535ull) {
-            Q4_LAUNCH(q4g_h41i_hy4_mla_indexed_wmma_entry,
-                      dim3(static_cast<unsigned>(gx64), static_cast<unsigned>(a.T), 1u), dim3(256u), 0u, s, a);
+            auto k = (a.kv_fmt == 1) ? &q4g_h41i_hy4_mla_window_heads16_wmma_entry<1>
+                                     : ((a.kv_fmt == 3) ? &q4g_h41i_hy4_mla_window_heads16_wmma_entry<3>
+                                                        : &q4g_h41i_hy4_mla_window_heads16_wmma_entry<0>);
+            Q4_LAUNCH(k, dim3(static_cast<unsigned>(gx64), static_cast<unsigned>(a.T), 1u), dim3(256u), 0u, s, a);
             Q4G_CHECK(Q4G(GetLastError)());
             return true;
         }
     }
-    // Zero-barrier 8-wave split-KV one-pass F16/F32 kernel for decode/verify (T <= 16) and indexed layers.
+    // One-pass 16-head shared-KV RDNA WMMA for indexed layers (mode == 1) across ALL T >= 1
+    // (T=1..3 decode, T=2..16 DFly2.1 verify windows, and T > 16 prefill) with F32/F16/Q8 KV.
+    if (a.mode == 1 && a.sel_idx != nullptr && a.sel_nk != nullptr && (a.H >= 8 || (prompt_fast && a.T > 16))) {
+        const uint64_t gx64 = (static_cast<uint64_t>(a.H) + 15ull) / 16ull;
+        if (gx64 > 0ull && gx64 <= 2147483647ull && static_cast<uint64_t>(a.T) <= 65535ull) {
+            auto k = (a.kv_fmt == 1) ? &q4g_h41i_hy4_mla_indexed_wmma_entry<1>
+                                     : ((a.kv_fmt == 3) ? &q4g_h41i_hy4_mla_indexed_wmma_entry<3>
+                                                        : &q4g_h41i_hy4_mla_indexed_wmma_entry<0>);
+            Q4_LAUNCH(k, dim3(static_cast<unsigned>(gx64), static_cast<unsigned>(a.T), 1u), dim3(256u), 0u, s, a);
+            Q4G_CHECK(Q4G(GetLastError)());
+            return true;
+        }
+    }
+    // Zero-barrier 8-wave split-KV one-pass F16/Q8/F32 kernel for tiny head counts (H < 8).
     if (static_cast<uint64_t>(a.H) > 2147483647ull || static_cast<uint64_t>(a.T) > 65535ull) {
         return false;
     }

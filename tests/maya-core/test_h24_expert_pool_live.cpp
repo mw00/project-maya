@@ -1115,7 +1115,12 @@ void test_external_vram_reserve_accounting() {
     q4::os::memory_info mi = q4::os::query_memory();
     mi.ram_total = 64ull << 30;
 
-    // 4a. Default (MAYA_NC_RESERVE_COVERS_EXTERNAL=0): subtracts driver(1G) + user(2G) + vision(3G) + drafter(1.5G) = 7.5G.
+    // 4a. Default (MAYA_NC_RESERVE_COVERS_EXTERNAL=0): subtracts driver(256M Linux CUDA >=24G, 1G else) + user(2G) + vision(3G) + drafter(1.5G).
+#if defined(__linux__)
+    const uint64_t expected_drv_margin = 256ull << 20;
+#else
+    const uint64_t expected_drv_margin = 1ull << 30;
+#endif
     ExternalVramReserve ext{};
     ext.user_reserve_bytes      = 2ull << 30;
     ext.vision_mmproj_bytes     = 3ull << 30;
@@ -1124,7 +1129,7 @@ void test_external_vram_reserve_accounting() {
     ext.use_env_covers_flag     = false;
 
     const auto b_sep = compute_vram_budget(di, mi, ext);
-    const uint64_t expected_sep_reserve = (1ull << 30) + (2ull << 30) + (3ull << 30) + (3ull << 29);
+    const uint64_t expected_sep_reserve = expected_drv_margin + (2ull << 30) + (3ull << 30) + (3ull << 29);
     require(b_sep.effective_reserve_bytes == expected_sep_reserve,
             "#2119 default mode must add user + vision + drafter + driver");
     require(b_sep.usable_vram_bytes == (22ull << 30) - expected_sep_reserve,
@@ -1135,15 +1140,15 @@ void test_external_vram_reserve_accounting() {
     ext_cov.user_reserve_bytes      = 6ull << 30;
     ext_cov.reserve_covers_external = true;
     const auto b_cov1 = compute_vram_budget(di, mi, ext_cov);
-    require(b_cov1.effective_reserve_bytes == (1ull << 30) + (6ull << 30),
+    require(b_cov1.effective_reserve_bytes == expected_drv_margin + (6ull << 30),
             "#2119 covers=true with user>ext must not double-subtract external consumers");
-    require(b_cov1.usable_vram_bytes == (22ull << 30) - (7ull << 30),
+    require(b_cov1.usable_vram_bytes == (22ull << 30) - (expected_drv_margin + (6ull << 30)),
             "#2119 covers=true usable VRAM mismatch");
 
     // 4c. MAYA_NC_RESERVE_COVERS_EXTERNAL=1 when user_reserve(2G) < ext(4.5G): still protects ext(4.5G)!
     ext_cov.user_reserve_bytes = 2ull << 30;
     const auto b_cov2 = compute_vram_budget(di, mi, ext_cov);
-    require(b_cov2.effective_reserve_bytes == (1ull << 30) + (3ull << 30) + (3ull << 29),
+    require(b_cov2.effective_reserve_bytes == expected_drv_margin + (3ull << 30) + (3ull << 29),
             "#2119 covers=true with user<ext must protect external peak");
 
     // 4d. Env parser sanity.

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Spec: docs/maya-core/spec/test-runner.md
 """Adversarial Round-4 hardening tests closing R3-01..R3-15 and all residual R2 PARTIAL discriminators.
 
 Covers:
@@ -56,7 +57,16 @@ from maya_app import cli, config_store, launch, paths, pricing, registry, resour
 from maya_app.chat import dialects  # noqa: E402
 from maya_app.install import bootstrap, crypto, gui as install_gui, manager, release_index, repo_identity  # noqa: E402
 from maya_app.serve import engine_process, http_server, models_control, supervisor, web_api  # noqa: E402
-from tools import check_version_consistency, maya_core_release_pack  # noqa: E402
+if __package__:
+    from . import test_v2_phase5_app_hardening_r9 as _r9  # noqa: E402
+else:
+    _THIS_DIR = str(Path(__file__).resolve().parent)
+    if _THIS_DIR not in sys.path:
+        sys.path.insert(0, _THIS_DIR)
+    import test_v2_phase5_app_hardening_r9 as _r9  # noqa: E402
+
+check_version_consistency = _r9.check_version_consistency
+maya_core_release_pack = _r9.maya_core_release_pack
 
 
 # ---------------------------------------------------------------------------
@@ -861,6 +871,14 @@ class TestR303LinuxSignedInstaller(unittest.TestCase):
 
 
 class TestR304ToR306InstallAndBootstrap(unittest.TestCase):
+    def setUp(self) -> None:
+        for patcher in (
+            mock.patch.object(manager.InstallManager, "_detect_gpu_vendors", return_value={"cuda"}),
+            mock.patch.object(manager.InstallManager, "_detect_cuda_pack", return_value="cuda12"),
+            mock.patch.object(manager.InstallManager, "_linux_rocm_available", return_value=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
     def test_r304_concurrent_writer_survives_cancelled_bootstrap_and_late_failure(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1005,7 +1023,7 @@ class TestR304ToR306InstallAndBootstrap(unittest.TestCase):
                     fix2["index"],
                     public_key=pub,
                     version="2.0.1",
-                    packs=[],
+                    packs=None,
                     modules=["qwen4moe"],
                     probe_binary=False,
                 )
@@ -1020,7 +1038,7 @@ class TestR304ToR306InstallAndBootstrap(unittest.TestCase):
                         fix3_drop_ik2["index"],
                         public_key=pub,
                         version="2.0.2",
-                        packs=[],
+                        packs=None,
                         modules=["qwen4moe"],
                         probe_binary=False,
                     )
@@ -1430,6 +1448,14 @@ class TestR308AndR309ConcurrencyAndStreams(unittest.TestCase):
 
 
 class TestR310ToR313AndResidualPartials(unittest.TestCase):
+    def setUp(self) -> None:
+        for patcher in (
+            mock.patch.object(manager.InstallManager, "_detect_gpu_vendors", return_value={"cuda"}),
+            mock.patch.object(manager.InstallManager, "_detect_cuda_pack", return_value="cuda12"),
+            mock.patch.object(manager.InstallManager, "_linux_rocm_available", return_value=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
     def test_r310_p1s3_p1s5_p1c1_web_ui_invariants(self) -> None:
         chats_js = (REPO_ROOT / "maya_app" / "web" / "chats.js").read_text(encoding="utf-8")
         lib_js = (REPO_ROOT / "maya_app" / "web" / "lib.js").read_text(encoding="utf-8")

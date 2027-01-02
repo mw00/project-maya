@@ -6331,7 +6331,19 @@ struct TpA2aCommunicator::Impl {
             }
         }
         host_pool.set_numa_nodes(n0, n1, primary);
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        if (n > 0) {
+            Q4G_CHECK(Q4G(SetDevice)(devices[0]));
+        }
+#endif
         h_reduced_buf[0]  = q4g_tp_alloc_numa_pinned(bf16_bytes, primary);
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        if (n >= 2 && h_reduced_buf[1].ptr == nullptr) {
+            Q4G_CHECK(Q4G(SetDevice)(devices[1]));
+            const int sec_numa = (rank_numa_node.size() > 1u) ? rank_numa_node[1] : primary;
+            h_reduced_buf[1]   = q4g_tp_alloc_numa_pinned(bf16_bytes, sec_numa);
+        }
+#endif
         host_summer_alloc = true;
         ensure_teardown_qnode_capacity();
     }
@@ -8002,6 +8014,9 @@ struct TpA2aCommunicator::Impl {
         uint16_t * const h_red0 = h_reduced_buf[0].ptr;
         uint16_t * const h_red1 = h_reduced_buf[1].ptr;
         auto h_red_for_rank = [&](int r) -> uint16_t * {
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+            if (h_red1 != nullptr && r == 1) return h_red1;
+#endif
             return (h_red1 != nullptr && r < (int) rank_numa_slot.size() && rank_numa_slot[(size_t) r] == 1) ? h_red1
                                                                                                               : h_red0;
         };
@@ -8176,6 +8191,13 @@ struct TpA2aCommunicator::Impl {
 #endif
                     uint8_t * const d_h = reinterpret_cast<uint8_t *>(q8st->d_h2d[r]);
                     const uint8_t * h_s = reinterpret_cast<const uint8_t *>(q8st->h_red[r]);
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                    if (r >= 2 && q8st->h_part[r] != nullptr) {
+                        uint8_t * const h_local = reinterpret_cast<uint8_t *>(q8st->h_part[r]);
+                        std::memcpy(h_local + boff, h_s + boff, blen);
+                        h_s = h_local;
+                    }
+#endif
                     Q4G_CHECK(Q4G(MemcpyAsync)(d_h + boff, h_s + boff, blen, Q4G(MemcpyHostToDevice), q8st->s_h2d[r]));
                     if (r == 0 && q8st->fail_stripe_stage == 2 && q8st->fail_stripe_idx == st) {
                         throw std::runtime_error("TpA2aCommunicator: injected stripe failure at stripe=" +
@@ -8290,7 +8312,15 @@ struct TpA2aCommunicator::Impl {
                                     test_force_host_sum_threads);
                 for (int r = 0; r < n; ++r) {
                     Q4G_CHECK(Q4G(SetDevice)(devices[r]));
-                    Q4G_CHECK(Q4G(MemcpyAsync)(d_h2d_bf16[r] + s_off[st], h_red_for_rank(r) + s_off[st],
+                    const uint16_t * h_src = h_red_for_rank(r) + s_off[st];
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                    if (r >= 2 && h_partials_ptrs[(size_t) r] != nullptr) {
+                        uint16_t * const h_local = h_partials_ptrs[(size_t) r] + s_off[st];
+                        std::memcpy(h_local, h_src, s_len[st] * sizeof(uint16_t));
+                        h_src = h_local;
+                    }
+#endif
+                    Q4G_CHECK(Q4G(MemcpyAsync)(d_h2d_bf16[r] + s_off[st], h_src,
                                                s_len[st] * sizeof(uint16_t), Q4G(MemcpyHostToDevice), h2d_streams[r]));
                 }
                 maybe_inject_stripe(st, 2);
@@ -8371,7 +8401,14 @@ struct TpA2aCommunicator::Impl {
                 throw std::runtime_error(
                     "TpA2aCommunicator: injected unstriped final publication failure (stage=7)");
             }
-            Q4G_CHECK(Q4G(MemcpyAsync)(d_send_bf16[r], h_red_for_rank(r), bf16_bytes,
+            const uint16_t * h_src = h_red_for_rank(r);
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+            if (r >= 2 && h_partials_ptrs[(size_t) r] != nullptr) {
+                std::memcpy(h_partials_ptrs[(size_t) r], h_src, bf16_bytes);
+                h_src = h_partials_ptrs[(size_t) r];
+            }
+#endif
+            Q4G_CHECK(Q4G(MemcpyAsync)(d_send_bf16[r], h_src, bf16_bytes,
                                        Q4G(MemcpyHostToDevice), streams[r]));
             const float *res = rank_residual.empty() ? nullptr : rank_residual[r];
             launch_unpack_bf16(streams[r], rank_out[r], d_send_bf16[r], res, n_floats);

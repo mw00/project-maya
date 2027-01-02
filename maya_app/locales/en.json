@@ -785,5 +785,13 @@
   "web.ctxFewer": "About {n} fewer experts fit in VRAM.",
   "web.ctxExtra": "About {n} more experts fit in VRAM.",
   "web.exact": "exact",
-  "web.presetHint": "At temperature 0, the same question gets the same answer."
+  "web.presetHint": "At temperature 0, the same question gets the same answer.",
+  "web.prompt_read": "Prompt read",
+  "web.showAll": "Show all {n}",
+  "web.showFewer": "Show fewer",
+  "web.loopGuard": "Loop guard",
+  "web.stopAnswerEsc": "Stop the answer (Esc)",
+  "web.controlKeyNeeded": "Control key needed",
+  "web.controlAccessMonitor": "Control access is required to view Monitor. Add a control key in Settings > Connect your tools.",
+  "web.modelUnloaded": "Model unloaded - load it on Models or send a message."
 }

@@ -21,7 +21,112 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+from ..paths import ENV_DATA_DIR, ENV_LOG_DIR, resolve_paths
 from ..runtime_parity import classify_exit_code, sanitize_crash_text, utf8_subprocess_env
+
+
+# ---------------------------------------------------------------------------
+# Bounded rotating persistence for maya-core --serve stderr logs
+# ---------------------------------------------------------------------------
+
+ENGINE_LOG_FILENAME = "engine.log"
+ENGINE_LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
+ENGINE_LOG_BACKUP_COUNT = 1
+
+
+class _RotatingEngineLog:
+    """Best-effort bounded rotating UTF-8 log writer for engine stderr lines.
+
+    Keeps ``engine.log`` capped at ``max_bytes`` with up to ``backup_count``
+    rotated backup (``engine.log.1``). All I/O errors are non-fatal so a
+    read-only or unwritable log directory never interrupts serving. Handles
+    are closed before rotation and on ``close()`` so Windows ``os.remove``
+    never encounters sharing violations.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        max_bytes: int = ENGINE_LOG_MAX_BYTES,
+        backup_count: int = ENGINE_LOG_BACKUP_COUNT,
+    ) -> None:
+        self._path = Path(path)
+        self._max_bytes = max(1, int(max_bytes))
+        self._backup_count = max(0, int(backup_count))
+        self._lock = threading.Lock()
+        self._fh: Any = None
+        self._bytes_written = 0
+        self._disabled = False
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def _open_locked(self, *, truncate: bool = False) -> bool:
+        if self._disabled:
+            return False
+        if self._fh is not None:
+            return True
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            mode = "wb" if truncate else "ab"
+            existing = 0 if truncate else (self._path.stat().st_size if self._path.exists() else 0)
+            self._fh = self._path.open(mode)
+            self._bytes_written = existing
+            return True
+        except OSError:
+            self._fh = None
+            self._disabled = True
+            return False
+
+    def _close_locked(self) -> None:
+        fh = self._fh
+        self._fh = None
+        if fh is not None:
+            try:
+                fh.flush()
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+    def _rotate_locked(self) -> bool:
+        self._close_locked()
+        try:
+            if self._backup_count >= 1 and self._path.exists():
+                backup = self._path.with_name(f"{self._path.name}.1")
+                os.replace(self._path, backup)
+            elif self._path.exists():
+                self._path.unlink(missing_ok=True)
+        except OSError:
+            self._disabled = True
+            return False
+        return self._open_locked(truncate=True)
+
+    def write_line(self, line: str) -> None:
+        payload = (line + "\n").encode("utf-8", errors="replace")
+        with self._lock:
+            if self._disabled:
+                return
+            if self._fh is None and not self._open_locked(truncate=False):
+                return
+            if self._bytes_written > 0 and (self._bytes_written + len(payload)) > self._max_bytes:
+                if not self._rotate_locked():
+                    return
+            try:
+                self._fh.write(payload)
+                self._fh.flush()
+                self._bytes_written += len(payload)
+            except OSError:
+                self._close_locked()
+                self._disabled = True
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
 
 
 # ---------------------------------------------------------------------------
@@ -714,6 +819,8 @@ class EngineProcess:
         on_note: Callable[[str], None] | None = None,
         on_stderr_line: Callable[[str], None] | None = None,
         wait_gpu_release_fn: Callable[[int | None], bool] | None = None,
+        log_path: str | Path | None = None,
+        log_max_bytes: int = ENGINE_LOG_MAX_BYTES,
     ) -> None:
         if not command:
             raise ValueError("command must be a non-empty argv sequence")
@@ -734,6 +841,9 @@ class EngineProcess:
         self._on_note = on_note
         self._on_stderr_line = on_stderr_line
         self._wait_gpu_release_fn = wait_gpu_release_fn
+        self._log_max_bytes = max(1, int(log_max_bytes))
+        self._log_path: Path | None = self._resolve_engine_log_path(log_path)
+        self._engine_log: _RotatingEngineLog | None = None
         self._last_pid: int | None = None
 
         self._proc: subprocess.Popen[str] | None = None
@@ -766,6 +876,32 @@ class EngineProcess:
         self.restart_count: int = 0
 
     # -- Properties ---------------------------------------------------------
+
+    @property
+    def log_path(self) -> Path | None:
+        return self._log_path
+
+    def _resolve_engine_log_path(self, explicit: str | Path | None) -> Path | None:
+        if explicit is not None:
+            raw = os.fspath(explicit).strip()
+            return Path(raw) if raw else None
+        eff_env: dict[str, str] = dict(os.environ)
+        if self._env:
+            eff_env.update(self._env)
+        if not (eff_env.get(ENV_DATA_DIR) or eff_env.get(ENV_LOG_DIR)):
+            return None
+        try:
+            resolved = resolve_paths(env=eff_env)
+            log_dir = getattr(resolved, "logs_dir", None) or resolved.log_dir
+            return Path(log_dir) / ENGINE_LOG_FILENAME
+        except (OSError, ValueError):
+            return None
+
+    def _close_engine_log(self) -> None:
+        log = self._engine_log
+        self._engine_log = None
+        if log is not None:
+            log.close()
 
     @property
     def process_generation(self) -> int:
@@ -870,9 +1006,16 @@ class EngineProcess:
 
             self._proc = proc
             self._last_pid = int(proc.pid) if getattr(proc, 'pid', None) else None
+            self._close_engine_log()
+            if self._log_path is not None:
+                self._engine_log = _RotatingEngineLog(
+                    self._log_path,
+                    max_bytes=self._log_max_bytes,
+                    backup_count=ENGINE_LOG_BACKUP_COUNT,
+                )
             self._stderr_thread = threading.Thread(
                 target=self._stderr_loop,
-                args=(proc.stderr,),
+                args=(proc.stderr, self._engine_log),
                 name="maya-engine-stderr",
                 daemon=True,
             )
@@ -1072,6 +1215,7 @@ class EngineProcess:
         if self._stderr_thread is not None and self._stderr_thread is not cur:
             self._stderr_thread.join(timeout=2.0)
         self._stderr_thread = None
+        self._close_engine_log()
 
         if pid_to_release is not None and self._wait_gpu_release_fn is not None:
             try:
@@ -1359,8 +1503,10 @@ class EngineProcess:
             proc.stdin.flush()
             return True
 
-    def _stderr_loop(self, stream: Any) -> None:
+    def _stderr_loop(self, stream: Any, engine_log: _RotatingEngineLog | None = None) -> None:
         if stream is None:
+            if engine_log is not None:
+                engine_log.close()
             return
         try:
             for raw in stream:
@@ -1368,6 +1514,8 @@ class EngineProcess:
                 if cleaned_line:
                     self._mark_startup_activity()
                 self._stderr_lines.append(cleaned_line)
+                if engine_log is not None:
+                    engine_log.write_line(cleaned_line)
                 if self._on_stderr_line is not None:
                     try:
                         self._on_stderr_line(cleaned_line)
@@ -1375,6 +1523,9 @@ class EngineProcess:
                         pass
         except (OSError, ValueError):
             pass
+        finally:
+            if engine_log is not None:
+                engine_log.close()
 
     def _stderr_tail(self, max_lines: int = 20) -> str:
         lines = list(self._stderr_lines)[-max_lines:]

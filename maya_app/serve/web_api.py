@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import ctypes
 from dataclasses import dataclass
 from datetime import date, timedelta
 import hashlib
@@ -1596,8 +1597,394 @@ __all__ = [
 
 
 _hardware_lock = threading.Lock()
+_nvml_lock = threading.Lock()
 _last_cards: tuple[float, list[dict[str, Any]]] = (0, [])
 _last_host: tuple[float, int, int, int] | None = None
+_last_host_rates: dict[str, float] = {}
+_nvml_state: tuple[Any, list[tuple[int, Any]]] | bool | None = None
+_win_pdh_state: tuple[Any, Any, Any] | bool | None = None
+_win_k32_state: Any | bool | None = None
+
+_NVML_PCIE_UTIL_RX_BYTES = 1
+_PDH_FMT_DOUBLE = 0x00000200
+_IOCTL_DISK_PERFORMANCE = 0x00070020
+_OPEN_EXISTING = 3
+_FILE_SHARE_RW = 0x3
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [
+        ("dwLowDateTime", ctypes.c_uint32),
+        ("dwHighDateTime", ctypes.c_uint32),
+    ]
+
+
+class _PDH_FMT_COUNTERVALUE(ctypes.Structure):
+    _fields_ = [
+        ("CStatus", ctypes.c_uint32),
+        ("doubleValue", ctypes.c_double),
+    ]
+
+
+class _DISK_PERFORMANCE(ctypes.Structure):
+    _fields_ = [
+        ("BytesRead", ctypes.c_int64),
+        ("BytesWritten", ctypes.c_int64),
+        ("ReadTime", ctypes.c_int64),
+        ("WriteTime", ctypes.c_int64),
+        ("IdleTime", ctypes.c_int64),
+        ("ReadCount", ctypes.c_uint32),
+        ("WriteCount", ctypes.c_uint32),
+        ("QueueDepth", ctypes.c_uint32),
+        ("SplitCount", ctypes.c_uint32),
+        ("QueryTime", ctypes.c_int64),
+        ("StorageDeviceNumber", ctypes.c_uint32),
+        ("StorageManagerName", ctypes.c_wchar * 8),
+        ("Pad", ctypes.c_byte * 64),
+    ]
+
+
+def _load_nvml_locked() -> tuple[Any, list[tuple[int, Any]]] | None:
+    """Lazy-load NVML once via ctypes for zero-subprocess PCIe RX throughput."""
+    global _nvml_state
+    if _nvml_state is False:
+        return None
+    if isinstance(_nvml_state, tuple):
+        return _nvml_state
+
+    if os.name == "nt":
+        candidates = [
+            "nvml.dll",
+            os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvml.dll"),
+            os.path.join(
+                os.environ.get("ProgramFiles", r"C:\Program Files"),
+                "NVIDIA Corporation",
+                "NVSMI",
+                "nvml.dll",
+            ),
+        ]
+    else:
+        candidates = ["libnvidia-ml.so.1", "libnvidia-ml.so"]
+
+    lib = None
+    for path in candidates:
+        try:
+            lib = ctypes.CDLL(path)
+            break
+        except OSError:
+            continue
+    if lib is None:
+        _nvml_state = False
+        return None
+
+    try:
+        init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit", None)
+        count_fn = getattr(lib, "nvmlDeviceGetCount_v2", None) or getattr(lib, "nvmlDeviceGetCount", None)
+        handle_fn = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(lib, "nvmlDeviceGetHandleByIndex", None)
+        pcie_fn = getattr(lib, "nvmlDeviceGetPcieThroughput", None)
+        if not (init_fn and count_fn and handle_fn and pcie_fn):
+            _nvml_state = False
+            return None
+
+        init_fn.argtypes = []
+        init_fn.restype = ctypes.c_int
+        count_fn.argtypes = [ctypes.POINTER(ctypes.c_uint)]
+        count_fn.restype = ctypes.c_int
+        handle_fn.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+        handle_fn.restype = ctypes.c_int
+        pcie_fn.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
+        pcie_fn.restype = ctypes.c_int
+
+        if init_fn() != 0:
+            _nvml_state = False
+            return None
+
+        count = ctypes.c_uint(0)
+        if count_fn(ctypes.byref(count)) != 0 or count.value == 0:
+            _nvml_state = False
+            return None
+
+        handles: list[tuple[int, Any]] = []
+        for idx in range(int(count.value)):
+            handle = ctypes.c_void_p()
+            if handle_fn(ctypes.c_uint(idx), ctypes.byref(handle)) == 0 and handle.value:
+                handles.append((idx, handle))
+        if not handles:
+            _nvml_state = False
+            return None
+
+        _nvml_state = (pcie_fn, handles)
+        return _nvml_state
+    except (OSError, AttributeError, TypeError, ValueError):
+        _nvml_state = False
+        return None
+
+
+def _nvml_pcie_rx_mb_by_index() -> dict[int, float]:
+    """Return {gpu_index: pcie_rx_mb} via in-process ctypes NVML, failing open silently."""
+    with _nvml_lock:
+        state = _load_nvml_locked()
+    if state is None:
+        return {}
+    pcie_fn, handles = state
+    out: dict[int, float] = {}
+    for idx, handle in handles:
+        kb_per_sec = ctypes.c_uint(0)
+        try:
+            rc = pcie_fn(handle, ctypes.c_uint(_NVML_PCIE_UTIL_RX_BYTES), ctypes.byref(kb_per_sec))
+        except (OSError, TypeError, ValueError):
+            continue
+        if rc == 0:
+            mb_per_sec = float(kb_per_sec.value) / 1024.0
+            if math.isfinite(mb_per_sec) and mb_per_sec >= 0.0:
+                out[idx] = mb_per_sec
+    return out
+
+
+def _win_kernel32() -> Any | None:
+    """Lazy-load kernel32 with explicit signatures for zero-subprocess host telemetry."""
+    global _win_k32_state
+    if _win_k32_state is False:
+        return None
+    if _win_k32_state is not None:
+        return _win_k32_state
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        _win_k32_state = False
+        return None
+    try:
+        k32 = win_dll("kernel32", use_last_error=True)
+        k32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(_MEMORYSTATUSEX)]
+        k32.GlobalMemoryStatusEx.restype = ctypes.c_int
+        k32.GetSystemTimes.argtypes = [
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+        ]
+        k32.GetSystemTimes.restype = ctypes.c_int
+        k32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.DeviceIoControl.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+        ]
+        k32.DeviceIoControl.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        _win_k32_state = k32
+        return k32
+    except (OSError, AttributeError):
+        _win_k32_state = False
+        return None
+
+
+def _win_ram_bytes() -> tuple[int, int] | None:
+    """Return (ram_used, ram_total) bytes via kernel32.GlobalMemoryStatusEx."""
+    k32 = _win_kernel32()
+    if k32 is None:
+        return None
+    ms = _MEMORYSTATUSEX()
+    ms.dwLength = ctypes.sizeof(ms)
+    try:
+        if not k32.GlobalMemoryStatusEx(ctypes.byref(ms)) or ms.ullTotalPhys <= 0:
+            return None
+    except (OSError, TypeError, ValueError):
+        return None
+    total = int(ms.ullTotalPhys)
+    used = max(0, min(total, total - int(ms.ullAvailPhys)))
+    return used, total
+
+
+def _win_cpu_times() -> tuple[int, int] | None:
+    """Return (total_ticks, idle_ticks) via kernel32.GetSystemTimes (kernel includes idle)."""
+    k32 = _win_kernel32()
+    if k32 is None:
+        return None
+    idle_ft, kern_ft, user_ft = _FILETIME(), _FILETIME(), _FILETIME()
+    try:
+        if not k32.GetSystemTimes(ctypes.byref(idle_ft), ctypes.byref(kern_ft), ctypes.byref(user_ft)):
+            return None
+    except (OSError, TypeError, ValueError):
+        return None
+    idle = (int(idle_ft.dwHighDateTime) << 32) | int(idle_ft.dwLowDateTime)
+    kern = (int(kern_ft.dwHighDateTime) << 32) | int(kern_ft.dwLowDateTime)
+    user = (int(user_ft.dwHighDateTime) << 32) | int(user_ft.dwLowDateTime)
+    return kern + user, idle
+
+
+def _win_disk_read_ioctl_bytes() -> int | None:
+    """Fallback: sum cumulative BytesRead across PhysicalDrive0..15 via IOCTL_DISK_PERFORMANCE."""
+    k32 = _win_kernel32()
+    if k32 is None:
+        return None
+    invalid = ctypes.c_void_p(-1).value
+    total = 0
+    found = 0
+    for idx in range(16):
+        try:
+            handle = k32.CreateFileW(
+                f"\\\\.\\PhysicalDrive{idx}",
+                0,
+                _FILE_SHARE_RW,
+                None,
+                _OPEN_EXISTING,
+                0,
+                None,
+            )
+        except (OSError, TypeError, ValueError):
+            break
+        if not handle or handle == invalid:
+            continue
+        try:
+            dp = _DISK_PERFORMANCE()
+            returned = ctypes.c_uint32(0)
+            if k32.DeviceIoControl(
+                handle,
+                _IOCTL_DISK_PERFORMANCE,
+                None,
+                0,
+                ctypes.byref(dp),
+                ctypes.sizeof(dp),
+                ctypes.byref(returned),
+                None,
+            ):
+                if dp.BytesRead >= 0:
+                    total += int(dp.BytesRead)
+                    found += 1
+        except (OSError, TypeError, ValueError):
+            pass
+        finally:
+            try:
+                k32.CloseHandle(handle)
+            except (OSError, TypeError, ValueError):
+                pass
+    return total if found > 0 else None
+
+
+def _win_pdh_init_locked() -> tuple[Any, Any, Any] | None:
+    """Open a persistent non-elevated PDH query for \\PhysicalDisk(_Total)\\Disk Read Bytes/sec."""
+    global _win_pdh_state
+    if _win_pdh_state is False:
+        return None
+    if isinstance(_win_pdh_state, tuple):
+        return _win_pdh_state
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        _win_pdh_state = False
+        return None
+    query = ctypes.c_void_p()
+    pdh = None
+    try:
+        pdh = win_dll("pdh", use_last_error=True)
+        pdh.PdhOpenQueryW.argtypes = [ctypes.c_wchar_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p)]
+        pdh.PdhOpenQueryW.restype = ctypes.c_int32
+        pdh.PdhAddEnglishCounterW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        pdh.PdhAddEnglishCounterW.restype = ctypes.c_int32
+        pdh.PdhCollectQueryData.argtypes = [ctypes.c_void_p]
+        pdh.PdhCollectQueryData.restype = ctypes.c_int32
+        pdh.PdhGetFormattedCounterValue.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(_PDH_FMT_COUNTERVALUE),
+        ]
+        pdh.PdhGetFormattedCounterValue.restype = ctypes.c_int32
+        pdh.PdhCloseQuery.argtypes = [ctypes.c_void_p]
+        pdh.PdhCloseQuery.restype = ctypes.c_int32
+
+        if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0 or not query.value:
+            _win_pdh_state = False
+            return None
+        counter = ctypes.c_void_p()
+        if (
+            pdh.PdhAddEnglishCounterW(
+                query,
+                r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
+                0,
+                ctypes.byref(counter),
+            )
+            != 0
+            or not counter.value
+        ):
+            pdh.PdhCloseQuery(query)
+            _win_pdh_state = False
+            return None
+        if pdh.PdhCollectQueryData(query) != 0:
+            pdh.PdhCloseQuery(query)
+            _win_pdh_state = False
+            return None
+        _win_pdh_state = (pdh, query, counter)
+        return _win_pdh_state
+    except (OSError, AttributeError, TypeError, ValueError):
+        if pdh is not None and query.value:
+            try:
+                pdh.PdhCloseQuery(query)
+            except (OSError, AttributeError, TypeError, ValueError):
+                pass
+        _win_pdh_state = False
+        return None
+
+
+def _win_pdh_disk_read_mb_locked(*, collect_rate: bool) -> float | None:
+    """Prime or sample Windows PDH physical disk read rate in MB/s (non-elevated, Session-0 safe)."""
+    was_uninit = _win_pdh_state is None
+    state = _win_pdh_init_locked()
+    if state is None:
+        return None
+    pdh, query, counter = state
+    if not collect_rate:
+        if not was_uninit:
+            try:
+                pdh.PdhCollectQueryData(query)
+            except (OSError, AttributeError, TypeError, ValueError):
+                return None
+        return None
+    if was_uninit:
+        return None
+    try:
+        if pdh.PdhCollectQueryData(query) != 0:
+            return None
+        val = _PDH_FMT_COUNTERVALUE()
+        ctype = ctypes.c_uint32(0)
+        rc = pdh.PdhGetFormattedCounterValue(counter, _PDH_FMT_DOUBLE, ctypes.byref(ctype), ctypes.byref(val))
+        if rc == 0 and val.CStatus in (0, 1) and math.isfinite(val.doubleValue):
+            return max(0.0, float(val.doubleValue) / 1048576.0)
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+    return None
 
 
 def _extract_node_id(card: Mapping[str, Any]) -> int | None:
@@ -1782,6 +2169,97 @@ def _has_amd_apu_indicators(card: Mapping[str, Any]) -> bool:
     return False
 
 
+_PCIE_LINK_SPEEDS = (2.5, 5.0, 8.0, 16.0, 32.0, 64.0)
+
+
+def _parse_sysfs_pcie_gen(path: Path) -> int | None:
+    try:
+        speed = float(path.read_text().split()[0])
+        return _PCIE_LINK_SPEEDS.index(speed) + 1
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _parse_sysfs_pcie_width(path: Path) -> int | None:
+    try:
+        width = int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    # Linux sysfs uses 0 or 255 for unknown/unset link widths.
+    return width if 0 < width <= 32 else None
+
+
+def _is_pci_bridge_or_unknown(node: Path) -> bool:
+    """Return True if node is a PCI-to-PCI bridge (0x0604xx) or class file is absent."""
+    try:
+        cls = (node / "class").read_text().strip().lower()
+    except OSError:
+        return True
+    return cls.startswith("0x0604")
+
+
+def _negotiated_drm_pcie_max(dev: Path, current_gen: int | None) -> tuple[int | None, int | None]:
+    """Walk the GPU and upstream PCI parent ports to find negotiated max PCIe gen and width.
+
+    Skips integrated internal fabric bridges (non-0x0604 upstream nodes) and 2.5 GT/s
+    USB4/Thunderbolt tunnel port pairs.
+    """
+    try:
+        resolved = dev.resolve()
+    except OSError:
+        resolved = dev
+
+    endpoint_gen = _parse_sysfs_pcie_gen(resolved / "max_link_speed")
+    endpoint_width = _parse_sysfs_pcie_width(resolved / "max_link_width")
+
+    upstream_hops: list[tuple[int | None, int | None]] = []
+    cur = resolved.parent
+    for _ in range(16):
+        if cur == cur.parent or cur.name.startswith("pci") or cur.name in ("devices", "sys", ""):
+            break
+        has_link = (cur / "max_link_speed").is_file() or (cur / "max_link_width").is_file()
+        if not has_link and not (cur / "vendor").is_file():
+            break
+        if has_link and _is_pci_bridge_or_unknown(cur):
+            hop_gen = _parse_sysfs_pcie_gen(cur / "max_link_speed")
+            hop_width = _parse_sysfs_pcie_width(cur / "max_link_width")
+            if hop_gen is not None or hop_width is not None:
+                upstream_hops.append((hop_gen, hop_width))
+        cur = cur.parent
+
+    # Filter out 2.5 GT/s (Gen 1) USB4/Thunderbolt tunnel port pairs and impossible hops (< current_gen).
+    filtered_upstream: list[tuple[int | None, int | None]] = []
+    idx = 0
+    while idx < len(upstream_hops):
+        hg, hw = upstream_hops[idx]
+        if (
+            hg == 1
+            and idx + 1 < len(upstream_hops)
+            and upstream_hops[idx + 1][0] == 1
+        ):
+            idx += 2
+            continue
+        if hg is not None and current_gen is not None and hg < current_gen:
+            idx += 1
+            continue
+        filtered_upstream.append((hg, hw))
+        idx += 1
+
+    gens: list[int] = []
+    widths: list[int] = []
+    if endpoint_gen is not None:
+        gens.append(endpoint_gen)
+    if endpoint_width is not None:
+        widths.append(endpoint_width)
+    for hg, hw in filtered_upstream:
+        if hg is not None:
+            gens.append(hg)
+        if hw is not None:
+            widths.append(hw)
+
+    return (min(gens) if gens else None), (min(widths) if widths else None)
+
+
 def _read_drm_sysfs(card: dict[str, Any], dev: Path, intel: bool) -> None:
     """Populate counters on a card dict from a Linux DRM device sysfs directory."""
     if not card.get("name"):
@@ -1806,11 +2284,14 @@ def _read_drm_sysfs(card: dict[str, Any], dev: Path, intel: bool) -> None:
             card[key] = int(filename.read_text()) / scale
         except (OSError, ValueError, OverflowError):
             pass
-    try:
-        speed = float((dev / "current_link_speed").read_text().split()[0])
-        card["pcie_gen"] = (2.5, 5, 8, 16, 32, 64).index(speed) + 1
-    except (OSError, IndexError, ValueError):
-        pass
+    cur_gen = _parse_sysfs_pcie_gen(dev / "current_link_speed")
+    if cur_gen is not None:
+        card["pcie_gen"] = cur_gen
+    max_gen, max_width = _negotiated_drm_pcie_max(dev, cur_gen)
+    if max_gen is not None:
+        card["pcie_gen_max"] = max_gen
+    if max_width is not None:
+        card["pcie_width"] = max_width
     if intel and card.get("mem_total") and card["name"] == "Intel Graphics":
         card["name"] = "Intel Arc"
 
@@ -1986,32 +2467,103 @@ def _gpu_readings() -> list[dict[str, Any]]:
         cards = []
         smi = shutil.which("nvidia-smi")
         if smi:
-            fields = "index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit,pcie.link.gen.current,pcie.link.width.current"
+            fields_12 = (
+                "index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,"
+                "power.draw,power.limit,pcie.link.gen.current,pcie.link.gen.max,"
+                "pcie.link.width.current,pcie.link.width.max"
+            )
+            fields_10 = (
+                "index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,"
+                "power.draw,power.limit,pcie.link.gen.current,pcie.link.width.current"
+            )
+            result = None
             try:
-                result = subprocess.run([smi, "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
-                                        capture_output=True, timeout=0.8, check=True, text=True, errors="replace")
+                result = subprocess.run(
+                    [smi, "--query-gpu=" + fields_12, "--format=csv,noheader,nounits"],
+                    capture_output=True, timeout=0.8, check=True, text=True, errors="replace",
+                )
+            except subprocess.SubprocessError:
+                try:
+                    result = subprocess.run(
+                        [smi, "--query-gpu=" + fields_10, "--format=csv,noheader,nounits"],
+                        capture_output=True, timeout=0.8, check=True, text=True, errors="replace",
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    result = None
+            except OSError:
+                result = None
+            if result is not None:
                 for row in csv.reader(result.stdout.splitlines(), skipinitialspace=True):
-                    if len(row) != 10 or not row[0].isdigit():
-                        continue
-                    card = {"index": int(row[0]), "name": row[1]}
-                    for key, val in zip(("mem_used", "mem_total", "util", "temp", "power", "power_limit",
-                                         "pcie_gen", "pcie_width"), row[2:]):
+                    if len(row) == 12 and row[0].isdigit():
+                        card = {"index": int(row[0]), "name": row[1]}
+                        for key, val in zip(
+                            ("mem_used", "mem_total", "util", "temp", "power", "power_limit",
+                             "pcie_gen", "pcie_gen_max"),
+                            row[2:10],
+                        ):
+                            try:
+                                num = float(val) * (1048576 if key.startswith("mem_") else 1)
+                                if key in ("pcie_gen", "pcie_gen_max") and num <= 0:
+                                    continue
+                                card[key] = num
+                            except ValueError:
+                                pass
+                        w_cur = None
+                        w_max = None
                         try:
-                            card[key] = float(val) * (1048576 if key.startswith("mem_") else 1)
+                            v_cur = float(row[10])
+                            if v_cur > 0:
+                                w_cur = v_cur
                         except ValueError:
                             pass
-                    cards.append(card)
-            except (OSError, subprocess.SubprocessError):
-                pass
+                        try:
+                            v_max = float(row[11])
+                            if v_max > 0:
+                                w_max = v_max
+                        except ValueError:
+                            pass
+                        if w_cur is not None:
+                            card["pcie_width"] = w_cur
+                        elif w_max is not None:
+                            card["pcie_width"] = w_max
+                        if w_max is not None:
+                            card["pcie_width_max"] = w_max
+                        cards.append(card)
+                    elif len(row) == 10 and row[0].isdigit():
+                        card = {"index": int(row[0]), "name": row[1]}
+                        for key, val in zip(
+                            ("mem_used", "mem_total", "util", "temp", "power", "power_limit",
+                             "pcie_gen", "pcie_width"),
+                            row[2:],
+                        ):
+                            try:
+                                card[key] = float(val) * (1048576 if key.startswith("mem_") else 1)
+                            except ValueError:
+                                pass
+                        cards.append(card)
+        if cards:
+            nvml_rx = _nvml_pcie_rx_mb_by_index()
+            for card in cards:
+                idx = card.get("index")
+                if isinstance(idx, int) and idx in nvml_rx:
+                    card["pcie_rx_mb"] = nvml_rx[idx]
         for card in _drm_cards(Path("/sys/class/drm")):
             cards.append({**card, "index": len(cards)})
         _last_cards = (time.monotonic(), cards)
         return cards
 
 
-def _host_readings(hw: dict[str, Any]) -> None:
+def _host_readings_linux(hw: dict[str, Any]) -> None:
     """Compute host CPU load and physical disk read rates between Linux samples."""
     global _last_host
+    now = time.monotonic()
+    with _hardware_lock:
+        if _last_host is not None and (now - _last_host[0]) < 0.5 and _last_host_rates:
+            if "cpu" in _last_host_rates:
+                hw.setdefault("cpu", _last_host_rates["cpu"])
+            if "disk_read_mb" in _last_host_rates:
+                hw.setdefault("disk_read_mb", _last_host_rates["disk_read_mb"])
+            return
     try:
         with Path("/proc/stat").open() as source:
             ticks = [int(n) for n in source.readline().split()[1:9]]
@@ -2021,15 +2573,94 @@ def _host_readings(hw: dict[str, Any]) -> None:
     except (OSError, ValueError):
         return
     with _hardware_lock:
-        if _last_host is not None:
-            when, prior, rest, reads = _last_host
-            if total > prior:
-                hw.setdefault("cpu", max(0, min(100, 100 * (1 - (idle - rest) / (total - prior)))))
-            if now > when and sectors >= reads:
-                hw.setdefault("disk_read_mb", (sectors - reads) / 2048 / (now - when))
-            if now - when < 0.5:
-                return
+        if _last_host is None:
+            _last_host_rates.clear()
+            _last_host = (now, total, idle, sectors)
+            return
+        when, prior, rest, reads = _last_host
+        if total > prior:
+            _last_host_rates["cpu"] = max(0.0, min(100.0, 100.0 * (1.0 - (idle - rest) / (total - prior))))
+        if now > when and sectors >= reads:
+            _last_host_rates["disk_read_mb"] = max(0.0, (sectors - reads) / 2048.0 / (now - when))
+        if "cpu" in _last_host_rates:
+            hw.setdefault("cpu", _last_host_rates["cpu"])
+        if "disk_read_mb" in _last_host_rates:
+            hw.setdefault("disk_read_mb", _last_host_rates["disk_read_mb"])
+        if now - when < 0.5:
+            return
         _last_host = (now, total, idle, sectors)
+
+
+def _host_readings_windows(hw: dict[str, Any]) -> None:
+    """Compute host RAM, CPU load, and physical disk read rate on Windows via ctypes."""
+    global _last_host
+    ram = _win_ram_bytes()
+    if ram is not None:
+        ram_used, ram_total = ram
+        hw.setdefault("ram_total", ram_total)
+        hw.setdefault("ram_used", ram_used)
+
+    now = time.monotonic()
+    with _hardware_lock:
+        if _last_host is not None and (now - _last_host[0]) < 0.5 and _last_host_rates:
+            if "cpu" in _last_host_rates:
+                hw.setdefault("cpu", _last_host_rates["cpu"])
+            if "disk_read_mb" in _last_host_rates:
+                hw.setdefault("disk_read_mb", _last_host_rates["disk_read_mb"])
+            return
+
+        cpu_sample = _win_cpu_times()
+        now = time.monotonic()
+        total, idle = cpu_sample if cpu_sample is not None else (-1, -1)
+
+        if _last_host is None:
+            _last_host_rates.clear()
+            _win_pdh_disk_read_mb_locked(collect_rate=False)
+            ioctl_bytes = _win_disk_read_ioctl_bytes() if _win_pdh_state is False else None
+            _last_host = (now, total, idle, ioctl_bytes if ioctl_bytes is not None else -1)
+            return
+
+        when, prior, rest, prior_disk = _last_host
+        dt = now - when
+        if total >= 0 and prior >= 0 and total > prior:
+            d_total = total - prior
+            d_idle = idle - rest
+            _last_host_rates["cpu"] = max(0.0, min(100.0, 100.0 * (d_total - d_idle) / d_total))
+
+        disk_mb: float | None = None
+        next_disk = prior_disk
+        if dt >= 0.5 or "disk_read_mb" not in _last_host_rates:
+            if dt > 0.0:
+                disk_mb = _win_pdh_disk_read_mb_locked(collect_rate=(dt >= 0.5 or dt > 0.05))
+                if disk_mb is None and _win_pdh_state is False:
+                    cur_disk = _win_disk_read_ioctl_bytes()
+                    if cur_disk is not None:
+                        next_disk = cur_disk
+                        if prior_disk >= 0 and cur_disk >= prior_disk:
+                            disk_mb = (cur_disk - prior_disk) / 1048576.0 / dt
+        if disk_mb is not None and math.isfinite(disk_mb):
+            _last_host_rates["disk_read_mb"] = max(0.0, disk_mb)
+
+        if "cpu" in _last_host_rates:
+            hw.setdefault("cpu", _last_host_rates["cpu"])
+        if "disk_read_mb" in _last_host_rates:
+            hw.setdefault("disk_read_mb", _last_host_rates["disk_read_mb"])
+        if dt < 0.5:
+            return
+        _last_host = (
+            now,
+            total if total >= 0 else prior,
+            idle if total >= 0 else rest,
+            next_disk,
+        )
+
+
+def _host_readings(hw: dict[str, Any]) -> None:
+    """Compute host RAM, CPU load, and physical disk read rates (zero subprocesses)."""
+    if os.name == "nt":
+        _host_readings_windows(hw)
+    else:
+        _host_readings_linux(hw)
 
 
 def monitor_readings(snapshot: Mapping[str, Any], model: str) -> dict[str, Any]:
@@ -2059,12 +2690,12 @@ def monitor_readings(snapshot: Mapping[str, Any], model: str) -> dict[str, Any]:
     if now:
         now["time"] = time.time()
     hw = numbers(stats, "gpu_util gpu_temp gpu_power gpu_power_limit gpu_mem_used gpu_mem_total "
-                        "gpu_pcie_gen gpu_pcie_width gpu_pcie_rx_mb cpu_temp ram_used_bytes ram_total disk_read_mb")
-    _host_readings(hw)
+                        "gpu_pcie_gen gpu_pcie_gen_max gpu_pcie_width gpu_pcie_width_max gpu_pcie_rx_mb cpu_temp ram_used_bytes ram_total disk_read_mb")
     if "ram_used_bytes" in hw:
         hw["ram_used"] = hw.pop("ram_used_bytes")
+    _host_readings(hw)
     static = {"threads": os.cpu_count(), "os": platform.system(), "cpu_name": platform.processor()}
-    if Path("/proc/meminfo").is_file():
+    if os.name != "nt" and Path("/proc/meminfo").is_file():
         try:
             mem = {line.split(":")[0]: int(line.split()[1]) * 1024
                    for line in Path("/proc/meminfo").read_text().splitlines()}
@@ -2079,7 +2710,7 @@ def monitor_readings(snapshot: Mapping[str, Any], model: str) -> dict[str, Any]:
     for i, card in enumerate(cards):
         if not isinstance(card, Mapping):
             continue
-        gpu = numbers(card, "index util mem_used mem_total vram_dedicated power power_limit temp pcie_gen pcie_width integrated clock_mhz")
+        gpu = numbers(card, "index util mem_used mem_total vram_dedicated power power_limit temp pcie_gen pcie_gen_max pcie_width pcie_width_max pcie_rx_mb integrated clock_mhz")
         gpu.setdefault("index", i)
         gpu["name"] = str(card.get("name") or f"GPU {i}")[:100]
         gpus.append(gpu)
@@ -2088,7 +2719,7 @@ def monitor_readings(snapshot: Mapping[str, Any], model: str) -> dict[str, Any]:
     if gpus:
         static["gpu_name"] = " + ".join(g["name"] for g in gpus)
         hw["gpus"] = gpus
-        for key in ("pcie_gen", "pcie_width"):
+        for key in ("pcie_gen", "pcie_gen_max", "pcie_width", "pcie_width_max"):
             if key in gpus[0]:
                 hw["gpu_" + key] = gpus[0][key]
         for key in ("mem_used", "mem_total", "power", "power_limit", "temp", "util"):
@@ -2096,4 +2727,54 @@ def monitor_readings(snapshot: Mapping[str, Any], model: str) -> dict[str, Any]:
             if values:
                 hw["gpu_" + key] = (max(values) if key == "temp" else
                                     sum(values) / len(values) if key == "util" else sum(values))
-    return {"engine_info": eng, "hardware": hw, "hardware_static": static, "tiers": {"now": now or None}}
+        if "gpu_pcie_rx_mb" not in hw:
+            rx_values = [card["pcie_rx_mb"] for card in gpus if "pcie_rx_mb" in card]
+            if rx_values:
+                hw["gpu_pcie_rx_mb"] = sum(rx_values)
+    if "gpu_pcie_rx_mb" not in hw and not snapshot.get("gpus") and not cards:
+        nvml_rx = _nvml_pcie_rx_mb_by_index()
+        if nvml_rx:
+            hw["gpu_pcie_rx_mb"] = sum(nvml_rx.values())
+            for g in gpus:
+                idx = g.get("index")
+                if isinstance(idx, int) and idx in nvml_rx and "pcie_rx_mb" not in g:
+                    g["pcie_rx_mb"] = nvml_rx[idx]
+    gpu_map = []
+    if gpus:
+        n_gpus = len(gpus)
+        gib = float(1 << 30)
+        pool_total_b = float(eng.get("vram_gb") or 0) * gib
+        kv_total_b = float(eng.get("kv_gb") or 0) * gib
+        slots_total = int(eng.get("vram_slots") or eng.get("expert_slots") or 0)
+        ctx_val = int(eng.get("max_context") or eng.get("kv_ctx") or 0)
+        for g in gpus:
+            tot_b = float(g.get("mem_total") or 0)
+            if tot_b <= 0:
+                continue
+            used_b = min(tot_b, max(0.0, float(g.get("mem_used") or 0)))
+            free_b = max(0.0, tot_b - used_b)
+            parts: dict[str, float] = {}
+            rem_used = used_b
+            if pool_total_b > 0 and rem_used > 0:
+                p_b = min(rem_used, pool_total_b / n_gpus)
+                parts["pool"] = round(p_b)
+                rem_used = max(0.0, rem_used - p_b)
+            if kv_total_b > 0 and rem_used > 0:
+                k_b = min(rem_used, kv_total_b / n_gpus)
+                parts["kv"] = round(k_b)
+                rem_used = max(0.0, rem_used - k_b)
+            if rem_used > 0:
+                parts["rest"] = round(rem_used)
+            entry: dict[str, Any] = {
+                "index": int(g["index"]),
+                "name": str(g.get("name") or f"GPU {g['index']}"),
+                "total": round(tot_b),
+                "free": round(free_b),
+                "parts": parts,
+            }
+            if slots_total > 0:
+                entry["slots"] = max(1, slots_total // n_gpus)
+            if ctx_val > 0:
+                entry["ctx"] = ctx_val
+            gpu_map.append(entry)
+    return {"engine_info": eng, "hardware": hw, "hardware_static": static, "tiers": {"now": now or None}, "gpu_map": gpu_map}

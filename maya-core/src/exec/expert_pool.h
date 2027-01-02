@@ -14,6 +14,7 @@
 #include "q4_dev.h"
 #include "q4_gguf.h"
 #include "q4_os.h"
+#include "runtime_policy.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -33,12 +34,43 @@
 
 namespace maya::exec {
 
+class CpuRamExpertLane;
+
 enum class ExpertTier : uint8_t {
     Disk    = 0,
     Ram     = 1,
     Vram    = 2,
     Unowned = 3,
 };
+
+// Pure cross-platform physical-core descriptor (supports Windows >64-LP multi-group
+// GetLogicalProcessorInformationEx(RelationProcessorCore) and Linux sysfs topology).
+struct PhysicalCoreDescriptor {
+    uint16_t processor_group = 0;  // Windows processor group (0 on single-group / Linux)
+    uint64_t group_mask      = 0;  // bitmask of logical processors (SMT siblings) in this core
+    int      numa_node       = 0;  // NUMA node ID
+};
+
+struct PhysicalCorePlan {
+    int                   numa_nodes       = 1;
+    int                   processor_groups = 1;
+    std::vector<int>      physical_cpus;     // global CPU IDs (1 LP per physical core), interleaved across NUMA/groups
+    std::vector<int>      physical_nodes;    // parallel NUMA node ID per entry
+    std::vector<uint16_t> physical_groups;   // parallel processor group per entry
+};
+
+// Pure testable planner: converts raw physical-core descriptors + processor group sizes
+// into an interleaved 1-LP-per-physical-core placement plan across all NUMA nodes and
+// Windows processor groups (supports synthetic 64c/128t 2x64-LP, 96c/192t, etc. on any OS).
+PhysicalCorePlan build_interleaved_physical_core_plan(
+    const std::vector<int> &group_max_cpus,
+    const std::vector<PhysicalCoreDescriptor> &cores,
+    int requested_threads = 0,
+    int max_threads = 256);
+
+// Live host discovery using Windows GetLogicalProcessorInformationEx(RelationProcessorCore)
+// + GetNumaProcessorNodeEx (or Linux sysfs / q4::os fallback).
+PhysicalCorePlan discover_host_physical_core_plan(int max_threads = 256);
 
 // #2113: Thread-safe RAII worker pool supporting concurrent multi-caller batch
 // submission (--parallel / multi-GPU) with strict mutex + condition_variable +
@@ -53,7 +85,12 @@ public:
 
     int size() const noexcept { return n_threads_; }
     int numa_nodes() const noexcept { return numa_nodes_; }
+    int processor_groups() const noexcept { return processor_groups_; }
     int pinned_workers() const noexcept { return pinned_workers_; }
+    int worker_cpu(int worker_id) const noexcept {
+        if (worker_id < 0 || static_cast<size_t>(worker_id) >= worker_cpus_.size()) return -1;
+        return worker_cpus_[static_cast<size_t>(worker_id)];
+    }
     int node_threads(int node) const noexcept {
         int cnt = 0;
         for (int nd : worker_numa_) {
@@ -95,12 +132,14 @@ private:
     void worker_loop(int worker_id, int worker_numa);
     bool execute_one_chunk(BatchState *batch);
 
-    int                      n_threads_      = 1;
-    int                      numa_nodes_     = 1;
-    int                      pinned_workers_ = 0;
-    int                      caller_numa_    = 0;
-    uint32_t                 spin_us_        = 0;
+    int                      n_threads_        = 1;
+    int                      numa_nodes_       = 1;
+    int                      processor_groups_ = 1;
+    int                      pinned_workers_   = 0;
+    int                      caller_numa_      = 0;
+    uint32_t                 spin_us_          = 0;
     std::vector<int>         worker_numa_;
+    std::vector<int>         worker_cpus_;
     std::vector<std::thread> workers_;
     std::mutex               queue_mtx_;
     std::condition_variable  cv_work_;
@@ -231,6 +270,14 @@ public:
         std::lock_guard<std::mutex> lk(mtx_);
         return used_bytes_;
     }
+    uint64_t pageable_used_bytes() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return pageable_used_bytes_;
+    }
+    uint64_t total_expert_used_bytes() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return used_bytes_ + pageable_used_bytes_;
+    }
     uint64_t aux_pinned_bytes() const noexcept {
         std::lock_guard<std::mutex> lk(mtx_);
         return aux_pinned_bytes_;
@@ -239,9 +286,15 @@ public:
         std::lock_guard<std::mutex> lk(mtx_);
         return peak_pinned_bytes_;
     }
+    uint64_t remaining_usable_bytes() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        const uint64_t total_exp = used_bytes_ + pageable_used_bytes_;
+        return (limit_bytes_ > total_exp) ? (limit_bytes_ - total_exp) : 0ull;
+    }
     uint64_t remaining_bytes() const noexcept {
         std::lock_guard<std::mutex> lk(mtx_);
-        const uint64_t exp_rem = (limit_bytes_ > used_bytes_) ? (limit_bytes_ - used_bytes_) : 0ull;
+        const uint64_t total_exp = used_bytes_ + pageable_used_bytes_;
+        const uint64_t exp_rem   = (limit_bytes_ > total_exp) ? (limit_bytes_ - total_exp) : 0ull;
         if (os_pin_cap_bytes_ == 0u) return exp_rem;
         const uint64_t total_pinned = used_bytes_ + aux_pinned_bytes_;
         const uint64_t os_rem = (os_pin_cap_bytes_ > total_pinned) ? (os_pin_cap_bytes_ - total_pinned) : 0ull;
@@ -256,10 +309,20 @@ public:
         }
     }
 
+    // Decouple usable host RAM limit from OS pin cap in place when module_backend pre-created
+    // SharedRamBudget(os_pin_cap, os_pin_cap) with no explicit --ram-gb cap (#2465).
+    void expand_usable_limit_for_pageable(uint64_t usable_limit_bytes) noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (usable_limit_bytes > limit_bytes_) {
+            limit_bytes_ = usable_limit_bytes;
+        }
+    }
+
     bool try_reserve(uint64_t bytes) noexcept {
         if (bytes == 0u) return true;
         std::lock_guard<std::mutex> lk(mtx_);
-        if (bytes > limit_bytes_ || used_bytes_ > limit_bytes_ - bytes) return false;
+        const uint64_t total_exp = used_bytes_ + pageable_used_bytes_;
+        if (bytes > limit_bytes_ || total_exp > limit_bytes_ - bytes) return false;
         if (os_pin_cap_bytes_ > 0u) {
             const uint64_t total_pinned = used_bytes_ + aux_pinned_bytes_;
             if (bytes > os_pin_cap_bytes_ || total_pinned > os_pin_cap_bytes_ - bytes) return false;
@@ -274,6 +337,22 @@ public:
         if (bytes == 0u) return;
         std::lock_guard<std::mutex> lk(mtx_);
         used_bytes_ = (used_bytes_ > bytes) ? (used_bytes_ - bytes) : 0ull;
+    }
+
+    // Reserve aligned pageable host RAM against usable RAM budget without consuming OS pin cap (#2465).
+    bool try_reserve_pageable(uint64_t bytes) noexcept {
+        if (bytes == 0u) return true;
+        std::lock_guard<std::mutex> lk(mtx_);
+        const uint64_t total_exp = used_bytes_ + pageable_used_bytes_;
+        if (bytes > limit_bytes_ || total_exp > limit_bytes_ - bytes) return false;
+        pageable_used_bytes_ += bytes;
+        return true;
+    }
+
+    void release_pageable(uint64_t bytes) noexcept {
+        if (bytes == 0u) return;
+        std::lock_guard<std::mutex> lk(mtx_);
+        pageable_used_bytes_ = (pageable_used_bytes_ > bytes) ? (pageable_used_bytes_ - bytes) : 0ull;
     }
 
     bool try_reserve_aux_pinned(uint64_t bytes) noexcept {
@@ -297,11 +376,12 @@ public:
 
 private:
     mutable std::mutex mtx_;
-    uint64_t           limit_bytes_       = 0;
-    uint64_t           os_pin_cap_bytes_  = 0;
-    uint64_t           used_bytes_        = 0;
-    uint64_t           aux_pinned_bytes_  = 0;
-    uint64_t           peak_pinned_bytes_ = 0;
+    uint64_t           limit_bytes_         = 0;
+    uint64_t           os_pin_cap_bytes_    = 0;
+    uint64_t           used_bytes_          = 0;
+    uint64_t           pageable_used_bytes_ = 0;
+    uint64_t           aux_pinned_bytes_    = 0;
+    uint64_t           peak_pinned_bytes_   = 0;
 };
 
 struct ExpertSwap {
@@ -369,6 +449,19 @@ public:
     std::vector<ExpertSwap> propose_swaps(uint32_t group, const int32_t *sel, size_t count,
                                           uint32_t max_swaps = 2, uint64_t min_lead = 2,
                                           uint64_t *hysteresis_skips_out = nullptr) const;
+
+    // Lazy-decay hot-expert promotion policy (O(1) per-step decay = 0.90, renorm near 1e30):
+    // Picks up to max_swaps (<= 2) RAM experts from sel[0..count) whose decayed heat exceeds the
+    // coldest victim among the oldest 16 resident VRAM slots by at least min_heat_margin (default 2.0),
+    // preferring VRAM slots unused since the last step (#1868 anti-thrash) and skipping busy/cooled slots.
+    std::vector<ExpertSwap> propose_swaps_lazy_decay(uint32_t group, const int32_t *sel, size_t count,
+                                                     uint32_t max_swaps = 2, double min_heat_margin = 2.0,
+                                                     uint64_t *hysteresis_skips_out = nullptr,
+                                                     const uint8_t *busy_mask = nullptr) const;
+
+    double expert_heat(uint32_t g, uint32_t e) const;
+    uint64_t group_step_clock(uint32_t g) const;
+    double group_heat_scale(uint32_t g) const;
 
     // Commit a swap in the policy state (swaps tiers and slot indices, sets hysteresis cooldown,
     // bumps residency_generation).
@@ -445,6 +538,8 @@ private:
         uint64_t   recent_picks        = 0;
         uint64_t   total_picks         = 0;
         uint64_t   last_step           = 0;
+        uint64_t   last_group_step     = 0;
+        double     raw_heat            = 0.0;
         uint64_t   cooldown_until_step = 0;
     };
 
@@ -455,6 +550,8 @@ private:
         uint32_t           vram_count  = 0;
         uint32_t           ram_count   = 0;
         uint32_t           disk_count  = 0;
+        uint64_t           group_step  = 0;
+        double             heat_scale  = 1.0;
     };
 
     void recompute_tier_stats();
@@ -588,6 +685,7 @@ public:
     };
     void set_test_mutation_fault_once(MutationFaultPoint pt);
     bool is_ram_resident(uint32_t group, uint32_t expert) const;
+    bool is_ram_pinned(uint32_t group, uint32_t expert) const;
     bool discrete_device() const { return !integrated_; }
 
     // True when every expert of group is in VRAM or host_mapped RAM (zero host sync needed).
@@ -611,6 +709,15 @@ public:
     size_t   quarantined_retained_count() const;
     uint64_t pinned_ram_bytes_allocated() const;
     uint64_t pinned_ram_bytes_peak() const;
+    uint64_t pageable_ram_bytes_allocated() const;
+    uint64_t usable_ram_budget_bytes() const;
+    uint64_t pin_budget_bytes() const;
+    // Decoupled usable host RAM budget (including aligned pageable RAM overflow beyond OS pin cap).
+    static uint64_t compute_usable_ram_budget(const q4::os::memory_info &mi, bool honor_wsl2_cap = true) noexcept;
+
+    // Pre-reserve 2-bank VRAM DMA staging pool immediately after finalize() inside runtime_headroom
+    // so the first prefill never lazily allocates 128-256 MiB and triggers w31a_late expert demotions.
+    bool pre_reserve_dma_stage_banks(q4_dev_ops &ops, const q4_launch &launch);
 
     // Monotonic generation bumped on every VRAM residency change (promotion, demotion, cold reset).
     // Wired directly into StepGraphKey::generation so captured graphs auto-invalidate.
@@ -631,6 +738,13 @@ public:
     void prepare_disk_experts(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
                               const int32_t *sel, size_t count);
 
+    // Reserve-aware disk staging: stages all selected experts in one shot and returns true when
+    // they fit within the current ring or affordable ring growth; returns false cleanly (without
+    // throwing) when >= 1 ring slot fits so the caller can invoke bounded multi-wave execution via
+    // run_gpu_disk_staged_masked. Throws ONLY when 0 slots can fit above the VRAM reserve floor.
+    bool prepare_disk_experts_or_fit(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
+                                     const int32_t *sel, size_t count);
+
     // Double-buffered async pinned H2D DMA staging of active RAM-tier experts into VRAM scratch
     // (12+ GB/s Copy Engine DMA overlapped with GPU VRAM compute, zero uncached SM PCIe reads).
     // Returns false if staging cannot be used (caller falls back to CpuRamExpertLane or mapped).
@@ -640,12 +754,46 @@ public:
         const std::function<void(const int32_t *d_sel_use, const std::vector<q4_wdesc> &wdescs, bool accumulate)> &run_batch,
         bool *used_multi_bank_out = nullptr, bool allow_rebalance = true);
 
+    // Split-aware 2-bank async PCIe H2D DMA staging: skips slots where cpu_only_mask[i] != 0
+    // (evaluated concurrently on CPU by CpuRamExpertLane) while overlapping Bank 0/1 H2D copies
+    // on q4_queue_copy (synchronized strictly via ops.event_record / ops.event_wait) with
+    // resident VRAM GPU compute.
+    bool run_gpu_dma_split(
+        q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
+        const int32_t *d_sel, size_t n_sel, uint32_t T_rows,
+        const uint8_t *cpu_only_mask,
+        const std::function<void(const int32_t *d_sel_use, const std::vector<q4_wdesc> &wdescs, bool accumulate)> &run_batch,
+        bool *used_multi_bank_out = nullptr, bool allow_rebalance = true,
+        const int32_t *h_sel_pre = nullptr);
+
+    // Calibrate per-expert CPU SIMD vs PCIe H2D vs GPU compute costs once during startup.
+    void calibrate_pcie_split(q4_dev_ops &ops, const q4_launch &launch, CpuRamExpertLane &cpu_lane);
+
+    // Plan which non-VRAM picks in h_sel[0..n_sel) stay on CPU (cpu_only_mask_out[i] == 1) vs
+    // stream over PCIe to GPU (cpu_only_mask_out[i] == 0). Returns true when any non-VRAM expert
+    // is assigned to GPU PCIe staging; always returns false on integrated UMA or repeatable mode.
+    bool plan_cpu_vs_pcie_split(uint32_t group, const int32_t *h_sel, size_t n_sel, uint32_t T_rows,
+                                std::vector<uint8_t> &cpu_only_mask_out) const;
+
+    maya::policy::CpuVsPcieSplitCosts pcie_split_costs() const;
+    void set_pcie_split_costs_for_test(const maya::policy::CpuVsPcieSplitCosts &costs);
+
     // Bounded-batch execution for groups with Disk-tier experts: processes distinct disk selections
     // in batches capped by the pre-budgeted disk_ring_slots (never growing the ring unboundedly)
     // while preserving deterministic accumulation order.
     bool run_gpu_disk_staged(
         q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
         const int32_t *d_sel, size_t n_sel, uint32_t T_rows,
+        const std::function<void(const int32_t *d_sel_use, const std::vector<q4_wdesc> &wdescs, bool accumulate)> &run_batch);
+
+    // Masked bounded multi-wave disk-staging execution: skips CPU-owned RAM picks
+    // (cpu_only_mask != nullptr && cpu_only_mask[i] != 0) and negative masks cleanly, passing
+    // accumulate = false ONLY on wave 0 and accumulate = true on waves >= 1 so shared-expert
+    // additions are never double-counted.
+    bool run_gpu_disk_staged_masked(
+        q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
+        const int32_t *d_sel, size_t n_sel, uint32_t T_rows,
+        const uint8_t *cpu_only_mask,
         const std::function<void(const int32_t *d_sel_use, const std::vector<q4_wdesc> &wdescs, bool accumulate)> &run_batch);
 
     uint32_t disk_ring_slots(uint32_t group) const;
@@ -679,6 +827,22 @@ public:
     uint32_t note_and_rebalance(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
                                 const int32_t *sel, size_t count, uint32_t max_swaps = 2,
                                 uint64_t min_lead = 2);
+
+    // Non-stalling 3-phase asynchronous live hot-expert promotion:
+    //   Phase 1 + 2 (poll_async_swaps): commit completed D2H/H2D swaps in O(1) host pointer swap
+    //     and enqueue async pointer-table flush on `launch` from pinned ring (zero host sync).
+    //     When target_group != UINT32_MAX, ensures any in-flight swap on target_group is retired
+    //     before layer execution reads target_group's VRAM slots.
+    //   Phase 3 (note_and_queue_async_swaps): record routing picks, select <= max_swaps (<= 2)
+    //     lazy-decay promotions (hot_heat >= cold_heat + min_heat_margin, oldest-16 LRU victim),
+    //     and enqueue coalesced async D2H + H2D on q4_queue_copy fenced by event_record/event_wait.
+    //   drain_async_swaps: complete & commit all pending async swaps (used before reset/demote/teardown).
+    uint32_t poll_async_swaps(q4_dev_ops &ops, const q4_launch &launch, uint32_t target_group = UINT32_MAX);
+    uint32_t note_and_queue_async_swaps(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
+                                        const int32_t *sel, size_t count, uint32_t max_swaps = 2,
+                                        double min_heat_margin = 2.0, bool record_picks_now = true);
+    void drain_async_swaps(q4_dev_ops &ops, const q4_launch &launch);
+    size_t in_flight_async_swaps() const;
 
     // #2162: Demote coldest VRAM experts to host_mapped RAM behind a #2166 per-device
     // swap event fence, freeing vacated VRAM allocations back to the device driver.
@@ -777,13 +941,14 @@ private:
     };
 
     struct AllocChunk {
-        void    *ptr          = nullptr;
-        uint64_t bytes        = 0;
-        q4_mem   kind         = q4_mem::device;
-        bool     pageable     = false;
-        uint32_t live_refs    = 0;
-        uint64_t ram_reserved = 0;      // bytes reserved from shared_ram_budget_ for host_mapped chunks
-        bool     temp_borrow  = false;  // temporary RAM backing chunk for VisionVramLease (reclaimed on restore)
+        void    *ptr                    = nullptr;
+        uint64_t bytes                  = 0;
+        q4_mem   kind                   = q4_mem::device;
+        bool     pageable               = false;
+        uint32_t live_refs              = 0;
+        uint64_t ram_reserved           = 0;      // bytes reserved from shared_ram_budget_ for host RAM chunks
+        bool     temp_borrow            = false;  // temporary RAM backing chunk for VisionVramLease (reclaimed on restore)
+        bool     ram_is_pageable_budget = false;  // true iff ram_reserved came from try_reserve_pageable()
     };
 
     struct RetainedUndrainedAlloc {
@@ -929,6 +1094,10 @@ private:
     bool ensure_disk_source_retained_locked(const GroupRuntime &gr);
     bool ensure_group_disk_ring_locked(q4_dev_ops &ops, GroupRuntime &gr, uint32_t max_slots,
                                        uint64_t extra_dev_bytes = 0, uint64_t *allocated_bytes_out = nullptr);
+    uint32_t max_affordable_ring_slots_locked(q4_dev_ops &ops, uint32_t group,
+                                              bool accounting_for_old_ring) const;
+    bool prepare_disk_experts_impl(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
+                                   const int32_t *sel, size_t count, bool allow_bounded_fallback);
     uint8_t *resolve_mapped_dev_ptr_locked(q4_dev_ops &ops, uint8_t *host_ptr) const;
     struct RamSlotAllocResult {
         uint8_t       *host_ptr = nullptr;
@@ -967,6 +1136,7 @@ private:
     uint64_t                       dma_stage_bank_bytes_        = 0;
     uint32_t                       dma_stage_cur_               = 0;
     int                            dma_comp_ev_[kDmaBanks]      = {-1, -1};
+    int                            dma_copy_ev_[kDmaBanks]      = {-1, -1};
     int                            dma_stage_copy_ev_           = -1;
     std::atomic<bool>              dma_stage_disabled_{false};
     bool                           dma_stage_grown_             = false;
@@ -1017,6 +1187,56 @@ private:
     mutable std::vector<uint8_t>   cached_group_all_gpu_accessible_;
     uint32_t rebalance_locked(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
                               const int32_t *sel, size_t count, uint32_t max_swaps, uint64_t min_lead);
+    bool ensure_dma_stage_vram_banks_locked(q4_dev_ops &ops, size_t min_sel_bytes, size_t min_ptr_bytes,
+                                            bool pre_reserve_mode);
+    bool ensure_dma_host_stage_locked(q4_dev_ops &ops, size_t need_bank_bytes);
+    struct AsyncSpareSlot {
+        uint8_t       *host_ptr   = nullptr;
+        uint8_t       *dev_ptr    = nullptr;
+        uint64_t       slot_bytes = 0;
+        RamStorageKind kind       = RamStorageKind::None;
+        int32_t        chunk_id   = -1;
+        bool           in_use     = false;
+    };
+    struct AsyncSwapItem {
+        ExpertSwap     sw{};
+        int32_t        hot_ram_slot   = -1;
+        int32_t        cold_vram_slot = -1;
+        int32_t        spare_idx      = -1;
+        int32_t        bounce_idx     = -1;  // pinned H2D bounce slot when hot_kind == Pageable
+        uint8_t       *vram_ptr       = nullptr;
+        uint8_t       *hot_ram_ptr    = nullptr;
+        uint8_t       *hot_ram_dev    = nullptr;
+        RamStorageKind hot_kind       = RamStorageKind::None;
+        int32_t        hot_ram_chunk  = -1;
+    };
+    struct AsyncSwapFlight {
+        uint32_t                   group   = UINT32_MAX;
+        int                        ev_done = -1;
+        std::vector<AsyncSwapItem> items;
+    };
+    struct AsyncPtrTableRingSlot {
+        void *h_ptr   = nullptr;
+        int   ev_used = -1;
+    };
+    static constexpr uint32_t kAsyncSpareSlots = 6u;
+    static constexpr uint32_t kAsyncTblRing    = 32u;
+    bool ensure_async_swap_resources_locked(q4_dev_ops &ops, uint64_t expert_bytes, size_t max_tbl_bytes);
+    uint32_t commit_async_flight_locked(q4_dev_ops &ops, const q4_launch &launch, AsyncSwapFlight &flight);
+    uint32_t poll_async_swaps_locked(q4_dev_ops &ops, const q4_launch &launch, uint32_t target_group,
+                                     bool wait_target);
+    uint32_t queue_async_swaps_locked(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
+                                      const int32_t *sel, size_t count, uint32_t max_swaps,
+                                      double min_heat_margin, bool record_picks_now);
+    void drain_async_swaps_locked(q4_dev_ops &ops, const q4_launch &launch);
+    void *dma_host_stage_[kDmaBanks] = {nullptr, nullptr};
+    uint64_t dma_host_stage_bytes_   = 0;
+    std::vector<AsyncSpareSlot>        async_spare_slots_;
+    uint64_t                           async_spare_eb_      = 0;
+    std::vector<AsyncPtrTableRingSlot> async_tbl_ring_;
+    uint64_t                           async_tbl_slot_bytes_ = 0;
+    uint32_t                           async_tbl_cursor_     = 0;
+    std::vector<AsyncSwapFlight>       async_flights_;
     uint64_t                       dma_lru_calls_               = 0;
     uint64_t                       dma_stage_hits_              = 0;
     uint64_t                       dma_stage_misses_            = 0;
@@ -1033,11 +1253,15 @@ private:
     uint64_t                       late_alloc_denials_    = 0;
     uint64_t                       late_alloc_spills_     = 0;
     uint64_t                       spill_bytes_reclaimed_ = 0;
-    uint64_t                       pinned_ram_bytes_      = 0;
-    uint64_t                       pinned_ram_peak_bytes_ = 0;
+    uint64_t                       pinned_ram_bytes_       = 0;
+    uint64_t                       pinned_ram_peak_bytes_  = 0;
+    uint64_t                       pageable_ram_bytes_     = 0;
+    uint64_t                       usable_ram_budget_bytes_ = 0;
+    uint64_t                       pin_budget_bytes_       = 0;
     bool                           finalized_             = false;
     bool                           integrated_            = false;
     bool                           allow_pageable_ram_    = false;
+    bool                           is_win_hip_discrete_   = false;
     MutationFaultPoint             test_mutation_fault_   = MutationFaultPoint::None;
     bool                           has_ram_cap_           = false;
     uint64_t                       ram_cap_bytes_         = 0;
@@ -1057,6 +1281,7 @@ private:
     uint64_t                       pageable_ram_tier_counted_ = 0;
     std::string                    quarantine_reason_;
     std::atomic<bool>              vision_borrow_active_{false};
+    maya::policy::CpuVsPcieSplitCosts pcie_split_costs_{};
 };
 
 }  // namespace maya::exec

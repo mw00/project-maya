@@ -268,9 +268,9 @@ class TestP02NetworkAuthorityAndRecovery(unittest.TestCase):
                 )
                 self.assertEqual(st_badauth, 401)
 
-                # 4) Malformed / wrong-port / userinfo / path Host headers are strictly rejected (403)!
+                # 4) Malformed / out-of-range port / userinfo / path Host headers are strictly rejected (403)!
                 for bad_host in (
-                    f"192.168.1.50:{bp + 1}",
+                    "192.168.1.50:99999",
                     f"user@192.168.1.50:{bp}",
                     f"192.168.1.50:{bp}/evil",
                     f"999.999.999.999:{bp}",
@@ -368,7 +368,8 @@ class TestP02NetworkAuthorityAndRecovery(unittest.TestCase):
             finally:
                 srv_lb.stop()
 
-            # 9) Wildcard 0.0.0.0 WITHOUT api_key rejects network Host inference (403) while allowing loopback!
+            # 9) Wildcard 0.0.0.0 WITHOUT api_key allows valid LAN/network Host inference and loopback
+            #    (API keys are strictly optional), while still rejecting malformed/unspecified Host headers!
             eng_nokey = _StubEngine(running=True, model_id="qwen4moe")
             srv_nokey = serve.create_server(
                 eng_nokey,
@@ -393,12 +394,17 @@ class TestP02NetworkAuthorityAndRecovery(unittest.TestCase):
                     nkp, "GET", "/v1/models",
                     host_header=f"192.168.1.50:{nkp}",
                 )
-                self.assertEqual(st_nk_net, 403)
+                self.assertEqual(st_nk_net, 200)
                 st_nk_lb, _, _ = _http_req(
                     nkp, "GET", "/v1/models",
                     host_header=f"127.0.0.1:{nkp}",
                 )
                 self.assertEqual(st_nk_lb, 200)
+                st_nk_bad, _, _ = _http_req(
+                    nkp, "GET", "/v1/models",
+                    host_header=f"0.0.0.0:{nkp}",
+                )
+                self.assertEqual(st_nk_bad, 403)
             finally:
                 srv_nokey.stop()
 
@@ -2049,6 +2055,258 @@ class TestR32OperationalRetryClearedOnReadiness(unittest.TestCase):
             )
             self.assertEqual(observed_handoff.get("retry_warnings_while_serving"), [])
             self.assertGreaterEqual(observed_handoff.get("retry_seq_while_serving", 0), 2)
+
+
+class TestWebUIContextReloadSyncContract(unittest.TestCase):
+    """Regression coverage for Web UI context reload sync, Unload->Edit->Load, and per-model switch isolation."""
+
+    def test_unified_factory_context_reload_unload_edit_load_and_switch_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="maya-r3-ctx-sync-") as td:
+            root = Path(td)
+            paths = maya_paths.resolve_paths(data_dir=root / "v2-data")
+            paths.ensure_dirs()
+            q4 = _write_gguf(root / "models" / "Qwen4-35B-A3B-Q4_K_M.gguf", {"general.architecture": "qwen4moe"})
+            ds4 = _write_gguf(root / "models" / "DeepSeek-V4.1-Flash.gguf", {"general.architecture": "deepseek4"})
+            fake_core = root / "maya-core"
+            fake_core.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_core.chmod(0o755)
+
+            q4_cfg_p = paths.managed_configs_dir / "qwen4moe.json"
+            q4_doc = {
+                "schema": 2,
+                "model_id": "qwen4moe",
+                "model_path": str(q4),
+                "backend": "cuda",
+                "gpus": [0],
+                "settings": {"ctx_max": 32768, "kv": "q8"},
+            }
+            q4_cfg_p.write_text(json.dumps(q4_doc, indent=2) + "\n", encoding="utf-8")
+
+            ds4_cfg_p = paths.managed_configs_dir / "ds4.json"
+            ds4_doc = {
+                "schema": 2,
+                "model_id": "ds4",
+                "model_path": str(ds4),
+                "backend": "cuda",
+                "gpus": [0],
+                "settings": {"ctx_max": 65536},
+            }
+            ds4_cfg_p.write_text(json.dumps(ds4_doc, indent=2) + "\n", encoding="utf-8")
+
+            launched_cmds: List[Tuple[str, int, Tuple[str, ...]]] = []
+
+            class _CmdTrackingEngine:
+                def __init__(self, spec: Any) -> None:
+                    cmd = tuple(spec.command)
+                    ctx = cli._extract_last_context_from_args(cmd) or 32768
+                    self.model_id = str(spec.model_id)
+                    self.max_context = int(ctx)
+                    self.parallel = 1
+                    self.is_running = False
+                    self.last_crash = None
+                    self.cmd = cmd
+                    self.env = dict(spec.env)
+                    self.info = {"model": self.model_id, "engine_kind": self.model_id}
+                    self.handshake = serve.ReadyHandshake(
+                        max_context=self.max_context,
+                        can_stop=True,
+                        can_pause=False,
+                        parallel=1,
+                        raw="READY",
+                        info=dict(self.info),
+                    )
+                    launched_cmds.append((self.model_id, self.max_context, cmd))
+
+                def start(self) -> Any:
+                    self.is_running = True
+                    return self.handshake
+
+                def health(self) -> Dict[str, Any]:
+                    return {
+                        "running": self.is_running,
+                        "status": "ok" if self.is_running else "stopped",
+                        "model": self.model_id,
+                        "max_context": self.max_context,
+                        "parallel": self.parallel,
+                        "info": dict(self.info),
+                    }
+
+                def close(self) -> None:
+                    self.is_running = False
+
+            def _make_runtime(explicit_cli_ctx: int = 32768) -> Any:
+                return cli.create_unified_runtime_server(
+                    core_path=fake_core,
+                    opts={
+                        "model": "qwen4moe",
+                        "model_path": str(q4),
+                        "backend": "cuda",
+                        "gpus": [0],
+                        "ctx_max": explicit_cli_ctx,
+                    },
+                    extra_engine_args=[],
+                    base_env={},
+                    paths=paths,
+                    repo_root=REPO_ROOT,
+                    host="127.0.0.1",
+                    port=0,
+                    enable_web_ui=True,
+                    lazy_load=False,
+                    active_config_file="qwen4moe.json",
+                    active_config_doc=json.loads(q4_cfg_p.read_text(encoding="utf-8")),
+                    explicit_cli_context=explicit_cli_ctx,
+                    production=False,
+                )
+
+            def _open_session(port: int) -> Dict[str, str]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                try:
+                    conn.request(
+                        "POST",
+                        "/api/session",
+                        body=b"{}",
+                        headers={"X-Maya-Requested-With": "MayaUI", "Content-Type": "application/json"},
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    doc = json.loads(resp.read().decode("utf-8"))
+                    cookie = (resp.getheader("Set-Cookie") or "").split(";", 1)[0]
+                    return {
+                        "X-Maya-Requested-With": "MayaUI",
+                        "Content-Type": "application/json",
+                        "X-Maya-Session": doc["session_token"],
+                        "X-Maya-CSRF": doc["csrf_token"],
+                        "Cookie": cookie,
+                    }
+                finally:
+                    conn.close()
+
+            def _http_json(port: int, method: str, path: str, headers: Dict[str, str], payload: Any = None) -> Tuple[int, Any]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                try:
+                    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+                    conn.request(method, path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read().decode("utf-8")
+                    return resp.status, (json.loads(raw) if raw else {})
+                finally:
+                    conn.close()
+
+            with (
+                mock.patch.object(cli, "create_engine_from_launch_spec", side_effect=lambda spec, **_kw: _CmdTrackingEngine(spec)),
+                mock.patch.object(cli, "_load_tokenizer_for_model", return_value=serve.SimpleTokenizer()),
+            ):
+                # 1) Loaded server started with explicit_cli_context=32768 -> POST /api/models/settings ctx_max=131072
+                #    supersedes CLI 32768 AND does NOT clobber ds4.json (65536) on model switch.
+                srv, _eng, _hs, _spec = _make_runtime(explicit_cli_ctx=32768)
+                self.assertTrue(srv.ui_ready, "ui_ready must remain True")
+                srv.start_background()
+                try:
+                    bp = srv.bound_port
+                    hdrs = _open_session(bp)
+                    self.assertEqual(srv.engine.max_context, 32768)
+                    st_m, doc_m = _http_json(bp, "GET", "/api/models", hdrs)
+                    self.assertEqual(st_m, 200)
+                    q4_row = next(m for m in doc_m["models"] if m["file"] == "qwen4moe.json")
+
+                    st_s, doc_s = _http_json(
+                        bp,
+                        "POST",
+                        "/api/models/settings",
+                        hdrs,
+                        {
+                            "file": "qwen4moe.json",
+                            "settings": {"ctx_max": 131072},
+                            "expected_revision": q4_row["revision"],
+                            "dry_run": False,
+                        },
+                    )
+                    self.assertEqual(st_s, 200, doc_s)
+                    self.assertTrue(doc_s["restarts"])
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        _, h_doc = _http_json(bp, "GET", "/health", hdrs)
+                        if h_doc.get("status") != "reloading" and srv.engine.max_context == 131072:
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(srv.engine.max_context, 131072)
+                    self.assertIsNone(srv._explicit_cli_context)
+                    self.assertIsNone(srv._context_override)
+                    self.assertEqual(launched_cmds[-1][:2], ("qwen4moe", 131072))
+
+                    # Switch to ds4.json (settings.ctx_max=65536) -> MUST use 65536, not 131072 or 32768!
+                    st_sw, doc_sw = _http_json(bp, "POST", "/api/models/switch", hdrs, {"file": "ds4.json"})
+                    self.assertEqual(st_sw, 200, doc_sw)
+                    self.assertEqual(srv.engine.max_context, 65536)
+                    self.assertEqual(launched_cmds[-1][:2], ("ds4", 65536))
+
+                    # Global POST /api/context supersedes startup CLI and applies globally.
+                    st_c, doc_c = _http_json(bp, "POST", "/api/context", hdrs, {"context": 98304})
+                    self.assertEqual(st_c, 200, doc_c)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        _, ctx_doc = _http_json(bp, "GET", "/api/context", hdrs)
+                        if (ctx_doc.get("reload") or {}).get("state") == "done":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(srv.engine.max_context, 98304)
+                    self.assertEqual(srv._context_override, 98304)
+                finally:
+                    srv.stop()
+
+                # 2) Fresh server with explicit_cli_context=32768 (and reset qwen4moe.json to 32768, clear server_settings.json):
+                #    Unload -> Edit Settings to 131072 -> Load re-reads disk and starts at 131072; switch to ds4 uses 65536!
+                srv_settings_p = paths.settings_file.with_name("server_settings.json")
+                if srv_settings_p.exists():
+                    srv_settings_p.unlink()
+                q4_cfg_p.write_text(json.dumps(q4_doc, indent=2) + "\n", encoding="utf-8")
+                ds4_cfg_p.write_text(json.dumps(ds4_doc, indent=2) + "\n", encoding="utf-8")
+
+                srv2, _eng2, _hs2, _spec2 = _make_runtime(explicit_cli_ctx=32768)
+                srv2.start_background()
+                try:
+                    bp2 = srv2.bound_port
+                    hdrs2 = _open_session(bp2)
+                    self.assertEqual(srv2.engine.max_context, 32768)
+
+                    st_u, doc_u = _http_json(bp2, "POST", "/models/unload", hdrs2)
+                    self.assertEqual(st_u, 200, doc_u)
+                    self.assertFalse(srv2.engine.is_running)
+
+                    _, doc_m2 = _http_json(bp2, "GET", "/api/models", hdrs2)
+                    self.assertFalse(doc_m2["loaded"])
+                    self.assertFalse(doc_m2["settings_restart"])
+                    self.assertFalse(doc_m2["context_reload"])
+                    q4_row2 = next(m for m in doc_m2["models"] if m["file"] == "qwen4moe.json")
+
+                    st_s2, doc_s2 = _http_json(
+                        bp2,
+                        "POST",
+                        "/api/models/settings",
+                        hdrs2,
+                        {
+                            "file": "qwen4moe.json",
+                            "settings": {"ctx_max": 131072},
+                            "expected_revision": q4_row2["revision"],
+                            "dry_run": False,
+                        },
+                    )
+                    self.assertEqual(st_s2, 200, doc_s2)
+                    self.assertFalse(doc_s2["restarts"])
+                    self.assertFalse(srv2.engine.is_running)
+
+                    st_l, doc_l = _http_json(bp2, "POST", "/models/load", hdrs2)
+                    self.assertEqual(st_l, 200, doc_l)
+                    self.assertTrue(srv2.engine.is_running)
+                    self.assertEqual(srv2.engine.max_context, 131072)
+                    self.assertEqual(launched_cmds[-1][:2], ("qwen4moe", 131072))
+
+                    st_sw2, doc_sw2 = _http_json(bp2, "POST", "/api/models/switch", hdrs2, {"file": "ds4.json"})
+                    self.assertEqual(st_sw2, 200, doc_sw2)
+                    self.assertEqual(srv2.engine.max_context, 65536)
+                    self.assertEqual(launched_cmds[-1][:2], ("ds4", 65536))
+                finally:
+                    srv2.stop()
 
 
 class TestP17HygieneNoInternalLabelsOrTypographicDashes(unittest.TestCase):

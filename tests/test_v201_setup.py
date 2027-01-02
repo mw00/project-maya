@@ -97,11 +97,14 @@ class SetupCase(unittest.TestCase):
             self.assertEqual(tui.call_count, 3)
 
     def test_keyboard_existing_and_download(self):
-        for answers, download in [
-            (["3", "1", str(self.file), "8192", "1", "", "y"], False),
-            (["3", "2", "1", "y", "8192", "1", "", "y"], True),
+        custom_dl = (self.root / "custom-models").resolve()
+        for answers, download, expected_models_dir in [
+            (["3", "1", str(self.file), "8192", "1", "", "y"], False, self.paths.models_dir),
+            (["3", "2", "1", "y", "", "8192", "1", "", "y"], True, self.paths.models_dir),
+            (["3", "2", "1", "y", str(custom_dl), "8192", "1", "", "y"], True, custom_dl),
         ]:
-            with self.subTest(download=download), patch("builtins.input", side_effect=answers), \
+            with self.subTest(download=download, models_dir=expected_models_dir), \
+                    patch("builtins.input", side_effect=answers), \
                     patch.object(tui_setup, "run_preflight", return_value=self.pf), \
                     patch.object(InstallManager, "_detect_gpu_adapters", return_value=["cuda"]), \
                     patch.object(BootstrapRunner, "run", return_value=BootstrapResult(
@@ -112,6 +115,7 @@ class SetupCase(unittest.TestCase):
                 opts = install.call_args.args[0]
                 self.assertEqual((opts.model_id, opts.quant_id, opts.context_tokens), ("nemochonk", "Maya-XS", 8192))
                 self.assertEqual(opts.download_weights, download)
+                self.assertEqual(opts.paths.models_dir, expected_models_dir)
                 self.assertTrue(opts.index_url)
                 self.assertEqual(opts.model_dir, None if download else self.file)
                 self.assertEqual(start.call_args.kwargs["backend"], "cuda")

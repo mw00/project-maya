@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/model-template.md
 """Clean-room GGUF KV metadata reader/writer and HuggingFace tokenizer.json loader.
 
 Loads Byte-level BPE, SentencePiece BPE, and Unigram tokenizers directly from:
@@ -229,6 +230,50 @@ def write_gguf_metadata(
     return bytes(buf)
 
 
+# Clean-room pre-tokenization patterns for Unicode-property GGUF profiles.
+# All patterns below are compiled lazily through _translate_unicode_properties() with
+# Python stdlib `re` + `unicodedata` (zero third-party `regex` dependency).
+#
+# - Tekken / tekken-num3 (Mistral Tekken / NemoChonk specification):
+#   case-aware Unicode letter/mark runs, right-aligned 1-3 digit grouping (e.g. 1234 -> 1, 234),
+#   punctuation/slash/newline runs, and whitespace; pairs with ignore_merges=True.
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])(?:[^a-z]))*(?:(?=[\p{L}\p{M}])(?:[^A-Z]))+"
+    r"|[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])(?:[^a-z]))+(?:(?=[\p{L}\p{M}])(?:[^A-Z]))*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+# - joyai-llm (DeepSeek-V3 / JoyAI / Hunyuan-Dense 3-stage Isolated split specification):
+#   1) 1-3 Unicode digit runs, 2) CJK Unified Ideographs + Hiragana/Katakana runs,
+#   3) ASCII punct+letter prefix, Unicode letter+mark words, punct/symbol runs, and whitespace.
+JOYAI_LLM_PATTERNS: tuple[str, ...] = (
+    r"\p{N}{1,3}",
+    r"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+    (
+        r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+"
+        r"|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"
+        r"| ?[\p{P}\p{S}]+[\r\n]*"
+        r"|\s*[\r\n]+"
+        r"|\s+(?!\S)"
+        r"|\s+"
+    ),
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _tekken_num3_rules() -> tuple[PreTokRule, ...]:
+    return (PreTokRule("regex_find", _compile_hf_regex(TEKKEN_NUM3_PATTERN)),)
+
+
+@functools.lru_cache(maxsize=1)
+def _joyai_llm_rules() -> tuple[PreTokRule, ...]:
+    return tuple(
+        PreTokRule("split", pattern=_compile_hf_regex(pat), behavior="Isolated")
+        for pat in JOYAI_LLM_PATTERNS
+    )
+
+
 _GGUF_PRE_PROFILES: dict[str, tuple[PreTokRule, ...]] = {
     "default": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
     "gpt-2": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
@@ -257,9 +302,6 @@ _GGUF_PRE_PROFILES: dict[str, tuple[PreTokRule, ...]] = {
         PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),
     ),
     "llama3": (
-        PreTokRule("regex_find", re.compile(r"'(?:[sdmt]|ll|ve|re)|[^\r\n\w]?\w+|\d{1,3}| ?[^\s\w]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", re.IGNORECASE)),
-    ),
-    "tekken": (
         PreTokRule("regex_find", re.compile(r"'(?:[sdmt]|ll|ve|re)|[^\r\n\w]?\w+|\d{1,3}| ?[^\s\w]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", re.IGNORECASE)),
     ),
     "smollm": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
@@ -520,11 +562,20 @@ def from_gguf(
     token_types = kv.get("tokenizer.ggml.token_type") or []
     pre_name = kv.get("tokenizer.ggml.pre")
     pre_rules: tuple[PreTokRule, ...] | None = None
+    ignore_merges = False
     if pre_name is not None and str(pre_name).strip():
         pre_key = str(pre_name).strip().lower()
-        if pre_key not in _GGUF_PRE_PROFILES:
+        if pre_key in ("tekken", "tekken-num3"):
+            pre_rules = _tekken_num3_rules()
+            ignore_merges = True
+        elif pre_key == "joyai-llm":
+            pre_rules = _joyai_llm_rules()
+        elif pre_key in _GGUF_PRE_PROFILES:
+            pre_rules = _GGUF_PRE_PROFILES[pre_key]
+        else:
             raise GGUFError(f"Unsupported GGUF tokenizer.ggml.pre profile: {pre_name!r}")
-        pre_rules = _GGUF_PRE_PROFILES[pre_key]
+    if "tokenizer.ggml.ignore_merges" in kv:
+        ignore_merges = bool(kv["tokenizer.ggml.ignore_merges"])
 
     normalizer_steps: list[tuple[str, Any]] = []
     if kv.get("tokenizer.ggml.normalizer.nfc"):
@@ -593,6 +644,7 @@ def from_gguf(
         vocab,
         merges=merges,
         pretokenize_rules=pre_rules,
+        ignore_merges=ignore_merges,
         **common_kwargs,
     )
 

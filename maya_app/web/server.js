@@ -3,7 +3,8 @@
 // maya_app/web/server.js - what the page asks the server: its health (the model, its defaults), the live metrics every
 // second, the MCP servers, the context size and port (each a restart), the update, the shared settings and the report.
 import {t} from "./i18n.js";
-import {getSessionToken, hasControl, isDisconnected, requestJson, api, ctxfmt, esc, fmt, headers} from "./lib.js";
+import {authedFetch, getSessionToken, hasControl, isDisconnected, requestJson, api, ctxfmt, esc, fmt, headers} from "./lib.js";
+const auth = {fetch: authedFetch};
 import {modelName, S as store, emit as notify, DEFAULTS, P, PENALTIES, S, THINKING, confirmDialog, emit, loadPrefs, modelId, newModelCheck, setFamily, toast} from "./state.js";
 
 // ------------------------------------------------------------------ health: the model and its recommended settings
@@ -11,7 +12,7 @@ let onHealth = () => {};
 export const whenHealth = (f) => { onHealth = f; };
 export async function loadHealth() {
   try {
-    const h = await (await fetch("health", {headers: headers()})).json();
+    const h = await (await auth.fetch("health")).json();
     if (hasControl()) {
       const doc = await api("api/models");
       const active = doc.models.find((m) => m.file === doc.active_file || m.running);
@@ -67,7 +68,7 @@ function remember(series, sample) {
 }
 export async function refreshMetrics() {
   if (!hasControl()) return null;
-  const m = await api("metrics");
+  const m = await (reqAll.on ? api("metrics?requests=all") : api("metrics"));
   if (!hasControl()) return null;
   m.engine = m.engine_info;
   m.history = history;
@@ -86,14 +87,22 @@ export async function poll() {
       if (m) {
         S.conn = "ok";
         fails = 0;
-        if (S.health.model !== m.model || S.health.loaded !== m.load?.loaded) await loadHealth();
+        const mCtx = m.max_context || m.engine?.max_context || 0;
+        if (S.health.model !== m.model || S.health.loaded !== m.load?.loaded || (mCtx > 0 && S.health.max_context !== mCtx)) await loadHealth();
       }
     } else {
-      S.conn = getSessionToken() ? "ok" : "key";
+      S.conn = getSessionToken() ? "forbidden" : "key";
       S.metrics = null;
+      fails = 0;
     }
   } catch (e) {
-    if (++fails >= 3) S.conn = "down";
+    if (e && (e.status === 401 || e.status === 403)) {
+      S.conn = e.status === 403 || getSessionToken() ? "forbidden" : "key";
+      S.metrics = null;
+      fails = 0;
+    } else if (++fails >= 3) {
+      S.conn = "down";
+    }
   }
   if (!document.hidden) emit();
   if ((S.view === "monitor" || S.settings === "tools") && ++mcpTick % 10 === 0) loadMcp();
@@ -312,20 +321,35 @@ export function loadTime() {
 }
 export async function confirmContext(n, chatTokens) {
   const c = S.ctxInfo, e = ctxEstimate(n);
+  const reloads = !!(c && c.reloads);
   const parts = [];
+  if (reloads) {
+    parts.push(`<p>The engine restarts with a <b>${esc(ctxfmt(n))}</b>-token context (now ${esc(ctxfmt(c.context))}). ` +
+               `That takes ${esc(loadTime())}.</p>`);
+    parts.push("<ul><li>Your chats stay here; the next answer reads the chat again.</li>" +
+               "<li>Requests from other apps get a \"try again\" until the model is back.</li>" +
+               "<li>If the new size does not fit, the current one comes back by itself.</li>" +
+               (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>");
+  }
   const eng = S.metrics && S.metrics.engine;
   const cpuKv = qwen4moeOnCpu(eng) ? QWEN4MOE_KV_BYTES.cpu : nemochonkOnCpu(eng) ? nemochonkLiveKv(eng, n) : 0;
   if (cpuKv) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e && !e.ram ? e.gb : (cpuKv * n) / 2 ** 30, 1))} GB of RAM for the context, computed on the CPU.</p>`);
   else if (e && e.ram) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of RAM, kept pinned for the context.</p>`);
   else if (e) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of GPU memory` +
                     (e.experts ? `, ${esc(fmt(Math.abs(e.experts)))} ${e.experts > 0 ? "fewer" : "more"} experts in VRAM than now.` : ".") + "</p>");
-  if (chatTokens > n) parts.push(`<p class="warn-text">The open chat holds about ${esc(fmt(chatTokens))} tokens: more than the new size, so it will not fit. Start a new chat after restarting, or keep a larger context.</p>`);
+  if (chatTokens > n) parts.push(`<p class="warn-text">The open chat holds about ${esc(fmt(chatTokens))} tokens: more than the new size, so it will not fit. Start a new chat after ${reloads ? "the reload" : "restarting"}, or keep a larger context.</p>`);
   if (!Number.isInteger(n) || n < c.min || n > Math.min(c.max, 1048576)) return false;
-  const ok = await confirmDialog(`Save a ${ctxfmt(n)} context?`,
-    `<p>This takes effect on the next start. The current context is ${esc(ctxfmt(c.context))}.</p>` + parts.join(""), "Save");
+  const ok = reloads
+    ? await confirmDialog(`Reload the model with a ${ctxfmt(n)} context?`, parts.join(""), `Reload with ${ctxfmt(n)}`)
+    : await confirmDialog(`Save a ${ctxfmt(n)} context?`,
+        `<p>This takes effect on the next start. The current context is ${esc(ctxfmt(c.context))}.</p>` + parts.join(""), "Save");
   if (!ok) return false;
   try {
-    await api("api/context", {method: "POST", body: {context: n}});
+    const out = await api("api/context", {method: "POST", body: {context: n}});
+    if (out && out.reloading) {
+      watchReload(n);
+      return true;
+    }
     await loadCtxInfo();
     toast("success", "Context saved", `Maya will use ${ctxfmt(n)} on its next start.`);
     return true;

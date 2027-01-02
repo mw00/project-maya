@@ -15,6 +15,7 @@
 #include "multi_gpu_plan.h"
 #include "q4_dev.h"
 #include "step_graph.h"
+#include "tp_allreduce_policy.h"
 
 #include <cstdint>
 #include <functional>
@@ -28,16 +29,54 @@ namespace maya::exec {
 class ExpertWorkerPool;
 class TpWorkerPool;
 
-enum class TpAllReduceTransport : uint8_t {
-    Auto          = 0,  // Probe full P2P -> p2p-bf16-direct, else host-bf16 (or p2p-bf16-copy if requested)
-    P2pBf16Direct = 1,  // 1-hop P2P BF16 direct read in symmetric reduce kernel
-    P2pBf16Copy   = 2,  // Async P2P BF16 copy staging + local symmetric reduce
-    HostBf16      = 3,  // Pinned host BF16 gather -> fixed-order FP32 sum -> H2D broadcast
-    ExactFp64     = 4,  // Deterministic FP64 host all-reduce (--repeatable)
-};
-
 const char *tp_allreduce_transport_name(TpAllReduceTransport t);
 TpAllReduceTransport parse_tp_allreduce_transport(const std::string &name);
+
+// Heterogeneous multi-GPU TP device-kind grouping (Blueprint Wave 2 / v1.2.48 ds4_tp_kind):
+// Treats two GPUs whose total VRAM differs by <= 0.5% as the same kind (handles console/framebuffer
+// reserve differences like 3 MiB on boot RTX 3090 without mixing 32 GB RTX 5090 + 48 GB RTX 8000).
+constexpr double kTpKindShare = 0.005;
+
+inline bool tp_same_kind(size_t total_a, size_t total_b) noexcept {
+    const size_t hi = (total_a > total_b) ? total_a : total_b;
+    const size_t lo = (total_a > total_b) ? total_b : total_a;
+    if (hi == 0u) return true;
+    return static_cast<double>(hi - lo) <= kTpKindShare * static_cast<double>(hi);
+}
+
+// Partition ordered device indices into homogeneous VRAM-tier TP groups within kTpKindShare (0.5%).
+std::vector<std::vector<int>> partition_tp_device_groups(const std::vector<int> &devices,
+                                                         const std::vector<uint64_t> &total_vram_bytes);
+
+// Chunk AllReduce transport tiers (Blueprint Wave 2 / v1.2.48 ds4_ar_plan), including
+// kDmaF16Zc (zero-copy FP16 DMA AllReduce up to DS4_AR_ZC = 4 ranks).
+enum class ChunkArTransport : uint8_t {
+    kNone        = 0,
+    kPeer        = 1,
+    kHost        = 2,
+    kDmaF32      = 3,
+    kDmaF16Zc    = 4,
+    kDmaF16Stage = 5,
+    kGeneric     = 6,
+};
+
+struct ChunkArConfig {
+    int  nm          = 1;
+    bool dma         = true;
+    bool peer_arb_on = false;
+    bool has_hred    = false;
+    bool has_sums    = false;
+    bool has_bflags  = false;
+    bool ar_f16      = true;
+    int  zc_max      = 4;
+};
+
+int              ds4_ar_zc_max_env() noexcept;
+ChunkArTransport chunk_ar_transport(const ChunkArConfig &cfg) noexcept;
+const char      *chunk_ar_transport_name(ChunkArTransport t) noexcept;
+size_t           chunk_ar_scratch_raw_bytes(const ChunkArConfig &cfg, size_t n_floats) noexcept;
+size_t           chunk_ar_slot_bytes(const ChunkArConfig &cfg, size_t n_floats) noexcept;
+size_t           chunk_ar_reserve_bytes(const ChunkArConfig &cfg, size_t n_floats, int fd_slots) noexcept;
 
 struct MultiGpuTpStats {
     uint64_t all_reduce_calls     = 0;
@@ -151,6 +190,17 @@ public:
     bool check_barrier_fault(uint32_t *seq_out = nullptr, uint32_t *rank_out = nullptr,
                              uint32_t *peer_out = nullptr, uint32_t *block_out = nullptr);
 
+    // Zero-copy FP16 DMA AllReduce tier (kDmaF16Zc, up to DS4_AR_ZC = 4 ranks):
+    // Transfers packed IEEE FP16 partials through persistent host_mapped zero-copy slabs
+    // (2x less wire traffic than FP32, deterministic ascending rank sum), falling back cleanly
+    // to exact FP32/BF16 host reduction when > zc_max ranks or host_mapped is unavailable.
+    void all_reduce_f16_zc(const std::vector<const float *> &rank_in,
+                           const std::vector<float *> &rank_out,
+                           uint64_t n_floats,
+                           const std::vector<const float *> &rank_residual = {});
+
+    ChunkArTransport chunk_ar_transport_tier() const noexcept;
+
     TpAllReduceTransport effective_transport() const { return effective_transport_; }
     bool full_p2p_mesh() const { return full_p2p_; }
     bool using_tp_a2a() const { return comm_id_ >= 0; }
@@ -195,6 +245,8 @@ private:
     bool ensure_fp64_pinned_pool(size_t n_floats);
     void wait_fp64_bank(size_t bank, bool rethrow_errors);
     void release_fp64_pinned_pool() noexcept;
+    bool ensure_f16_zc_pool(size_t n_floats);
+    void release_f16_zc_pool() noexcept;
     void reduce_fp64_parallel(const float *const *in_ptrs, size_t n_active, float *out,
                               size_t n_floats, ExpertWorkerPool *pool);
 
@@ -248,11 +300,16 @@ private:
     size_t                             fp64_cap_floats_      = 0u;
     uint32_t                           fp64_bank_            = 0u;
     bool                               fp64_pinned_disabled_ = false;
+    std::vector<uint16_t *>            f16_zc_in_;
+    uint16_t                          *f16_zc_out_           = nullptr;
+    size_t                             f16_zc_cap_floats_    = 0u;
+    bool                               f16_zc_disabled_      = false;
     std::unique_ptr<TpWorkerPool>      fp64_reduce_pool_;
     struct alignas(64) RankAcctDelta {
         uint64_t eager_submissions   = 0;
         uint64_t capture_submissions = 0;
         uint64_t eager_wire_bytes    = 0;
+        uint8_t  pad_[40]{};
     };
     std::vector<RankAcctDelta>         rank_acct_;
     std::vector<TpGraphCoordinator *>  coordinators_;

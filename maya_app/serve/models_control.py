@@ -65,6 +65,7 @@ _SHARED_DEFAULTS_KEYS: Mapping[str, str] = {
     "top_k": "int_nonneg",
     "min_p": "float_unit",
     "repeat_penalty": "float_nonneg",
+    "repetition_penalty": "float_nonneg",
     "frequency_penalty": "float_any",
     "presence_penalty": "float_any",
     "seed": "int_any",
@@ -298,7 +299,7 @@ def _validate_typed_value(key: str, kind: str, raw: Any) -> Any:
 class LiveRequestTracker:
     """Thread-safe tracker producing atomic locked ``live.requests`` Monitor snapshots."""
 
-    def __init__(self, *, max_history: int = 50) -> None:
+    def __init__(self, *, max_history: int = 200) -> None:
         self._lock = threading.Lock()
         self._active: Dict[str, Dict[str, Any]] = {}
         self._history: Deque[Dict[str, Any]] = collections.deque(maxlen=max(1, int(max_history)))
@@ -335,7 +336,7 @@ class LiveRequestTracker:
                 "prompt_total": max(0, int(prompt_tokens)),
                 "prompt_reused": 0,
                 "generated": 0,
-                "max_tokens": max(1, int(max_tokens)),
+                "max_tokens": max(0, int(max_tokens)),
                 "tok_s": 0.0,
                 "prefill_tok_s_mean": 0.0,
                 "started_at": now,
@@ -435,7 +436,7 @@ class LiveRequestTracker:
                 "finish_reason": finish_reason,
             })
 
-    def snapshot(self) -> Dict[str, Any]:
+    def snapshot(self, *, include_all: bool = False) -> Dict[str, Any]:
         """Return a consistent, deep-copied Monitor snapshot taken atomically under lock."""
         now = time.monotonic()
         with self._lock:
@@ -494,9 +495,12 @@ class LiveRequestTracker:
                 "elapsed_s": newest["elapsed_s"] if newest else 0.0,
                 "requests": rows,
             }
+            kept_total = len(self._history)
+            hist_slice = list(self._history) if include_all else list(self._history)[:12]
             return {
                 "live": live,
-                "requests": copy.deepcopy(list(self._history)),
+                "requests": copy.deepcopy(hist_slice),
+                "requests_kept": kept_total,
                 "totals": {
                     "requests": self._total_requests,
                     "since": self._since,
@@ -547,6 +551,14 @@ def _asset(cfg: Mapping[str, Any], role: str) -> str | None:
             if vision and not asset.filename.lower().startswith(("mmproj", "vision.json")):
                 continue
             paths.append(root if asset.filename == "vision.json" else root / asset.filename)
+        if vision and root.is_dir() and not root.is_symlink():
+            try:
+                for cand in sorted(root.iterdir()):
+                    low_name = cand.name.lower()
+                    if low_name.startswith("mmproj") and low_name.endswith(".gguf"):
+                        paths.append(cand)
+            except OSError:
+                pass
     for raw in paths:
         if not raw:
             continue
@@ -701,6 +713,124 @@ def _native_patch(cfg: dict[str, Any], request: Mapping[str, Any]) -> dict[str, 
     return patch
 
 
+_QWEN4MOE_KV_BYTES: Mapping[str, int] = {"q8": 15488, "f16": 26048, "cpu": 47376}
+_QWEN4MOE_CTX_STOPS: Tuple[int, ...] = (
+    4096, 8192, 16384, 32768, 49152, 65536, 98304,
+    131072, 196608, 262144, 393216, 524288, 786432, 1048576,
+)
+
+
+def _host_ram_gib() -> float:
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    return max(1.0, kb / float(1 << 20))
+        except (OSError, ValueError, IndexError):
+            pass
+    return 64.0
+
+
+def _qwen4moe_fit_data(cfg: Mapping[str, Any], weight_bytes: Optional[int]) -> Dict[str, Any]:
+    """Compute clean-room Qwen4 fit estimates across CTX_STOPS and KV formats (q8/f16)."""
+    if str(cfg.get("model_id") or "") != "qwen4moe":
+        return {}
+    from . import web_api
+
+    gib = float(1 << 30)
+    raw_gpus = cfg.get("gpus")
+    picked = [int(g) for g in raw_gpus if isinstance(g, int) and not isinstance(g, bool)] if isinstance(raw_gpus, (list, tuple)) else []
+    try:
+        all_cards = list(web_api._gpu_readings() or ())
+    except Exception:
+        all_cards = []
+    if picked and all_cards:
+        sel_cards = [c for c in all_cards if c.get("index") in picked] or all_cards[:len(picked)]
+    else:
+        sel_cards = all_cards
+    backend = str(cfg.get("backend") or "cpu").strip().lower()
+    if backend == "cpu":
+        sel_cards = []
+    vram_gibs = [float(c.get("mem_total") or 0) / gib for c in sel_cards if float(c.get("mem_total") or 0) > 0]
+    unified = any(bool(c.get("integrated")) for c in sel_cards)
+    ram_gib = _host_ram_gib()
+    os_margin_gib = max(8.0, ram_gib * 0.10)
+    ram_avail_gib = max(0.0, ram_gib - os_margin_gib - 1.0)
+
+    # Estimate model weight footprint (main weights + optional engram/MTP); default to ~24 GiB if size is unavailable.
+    model_gib = (float(weight_bytes) / gib) if (weight_bytes and weight_bytes > 0) else 24.0
+    # Dense trunk + shared tensors + head are roughly 4.2 GiB on Qwen4-35B-A3B.
+    trunk_gib = min(model_gib, 4.2)
+    gpu_overhead_gib = 1.5 * len(vram_gibs)
+    vram_avail_gib = max(0.0, sum(vram_gibs) - gpu_overhead_gib)
+
+    settings = cfg.get("settings") if isinstance(cfg.get("settings"), Mapping) else {}
+    cur_ctx = settings.get("ctx_max")
+    ctxs = sorted(
+        {*_QWEN4MOE_CTX_STOPS, *(int(cur_ctx) for _ in (0,) if isinstance(cur_ctx, int) and cur_ctx > 0)}
+    )
+    fits: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for kv_key in ("q8", "f16"):
+        per_tok = _QWEN4MOE_KV_BYTES[kv_key]
+        kv_map: Dict[str, Dict[str, Any]] = {}
+        for ctx in ctxs:
+            cache_gb = round((per_tok * ctx) / gib + 0.15, 2)
+            total_need = model_gib + cache_gb
+            if unified and vram_gibs:
+                pool_gib = max(vram_avail_gib, max(0.0, ram_gib - max(8.0, ram_gib * 0.08)))
+                if total_need <= pool_gib:
+                    mode, mode_name = "unified", "unified memory"
+                    speed = "one pool of memory shared by the GPU and the CPU"
+                    ssd_gib = 0.0
+                else:
+                    mode, mode_name = "drive", "drive"
+                    ssd_gib = max(0.0, total_need - pool_gib)
+                    speed = f"slower: {ssd_gib:.2f} GiB are read from the drive as they are used"
+            elif vram_gibs:
+                if total_need <= vram_avail_gib:
+                    mode, mode_name = "gpu", "resident"
+                    speed = "the fastest: every weight stays on the GPU" + ("s" if len(vram_gibs) > 1 else "")
+                    ssd_gib = 0.0
+                elif (trunk_gib + cache_gb) <= vram_avail_gib and total_need <= (vram_avail_gib + ram_avail_gib):
+                    mode, mode_name = "gpu+ram", "hybrid"
+                    speed = "experts read from RAM every token: slower than all in VRAM"
+                    ssd_gib = 0.0
+                elif total_need <= (vram_avail_gib + ram_avail_gib):
+                    mode, mode_name = "gpu+ram", "hybrid"
+                    speed = "experts and cache split across GPU and RAM: slower than all in VRAM"
+                    ssd_gib = 0.0
+                else:
+                    mode, mode_name = "drive", "drive"
+                    ssd_gib = max(0.0, total_need - (vram_avail_gib + ram_avail_gib))
+                    speed = f"slower: {ssd_gib:.2f} GiB are read from the drive as they are used (the experts the memory cannot hold)"
+            else:
+                cpu_cache_gb = round((_QWEN4MOE_KV_BYTES["cpu"] * ctx) / gib + 0.15, 2)
+                cpu_need = model_gib + cpu_cache_gb
+                if cpu_need <= ram_avail_gib:
+                    mode, mode_name = "cpu", "resident"
+                    speed = "computed on the CPU from RAM"
+                    ssd_gib = 0.0
+                else:
+                    mode, mode_name = "drive", "drive"
+                    ssd_gib = max(0.0, cpu_need - ram_avail_gib)
+                    speed = f"slower: {ssd_gib:.2f} GiB are read from the drive as they are used"
+            kv_map[str(ctx)] = {
+                "mode": mode,
+                "mode_name": mode_name,
+                "speed": speed,
+                "cache_gb": cache_gb,
+                "fits": ssd_gib <= 0.0,
+                "runs": True,
+            }
+        fits[kv_key] = kv_map
+    return {
+        "qwen4moe_kv_bytes": dict(_QWEN4MOE_KV_BYTES),
+        "qwen4moe_fit": fits,
+    }
+
+
 class ModelsController:
     """Manages Models page control endpoints and round-trip ``/settings`` state."""
 
@@ -714,6 +844,8 @@ class ModelsController:
         on_switch: Optional[Callable[[Path, Dict[str, Any]], bool]] = None,
         on_unload: Optional[Callable[[], None]] = None,
         on_load: Optional[Callable[[], None]] = None,
+        can_restart_fn: Optional[Callable[[], bool]] = None,
+        on_settings_restart: Optional[Callable[[Path, Dict[str, Any]], bool]] = None,
         data_dir: Optional[Path] = None,
         context_override_fn: Optional[Callable[[], Optional[int]]] = None,
     ) -> None:
@@ -726,6 +858,8 @@ class ModelsController:
         self._on_switch = on_switch
         self._on_unload = on_unload
         self._on_load = on_load
+        self._can_restart_fn = can_restart_fn
+        self._on_settings_restart = on_settings_restart
         self._active_file: Optional[str] = active_file
         self._loaded = True
         self._shared_defaults: Optional[Dict[str, Any]] = None
@@ -1183,6 +1317,7 @@ class ModelsController:
             written = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
         except OSError:
             size = written = None
+        q4_extra = _qwen4moe_fit_data(cfg, size) if mid == "qwen4moe" else {}
         return {
             "id": path.stem,
             "file": path.name,
@@ -1202,6 +1337,7 @@ class ModelsController:
             "written": written,
             "folder": weight.parent.name or None,
             **model_controls,
+            **q4_extra,
             "last_used": self._last_used.get(path.name),
             "context_range": {"min": 4096, "max": 1048576, "tested": 1048576},
         }
@@ -1256,9 +1392,12 @@ class ModelsController:
                         if rev_fb:
                             err_entry["revision"] = rev_fb
                         models.append(err_entry)
+            can_restart = bool(self._can_restart_fn()) if self._can_restart_fn is not None else False
             return {
                 "models": models,
                 "restarts": self._on_switch is not None,
+                "settings_restart": can_restart,
+                "context_reload": can_restart,
                 "loaded": self._loaded,
                 "active_model": self.active_model_id,
                 "active_file": self._active_file,
@@ -1979,13 +2118,18 @@ class ModelsController:
                 removed_env=removed_env,
             )
             new_rev = hashlib.sha256(path.read_bytes()).hexdigest()[:16] if path.is_file() else ""
+            is_running_target = (self._active_file is not None and path.name == self._active_file) and self._loaded
+            can_restart = bool(self._can_restart_fn()) if self._can_restart_fn is not None else False
+            restarts = False
+            if is_running_target and save_res.changed and can_restart and self._on_settings_restart is not None:
+                restarts = bool(self._on_settings_restart(path, dict(save_res.config)))
             return {
                 "ok": True,
                 "dry_run": False,
                 "file": path.name,
                 "revision": new_rev,
                 "changed": save_res.changed,
-                "restarts": False,
+                "restarts": restarts,
                 "diff": self._sanitize_diff_view(save_res.diff.to_dict()),
                 "settings": self._sanitize_settings_view(save_res.config.get("settings") or {}),
                 "env_count": len(save_res.config.get("env") or {}),

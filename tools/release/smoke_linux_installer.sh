@@ -288,31 +288,43 @@ if [ -n "$MODEL_PATH" ]; then
     echo "ERROR: --model-path does not exist: $MODEL_PATH" >&2
     exit 1
   fi
-  "$INSTALLED_PY" -B -I -X utf8 - "$PREFIX/app" "$DATA_DIR" "$MODEL_PATH" "$TIMEOUT_CHAT" <<'LIVE_CHAT_PY'
+  "$INSTALLED_PY" -B -I -X utf8 - "$PREFIX/app" "$DATA_DIR" "$CORE_BIN" "$MODEL_PATH" "$TIMEOUT_CHAT" <<'LIVE_CHAT_PY'
 import json
 import os
 import sys
 import urllib.request
 from pathlib import Path
 
-app_dir, data_dir, model_path, timeout_s = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+app_dir, data_dir, core_bin, model_path, timeout_s = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+)
 sys.path.insert(0, app_dir)
 os.environ["MAYA_DATA_DIR"] = data_dir
+from maya_app import paths as maya_paths
 from maya_app.cli import create_unified_runtime_server
 
-srv = create_unified_runtime_server(
-    model_path=Path(model_path),
+srv, eng, _mcp, _spec = create_unified_runtime_server(
+    core_path=Path(core_bin),
+    opts={"model_path": str(Path(model_path)), "ctx_max": 32768},
+    paths=maya_paths.resolve_paths(data_dir=data_dir),
     host="127.0.0.1",
     port=0,
-    max_context=32768,
+    ready_timeout=float(timeout_s),
     auto_restart=False,
-    serve_web_ui=False,
+    enable_web_ui=False,
+    production=True,
+    require_existing_companions=False,
 )
 try:
-    srv.start(wait_ready=True, timeout=timeout_s)
-    port = srv.bound_port
+    _, port = srv.start_background()
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=timeout_s) as mresp:
+        assert mresp.status == 200, f"/v1/models HTTP {mresp.status}"
+        models_payload = json.loads(mresp.read().decode("utf-8"))
+    model_entries = models_payload.get("data") or []
+    assert model_entries and model_entries[0].get("id"), f"Missing model_id in /v1/models: {models_payload}"
+    model_id = str(model_entries[0]["id"])
     req_body = json.dumps({
-        "model": "local",
+        "model": model_id,
         "messages": [{"role": "user", "content": "Reply with one word: READY"}],
         "max_tokens": 16,
         "temperature": 0.0,
@@ -328,9 +340,12 @@ try:
         payload = json.loads(resp.read().decode("utf-8"))
     content = (payload["choices"][0]["message"].get("content") or "").strip()
     assert content, f"Empty chat completion: {payload}"
-    print(f"[smoke-linux] 1-turn live chat HTTP 200: {content!r}")
+    print(f"[smoke-linux] 1-turn live chat HTTP 200 (model={model_id}): {content!r}")
 finally:
-    srv.stop()
+    try:
+        srv.stop()
+    finally:
+        eng.close()
 LIVE_CHAT_PY
   echo "[smoke-linux] 1-turn live chat PASS"
 else
