@@ -510,4 +510,24 @@ int sampler_test(std::ostream & out, uint64_t seed = 1, int64_t draws = 200000);
 double chi2_z(double chi2, double df);
 double chi2_homogeneity(const std::map<int32_t, int> & a, const std::map<int32_t, int> & b, double & df);
 
+// Zero-Tax CPU History N-gram Continuation for speculative branch extension:
+// Given a candidate branch token `alt0_tok` following `cur_tok` (with predecessor `prev_tok`),
+// scans the conversation history on CPU (0.00 ms GPU draft cost) to find up to 2 continuation
+// tokens (tok1, tok2).
+//   mode == 1: 2-gram match (cur_tok, alt0_tok) over the last `window` tokens.
+//   mode == 2 (Smart 3-gram): requires 3-gram (prev_tok, cur_tok, alt0_tok) beyond the most
+//              recent `recent_cut` tokens to suppress false-positive branches on long logs/prompts.
+struct history_ngram_cont {
+    int32_t tok1    = -1;
+    int32_t tok2    = -1;
+    float   score1  = 0.0f;
+    float   score2  = 0.0f;
+    bool    trigram = false;
+    bool    found() const { return tok1 >= 0; }
+};
+
+history_ngram_cont find_history_ngram_continuation(const int32_t * hist, size_t n_hist,
+                                                   int32_t prev_tok, int32_t cur_tok, int32_t alt0_tok,
+                                                   int mode = 2, int window = 4096, int recent_cut = 192);
+
 }  // namespace q4

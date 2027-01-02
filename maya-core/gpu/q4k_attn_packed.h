@@ -163,6 +163,51 @@ Q4_DEV void load(const q4a_kv & kv, int slot, int cell, int head, int lane, bool
     }
 }
 
+// Sol-Attn2 Linear Offset & Channel-Scale Folding for Packed KVarN tiles:
+// Loads per-tile channel scales once per 128-row tile (eliminating 127/128ths of channel
+// metadata loads) and folds channel_c & minimum_r out of both Q*K and P*V inner loops
+// (100% algebraically lossless).
+template<int Bits, bool Value>
+Q4_DEV void load_tile_channels(const q4a_kv & kv, int slot, int cell, int head, int lane, int frame, float * ch) {
+    const int stride = frame >= 0 ? 16 + 64 * Bits : tile_bytes(Bits);
+    const auto * base = frame >= 0 ? residency(kv, slot).rows(frame, Value) + head * 2 * stride
+                                   : q4a_kv_tile(kv, slot, cell, head, 0, Value);
+    Q4_UNROLL
+    for (int i = 0; i < 2; ++i) {
+        const auto * tile = base + i * stride;
+        const auto * channels = frame >= 0 ? residency(kv, slot).channels(frame, Value) + (head * 2 + i) * 256 : tile;
+        const auto * factors = reinterpret_cast<const uint16_t *>(channels);
+        Q4_UNROLL
+        for (int j = 0; j < 4; ++j) ch[4 * i + j] = q4_f16_to_f32(factors[j * 32 + lane]);
+    }
+}
+
+template<int Bits, bool Value>
+Q4_DEV void load_packed_codes(const q4a_kv & kv, int slot, int cell, int head, int lane, int frame,
+                              float * codes, float * lo_out, float * step_out) {
+    const int rows = frame >= 0 ? 4 : width, r = cell % rows;
+    const int stride = frame >= 0 ? 16 + 64 * Bits : tile_bytes(Bits);
+    const auto * base = frame >= 0 ? residency(kv, slot).rows(frame, Value) + head * 2 * stride
+                                   : q4a_kv_tile(kv, slot, cell, head, 0, Value);
+    Q4_UNROLL
+    for (int i = 0; i < 2; ++i) {
+        const auto * tile = base + i * stride;
+        const auto * meta = reinterpret_cast<const uint16_t *>(tile + (frame >= 0 ? 0 : 256));
+        lo_out[i]   = q4_f16_to_f32(meta[r]);
+        step_out[i] = q4_f16_to_f32(meta[rows + r]);
+        Q4_UNROLL
+        for (int j = 0; j < 4; ++j) {
+            int code = 0;
+            Q4_UNROLL
+            for (int p = 0; p < Bits; ++p) {
+                const auto * plane = reinterpret_cast<const uint32_t *>(meta + 2 * rows) + 4 * (r * Bits + p);
+                code |= ((plane[j] >> lane) & 1u) << p;
+            }
+            codes[4 * i + j] = (float) code;
+        }
+    }
+}
+
 Q4_DEV int selected(const q4a_attn & a, int t, int rank, int e) {
     if (a.kp > 0) {
         const int full = a.n_sel[t] * a.kp;
@@ -210,32 +255,158 @@ Q4_DEV void partial(const q4_item & it, const q4a_attn & a, float * scratch) {
             transform(it, z.rq + 4);
         }
     }
-    for (int base = s * 64; base < kept; base += ns * 64) {
-        const int end = base + 64 < kept ? base + 64 : kept;
-        for (int e = base + (split ? warp : 0); e < end; e += split ? 8 : 1) {
-            const int cell = selected(a, t, rank, e);
-            if (cell < 0) continue;
-            const bool tail = q4a_in_tail(a.kv, rank, cell);
-            float key[8], val[8];
-            const int frame = a.kv.clock_base && !tail ? residency(a.kv, st.slot).lookup(cell / 4) : -1;
-            load<K, false>(a.kv, st.slot, cell, head, lane, tail, key, frame);
-            load<V, true>(a.kv, st.slot, cell, head, lane, tail, val, frame);
+    if constexpr (K > 0 && V > 0) {
+        int   cur_tile_key = -1;
+        float ch_v[8] = {};
+        float q_ch[heads][8] = {};
+        float q_sum[heads][2] = {};
+        float v_min_acc[heads][2] = {};
+        float v_code_acc[heads][8] = {};
+
+        auto flush_tile = [&]() {
+            if (cur_tile_key < 0) return;
             Q4_UNROLL
             for (int j = 0; j < heads; ++j) {
                 auto & z = acc[j];
-                float dot = 0.f;
                 Q4_UNROLL
-                for (int i = 0; i < 8; ++i) dot = q4x_fma(tail ? z.q[i] : z.rq[i], key[i], dot);
+                for (int i = 0; i < 4; ++i)
+                    z.rot[i] = q4x_fma(ch_v[i], v_min_acc[j][0] + v_code_acc[j][i], z.rot[i]);
                 Q4_UNROLL
-                for (int d = 16; d; d /= 2) dot += q4_shfl_xor(it, dot, d);
-                const float score = dot * a.scale, next = fmaxf(z.m, score);
-                const float old = q4x_expf(z.m - next), w = q4x_expf(score - next);
-                z.sum = q4x_fma(z.sum, old, w);
-                z.m = next;
+                for (int i = 4; i < 8; ++i)
+                    z.rot[i] = q4x_fma(ch_v[i], v_min_acc[j][1] + v_code_acc[j][i], z.rot[i]);
+                v_min_acc[j][0] = v_min_acc[j][1] = 0.f;
                 Q4_UNROLL
-                for (int i = 0; i < 8; ++i) {
-                    z.raw[i] = q4x_fma(z.raw[i], old, !K || tail ? val[i] * w : 0.f);
-                    if constexpr (K) z.rot[i] = q4x_fma(z.rot[i], old, tail ? 0.f : val[i] * w);
+                for (int i = 0; i < 8; ++i) v_code_acc[j][i] = 0.f;
+            }
+            cur_tile_key = -1;
+        };
+
+        for (int base = s * 64; base < kept; base += ns * 64) {
+            const int end = base + 64 < kept ? base + 64 : kept;
+            for (int e = base + (split ? warp : 0); e < end; e += split ? 8 : 1) {
+                const int cell = selected(a, t, rank, e);
+                if (cell < 0) continue;
+                const bool tail = q4a_in_tail(a.kv, rank, cell);
+                if (tail) {
+                    flush_tile();
+                    float key[8], val[8];
+                    load<K, false>(a.kv, st.slot, cell, head, lane, true, key, -1);
+                    load<V, true>(a.kv, st.slot, cell, head, lane, true, val, -1);
+                    Q4_UNROLL
+                    for (int j = 0; j < heads; ++j) {
+                        auto & z = acc[j];
+                        float dot = 0.f;
+                        Q4_UNROLL
+                        for (int i = 0; i < 8; ++i) dot = q4x_fma(z.q[i], key[i], dot);
+                        Q4_UNROLL
+                        for (int d = 16; d; d /= 2) dot += q4_shfl_xor(it, dot, d);
+                        const float score = dot * a.scale, next = fmaxf(z.m, score);
+                        const float old = q4x_expf(z.m - next), w = q4x_expf(score - next);
+                        z.sum = q4x_fma(z.sum, old, w);
+                        z.m = next;
+                        Q4_UNROLL
+                        for (int i = 0; i < 8; ++i) {
+                            z.raw[i] = q4x_fma(z.raw[i], old, val[i] * w);
+                            z.rot[i] *= old;
+                        }
+                    }
+                    continue;
+                }
+                const int frame = a.kv.clock_base ? residency(a.kv, st.slot).lookup(cell / 4) : -1;
+                const int tile_key = frame >= 0 ? (frame | 0x40000000) : (cell / width);
+                if (tile_key != cur_tile_key) {
+                    flush_tile();
+                    float ch_k[8];
+                    load_tile_channels<K, false>(a.kv, st.slot, cell, head, lane, frame, ch_k);
+                    load_tile_channels<V, true>(a.kv, st.slot, cell, head, lane, frame, ch_v);
+                    Q4_UNROLL
+                    for (int j = 0; j < heads; ++j) {
+                        float s0 = 0.f, s1 = 0.f;
+                        Q4_UNROLL
+                        for (int i = 0; i < 4; ++i) { q_ch[j][i] = acc[j].rq[i] * ch_k[i]; s0 += q_ch[j][i]; }
+                        Q4_UNROLL
+                        for (int i = 4; i < 8; ++i) { q_ch[j][i] = acc[j].rq[i] * ch_k[i]; s1 += q_ch[j][i]; }
+                        Q4_UNROLL
+                        for (int d = 16; d; d /= 2) {
+                            s0 += q4_shfl_xor(it, s0, d);
+                            s1 += q4_shfl_xor(it, s1, d);
+                        }
+                        q_sum[j][0] = s0;
+                        q_sum[j][1] = s1;
+                    }
+                    cur_tile_key = tile_key;
+                }
+                float ck[8], cv[8], lo_k[2], step_k[2], lo_v[2], step_v[2];
+                load_packed_codes<K, false>(a.kv, st.slot, cell, head, lane, frame, ck, lo_k, step_k);
+                load_packed_codes<V, true>(a.kv, st.slot, cell, head, lane, frame, cv, lo_v, step_v);
+                Q4_UNROLL
+                for (int j = 0; j < heads; ++j) {
+                    auto & z = acc[j];
+                    float d0 = 0.f, d1 = 0.f;
+                    Q4_UNROLL
+                    for (int i = 0; i < 4; ++i) d0 = q4x_fma(ck[i], q_ch[j][i], d0);
+                    Q4_UNROLL
+                    for (int i = 4; i < 8; ++i) d1 = q4x_fma(ck[i], q_ch[j][i], d1);
+                    Q4_UNROLL
+                    for (int d = 16; d; d /= 2) {
+                        d0 += q4_shfl_xor(it, d0, d);
+                        d1 += q4_shfl_xor(it, d1, d);
+                    }
+                    const float dot = q4x_fma(lo_k[0], q_sum[j][0], step_k[0] * d0) +
+                                      q4x_fma(lo_k[1], q_sum[j][1], step_k[1] * d1);
+                    const float score = dot * a.scale, next = fmaxf(z.m, score);
+                    const float old = q4x_expf(z.m - next), w = q4x_expf(score - next);
+                    z.sum = q4x_fma(z.sum, old, w);
+                    z.m = next;
+                    if (old != 1.f) {
+                        Q4_UNROLL
+                        for (int i = 0; i < 8; ++i) {
+                            z.raw[i] *= old;
+                            z.rot[i] *= old;
+                            v_code_acc[j][i] *= old;
+                        }
+                        v_min_acc[j][0] *= old;
+                        v_min_acc[j][1] *= old;
+                    }
+                    v_min_acc[j][0] = q4x_fma(w, lo_v[0], v_min_acc[j][0]);
+                    v_min_acc[j][1] = q4x_fma(w, lo_v[1], v_min_acc[j][1]);
+                    const float ws0 = w * step_v[0], ws1 = w * step_v[1];
+                    Q4_UNROLL
+                    for (int i = 0; i < 4; ++i) v_code_acc[j][i] = q4x_fma(ws0, cv[i], v_code_acc[j][i]);
+                    Q4_UNROLL
+                    for (int i = 4; i < 8; ++i) v_code_acc[j][i] = q4x_fma(ws1, cv[i], v_code_acc[j][i]);
+                }
+            }
+        }
+        flush_tile();
+    } else {
+        for (int base = s * 64; base < kept; base += ns * 64) {
+            const int end = base + 64 < kept ? base + 64 : kept;
+            for (int e = base + (split ? warp : 0); e < end; e += split ? 8 : 1) {
+                const int cell = selected(a, t, rank, e);
+                if (cell < 0) continue;
+                const bool tail = q4a_in_tail(a.kv, rank, cell);
+                float key[8], val[8];
+                const int frame = a.kv.clock_base && !tail ? residency(a.kv, st.slot).lookup(cell / 4) : -1;
+                load<K, false>(a.kv, st.slot, cell, head, lane, tail, key, frame);
+                load<V, true>(a.kv, st.slot, cell, head, lane, tail, val, frame);
+                Q4_UNROLL
+                for (int j = 0; j < heads; ++j) {
+                    auto & z = acc[j];
+                    float dot = 0.f;
+                    Q4_UNROLL
+                    for (int i = 0; i < 8; ++i) dot = q4x_fma(tail ? z.q[i] : z.rq[i], key[i], dot);
+                    Q4_UNROLL
+                    for (int d = 16; d; d /= 2) dot += q4_shfl_xor(it, dot, d);
+                    const float score = dot * a.scale, next = fmaxf(z.m, score);
+                    const float old = q4x_expf(z.m - next), w = q4x_expf(score - next);
+                    z.sum = q4x_fma(z.sum, old, w);
+                    z.m = next;
+                    Q4_UNROLL
+                    for (int i = 0; i < 8; ++i) {
+                        z.raw[i] = q4x_fma(z.raw[i], old, !K || tail ? val[i] * w : 0.f);
+                        if constexpr (K) z.rot[i] = q4x_fma(z.rot[i], old, tail ? 0.f : val[i] * w);
+                    }
                 }
             }
         }

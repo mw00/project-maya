@@ -1877,4 +1877,33 @@ int sampler_test(std::ostream & out, uint64_t seed, int64_t draws) {
     return fails;
 }
 
+history_ngram_cont find_history_ngram_continuation(const int32_t * hist, size_t n_hist,
+                                                   int32_t prev_tok, int32_t cur_tok, int32_t alt0_tok,
+                                                   int mode, int window, int recent_cut) {
+    history_ngram_cont out{};
+    if (hist == nullptr || mode <= 0 || n_hist < 5 || cur_tok < 0 || alt0_tok < 0) {
+        return out;
+    }
+    const int hlen    = static_cast<int>(n_hist);
+    const int hmin    = std::max(1, hlen - std::max(window, 1));
+    const int rec_cut = std::max(1, hlen - std::max(recent_cut, 0));
+
+    for (int j = hlen - 3; j >= hmin; --j) {
+        if (hist[j] == cur_tok && hist[j + 1] == alt0_tok) {
+            const bool tri_ok = (prev_tok >= 0 && j >= 1 && hist[j - 1] == prev_tok);
+            if (mode == 1 || tri_ok || j >= rec_cut) {
+                out.tok1    = hist[j + 2];
+                out.trigram = tri_ok;
+                out.score1  = (mode == 1) ? 3.0f : (tri_ok ? 2.4f : 1.6f);
+                if (j + 3 < hlen && (mode == 1 || tri_ok)) {
+                    out.tok2   = hist[j + 3];
+                    out.score2 = (mode == 1) ? 2.0f : 1.6f;
+                }
+                break;
+            }
+        }
+    }
+    return out;
+}
+
 }  // namespace q4
