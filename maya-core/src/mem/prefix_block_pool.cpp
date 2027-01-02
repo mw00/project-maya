@@ -280,6 +280,9 @@ struct PrefixBlockPool::Impl {
         ccfg.warm_cache_bytes        = cfg.cold_warm_cache_bytes;
         ccfg.max_coalesce_gap_blocks = 2u;
         ccfg.remove_on_close         = cfg.cold_remove_on_close;
+        ccfg.write_back              = cfg.cold_write_back;
+        ccfg.async_writer            = cfg.cold_async_writer;
+        ccfg.async_queue_max_bytes   = cfg.cold_async_queue_max_bytes;
         ccfg.storage_probe           = cfg.storage_probe;
         ccfg.alloc_warm              = cfg.alloc_warm;
         ccfg.free_warm               = cfg.free_warm;
