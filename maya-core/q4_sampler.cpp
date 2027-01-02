@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/grammar.md
 // Project Maya - Maya-Core
 //
 // The token sampler (q4_sampler.h): the chain, its integer weights and the generator.
@@ -284,6 +286,7 @@ void sampler::reset(const sampling_params & p, uint64_t seed) {
 
     // the draw's scale: a temperature of +inf gives 0 (uniform), a tiny one a huge but finite scale (the maxima
     // alone); greedy has none (and no division by 0)
+    grammar_.reset(); pieces_.reset(); ends_.reset(); grammar_after_ = -1;
     p_      = p;
     greedy_ = !(p.temperature > 0.0f);
     s1_     = kLog2e;
@@ -349,7 +352,27 @@ void sampler::uncount(int32_t id) {
     }
 }
 
+void sampler::constrain(const grammar &state, std::shared_ptr<const std::vector<std::string>> pieces,
+                        std::shared_ptr<const std::vector<uint8_t>> ends, int32_t after) {
+    if (!pieces || !ends || pieces->size() != size_t(n_vocab_) || ends->size() != size_t(n_vocab_))
+        bad("grammar vocabulary size mismatch");
+    if (after < -1 || after >= n_vocab_) bad("grammar activation token outside vocabulary");
+    grammar_after_ = after;
+    work_.resize(size_t(n_vocab_));
+    grammar_ = state; pieces_ = std::move(pieces); ends_ = std::move(ends); adjust_ = true;
+}
+
 void sampler::accept(int32_t id) {
+    if (grammar_ && grammar_after_ >= 0) {
+        if (id == grammar_after_) grammar_after_ = -1;
+    } else if (grammar_) {
+        if (id < 0 || id >= n_vocab_) throw grammar_error("grammar: grammar token outside vocabulary");
+        if ((*ends_)[size_t(id)]) {
+            if (!grammar_->complete()) throw grammar_error("grammar: grammar ended before completion");
+        } else if ((*pieces_)[size_t(id)].empty() || !grammar_->feed((*pieces_)[size_t(id)])) {
+            throw grammar_error("grammar: token violates grammar");
+        }
+    }
     if (!pen_on_ || id < 0 || id >= n_vocab_) {
         return;
     }
@@ -424,6 +447,13 @@ const float * sampler::adjusted(const float * logits) {
             }
             v -= (double) cnt_[(size_t) id] * fq + pr;
             w[id] = (float) v;
+        }
+    }
+    if (grammar_ && grammar_after_ < 0) {
+        for (int32_t id = 0; id < n_vocab_; ++id) {
+            if (!std::isfinite(w[id])) continue;
+            const bool allowed = (*ends_)[size_t(id)] ? grammar_->complete() : grammar_->allows((*pieces_)[size_t(id)]);
+            if (!allowed) w[id] = -kInf;
         }
     }
     return w;

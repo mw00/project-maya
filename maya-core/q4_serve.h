@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/grammar.md
 // Project Maya - Maya-Core
 //
 // The engine's side of Maya's stdio protocol, as docs/maya-core/PROTOCOL.md describes it (written from that document;
@@ -98,6 +100,7 @@ class mmproj;  // q4_mmproj.h: the vision projector (serve_options::vision_proj)
 
 struct serve_options {
     // what INFO says (2)
+    std::shared_ptr<const std::vector<std::string>> grammar_pieces;
     std::string engine_kind;         // INFO engine_kind: module id (empty: q4::legacy_module_id())
     std::string arch  = "qwen4exp";  // INFO arch: the GGUF's general.architecture
     std::string kv    = "f16";       // INFO kv: the --kv choice (f16 | q8)

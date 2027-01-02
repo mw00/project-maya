@@ -1,3 +1,4 @@
+// Spec: docs/maya-core/spec/grammar.md
 // SPDX-License-Identifier: Apache-2.0
 // Spec: docs/maya-core/spec/modules.md
 // Project Maya - Maya-Core
@@ -423,6 +424,7 @@ const char * const USAGE =
     "  --draft-floor P          acceptance floor before #1935 bounded cooldown/re-probe (kMtpLockoutProbe=16), 0..1\n"
     "  --draft-ids F            requests for auto's measurement: a line of comma-separated ids each (default\n"
     "                           MAYA_Q4_DRAFT_IDS)\n"
+    "  --grammar-check          validate UTF-8 GBNF from stdin without loading a model\n"
     "  --sampler-test           check speculative sampling against the plain draw (no model) and exit\n"
     "  --cpu-threads N          CPU threads (default: the physical cores)\n"
     "  --prefill-chunk N        prompt tokens per step: one PP line each, STOP looked at between (default 512)\n"
@@ -827,6 +829,8 @@ std::string parse_args(int argc, char ** argv, args & a) {
             a.draft_floor_given = true;
         } else if (f == "--draft-ids") {
             a.draft_ids = v;
+        } else if (f == "--grammar-check") {
+            return "--grammar-check must be used alone, with GBNF on stdin";
         } else if (f == "--sampler-test") {
             a.sampler_test = true;
         } else if (f == "--cpu-threads" || f == "--threads") {
@@ -1489,13 +1493,14 @@ std::string utf8_of(uint32_t cp) {
 }
 
 // One token's text as its bytes. A token whose text is not UTF-8 (no Qwen vocabulary has one) is kept as it reads.
-std::string piece_of(const std::string & text) {
+std::string piece_of(const std::string & text, bool *valid = nullptr) {
     std::string out;
     size_t      i = 0;
     while (i < text.size()) {
         const unsigned char c   = (unsigned char) text[i];
         const int           len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
         if (len == 0 || i + (size_t) len > text.size()) {
+            if (valid) *valid = false;
             out.push_back((char) c);
             ++i;
             continue;
@@ -1511,6 +1516,7 @@ std::string piece_of(const std::string & text) {
             cp = (cp << 6) | (uint32_t) (cc & 0x3F);
         }
         if (!ok) {
+            if (valid) *valid = false;
             out.push_back((char) c);
             ++i;
             continue;
@@ -1519,6 +1525,7 @@ std::string piece_of(const std::string & text) {
         if (it != byte_level_inverse().end()) {
             out.push_back((char) it->second);
         } else {
+            if (valid) *valid = false;
             static const char * hex = "0123456789abcdef";
             std::string         h;
             for (const char b : utf8_of(cp)) {
@@ -1530,6 +1537,20 @@ std::string piece_of(const std::string & text) {
         i += (size_t) len;
     }
     return out;
+}
+
+std::shared_ptr<const std::vector<std::string>> grammar_pieces_of(
+        const std::string &kind, const q4::vocab_facts &v, const std::vector<int32_t> &types) {
+    const char *enabled = std::getenv("MAYA_DS4_GRAMMAR");
+    if (!enabled || std::string(enabled) != "1" || kind != "ds4" || v.model != "gpt2" || v.tokens.empty() || types.size() != v.tokens.size()) return {};
+    auto pieces = std::make_shared<std::vector<std::string>>(v.tokens.size());
+    for (size_t i = 0; i < v.tokens.size(); ++i) {
+        if (types[i] != 1) continue;
+        bool valid = true;
+        (*pieces)[i] = piece_of(v.tokens[i], &valid);
+        if (!valid) return {};
+    }
+    return pieces;
 }
 
 // These ids' pieces joined. token_type is tokenizer.ggml.token_type when the file has it (1 normal, 2 unknown,
@@ -3579,6 +3600,7 @@ int run(int argc, char ** argv) {
             const int      every   = every_given ? every_env : 4096;
 
             q4::serve_options so;
+            so.grammar_pieces = grammar_pieces_of(mod_info.module_id, vf, precomputed_plugin_token_type);
             so.engine_kind      = mod_info.module_id;
             so.arch             = mod_info.architecture;
             so.kv               = bi.kv_type;
@@ -4660,6 +4682,15 @@ struct TracedCliGuard {
 #endif
 
 int main(int argc, char ** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--grammar-check") {
+        try {
+            std::string source; char c;
+            while (std::cin.get(c)) { source.push_back(c); if (source.size() > 65536) throw std::runtime_error("grammar source too large"); }
+            q4::grammar checked(source);
+            std::cout << "grammar valid\n";
+            return 0;
+        } catch (const std::exception &e) { std::cerr << e.what() << '\n'; return 1; }
+    }
     install_crash_handlers();
 #if !defined(_WIN32)
     // a closed stdout (the server is gone) is a write that fails, answered with exit code 1 (q4_serve's emit), not a

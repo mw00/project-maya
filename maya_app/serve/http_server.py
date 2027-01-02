@@ -1,3 +1,4 @@
+# Spec: docs/maya-core/spec/grammar.md
 # SPDX-License-Identifier: MIT
 # Spec: docs/maya-core/spec/web-ui.md
 """Clean-room HTTP/1.1 chunked keep-alive server for Maya-Core.
@@ -59,6 +60,7 @@ from ..chat.dialects import (
     repair_late_close_thinking,
 )
 from ..chat.renderer import TemplateRenderError
+from .grammar import extract_grammar, preflight_grammar, replay_count
 from .engine_process import (
     DoneStats,
     EngineBusyError,
@@ -5897,6 +5899,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         """OpenAI Responses API endpoint (non-streaming and streaming SSE parity)."""
         try:
             body = self._read_json_body()
+            if extract_grammar(body) is not None:
+                raise ValueError("native grammar on Responses is unsupported; use /v1/chat/completions")
         except RequestBodyTooLargeError as exc:
             self._send_openai_error(413, str(exc), "request_too_large")
             return
@@ -6420,6 +6424,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         id_slot: int | None = None,
         logprobs: int | None = None,
         pictures_path: str | None = None,
+        grammar_source: str | None = None,
         keep: bool | None = None,
         on_delta: Callable[[str, bool], None] | None = None,
         on_tool_call: Callable[[ToolCall], None] | None = None,
@@ -6470,6 +6475,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 if self.server.supervisor.admissions_frozen or not self.server.supervisor.admission_gate.try_admit():
                     raise EngineModelTransitionError("model transition in progress; retry shortly")
                 admitted = True
+                if grammar_source is not None and engine.info.get("grammar") != 1:
+                    raise EngineError("native grammar capability changed before admission")
                 remaining_new = max(1, int(max_new))
                 currently_thinking = in_thinking
                 eff_tracker_max = remaining_new if tracker_max_tokens is None else max(0, int(tracker_max_tokens))
@@ -6486,6 +6493,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     f"images={1 if pictures_path else 0}"
                 )
             think_end_id = tokenizer.think_end_id
+            if grammar_source is not None and in_thinking and think_end_id is None:
+                raise EngineError("native grammar requires a reasoning-close token")
 
             stream_decoder_factory = getattr(tokenizer, "create_stream_decoder", None)
             stream_decoder = (
@@ -6608,7 +6617,6 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
 
                 req = GenerationRequest(
                     prompt_ids=current_prompt,
-                    extra_params={"ablate": int(ablate)} if ablate is not None else {},
                     max_new=remaining_new,
                     temperature=temperature,
                     top_p=top_p,
@@ -6625,6 +6633,14 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     pictures_path=pictures_path if current_prompt == list(prompt_ids) else None,
                     id_slot=id_slot,
                     keep=keep,
+                    extra_params={
+                        **({"ablate": int(ablate)} if ablate is not None else {}),
+                        **({"grammar_hex": grammar_source.encode("utf-8").hex(),
+                            "grammar_replay": replay_count(prompt_ids, current_prompt,
+                                initial_thinking=in_thinking, think_end=think_end_id),
+                            **({"grammar_after": think_end_id} if currently_thinking and think_end_id is not None else {})}
+                           if grammar_source is not None else {}),
+                    },
                 )
                 try:
                     handle: SlotHandle = engine.generate(req, slot_timeout=self.server.config.slot_timeout)
@@ -6695,6 +6711,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                                 sum_done_hits += int(ev.done.hits)
                                 sum_done_lookups += int(ev.done.lookups)
                                 last_done_finish = ev.done.finish
+                            if ev.done is not None and ev.done.finish == "grammar":
+                                raise EngineError("native grammar exhausted before completion")
                             if not stop_requested and ev.done is not None:
                                 if ev.done.finish == "stop":
                                     finish_reason = "stop"
@@ -7119,7 +7137,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             merged_tools, offered_server_tools = client_tools, frozenset()
         try:
             tc_mode, tc_forced_name, tools = _parse_openai_tool_choice(body.get("tool_choice"), merged_tools)
-        except BadRequestError as exc:
+            grammar_source = preflight_grammar(body, snapshot[0], thinking=in_thinking, tools=tools, think_end=snapshot[1].think_end_id)
+        except (BadRequestError, ValueError) as exc:
             self._send_openai_error(400, str(exc))
             return
         if tc_mode == "none":
@@ -7254,6 +7273,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             pics: Sequence[tuple[int, int, int, bytes]],
             **kwargs: Any,
         ) -> GenerationOutcome:
+            kwargs["grammar_source"] = grammar_source
             nonlocal monitor_id
             round_max_new, tracker_max_tokens = self._resolve_max_new(configured_max_new, len(pids), snapshot)
             kwargs["max_new"] = round_max_new
@@ -8288,7 +8308,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         raw_tools = body.get("tools") if isinstance(body.get("tools"), list) else None
         try:
             anth_tc_mode, anth_tc_name, tools = _parse_anthropic_tool_choice(body.get("tool_choice"), raw_tools)
-        except BadRequestError as exc:
+            grammar_source = preflight_grammar(body, snapshot[0], thinking=in_thinking, tools=tools, think_end=snapshot[1].think_end_id)
+        except (BadRequestError, ValueError) as exc:
             self._send_anthropic_error(400, str(exc))
             return
 
@@ -8349,6 +8370,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return "end_turn"
 
         def _run_anth_gen(**kw: Any) -> GenerationOutcome:
+            kw["grammar_source"] = grammar_source
             kw.setdefault("tracker_max_tokens", tracker_max_tokens)
             if anth_pics:
                 with stage_mmi1_temp_file(anth_pics) as staged:

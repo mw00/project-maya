@@ -1,3 +1,4 @@
+# Spec: docs/maya-core/spec/grammar.md
 # SPDX-License-Identifier: MIT
 # Spec: docs/maya-core/spec/web-ui.md
 """Clean-room engine process manager and stdio line-protocol client.
@@ -1382,6 +1383,21 @@ class EngineProcess:
             return self._write_line(cmd, target=target_handle)
         except OSError:
             return False
+
+    def validate_grammar(self, source: str) -> None:
+        """Use the same CPU-only parser as decode, before HTTP headers or GEN."""
+        if self.info.get("grammar") != 1:
+            raise ValueError("native grammar unavailable; enable MAYA_DS4_GRAMMAR=1 on a supported DS4 engine")
+        try:
+            result = subprocess.run(
+                [self._base_command[0], "--grammar-check"], input=source,
+                text=True, encoding="utf-8", capture_output=True, timeout=10,
+                cwd=self._cwd, env={**os.environ, **(self._env or {})},
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError("native grammar preflight failed") from exc
+        if result.returncode:
+            raise ValueError(result.stderr.strip()[:1024] or "invalid native grammar")
 
     def health(self) -> dict[str, Any]:
         """Return a sanitized structured health & telemetry snapshot (P1-06)."""
