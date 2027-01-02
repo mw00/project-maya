@@ -96,3 +96,9 @@ void launch_hy4_dense_nvfp4_mxf4nvf4_gemm(const q4a_hy4 & a, const uint8_t * scr
 void launch_hy4_dense_nvfp4_mxf4nvf4(const q4a_hy4 & a, uint8_t * scratch, bool hilo, cudaStream_t st);
 
 }  // namespace q4g_sm120a
+
+// C-ABI entrypoint for fused sm_120a MXFP4 MoE-up + clamped ReLU^2 + 32-row MXFP8 requant (#2009).
+extern "C" bool q4g_sm120a_mxfp4_moe_up_relu2_mxfp8(void * stream, const q4a_mm * a, int32_t x_div,
+                                                    int32_t x_rows, const uint8_t * x_fp8,
+                                                    const uint8_t * x_sf, uint8_t * out_fp8,
+                                                    uint8_t * out_sf, float clamp_limit);

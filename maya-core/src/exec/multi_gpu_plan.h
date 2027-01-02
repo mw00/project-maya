@@ -119,6 +119,9 @@ struct TopologyInput {
     std::function<bool(uint32_t)> tp_can_shard;
     // P1-02: optional explicit active worker set supplied by live runtime callers.
     std::vector<int> active_worker_ranks;
+    // #2533: optional extra head-stage VRAM bytes (e.g. DSpark external drafter weights)
+    // included in the head stage fixed VRAM charge during DS4 TP stage group weighting.
+    uint64_t head_extra_bytes = 0ull;
 };
 
 struct HeadTpDecision {

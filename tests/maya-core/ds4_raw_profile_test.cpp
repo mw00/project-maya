@@ -10,8 +10,9 @@
 //      ranking active (not naive expert-ID order).
 //   2. Global layer mapping (first_moe..last_moe and pipeline stage splits) maps
 //      each group's layer_id to the exact row in the 40 x 384 profile.
-//   3. Declared trailing MTP layers (e.g. 43 x 384 = 66,048 B) are accepted ONLY
-//      when raw_u32_extra_layers > 0 and rejected when raw_u32_extra_layers == 0.
+//   3. Trailing MTP/drafter rows on DS4 40x384 ((40 + k) x 384 x 4 for k in 0..4:
+//      61,440 / 62,976 / 64,512 / 66,048 / 67,584 B) are accepted and map the first
+//      40 trunk rows, while non-DS4 raw profiles require explicit raw_u32_extra_layers.
 //   4. NCEPROF1 (CRC32C) and text q4-expert-profile loading remain intact on DS4,
 //      and corrupt NCEPROF1 / corrupt text headers are rejected even if size matches.
 //   5. Wrong sizes (truncated, oversized, wrong layers, wrong width), corrupt files,
@@ -403,33 +404,67 @@ void test_nceprof1_text_and_rejections(const std::filesystem::path &bundled) {
                        "corrupt text profile padded to 61,440 B must be rejected");
     }
 
-    // 3c. Declared MTP trailing rows (43 x 384 = 66,048 B): rejected when extra=0, accepted when extra=3.
-    {
-        std::vector<uint32_t> raw43(43u * kExperts, 1u);
-        raw43[7u * kExperts + 42u] = 7777u;
-        const auto raw43_path = tmp.path / "raw_43x384.bin";
-        write_bytes(raw43_path, raw43.data(), raw43.size() * sizeof(uint32_t));
-        require_throws([&]() { (void) pol.load_profile(raw43_path.string()); },
-                       "43x384 raw profile must be rejected when raw_u32_extra_layers == 0");
+    // 3c. DS4 40x384 raw profiles accept (40 + k) x 384 uint32 for k in {0, 1, 2, 3, 4}
+    //     (61,440, 62,976, 64,512, 66,048, 67,584 B), mapping trunk rows 0..39 (#2465).
+    for (uint32_t extra_k = 0u; extra_k <= 4u; ++extra_k) {
+        const uint32_t n_rows = 40u + extra_k;
+        std::vector<uint32_t> raw_k(static_cast<size_t>(n_rows) * kExperts, 1u);
+        raw_k[7u * kExperts + 42u]  = 7700u + extra_k;
+        raw_k[39u * kExperts + 383u] = 9900u + extra_k;
+        const auto p_k = tmp.path / ("raw_" + std::to_string(n_rows) + "x384.bin");
+        write_bytes(p_k, raw_k.data(), raw_k.size() * sizeof(uint32_t));
 
-        auto pmap_mtp = pmap;
-        pmap_mtp.raw_u32_extra_layers = 3u;
-        pol.set_profile_layer_map(pmap_mtp);
-        const auto sc = pol.load_profile(raw43_path.string());
-        require(sc[7u * kExperts + 42u] == 7777ull, "43x384 raw profile must map trunk row 7 expert 42");
-        pol.set_profile_layer_map(pmap);
+        const auto sc = pol.load_profile(p_k.string());
+        require(sc[7u * kExperts + 42u] == 7700ull + extra_k,
+                std::to_string(n_rows) + "x384 raw profile must map trunk row 7 expert 42");
+        require(sc[39u * kExperts + 383u] == 9900ull + extra_k,
+                std::to_string(n_rows) + "x384 raw profile must map trunk row 39 expert 383");
+
+        maya::policy::Ds4ExpertProfile dp{};
+        require(maya::policy::load_ds4_expert_profile_file(p_k.string(), 40u, kExperts, dp) && dp.valid(),
+                "load_ds4_expert_profile_file must accept " + std::to_string(n_rows) + "x384");
+        require(dp.count_at(7u, 42u) == 7700ull + extra_k && dp.count_at(39u, 383u) == 9900ull + extra_k,
+                "load_ds4_expert_profile_file trunk row mapping mismatch for " + std::to_string(n_rows) + "x384");
     }
 
-    // 3d. Wrong sizes and corrupt files must all be rejected cleanly.
+    // 3c-2. Non-DS4 raw geometry requires explicit raw_u32_extra_layers for trailing rows.
+    {
+        maya::exec::ExpertPoolPolicy non_ds4_pol;
+        constexpr uint32_t kNonDs4L = 16u, kNonDs4E = 128u;
+        for (uint32_t il = 0u; il < kNonDs4L; ++il) {
+            non_ds4_pol.add_group({il, kNonDs4E, 1024u, 1u, 0u});
+        }
+        maya::exec::ExpertPoolPolicy::ProfileLayerMap npm{};
+        npm.physical_layers  = kNonDs4L;
+        npm.allow_raw_u32    = true;
+        npm.raw_u32_layers   = kNonDs4L;
+        npm.raw_u32_n_expert = kNonDs4E;
+        non_ds4_pol.set_profile_layer_map(npm);
+
+        std::vector<uint32_t> raw17(17u * kNonDs4E, 2u);
+        raw17[3u * kNonDs4E + 5u] = 555u;
+        const auto p17 = tmp.path / "raw_17x128.bin";
+        write_bytes(p17, raw17.data(), raw17.size() * sizeof(uint32_t));
+        require_throws([&]() { (void) non_ds4_pol.load_profile(p17.string()); },
+                       "non-DS4 17x128 raw profile must be rejected when raw_u32_extra_layers == 0");
+
+        npm.raw_u32_extra_layers = 2u;
+        non_ds4_pol.set_profile_layer_map(npm);
+        const auto sc17 = non_ds4_pol.load_profile(p17.string());
+        require(sc17[3u * kNonDs4E + 5u] == 555ull, "non-DS4 17x128 raw profile accepted when extra=2");
+    }
+
+    // 3d. Wrong sizes and corrupt files must all be rejected cleanly (#2465).
     const std::vector<size_t> bad_sizes = {
         0u,
         16u,
-        39u * kExperts * 4u,   // 39 layers (too few)
-        41u * kExperts * 4u,   // 41 layers (unexpected extra)
+        39u * kExperts * 4u,   // 39 layers (too few: 59,904 B)
+        45u * kExperts * 4u,   // 45 layers (exceeds max extra=4: 69,120 B)
         40u * 256u * 4u,       // wrong expert width
         61439u,                // truncated by 1 byte
         61436u,                // truncated by 1 uint32
         61444u,                // oversized by 1 uint32
+        66052u,                // 43x384 + 1 trailing uint32 (malformed)
     };
     for (size_t sz : bad_sizes) {
         std::vector<uint8_t> buf(sz, 0x2au);
@@ -437,6 +472,9 @@ void test_nceprof1_text_and_rejections(const std::filesystem::path &bundled) {
         write_bytes(p, buf.data(), buf.size());
         require_throws([&]() { (void) pol.load_profile(p.string()); },
                        "bad raw size " + std::to_string(sz) + " B must be rejected");
+        maya::policy::Ds4ExpertProfile dp{};
+        require(!maya::policy::load_ds4_expert_profile_file(p.string(), 40u, kExperts, dp),
+                "load_ds4_expert_profile_file must reject bad raw size " + std::to_string(sz) + " B");
     }
 
     // 3e. Live ExpertPool::finalize: auto-discovered bad profile warns & falls back; explicit throws!

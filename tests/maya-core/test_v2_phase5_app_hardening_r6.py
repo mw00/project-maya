@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Spec: docs/maya-core/spec/test-runner.md
 """Adversarial regression suite closing all 35 Round-5 findings (13 P0, 19 P1, 3 P2)."""
 
 from __future__ import annotations
@@ -39,16 +40,19 @@ from maya_app.resources import (
     REQUIRED_WEB_RESOURCES,
 )
 from maya_app.serve import engine_process, http_server, models_control, supervisor, web_api
-from tools import check_legacy_retirement, check_version_consistency, maya_core_cutover, maya_core_release_pack
+if __package__:
+    from . import test_v2_phase5_app_hardening_r9 as _r9  # noqa: E402
+else:
+    _THIS_DIR = str(Path(__file__).resolve().parent)
+    if _THIS_DIR not in sys.path:
+        sys.path.insert(0, _THIS_DIR)
+    import test_v2_phase5_app_hardening_r9 as _r9  # noqa: E402
 
-
-def _load_linux_install_module() -> Any:
-    spec = importlib.util.spec_from_file_location("maya_linux_install_r6", REPO_ROOT / "packaging" / "linux" / "install.py")
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
+check_legacy_retirement = _r9.check_legacy_retirement
+check_version_consistency = _r9.check_version_consistency
+maya_core_cutover = _r9.maya_core_cutover
+maya_core_release_pack = _r9.maya_core_release_pack
+_load_linux_install_module = _r9._load_linux_install_module
 
 linux_install = _load_linux_install_module()
 
@@ -445,6 +449,14 @@ def _session_headers_r6(base_url: str) -> Dict[str, str]:
 
 
 class TestPhase5AppHardeningR6(unittest.TestCase):
+    def setUp(self) -> None:
+        for patcher in (
+            mock.patch.object(inst_mgr.InstallManager, "_detect_gpu_vendors", return_value={"cuda"}),
+            mock.patch.object(inst_mgr.InstallManager, "_detect_cuda_pack", return_value="cuda13"),
+            mock.patch.object(inst_mgr.InstallManager, "_linux_rocm_available", return_value=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
     """Discriminating tests covering all 35 unresolved R5 findings."""
 
     # ------------------------------------------------------------------

@@ -785,5 +785,13 @@
   "web.ctxFewer": "Etwa {n} Experten weniger passen in den VRAM.",
   "web.ctxExtra": "Etwa {n} Experten mehr passen in den VRAM.",
   "web.exact": "exakt",
-  "web.presetHint": "Bei Temperatur 0 erhält dieselbe Frage dieselbe Antwort."
+  "web.presetHint": "Bei Temperatur 0 erhält dieselbe Frage dieselbe Antwort.",
+  "web.prompt_read": "Prompt gelesen",
+  "web.showAll": "Alle {n} anzeigen",
+  "web.showFewer": "Weniger anzeigen",
+  "web.loopGuard": "Schleifenschutz",
+  "web.stopAnswerEsc": "Antwort stoppen (Esc)",
+  "web.controlKeyNeeded": "Steuerungsschlüssel erforderlich",
+  "web.controlAccessMonitor": "Für den Monitor ist Steuerungszugriff erforderlich. Füge unter Einstellungen > Tools verbinden einen Steuerungsschlüssel hinzu.",
+  "web.modelUnloaded": "Modell entladen - lade es unter Modelle oder sende eine Nachricht."
 }

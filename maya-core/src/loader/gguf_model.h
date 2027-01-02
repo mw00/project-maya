@@ -26,6 +26,13 @@ public:
         const std::shared_ptr<const q4::h3::verified_shard_set> &verified,
         const std::string &validated_prefix = std::string());
 
+    // Packed MXFP8 row stride helper: 33 bytes per 32-element block (1 E8M0 scale + 32 E4M3 codes).
+    static uint64_t packed_mxfp8_row_bytes(int64_t ne0) noexcept;
+    // True when a type-43 (T_F8_E4M3) tensor carries packed MXFP8 physical extents (33 B per 32 elements).
+    static bool is_packed_mxfp8_tensor(const q4::gguf_tensor &t) noexcept;
+    // Physical bytes per row for t, returning 264 B for 256-dim packed MXFP8 and q4::row_bytes otherwise.
+    static uint64_t effective_tensor_row_bytes(const q4::gguf_tensor &t);
+
     const maya_gguf_view &view() const { return view_; }
     const q4::gguf_model_file &file() const { return *file_; }
     q4::gguf_model_file &mutable_file() const noexcept { return *file_; }

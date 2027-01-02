@@ -18,9 +18,11 @@
 #include "q4_vision.h"
 #include "src/backend/backend_abi.h"
 #include "src/backend/client.h"
+#include "src/exec/cpu_model.h"
 #include "src/exec/gpu_model.h"
 #include "src/exec/module_backend.h"
 #include "src/exec/program.h"
+#include "src/exec/runtime_policy.h"
 #include "src/loader/gguf_model.h"
 #include "src/loader/modules.h"
 
@@ -515,18 +517,29 @@ int main() {
         const std::string mmproj_path = build_real_pixtral_mmproj(dir, 256u);
         const uint64_t live_before    = maya::e2e::gpu_model::global_live_allocs();
 
-        // 1. Live GPU module_backend: probed backend name, --kv q8 rejection before allocation,
-        //    zero idle vision_lend without --mmproj, and real rectangular 3x2 Pixtral GPU==CPU parity + cancellation + fallback.
+        // 1. Live GPU module_backend: probed backend name, unsupported --kv q4_0 rejection before allocation,
+        //    --kv q8 acceptance, zero idle vision_lend without --mmproj, and real rectangular 3x2 Pixtral GPU==CPU parity + cancellation + fallback.
         {
             maya::exec::module_backend_options bad_kv;
             bad_kv.model_path   = nc_path;
             bad_kv.backend_name = probed_backend;
             bad_kv.gpu_ops      = gpu_ops;
             bad_kv.device_index = 0;
-            bad_kv.kv_type      = "q8";
-            bool threw_q8 = false;
-            try { (void) maya::exec::make_module_backend(bad_kv); } catch (const std::exception &) { threw_q8 = true; }
-            CHECK(threw_q8, "GPU module_backend rejects explicit --kv q8 on NemoChonk before allocation");
+            bad_kv.kv_type      = "q4_0";
+            bool threw_bad = false;
+            try { (void) maya::exec::make_module_backend(bad_kv); } catch (const std::exception &) { threw_bad = true; }
+            CHECK(threw_bad, "GPU module_backend rejects explicit --kv q4_0 on NemoChonk before allocation");
+        }
+        {
+            maya::exec::module_backend_options q8_opt;
+            q8_opt.model_path   = nc_path;
+            q8_opt.backend_name = probed_backend;
+            q8_opt.gpu_ops      = gpu_ops;
+            q8_opt.device_index = 0;
+            q8_opt.n_ctx        = 128;
+            q8_opt.kv_type      = "q8";
+            auto be_q8 = maya::exec::make_module_backend(q8_opt);
+            CHECK(be_q8->info().kv_type == "q8", "GPU NemoChonk accepts --kv q8 and reports truthful kv_type=q8");
         }
         {
             maya::exec::module_backend_options opt;
@@ -946,9 +959,9 @@ int main() {
                   "inactive MTP reports mtp_active==false and 0/0/0 draft strides");
 
             auto r_f16 = open_gpu(/*repeatable=*/false, /*enable_mtp=*/true);
-            bool threw_q8 = false;
-            try { r_f16.gm->set_kv_format(MAYA_KV_Q8); } catch (const std::exception &) { threw_q8 = true; }
-            CHECK(threw_q8, "gpu_model::set_kv_format(MAYA_KV_Q8) throws on NemoChonk before allocation");
+            bool threw_fp8 = false;
+            try { r_f16.gm->set_kv_format(MAYA_KV_FP8); } catch (const std::exception &) { threw_fp8 = true; }
+            CHECK(threw_fp8, "gpu_model::set_kv_format(MAYA_KV_FP8) throws on NemoChonk before allocation");
             (void) r_f16.gm->forward(&tok0, 1u);
             std::vector<int32_t> dt; std::vector<float> dp;
             (void) r_f16.gm->draft_mtp(2u, 2, 0.0f, dt, dp);
@@ -959,6 +972,18 @@ int main() {
             CHECK(l16.k_row_bytes == 64u && l16.v_row_bytes == 64u && l16.ki_row_bytes == 64u &&
                   l16.mtp_k_row_bytes == 64u && l16.mtp_v_row_bytes == 64u && l16.mtp_ki_row_bytes == 64u,
                   "exact F16 trunk & MTP KV row strides (64/64/64 B/row)");
+
+            auto r_q8 = open_gpu(/*repeatable=*/false, /*enable_mtp=*/true);
+            r_q8.gm->set_kv_format(MAYA_KV_Q8, true);
+            (void) r_q8.gm->forward(&tok0, 1u);
+            (void) r_q8.gm->draft_mtp(2u, 2, 0.0f, dt, dp);
+            const auto lq8 = r_q8.gm->nc_kv_layout();
+            // KV_DIM=32, D_ID=32 -> Q8 strides: nc_q8_row_bytes(32) = 36 B/row on both trunk & MTP!
+            CHECK(lq8.trunk_fmt == MAYA_KV_Q8 && lq8.mtp_active && lq8.mtp_fmt == MAYA_KV_Q8,
+                  "Q8 NC KV layout uses Q8 on both trunk and active MTP");
+            CHECK(lq8.k_row_bytes == 36u && lq8.v_row_bytes == 36u && lq8.ki_row_bytes == 36u &&
+                  lq8.mtp_k_row_bytes == 36u && lq8.mtp_v_row_bytes == 36u && lq8.mtp_ki_row_bytes == 36u,
+                  "exact Q8 trunk & MTP KV row strides (36/36/36 B/row)");
 
             auto r_f32 = open_gpu(/*repeatable=*/true, /*enable_mtp=*/true);
             (void) r_f32.gm->forward(&tok0, 1u);
@@ -1377,6 +1402,84 @@ int main() {
             CHECK(tp_last_threw && !rk0.is_window_quarantined() && !rk1.is_window_quarantined(),
                   "failing last TP rank throws cleanly and rolls back rank 0 without corruption");
             maya::e2e::coordinate_multistage_window_keep({&rk0, &rk1}, 0u);
+        }
+
+        // 7. Issue #2516: Live GPU + CPU NemoChonk Q8 KV cache parity, row sizing, MTP, and state codec round-trip.
+        {
+            auto source = maya::loader::gguf_source::open(nc_path);
+            auto files  = maya::loader::make_model_files(*source);
+            maya_file_view view{};
+            view.struct_size  = sizeof view;
+            view.format       = "gguf";
+            view.architecture = source->architecture().c_str();
+            auto mod  = reg.select(view);
+            auto inst = maya::loader::create(mod, nullptr, &files->files);
+            auto geom = maya::loader::read_geometry(*source);
+            maya::loader::role_binder binder(*source, files->files.n_layer);
+            CHECK(binder.bind(mod, inst.get(), geom) == 0, "Q8 KV NC bind succeeded");
+
+            q4::gpu_backend_options gopt{};
+            gopt.devices    = {0};
+            gopt.repeatable = false;
+            auto shared_ops = q4::open_backend(gpu_ops, gopt);
+
+            maya::e2e::gpu_model gm_f16(mod, inst.get(), *source, binder, files->files.n_layer, geom, *shared_ops, 0,
+                                        false);
+            gm_f16.set_kv_format(MAYA_KV_F16, true);
+            maya::e2e::gpu_model gm_q8(mod, inst.get(), *source, binder, files->files.n_layer, geom, *shared_ops, 0,
+                                       false);
+            gm_q8.set_kv_format(MAYA_KV_Q8, true);
+            maya::e2e::cpu_model cm_q8(mod, inst.get(), *source, binder, files->files.n_layer, geom);
+            cm_q8.set_kv_format(MAYA_KV_Q8);
+
+            const uint32_t pf_toks[18] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u};
+            const auto lf16_pf = gm_f16.forward(pf_toks, 18u);
+            const auto lq8_pf  = gm_q8.forward(pf_toks, 18u);
+            const auto lcpu_pf = cm_q8.forward(pf_toks, 18u);
+
+            const auto nckv = gm_q8.nc_kv_layout();
+            const uint32_t kv_w = geom.kv_heads * geom.head_dim;
+            CHECK(nckv.trunk_fmt == MAYA_KV_Q8 &&
+                      nckv.k_row_bytes == maya::policy::nc_q8_row_bytes(kv_w) &&
+                      nckv.v_row_bytes == maya::policy::nc_q8_row_bytes(kv_w),
+                  "live GPU NemoChonk Q8 KV configures exact block-32 Q8 row bytes");
+            CHECK(strict_max_abs_diff(lf16_pf, lq8_pf, lf16_pf.size()) < 5e-2f,
+                  "live GPU NemoChonk Q8 KV prefill logits match F16 closely");
+            CHECK(strict_max_abs_diff(lq8_pf, lcpu_pf, lq8_pf.size()) < 5e-3f,
+                  "live GPU NemoChonk Q8 KV prefill logits match CPU Q8 KV reference");
+
+            // Multi-step decode + state save/load round-trip on Q8 KV.
+            const uint32_t dec_toks[4] = {19u, 20u, 21u, 22u};
+            std::vector<float> lf16_dec, lq8_dec, lcpu_dec;
+            for (uint32_t i = 0; i < 4u; ++i) {
+                lf16_dec = gm_f16.forward(&dec_toks[i], 1u);
+                lq8_dec  = gm_q8.forward(&dec_toks[i], 1u);
+                lcpu_dec = cm_q8.forward(&dec_toks[i], 1u);
+            }
+            CHECK(strict_max_abs_diff(lf16_dec, lq8_dec, lf16_dec.size()) < 5e-2f,
+                  "live GPU NemoChonk Q8 KV decode logits match F16 closely");
+            CHECK(strict_max_abs_diff(lq8_dec, lcpu_dec, lq8_dec.size()) < 5e-3f,
+                  "live GPU NemoChonk Q8 KV decode logits match CPU Q8 KV reference");
+
+            // State codec save/load round-trip under Q8 KV.
+            std::vector<uint8_t> saved_q8;
+            gm_q8.save_state(saved_q8);
+            maya::e2e::gpu_model gm_q8_restored(mod, inst.get(), *source, binder, files->files.n_layer, geom,
+                                                *shared_ops, 0, false);
+            gm_q8_restored.set_kv_format(MAYA_KV_Q8, true);
+            gm_q8_restored.load_state(saved_q8.data(), saved_q8.size());
+            const uint32_t next_t = 23u;
+            const auto lq8_cont   = gm_q8.forward(&next_t, 1u);
+            const auto lq8_res    = gm_q8_restored.forward(&next_t, 1u);
+            CHECK(strict_max_abs_diff(lq8_cont, lq8_res, lq8_cont.size()) == 0.0f,
+                  "live GPU NemoChonk Q8 KV save_state/load_state round-trip is bit-exact");
+
+            // MTP draft with Q8 KV.
+            std::vector<int32_t> dt_q8;
+            std::vector<float>   dp_q8;
+            const int32_t nd_q8 = gm_q8.draft_mtp(next_t, 3, 0.01f, dt_q8, dp_q8);
+            CHECK(nd_q8 >= 0 && gm_q8.nc_kv_layout().mtp_fmt == MAYA_KV_Q8,
+                  "live GPU NemoChonk MTP draft runs cleanly with Q8 KV");
         }
 
         CHECK(maya::e2e::gpu_model::global_live_allocs() == live_before,

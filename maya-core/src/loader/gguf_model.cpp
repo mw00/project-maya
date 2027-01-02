@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace maya::loader {
 namespace {
@@ -42,7 +44,168 @@ std::string shape_text(const int64_t *dims, size_t rank) {
     return out;
 }
 
+uint64_t align_up_u64(uint64_t value, uint64_t alignment) {
+    if (alignment <= 1ull) return value;
+    const uint64_t rem = value % alignment;
+    if (rem == 0ull) return value;
+    const uint64_t add = alignment - rem;
+    if (value > std::numeric_limits<uint64_t>::max() - add) return std::numeric_limits<uint64_t>::max();
+    return value + add;
+}
+
+bool ends_with_str(const std::string &s, const char *suffix) {
+    const size_t slen = std::strlen(suffix);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
+bool is_engram_embd_tensor_name(const std::string &name) {
+    return name == "per_layer_token_embd.weight" || ends_with_str(name, ".engram_embd.weight");
+}
+
+std::filesystem::path path_from_utf8(const std::string &s) {
+#if defined(__cpp_char8_t)
+    return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t *>(s.data()), s.size()));
+#else
+    return std::filesystem::u8path(s);
+#endif
+}
+
+// Detect type-43 (T_F8_E4M3) tensors whose physical shard payload uses packed MXFP8 blocks
+// (33 bytes per 32 elements: 1 E8M0 scale byte + 32 E4M3 codes, e.g. 264 B/row for ne0=256
+// on Unsloth DeepSeek-V4.1-Flash UD-Q8_K_XL) and update tensor.nbytes to the true physical
+// extent while leaving genuine 1 B/elem F8_E4M3 tensors untouched.
+void normalize_packed_mxfp8_extents(q4::gguf_model_file &file, const std::string &architecture) {
+    if (file.is_fitq() || file.is_exl3()) return;
+    const auto &tensors = file.tensors();
+    bool any_type43 = false;
+    for (const auto &t : tensors) {
+        if (t.type == q4::T_F8_E4M3) {
+            any_type43 = true;
+            break;
+        }
+    }
+    if (!any_type43) return;
+
+    uint64_t alignment = 32ull;
+    uint32_t meta_align = 0;
+    if (file.get("general.alignment", meta_align) && meta_align > 0 && (meta_align & (meta_align - 1u)) == 0u) {
+        alignment = static_cast<uint64_t>(meta_align);
+    }
+
+    const bool is_ds4 = (architecture == "deepseek41" || architecture == "deepseek4");
+
+    // Collect sorted file offsets per shard part that holds at least one type-43 tensor.
+    std::unordered_map<uint32_t, std::vector<uint64_t>> part_offsets;
+    std::unordered_map<uint32_t, uint64_t> part_sizes;
+    for (const auto &t : tensors) {
+        if (t.type == q4::T_F8_E4M3) {
+            part_offsets.emplace(t.part, std::vector<uint64_t>{});
+        }
+    }
+    for (const auto &t : tensors) {
+        auto it = part_offsets.find(t.part);
+        if (it != part_offsets.end()) it->second.push_back(t.file_offset);
+    }
+    for (auto &kv : part_offsets) {
+        auto &offs = kv.second;
+        std::sort(offs.begin(), offs.end());
+        offs.erase(std::unique(offs.begin(), offs.end()), offs.end());
+
+        uint64_t psz = 0ull;
+        if (file.n_parts() == 1u) {
+            psz = file.file_bytes();
+        } else if (kv.first < file.n_parts()) {
+            const std::string &pp = file.part_path(kv.first);
+            if (!pp.empty()) {
+                std::error_code ec;
+                const uintmax_t fsz = std::filesystem::file_size(path_from_utf8(pp), ec);
+                if (!ec && fsz != static_cast<uintmax_t>(-1)) {
+                    psz = static_cast<uint64_t>(fsz);
+                }
+            }
+        }
+        part_sizes[kv.first] = psz;
+    }
+
+    for (const auto &t : tensors) {
+        if (t.type != q4::T_F8_E4M3) continue;
+        const bool is_ds4_engram = is_ds4 && is_engram_embd_tensor_name(t.name);
+        const int64_t nrows = t.nrows();
+        if (nrows <= 0 || t.ne[0] <= 0) continue;
+
+        if ((t.ne[0] % 32) != 0) {
+            if (is_ds4_engram) {
+                throw std::runtime_error(file.path() + ": packed MXFP8 tensor " + t.name +
+                                         " requires ne[0] divisible by 32 (got " + std::to_string(t.ne[0]) + ")");
+            }
+            continue;
+        }
+
+        const uint64_t mxfp8_rb = gguf_source::packed_mxfp8_row_bytes(t.ne[0]);
+        const uint64_t nrows_u = static_cast<uint64_t>(nrows);
+        if (mxfp8_rb == 0ull || nrows_u > std::numeric_limits<uint64_t>::max() / mxfp8_rb) {
+            if (is_ds4_engram) {
+                throw std::runtime_error(file.path() + ": packed MXFP8 byte size overflow for " + t.name);
+            }
+            continue;
+        }
+        const uint64_t packed_nbytes = mxfp8_rb * nrows_u;
+        const uint64_t scalar_nbytes = static_cast<uint64_t>(t.ne[0]) * nrows_u;
+        if (t.nbytes == packed_nbytes) continue;
+
+        const auto &offs = part_offsets.at(t.part);
+        const auto next_it = std::upper_bound(offs.begin(), offs.end(), t.file_offset);
+        uint64_t avail_extent = 0ull;
+        if (next_it != offs.end()) {
+            avail_extent = *next_it - t.file_offset;
+        } else {
+            const uint64_t psz = part_sizes.at(t.part);
+            if (psz > t.file_offset) avail_extent = psz - t.file_offset;
+        }
+
+        const uint64_t packed_aligned = align_up_u64(packed_nbytes, alignment);
+        const uint64_t scalar_aligned = align_up_u64(scalar_nbytes, alignment);
+        const bool extent_matches_packed =
+            (avail_extent >= packed_nbytes) &&
+            (is_ds4_engram || (avail_extent <= packed_aligned && packed_nbytes > scalar_aligned));
+
+        if (extent_matches_packed) {
+            // Safe: tensors_ in q4::gguf_model_file holds non-const gguf_tensor objects,
+            // and gguf_source::from_opened runs under unique ownership before publishing any view.
+            const_cast<q4::gguf_tensor &>(t).nbytes = packed_nbytes;
+        } else if (is_ds4_engram) {
+            throw std::runtime_error(
+                file.path() + ": DS4 packed MXFP8 Engram tensor " + t.name + " requires " +
+                std::to_string(packed_nbytes) + " bytes (" + std::to_string(mxfp8_rb) +
+                " bytes/row x " + std::to_string(nrows_u) + " rows), but shard extent is only " +
+                std::to_string(avail_extent) + " bytes");
+        }
+    }
+}
+
 }  // namespace
+
+uint64_t gguf_source::packed_mxfp8_row_bytes(int64_t ne0) noexcept {
+    if (ne0 <= 0 || (ne0 % 32) != 0) return 0ull;
+    const uint64_t blocks = static_cast<uint64_t>(ne0) / 32ull;
+    if (blocks > std::numeric_limits<uint64_t>::max() / 33ull) return 0ull;
+    return blocks * 33ull;
+}
+
+bool gguf_source::is_packed_mxfp8_tensor(const q4::gguf_tensor &t) noexcept {
+    if (t.type != q4::T_F8_E4M3) return false;
+    const int64_t nrows = t.nrows();
+    if (nrows <= 0 || t.ne[0] <= 0 || (t.ne[0] % 32) != 0) return false;
+    const uint64_t rb = packed_mxfp8_row_bytes(t.ne[0]);
+    const uint64_t nrows_u = static_cast<uint64_t>(nrows);
+    if (rb == 0ull || nrows_u > std::numeric_limits<uint64_t>::max() / rb) return false;
+    return t.nbytes == rb * nrows_u;
+}
+
+uint64_t gguf_source::effective_tensor_row_bytes(const q4::gguf_tensor &t) {
+    if (is_packed_mxfp8_tensor(t)) return packed_mxfp8_row_bytes(t.ne[0]);
+    return q4::row_bytes(t.type, t.ne[0]);
+}
 
 std::unique_ptr<gguf_source> gguf_source::from_opened(std::unique_ptr<q4::gguf_model_file> file,
                                                       const std::string &validated_prefix) {
@@ -57,6 +220,7 @@ std::unique_ptr<gguf_source> gguf_source::from_opened(std::unique_ptr<q4::gguf_m
     } else if (!source->file_->get("maya.meta_prefix", source->prefix_) || source->prefix_.empty()) {
         source->prefix_ = source->architecture_;
     }
+    normalize_packed_mxfp8_extents(*source->file_, source->architecture_);
     source->view_.struct_size = sizeof(maya_gguf_view);
     source->view_.format = source->file_->is_fitq() ? "fitq" : (source->file_->is_exl3() ? "exl3" : "gguf");
     source->view_.architecture = source->architecture_.c_str();

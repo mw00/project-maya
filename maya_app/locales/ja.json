@@ -785,5 +785,13 @@
   "web.ctxFewer": "VRAM に収まるエキスパートが約 {n} 個減ります。",
   "web.ctxExtra": "VRAM に収まるエキスパートが約 {n} 個増えます。",
   "web.exact": "厳密",
-  "web.presetHint": "温度が 0 のとき、同じ質問には同じ回答が返ります。"
+  "web.presetHint": "温度が 0 のとき、同じ質問には同じ回答が返ります。",
+  "web.prompt_read": "プロンプト読込",
+  "web.showAll": "すべて表示 ({n})",
+  "web.showFewer": "少なく表示",
+  "web.loopGuard": "ループ防止",
+  "web.stopAnswerEsc": "回答を停止 (Esc)",
+  "web.controlKeyNeeded": "制御キーが必要",
+  "web.controlAccessMonitor": "モニターを表示するには制御アクセスが必要です。「設定 > ツールを接続」で制御キーを追加してください。",
+  "web.modelUnloaded": "モデルはアンロードされています - モデル画面で読み込むか、メッセージを送信してください。"
 }

@@ -23,7 +23,6 @@ BADGES = [
     ("qwen4", "Qwen4-35B-A3B Maya downloads", (
         "peasantsmith/Qwen4-35B-A3B-FITQ",
         "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",
-        "peasantsmith/Qwen4-35B-A3B-Maya-Experimental-Kernel-FT",
         "peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw",
     )),
     ("inkling", "Inkling 2 Mini Maya downloads", (

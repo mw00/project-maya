@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Spec: docs/maya-core/spec/test-runner.md
 """Phase 5A Application Hardening Round 7 Regression Suite.
 
 Covers all 27 remaining findings from Round 6 (12 P0, 12 P1, 3 P2):
@@ -51,37 +52,22 @@ from maya_app.resources import (  # noqa: E402
     validate_wheel_zip,
 )
 from maya_app.serve import engine_process, http_server, models_control, supervisor  # noqa: E402
-from tools import (  # noqa: E402
-    check_legacy_retirement,
-    check_version_consistency,
-    maya_core_cutover,
-    maya_core_release_pack,
-)
+if __package__:
+    from . import test_v2_phase5_app_hardening_r9 as _r9  # noqa: E402
+else:
+    _THIS_DIR = str(Path(__file__).resolve().parent)
+    if _THIS_DIR not in sys.path:
+        sys.path.insert(0, _THIS_DIR)
+    import test_v2_phase5_app_hardening_r9 as _r9  # noqa: E402
 
-
-def _load_linux_install_module():
-    spec = importlib.util.spec_from_file_location(
-        "_maya_linux_install_r7", REPO_ROOT / "packaging" / "linux" / "install.py"
-    )
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
+check_legacy_retirement = _r9.check_legacy_retirement
+check_version_consistency = _r9.check_version_consistency
+maya_core_cutover = _r9.maya_core_cutover
+maya_core_release_pack = _r9.maya_core_release_pack
+_load_linux_install_module = _r9._load_linux_install_module
+_load_windows_launcher_module = _r9._load_launcher_pyw_module
 
 linux_install = _load_linux_install_module()
-
-
-def _load_windows_launcher_module():
-    import importlib.machinery
-
-    p = REPO_ROOT / "packaging" / "windows" / "launcher.pyw"
-    loader = importlib.machinery.SourceFileLoader("_maya_win_launcher_r7", str(p))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 VERSION = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
@@ -456,6 +442,14 @@ def _make_signed_v2_bundle_r7(
 
 
 class TestPhase5AppHardeningR7(unittest.TestCase):
+    def setUp(self) -> None:
+        for patcher in (
+            mock.patch.object(inst_mgr.InstallManager, "_detect_gpu_vendors", return_value={"cuda"}),
+            mock.patch.object(inst_mgr.InstallManager, "_detect_cuda_pack", return_value="cuda13"),
+            mock.patch.object(inst_mgr.InstallManager, "_linux_rocm_available", return_value=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
     # ------------------------------------------------------------------
     # N07: Two threads sharing one InstallManager serialized across mid-commit
     # ------------------------------------------------------------------

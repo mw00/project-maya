@@ -1665,7 +1665,7 @@ q4s_xmx_selftest_status q4s_xmx_run_prep_and_slab_selftests() {
                         double ref = 0.0;
                         for (int32_t c = 0; c < NIN1; ++c) {
                             ref += (double) deq1[(size_t) (e * NOUT + r) * NIN1 + c] *
-                                   hx_shared[(size_t) t * NIN2 + c];
+                                   (double) hx_shared[(size_t) t * NIN2 + c];
                         }
                         req(std::fabs(gv - (float) ref) < 2e-2f, "forced slab parity mismatch");
                     }
@@ -1700,7 +1700,7 @@ q4s_xmx_selftest_status q4s_xmx_run_prep_and_slab_selftests() {
                     double ref = 0.0;
                     for (int32_t c = 0; c < NIN1; ++c) {
                         ref += (double) deq_nout[(size_t) (e * NOUT_ALT + r) * NIN1 + c] *
-                               hx_shared[(size_t) t * NIN2 + c];
+                               (double) hx_shared[(size_t) t * NIN2 + c];
                     }
                     req(std::isfinite(got_a[(size_t) t * NOUT_ALT + r]) &&
                             std::fabs(got_a[(size_t) t * NOUT_ALT + r] - (float) ref) < 3e-2f,
@@ -1728,7 +1728,7 @@ q4s_xmx_selftest_status q4s_xmx_run_prep_and_slab_selftests() {
                     double ref = 0.0;
                     for (int32_t c = 0; c < NIN2; ++c) {
                         ref += (double) deq2[(size_t) (e * NOUT + r) * NIN2 + c] *
-                               hx_shared[(size_t) t * NIN2 + c];
+                               (double) hx_shared[(size_t) t * NIN2 + c];
                     }
                     req(std::isfinite(got_b[(size_t) t * NOUT + r]) &&
                             std::fabs(got_b[(size_t) t * NOUT + r] - (float) ref) < 3e-2f,

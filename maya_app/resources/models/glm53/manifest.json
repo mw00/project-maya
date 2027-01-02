@@ -22,7 +22,7 @@
   ],
   "capabilities": {
     "vision": true,
-    "mtp": false,
+    "mtp": true,
     "parallel": true,
     "drafter": "dflash2"
   },
@@ -49,6 +49,20 @@
     }
   ],
   "policy": {
+    "kv_default": "q8",
+    "kv_runtime_fallback": "f16",
+    "kv_allowed": [
+      "q8",
+      "f16",
+      "f32"
+    ],
+    "indexer_quant_default": true,
+    "drafter_default": "mtp",
+    "drafter_choices": [
+      "mtp",
+      "dflash2",
+      "none"
+    ],
     "conditional_tp3_r9": "Enable uneven TP=3 via plan_uneven_tp + host_all_reduce only when benchmark confirms TP=3 beats TP=2.",
     "dflash2_drafter": "Sidecar GGUF architecture dflash (5 blocks, block_size 8, target_layers [6,15,25,34,43]).",
     "glm_vision_flash_only": "24-block ViT (1024 hidden, 16 heads, 448px, patch 14, merge 2, proj 10240->4096).",
@@ -133,9 +147,26 @@
     "glm5-next.vocab_size"
   ],
   "defaults": {
-    "temperature": 0.7,
-    "top_p": 0.8,
-    "ctx_max": 1048576
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "reasoning_effort": "max",
+    "thinking_budget": 32768,
+    "ablate_default": "off",
+    "kv": "q8",
+    "drafting": "auto",
+    "spec_min_p": 0.5,
+    "ctx_default": 32768,
+    "ctx_max": 1048576,
+    "quant_overrides": {
+      "Maya-XS": {
+        "temperature": 0.7,
+        "top_p": 0.95,
+        "min_p": 0.05,
+        "thinking_budget": 8192,
+        "kv": "q8",
+        "ctx_default": 131072
+      }
+    }
   },
   "chat": {
     "template": "from_model"

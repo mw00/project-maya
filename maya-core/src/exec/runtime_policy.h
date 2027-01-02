@@ -412,6 +412,30 @@ inline int32_t compute_effective_draft_window(int32_t requested_window, int32_t 
     return (eff > 1) ? eff : 0;
 }
 
+struct StagedDraftGuardDecision {
+    bool        allow_mtp = true;
+    std::string reason;
+};
+
+// #2531: On staged multi-GPU pipelines without a device-side verify window
+// (verify_window < 2, e.g. staged DS4 PP or ds4-tp-groups), unwindowed
+// multi-stage verification triggers expensive full replay on mismatches.
+// Under --drafting auto (without --require-mtp), keep mtp=false so lookup or
+// plain greedy runs at full speed; explicit --drafting on/mtp/mtp+lookup or
+// --require-mtp still permits MTP/DSpark attachment (#2528).
+inline StagedDraftGuardDecision evaluate_staged_verify_window_draft_guard(
+    const std::string &drafting_mode,
+    bool require_mtp,
+    int32_t verify_window,
+    int32_t gpu_count) {
+    const std::string mode = to_lower_trim(drafting_mode);
+    const bool is_auto     = mode.empty() || mode == "auto";
+    if (is_auto && !require_mtp && gpu_count > 1 && verify_window < 2) {
+        return {false, "verify_window=0 on staged pipeline"};
+    }
+    return {true, {}};
+}
+
 // Unified fail-closed policy resolver for D1 (#1692):
 //   - Resolves draft source BEFORE backend allocation or calibration.
 //   - Rejects explicit conflicts, unsupported parallel DFlash2 taps, missing rollback
@@ -918,23 +942,36 @@ struct NcKvFormatResolution {
     bool        ok              = false;
     std::string format;           // canonical "f16" or "f32"
     std::string error;
-    uint64_t    k_row_bytes     = 0;  // 512 (F16) or 1,024 (F32) for 256-dim KV
-    uint64_t    v_row_bytes     = 0;  // 512 (F16) or 1,024 (F32)
-    uint64_t    ki_row_bytes    = 0;  // 256 (F16) or 512 (F32) for 128-dim DSA index
-    uint64_t    total_row_bytes = 0;  // 1,280 (F16) or 2,560 (F32) per active sparse layer per row
+    uint64_t    k_row_bytes     = 0;  // 272 (Q8), 512 (F16), or 1,024 (F32) for 256-dim KV
+    uint64_t    v_row_bytes     = 0;  // 272 (Q8), 512 (F16), or 1,024 (F32)
+    uint64_t    ki_row_bytes    = 0;  // 136 (Q8), 256 (F16), or 512 (F32) for 128-dim DSA index
+    uint64_t    total_row_bytes = 0;  // 680 (Q8), 1,280 (F16), or 2,560 (F32) per active sparse layer per row
 };
+
+// Contiguous block-32 symmetric int8 + FP16-scale row byte width for NemoChonk Q8 KV:
+// int8_t q[elems] followed by uint16_t scales[(elems + 31) / 32], padded to 4-byte alignment.
+// For 256-dim K/V: 256 + 16 = 272 bytes; for 128-dim DSA indexer key: 128 + 8 = 136 bytes.
+inline uint64_t nc_q8_row_bytes(uint64_t elems) noexcept {
+    if (elems == 0ull) return 0ull;
+    const uint64_t n_blk = (elems + 31ull) >> 5;
+    return ((elems + n_blk * 2ull + 3ull) & ~3ull);
+}
 
 // Single source of truth for NemoChonk KV format selection, validation, and row sizing
 // shared across --plan (probe_plan.cpp), CLI (q4_main.cpp), module_backend.cpp, and gpu_model.cpp.
-// NemoChonk kernels implement f16 and f32 only (q8 and asymmetric K/V are refused).
-// Default when omitted or "auto": f32 when repeatable == true, else f16.
+// NemoChonk kernels implement f16, q8, and f32 (asymmetric K/V is refused).
+// Default when omitted or "auto": f32 when repeatable == true; q8 when !repeatable and
+// n_ctx >= kNemochonkKvAutoSwitchCtx (524288, matching v1.2.48 NEMOCHONK_KV_AUTO_SWITCH); else f16.
+inline constexpr int64_t kNemochonkKvAutoSwitchCtx = 524288;
+
 inline NcKvFormatResolution resolve_nemochonk_kv_format(const std::string &raw_kv,
                                                         const std::string &raw_k,
                                                         const std::string &raw_v,
                                                         bool repeatable,
                                                         uint64_t k_elems = 256ull,
                                                         uint64_t v_elems = 256ull,
-                                                        uint64_t ki_elems = 128ull) {
+                                                        uint64_t ki_elems = 128ull,
+                                                        int64_t n_ctx = 0) {
     NcKvFormatResolution out{};
     auto norm = [](const std::string &s) -> std::string {
         size_t b = 0;
@@ -954,12 +991,16 @@ inline NcKvFormatResolution resolve_nemochonk_kv_format(const std::string &raw_k
             canon = "f16";
             return true;
         }
+        if (tok == "q8" || tok == "q8_0" || tok == "int8" || tok == "i8") {
+            canon = "q8";
+            return true;
+        }
         if (tok == "f32" || tok == "fp32") {
             canon = "f32";
             return true;
         }
         out.error = std::string("module nemochonk: unsupported ") + flag_label + " format \"" + tok +
-                    "\" (NemoChonk kernels support f16 and f32 only; q8 is not supported)";
+                    "\" (NemoChonk kernels support f16, q8, and f32)";
         return false;
     };
 
@@ -972,21 +1013,30 @@ inline NcKvFormatResolution resolve_nemochonk_kv_format(const std::string &raw_k
     if (!canonical_or_fail(kvk_l, "--k", c_k)) return out;
     if (!canonical_or_fail(kvv_l, "--v", c_v)) return out;
 
-    const std::string base = !c_kv.empty() ? c_kv : (repeatable ? std::string("f32") : std::string("f16"));
+    const std::string auto_base =
+        repeatable ? std::string("f32")
+                   : ((n_ctx >= kNemochonkKvAutoSwitchCtx) ? std::string("q8") : std::string("f16"));
+    const std::string base  = !c_kv.empty() ? c_kv : auto_base;
     const std::string eff_k = !c_k.empty() ? c_k : base;
     const std::string eff_v = !c_v.empty() ? c_v : base;
     if (eff_k != eff_v) {
         out.error = "module nemochonk: asymmetric KV types (K=\"" + eff_k + "\", V=\"" + eff_v +
-                    "\") are not supported (supported formats: f16, f32)";
+                    "\") are not supported (supported formats: f16, q8, f32)";
         return out;
     }
 
-    const uint64_t bpe  = (eff_k == "f32") ? 4ull : 2ull;
-    out.ok              = true;
-    out.format          = eff_k;
-    out.k_row_bytes     = k_elems * bpe;
-    out.v_row_bytes     = v_elems * bpe;
-    out.ki_row_bytes    = ki_elems * bpe;
+    out.ok     = true;
+    out.format = eff_k;
+    if (eff_k == "q8") {
+        out.k_row_bytes  = nc_q8_row_bytes(k_elems);
+        out.v_row_bytes  = nc_q8_row_bytes(v_elems);
+        out.ki_row_bytes = nc_q8_row_bytes(ki_elems);
+    } else {
+        const uint64_t bpe = (eff_k == "f32") ? 4ull : 2ull;
+        out.k_row_bytes    = k_elems * bpe;
+        out.v_row_bytes    = v_elems * bpe;
+        out.ki_row_bytes   = ki_elems * bpe;
+    }
     out.total_row_bytes = out.k_row_bytes + out.v_row_bytes + out.ki_row_bytes;
     return out;
 }
@@ -1071,10 +1121,11 @@ struct TpExpertPlacement {
 // Decides whether cold RAM-tier experts should run on the GPU (via 2-bank async
 // DMA staging or explicit GPU-mapped reads) instead of executing on the multi-core
 // AVX-512/AVX2 CpuRamExpertLane.
-// - Integrated GPUs and explicit MAYA_Q4_CPU_RAM_LANE=1 always return false.
+// - Integrated GPUs (e.g. Gorgon Halo UMA) and explicit MAYA_Q4_CPU_RAM_LANE=1
+//   always return false.
 // - SYCL (Intel Arc B580) keeps returning can_dma_stage_ram (unless repeatable
 //   without allow_repeatable_deferred or forced to CPU lane).
-// - Discrete CUDA:
+// - Discrete CUDA and discrete HIP (when can_dma_stage_ram is true):
 //   * repeatable or !all_gpu_accessible_all returns false.
 //   * !cpu_ram_lane_enabled or explicit MAYA_Q4_CPU_RAM_LANE=0 returns true.
 //   * Auto mode (cpu_ram_lane_enabled && force_cpu_ram_lane_env < 0):
@@ -1106,7 +1157,7 @@ inline bool prefer_gpu_mapped_ram_experts(const std::string &backend_name,
         if (repeatable && !allow_repeatable_deferred) return false;
         return can_dma_stage_ram;
     }
-    if (backend_name == "cuda") {
+    if (backend_name == "cuda" || (backend_name == "hip" && can_dma_stage_ram)) {
         if (repeatable || !all_gpu_accessible_all) return false;
         if (!cpu_ram_lane_enabled || force_cpu_ram_lane_env == 0) return true;
         if (!caller_uses_dma_stage || !can_dma_stage_ram) return false;
@@ -1124,6 +1175,173 @@ inline bool prefer_gpu_mapped_ram_experts(const std::string &backend_name,
         return static_cast<double>(pool_ram_experts) <= static_cast<double>(pool_total_experts) * 0.40;
     }
     return false;
+}
+
+// Clean-room measured per-expert timing model for hybrid CPU-vs-PCIe cold-expert splitting.
+// All timings are in milliseconds (measured once during init calibration; zero machine constants).
+struct CpuVsPcieSplitCosts {
+    double cpu_expert_ms          = 0.0;  // c: incremental CPU SIMD eval time per non-VRAM expert
+    double cpu_overhead_ms        = 0.0;  // oc: fixed CPU launch/sync overhead per layer step
+    double pcie_expert_ms         = 0.0;  // p: incremental PCIe H2D copy time per expert
+    double pcie_overhead_ms       = 0.0;  // op: fixed PCIe copy/event setup overhead
+    double gpu_expert_ms          = 0.0;  // g: incremental GPU compute time per staged expert
+    double disk_read_ms           = 0.0;  // disk: incremental cold disk/mmap read time per expert
+    double cpu_prefill_ms_per_tok = 0.0;  // optional calibrated CPU batch cost per token (T_rows > 16)
+    double gpu_prefill_ms_per_tok = 0.0;  // optional calibrated GPU batch compute cost per token (T_rows > 16)
+    bool   calibrated             = false;
+    bool   t1_pcie_contended      = false; // true when concurrent 1-PCIe + (k-1)-CPU + g does not beat k-CPU alone
+};
+
+struct CpuVsPcieSplitResult {
+    uint32_t pcie_mask       = 0u;     // bitmask over [0, n) of non-VRAM picks routed to GPU PCIe staging
+    uint32_t pcie_count      = 0u;     // number of non-VRAM picks assigned to GPU PCIe staging
+    bool     use_gpu_prefill = false;  // for T_rows > 16: true when 2-bank GPU H2D beats CPU batch
+    double   est_total_ms    = 0.0;    // estimated wall time of chosen split
+    double   est_cpu_only_ms = 0.0;    // baseline wall time with 0 PCIe copies (CPU-only)
+};
+
+// Clean-room exact solver minimizing max(tc, tp) + g * s across n <= 16 non-VRAM picks for decode/verify,
+// and comparing 2-bank async GPU H2D against CPU batch GEMM for prefill (T_rows > 16).
+// Always returns 0 PCIe copies on integrated UMA (e.g. Gorgon Halo) or under repeatable == true.
+inline CpuVsPcieSplitResult compute_cpu_vs_pcie_split(const CpuVsPcieSplitCosts &costs,
+                                                      uint32_t n_non_vram,
+                                                      uint32_t cold_disk_mask,
+                                                      uint32_t max_stage_slots,
+                                                      uint32_t T_rows = 1u,
+                                                      bool integrated = false,
+                                                      bool repeatable = false) noexcept {
+    CpuVsPcieSplitResult res{};
+    if (n_non_vram == 0u) {
+        return res;
+    }
+
+    const double c    = (std::isfinite(costs.cpu_expert_ms) && costs.cpu_expert_ms > 0.0) ? costs.cpu_expert_ms : 0.0;
+    const double oc   = (std::isfinite(costs.cpu_overhead_ms) && costs.cpu_overhead_ms > 0.0) ? costs.cpu_overhead_ms : 0.0;
+    const double p    = (std::isfinite(costs.pcie_expert_ms) && costs.pcie_expert_ms > 0.0) ? costs.pcie_expert_ms : 0.0;
+    const double op   = (std::isfinite(costs.pcie_overhead_ms) && costs.pcie_overhead_ms > 0.0) ? costs.pcie_overhead_ms : 0.0;
+    const double g    = (std::isfinite(costs.gpu_expert_ms) && costs.gpu_expert_ms > 0.0) ? costs.gpu_expert_ms : 0.0;
+    const double disk = (std::isfinite(costs.disk_read_ms) && costs.disk_read_ms > 0.0) ? costs.disk_read_ms : 0.0;
+
+    if (T_rows > 16u) {
+        uint32_t n_cold = 0u;
+        const uint32_t bit_lim = std::min<uint32_t>(n_non_vram, 32u);
+        for (uint32_t i = 0u; i < bit_lim; ++i) {
+            if (((cold_disk_mask >> i) & 1u) != 0u) ++n_cold;
+        }
+        const double disk_total = static_cast<double>(n_cold) * disk;
+        const double cpu_batch_ms =
+            (std::isfinite(costs.cpu_prefill_ms_per_tok) && costs.cpu_prefill_ms_per_tok > 0.0)
+                ? (oc + costs.cpu_prefill_ms_per_tok * static_cast<double>(T_rows) + disk_total)
+                : (oc + static_cast<double>(n_non_vram) * c * (1.0 + 0.0625 * static_cast<double>(T_rows - 1u)) + disk_total);
+        res.est_cpu_only_ms = cpu_batch_ms;
+        res.est_total_ms    = cpu_batch_ms;
+
+        if (integrated || repeatable || !costs.calibrated || max_stage_slots == 0u || c <= 0.0 || p <= 0.0) {
+            return res;
+        }
+
+        const double pcie_ms = op + static_cast<double>(n_non_vram) * p + disk_total;
+        const double gpu_ms =
+            (std::isfinite(costs.gpu_prefill_ms_per_tok) && costs.gpu_prefill_ms_per_tok > 0.0)
+                ? (costs.gpu_prefill_ms_per_tok * static_cast<double>(T_rows))
+                : (static_cast<double>(n_non_vram) * g * (1.0 + 0.01 * static_cast<double>(T_rows - 1u)));
+        // 2-bank async H2D overlaps transfer and GPU compute, paying only 1 bank pipeline tail.
+        const double pipe_tail = (max_stage_slots >= 2u) ? std::fmin(p, g) : g;
+        const double gpu_total = std::fmax(pcie_ms, gpu_ms) + pipe_tail;
+
+        if (gpu_total + 1e-9 < cpu_batch_ms) {
+            res.use_gpu_prefill = true;
+            res.pcie_count      = n_non_vram;
+            res.pcie_mask       = (n_non_vram < 32u) ? ((1u << n_non_vram) - 1u) : UINT32_MAX;
+            res.est_total_ms    = gpu_total;
+        }
+        return res;
+    }
+
+    const uint32_t n = std::min<uint32_t>(n_non_vram, 16u);
+    uint32_t hot_idx[16];
+    uint32_t cold_idx[16];
+    uint32_t n_hot  = 0u;
+    uint32_t n_cold = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (((cold_disk_mask >> i) & 1u) != 0u) {
+            cold_idx[n_cold++] = i;
+        } else {
+            hot_idx[n_hot++] = i;
+        }
+    }
+
+    const double cpu_only_ms =
+        oc + static_cast<double>(n_hot) * c + static_cast<double>(n_cold) * (c + disk);
+    res.est_cpu_only_ms = cpu_only_ms;
+    res.est_total_ms    = cpu_only_ms;
+
+    if (integrated || repeatable || !costs.calibrated || max_stage_slots == 0u || c <= 0.0 || p <= 0.0) {
+        return res;
+    }
+
+    if (T_rows <= 1u && costs.t1_pcie_contended && cold_disk_mask == 0u) {
+        return res;
+    }
+
+    const uint32_t cap = std::min<uint32_t>(max_stage_slots, n);
+    double   best_cost   = cpu_only_ms;
+    uint32_t best_s_hot  = 0u;
+    uint32_t best_s_cold = 0u;
+    uint32_t best_s      = 0u;
+
+    for (uint32_t s_hot = 0u; s_hot <= n_hot && s_hot <= cap; ++s_hot) {
+        const uint32_t rem_cap = cap - s_hot;
+        const uint32_t max_sc  = std::min<uint32_t>(n_cold, rem_cap);
+        for (uint32_t s_cold = 0u; s_cold <= max_sc; ++s_cold) {
+            const uint32_t s = s_hot + s_cold;
+            if (s == 0u) continue;
+            const double tp = op + static_cast<double>(s_hot) * p +
+                              static_cast<double>(s_cold) * (disk + p / 3.0);
+            const double tc = (s == n)
+                                  ? 0.0
+                                  : (oc + static_cast<double>(n_hot - s_hot) * c +
+                                     static_cast<double>(n_cold - s_cold) * (c + disk));
+            const double total = std::fmax(tc, tp) + g * static_cast<double>(s);
+            if (total + 1e-9 < best_cost || (std::fabs(total - best_cost) <= 1e-9 && s < best_s)) {
+                best_cost   = total;
+                best_s_hot  = s_hot;
+                best_s_cold = s_cold;
+                best_s      = s;
+            }
+        }
+    }
+
+    if (best_s > 0u) {
+        uint32_t mask = 0u;
+        for (uint32_t i = 0u; i < best_s_hot; ++i) {
+            mask |= (1u << hot_idx[i]);
+        }
+        for (uint32_t i = 0u; i < best_s_cold; ++i) {
+            mask |= (1u << cold_idx[i]);
+        }
+        res.pcie_mask    = mask;
+        res.pcie_count   = best_s;
+        res.est_total_ms = best_cost;
+    }
+    return res;
+}
+
+// Adaptive prefill sub-chunking for CPU-spilled or disk-ring-constrained prefill (#2495):
+// when the previous chunk exceeded 10 s, scales the next chunk down to 128 tokens (or 64 tokens
+// when > 20 s) so PP progress events emit regularly and never hit the 300 s inactivity timeout.
+inline int64_t resolve_adaptive_prefill_chunk(int64_t base_chunk,
+                                              int64_t current_chunk,
+                                              double last_chunk_ms) noexcept {
+    const int64_t base = std::max<int64_t>(1, base_chunk);
+    const int64_t cur  = std::clamp<int64_t>(current_chunk > 0 ? current_chunk : base, 1, base);
+    if (!std::isfinite(last_chunk_ms) || last_chunk_ms <= 10000.0) {
+        return cur;
+    }
+    if (last_chunk_ms > 20000.0) {
+        return std::min<int64_t>(cur, std::min<int64_t>(base, 64));
+    }
+    return std::min<int64_t>(cur, std::min<int64_t>(base, 128));
 }
 
 struct Ds4Exl3HeadroomInputs {
@@ -1153,6 +1371,7 @@ struct Ds4Exl3HeadroomInputs {
     bool                  stage_holds_head    = false;
     bool                  need_step_graph_min = false;
     bool                  tp_comm_preallocated = false; // true when MultiGpuAllReduce is already charged to VRAM/ledger
+    bool                  include_exl3_rot_scratch = true; // false for DS4 GGUF (no d_exl3_xrot_/d_exl3_yrot_)
     std::vector<uint32_t> active_src_ratios;            // compression ratio for each unique active KV source in stage
 };
 
@@ -1404,7 +1623,8 @@ inline Ds4Exl3HeadroomEstimate compute_ds4_exl3_ledger_headroom(const Ds4Exl3Hea
             max_single_src_out = 0u;
             for (uint32_t ratio_raw : in.active_src_ratios) {
                 const uint64_t ratio  = std::max<uint64_t>(1ull, static_cast<uint64_t>(ratio_raw));
-                const uint64_t need_g = std::max<uint64_t>(1ull, eff_ctx / ratio + 1ull);
+                const uint64_t need_g = std::max<uint64_t>(
+                    1ull, eff_ctx / ratio + ((eff_ctx % ratio) != 0ull ? 1ull : 0ull));
                 uint64_t cap_g        = next_kv_cap(need_g);
                 if (in.kv_resident > 0u) {
                     const uint64_t res_g = std::max<uint64_t>(1ull, static_cast<uint64_t>(in.kv_resident) / ratio);
@@ -1465,7 +1685,9 @@ inline Ds4Exl3HeadroomEstimate compute_ds4_exl3_ledger_headroom(const Ds4Exl3Hea
     per_tok_f32 = sat_add(per_tok_f32, sat_mul(5ull, E));            // res, normed, ao, ed, ffn_out
     per_tok_f32 = sat_add(per_tok_f32, sat_mul(2ull, sat_mul(HC, E))); // streams, h2
     per_tok_f32 = sat_add(per_tok_f32, sat_mul(2ull, sat_mul(Hl, HD))); // q, o
-    per_tok_f32 = sat_add(per_tok_f32, sat_mul(2ull, max_exl3_dim)); // exl3 xrot, yrot
+    if (in.include_exl3_rot_scratch) {
+        per_tok_f32 = sat_add(per_tok_f32, sat_mul(2ull, max_exl3_dim)); // exl3 xrot, yrot
+    }
     per_tok_f32 = sat_add(per_tok_f32, sat_mul(2ull, max_sc));       // scores, bm
     per_tok_f32 = sat_add(per_tok_f32, sat_mul(3ull, FFl));          // sg, su, sh
     per_tok_f32 = sat_add(per_tok_f32, sat_mul(OGl, OL));            // oa
@@ -1534,7 +1756,8 @@ struct Ds4ExpertProfile {
 inline bool load_ds4_expert_profile_file(const std::string &path,
                                          uint32_t expected_layers,
                                          uint32_t expected_experts,
-                                         Ds4ExpertProfile &out) {
+                                         Ds4ExpertProfile &out,
+                                         uint32_t max_extra_layers = 4u) {
     out = Ds4ExpertProfile{};
     if (path.empty() || expected_layers == 0u || expected_experts == 0u) return false;
     const std::filesystem::path fp = utf8_path(path);
@@ -1550,12 +1773,18 @@ inline bool load_ds4_expert_profile_file(const std::string &path,
 
     const size_t row_bytes     = static_cast<size_t>(expected_experts) * sizeof(uint32_t);
     const size_t total_entries = static_cast<size_t>(expected_layers) * static_cast<size_t>(expected_experts);
+    const uint64_t max_layers  = static_cast<uint64_t>(expected_layers) + static_cast<uint64_t>(max_extra_layers);
+    const uint64_t max_raw_b   = (row_bytes > 0u && max_layers <= (UINT64_MAX / static_cast<uint64_t>(row_bytes)))
+                                     ? (max_layers * static_cast<uint64_t>(row_bytes))
+                                     : UINT64_MAX;
 
     // Format 1: Shipped raw packed little-endian uint32_t[file_layers * n_experts]
-    // where file_layers >= expected_layers (e.g. 43 * 384 * 4 = 66,048 B on DS4 EXL3 with 3 MTP layers).
-    // Reads the first expected_layers trunk rows cleanly.
+    // where file_layers in [expected_layers, expected_layers + max_extra_layers]
+    // (e.g. 40..44 * 384 * 4 = 61,440..67,584 B on DS4 with 0..4 MTP/DSpark drafter rows).
+    // Reads the first expected_layers trunk rows cleanly and strictly rejects other sizes.
     if (row_bytes > 0u &&
         raw.size() >= total_entries * sizeof(uint32_t) &&
+        static_cast<uint64_t>(raw.size()) <= max_raw_b &&
         (raw.size() % row_bytes) == 0u &&
         !(raw.size() >= 17u && std::memcmp(raw.data(), "q4-expert-profile", 17u) == 0) &&
         !(raw.size() >= 8u && std::memcmp(raw.data(), "NCEPROF1", 8u) == 0)) {
@@ -1981,6 +2210,215 @@ inline std::vector<Ds4HotExpertChoice> rank_ds4_exl3_hot_experts(
         }
     }
     return out;
+}
+
+// -----------------------------------------------------------------------------
+// 10. Unified V1.2.48-parity per-model / per-quant runtime defaults & drafter
+//     VRAM reservation policy (shared by q4_main, module_backend, probe_plan)
+// -----------------------------------------------------------------------------
+
+inline constexpr int64_t kHy4KvAutoQ8CtxThreshold = 131072;
+
+struct ModelRuntimeDefaults {
+    std::string model_id;
+    std::string kv_format         = "f16";   // resolved runtime KV format for current backend/ctx/repeatable
+    std::string kv_preferred_v1   = "f16";   // canonical V1 preferred format (e.g. glm53="q8" when kernel ready)
+    bool        indexer_quant     = false;   // quantized int8 DSA indexer keys (glm53 GPU non-repeatable)
+    int64_t     default_context   = 32768;   // V1 out-of-the-box default context (bounded by trained_ctx)
+    std::string default_drafter   = "mtp";   // primary drafter family ("mtp", "dspark", "dfly2")
+    std::string default_drafting  = "auto";  // default --drafting mode ("auto" or "off" on CPU/unsupported)
+    int32_t     draft_window      = 4;       // default speculative verify window
+    float       draft_floor       = 0.50f;   // default acceptance/confidence floor
+    float       temperature       = 1.0f;    // V1 MODEL_DEFAULTS / QUANT_SAMPLING temperature
+    float       top_p             = 0.95f;   // V1 MODEL_DEFAULTS / QUANT_SAMPLING top_p
+    int32_t     top_k             = 0;       // 0 = disabled (20 for qwen4moe / ds4 Maya-XS)
+    float       min_p             = 0.0f;    // 0 = disabled (0.005 for nemochonk, 0.05 for glm53 Maya-XS)
+    int32_t     thinking_budget   = 32768;   // 0 = unlimited (ik2), 8192 (glm53 Maya-XS), 32768 default
+    std::string reasoning_effort  = "high";  // "max" (glm53), "high" (all other 5)
+    bool        ablate_default    = false;   // V1 serve/models.py default: off unless opted in
+    bool        draft_resident_only = false; // ik2: only load drafter if full expert set stays resident in VRAM
+};
+
+inline int64_t clamp_default_context(int64_t target_ctx, int64_t trained_ctx) noexcept {
+    int64_t ctx = target_ctx > 0 ? target_ctx : 32768;
+    if (trained_ctx > 0 && ctx > trained_ctx) ctx = trained_ctx;
+    return std::max<int64_t>(16, ctx);
+}
+
+inline ModelRuntimeDefaults resolve_model_runtime_defaults(const std::string &raw_model_id,
+                                                           const std::string &raw_backend,
+                                                           bool repeatable,
+                                                           int64_t requested_ctx = 0,
+                                                           int64_t trained_ctx = 0,
+                                                           const std::string &raw_quant_hint = "",
+                                                           const char *indexer_quant_env = nullptr) {
+    ModelRuntimeDefaults out{};
+    const std::string mid   = to_lower_trim(raw_model_id);
+    const std::string be    = to_lower_trim(raw_backend);
+    const std::string quant = to_lower_trim(raw_quant_hint);
+    const bool is_cpu       = (be.empty() || be == "cpu");
+    const bool is_sycl      = (be == "sycl" || be == "intel");
+    const bool is_maya_xs   = (quant.find("maya-xs") != std::string::npos || quant == "xs" ||
+                               quant == "maya_xs" || quant == "1214-maya-xs");
+
+    out.model_id         = mid;
+    out.default_drafting = is_cpu ? "off" : "auto";
+    out.ablate_default   = false;
+
+    const char *iq_env = indexer_quant_env != nullptr ? indexer_quant_env : std::getenv("MAYA_INDEXER_QUANT");
+    const int   iq_tri = parse_tri_flag(iq_env);
+
+    if (mid == "qwen4moe") {
+        out.default_context  = clamp_default_context(32768, trained_ctx);
+        out.kv_preferred_v1  = "q8";
+        out.kv_format        = (repeatable || is_cpu) ? (repeatable ? "f32" : "f16") : "q8";
+        out.default_drafter  = "mtp";
+        out.default_drafting = (is_cpu || is_sycl) ? "off" : "auto";
+        out.draft_window     = 4;
+        out.draft_floor      = 0.50f;
+        out.temperature      = 1.0f;
+        out.top_p            = 0.95f;
+        out.top_k            = 20;
+        out.min_p            = 0.0f;
+        out.thinking_budget  = 32768;
+        out.reasoning_effort = "high";
+    } else if (mid == "glm53") {
+        const int64_t base_ctx = is_maya_xs ? 131072 : 32768;
+        out.default_context    = clamp_default_context(base_ctx, trained_ctx);
+        out.kv_preferred_v1    = "q8";
+        // q4k_glm53.h implements latent KV in f16/f32 (gpu_model upgrades q8->f16) and int8 indexer keys (idx_fmt=1).
+        out.kv_format          = repeatable ? "f32" : (is_cpu ? "f32" : "f16");
+        out.indexer_quant      = (!is_cpu && !repeatable) ? (iq_tri != 0) : false;
+        out.default_drafter    = "mtp";
+        out.default_drafting   = (is_cpu || is_sycl) ? "off" : "auto";
+        out.draft_window       = 4;
+        out.draft_floor        = 0.50f;
+        out.temperature        = is_maya_xs ? 0.7f : 1.0f;
+        out.top_p              = 0.95f;
+        out.top_k              = 0;
+        out.min_p              = is_maya_xs ? 0.05f : 0.0f;
+        out.thinking_budget    = is_maya_xs ? 8192 : 32768;
+        out.reasoning_effort   = "max";
+    } else if (mid == "ds4") {
+        out.default_context  = clamp_default_context(65536, trained_ctx);
+        out.kv_preferred_v1  = "mla_fp4";
+        // Keep initial GPU KV at f16 (kv_is_default=true) so gpu_model preserves automatic small-VRAM mla_fp4 promotion.
+        out.kv_format        = repeatable ? "f32" : (is_cpu ? "f32" : "f16");
+        out.indexer_quant    = (!is_cpu && !repeatable && iq_tri == 1);
+        out.default_drafter  = "dspark";
+        out.default_drafting = is_cpu ? "off" : "auto";
+        out.draft_window     = 4;
+        out.draft_floor      = 0.50f;
+        out.temperature      = is_maya_xs ? 0.6f : 1.0f;
+        out.top_p            = is_maya_xs ? 0.95f : 1.0f;
+        out.top_k            = is_maya_xs ? 20 : 0;
+        out.min_p            = 0.0f;
+        out.thinking_budget  = 32768;
+        out.reasoning_effort = "high";
+    } else if (mid == "hy4") {
+        out.default_context  = clamp_default_context(65536, trained_ctx);
+        const int64_t eff_ctx = requested_ctx > 0 ? requested_ctx : out.default_context;
+        out.kv_preferred_v1  = (eff_ctx >= kHy4KvAutoQ8CtxThreshold) ? "q8" : "f16";
+        out.kv_format        = repeatable ? "f32" : (is_cpu ? "f32" : out.kv_preferred_v1);
+        out.default_drafter  = "dfly2";
+        out.default_drafting = is_cpu ? "off" : "auto";
+        out.draft_window     = 5;
+        out.draft_floor      = 0.80f;
+        out.temperature      = 0.9f;
+        out.top_p            = 1.0f;
+        out.top_k            = 0;
+        out.min_p            = 0.0f;
+        out.thinking_budget  = 32768;
+        out.reasoning_effort = "high";
+    } else if (mid == "ik2") {
+        out.default_context     = clamp_default_context(32768, trained_ctx);
+        out.kv_preferred_v1     = "fp8";
+        out.kv_format           = repeatable ? "f32" : (is_cpu ? "f32" : "fp8");
+        out.default_drafter     = "dspark";
+        out.default_drafting    = is_cpu ? "off" : "auto";
+        out.draft_window        = 4;
+        out.draft_floor         = 0.50f;
+        out.temperature         = 1.0f;
+        out.top_p               = 1.0f;
+        out.top_k               = 0;
+        out.min_p               = 0.0f;
+        out.thinking_budget     = 0;
+        out.reasoning_effort    = "high";
+        out.draft_resident_only = true;
+    } else if (mid == "nemochonk") {
+        out.default_context  = clamp_default_context(32768, trained_ctx);
+        const int64_t eff_ctx = requested_ctx > 0 ? requested_ctx : out.default_context;
+        const auto nc_kv = resolve_nemochonk_kv_format("auto", "", "", repeatable, 256ull, 256ull, 128ull, eff_ctx);
+        out.kv_preferred_v1  = (eff_ctx >= kNemochonkKvAutoSwitchCtx) ? "q8" : "f16";
+        out.kv_format        = nc_kv.ok ? nc_kv.format : (repeatable ? "f32" : "f16");
+        out.default_drafter  = "mtp";
+        out.default_drafting = is_cpu ? "off" : "auto";
+        out.draft_window     = 4;
+        out.draft_floor      = 0.50f;
+        out.temperature      = 1.0f;
+        out.top_p            = 1.0f;
+        out.top_k            = 0;
+        out.min_p            = 0.005f;
+        out.thinking_budget  = 32768;
+        out.reasoning_effort = "high";
+    }
+    return out;
+}
+
+// Clean-room V1-parity drafter VRAM reservation estimator across all 6 models:
+//   - hy4 mtp: 0.56 * raw_bytes when BF16 (rounded to Q8_0 at load) else 1.0 * raw_bytes
+//   - hy4 dfly2: raw_bytes + 32 MiB extra scratch
+//   - ds4 dspark: rounded up to 32 MiB granularity step
+//   - nemochonk mtp: raw_bytes + 1 extra sparse MTP layer KV (680 B/row Q8, 1280 B/row F16, 2560 B/row F32)
+//   - ik2 dspark: raw_bytes (caller checks draft_resident_only invariant so experts remain VRAM-resident)
+//   - qwen4moe / glm53: raw_bytes (+ 32 MiB scratch margin)
+inline uint64_t estimate_drafter_vram_reserve_bytes(const std::string &raw_model_id,
+                                                    const std::string &raw_drafter_kind,
+                                                    uint64_t drafter_raw_bytes,
+                                                    int64_t n_ctx = 0,
+                                                    int parallel = 1,
+                                                    const std::string &kv_format = "f16",
+                                                    bool mtp_weights_are_bf16 = false) noexcept {
+    constexpr uint64_t kStep32MiB = 32ull * kMiB;
+    auto round_up_32m = [](uint64_t b) noexcept -> uint64_t {
+        constexpr uint64_t kStep = 32ull * kMiB;
+        if (b == 0ull) return 0ull;
+        const uint64_t rem = b % kStep;
+        if (rem == 0ull) return b;
+        return (b > UINT64_MAX - (kStep - rem)) ? UINT64_MAX : (b + (kStep - rem));
+    };
+    const std::string mid = to_lower_trim(raw_model_id);
+    const std::string dk  = to_lower_trim(raw_drafter_kind);
+    if (dk.empty() || dk == "off" || dk == "none") return 0ull;
+
+    if (mid == "hy4") {
+        if (dk == "dfly2" || dk == "dfly2.1") {
+            return (drafter_raw_bytes > UINT64_MAX - kStep32MiB) ? UINT64_MAX : (drafter_raw_bytes + kStep32MiB);
+        }
+        // hy4 mtp: BF16 matrices round to Q8_0 at load (0.56 factor); pre-quantized keeps 1.0x.
+        const double scale = mtp_weights_are_bf16 ? 0.56 : 1.0;
+        return static_cast<uint64_t>(std::ceil(static_cast<double>(drafter_raw_bytes) * scale));
+    }
+    if (mid == "ds4") {
+        return round_up_32m(drafter_raw_bytes);
+    }
+    if (mid == "nemochonk") {
+        const std::string kv = to_lower_trim(kv_format);
+        const uint64_t row_b = (kv == "f32" || kv == "fp32") ? 2560ull
+                               : ((kv == "q8" || kv == "q8_0" || kv == "int8") ? 680ull : 1280ull);
+        const uint64_t rows  = (n_ctx > 0) ? static_cast<uint64_t>(n_ctx) : 0ull;
+        const uint64_t par   = static_cast<uint64_t>(std::max(1, parallel));
+        const uint64_t kv_b  = (rows > 0ull && row_b <= UINT64_MAX / rows && (rows * row_b) <= UINT64_MAX / par)
+                                   ? (rows * row_b * par)
+                                   : 0ull;
+        return (drafter_raw_bytes > UINT64_MAX - kv_b) ? UINT64_MAX : (drafter_raw_bytes + kv_b);
+    }
+    if (mid == "ik2") {
+        return drafter_raw_bytes;
+    }
+    // qwen4moe / glm53 / generic: raw drafter weights + 32 MiB working scratch.
+    if (drafter_raw_bytes == 0ull) return 0ull;
+    return (drafter_raw_bytes > UINT64_MAX - kStep32MiB) ? UINT64_MAX : (drafter_raw_bytes + kStep32MiB);
 }
 
 }  // namespace maya::policy

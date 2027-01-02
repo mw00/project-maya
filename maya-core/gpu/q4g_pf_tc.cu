@@ -106,6 +106,12 @@ template <int NT, uint32_t TYPE> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_pftc_w
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_pf_tc_wmma<NT, TYPE>(q4_item(), lds, a);
 }
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+template <int NT, uint32_t TYPE> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_pftc_wmma_gu_entry(const q4a_pf_tc_gu a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_pf_tc_wmma_gu<NT, TYPE>(q4_item(), lds, a);
+}
+#endif
 #endif
 
 template <int NT, int BM, uint32_t TYPE>
@@ -187,6 +193,37 @@ static int q4g_pf_tc_dev_cc_cached(int dev) {
         cc_cache[dev].cc      = cc;
     }
     return cc;
+}
+
+static int q4g_pf_tc_dev_scale_n_cu_cached(int dev) {
+    struct CuSlot {
+        uint64_t ctx_gen = 0u;
+        int      hw_cu   = 0;
+    };
+    static std::mutex cu_mu;
+    static CuSlot     cu_cache[64];
+    const uint64_t    live_gen = q4g_peer_context_generation();
+    int hw_cu = 0;
+    if (live_gen != 0u && dev >= 0 && dev < 64) {
+        std::lock_guard<std::mutex> lk(cu_mu);
+        if (cu_cache[dev].ctx_gen == live_gen && cu_cache[dev].hw_cu > 0) {
+            hw_cu = cu_cache[dev].hw_cu;
+        }
+    }
+    if (hw_cu <= 0) {
+        Q4G_CHECK(Q4G(DeviceGetAttribute)(&hw_cu, Q4G(DevAttrMultiProcessorCount), dev));
+        if (live_gen != 0u && dev >= 0 && dev < 64) {
+            std::lock_guard<std::mutex> lk(cu_mu);
+            cu_cache[dev].ctx_gen = live_gen;
+            cu_cache[dev].hw_cu   = hw_cu;
+        }
+    }
+    const int ov = q4_gpu_n_sm_override_env();
+    const int n_cu = (ov > 0) ? ov : hw_cu;
+    const q4_gpu_scale_mode mode = q4_gpu_scale_env();
+    const bool enabled = (mode == q4_gpu_scale_mode::on) ||
+                         (mode == q4_gpu_scale_mode::auto_mode && n_cu > 80);
+    return enabled ? n_cu : 0;
 }
 
 // B06: Validate CC/binary/PTX range, maxThreadsPerBlock >= req_nt, AND dynamic+static SMEM
@@ -389,7 +426,12 @@ static bool q4g_pf_tc_hip_kernel_ready(int dev, const void * fn, int req_nt, siz
 bool q4g_pf_tc_volta_type_ok(uint32_t wtype) {
     switch (wtype) {
         case q4::T_IQ2_XXS:
+        case q4::T_IQ2_XS:
+        case q4::T_IQ2_S:
         case q4::T_IQ3_XXS:
+        case q4::T_IQ3_S:
+        case q4::T_MXFP4:
+        case q4::T_Q3_K:
         case q4::T_Q4_K:
         case q4::T_Q6_K:
         case q4::T_Q8_0:
@@ -417,10 +459,24 @@ bool q4g_pf_tc_volta_narrow_policy(int cc, bool ampere_ready, bool has_tiles, ui
 }
 
 // J13: Pure fused-SwiGLU policy helper shared by q4g_backend.cu and CPU unit tests.
-// SM 80+ unlocks fused T_MXFP4 SwiGLU fallback (N1); Volta SM 70 retains its 6-type allowlist.
+// SM 80+ unlocks fused T_MXFP4 SwiGLU fallback (N1); Volta SM 70 retains its 11-type allowlist.
 bool q4g_pf_tc_fused_swiglu_policy(int cc, bool ampere_ready, uint32_t wtype_g, uint32_t wtype_u) {
     if (wtype_g != wtype_u) return false;
     return ampere_ready || (cc == 70 && q4g_pf_tc_volta_type_ok(wtype_g));
+}
+
+// Capability-based >80-SM tile width selector for sm_80+ grouped MoE TC prefill (zero GPU-name hardcoding):
+// Uses BM=64 (128 threads) for n_out <= 512 always, and on >80-SM GPUs (scale_n_cu > 80) when BM=128 would
+// launch fewer CTAs than available SMs (e.g., short grouped-MoE prompts on 82/108/170-SM GPUs).
+bool q4g_pf_tc_ampere_use_bm64(int32_t n_out, int32_t n_tiles, int scale_n_cu) {
+    if (n_out <= 512) return true;
+    if (scale_n_cu > 80 && n_tiles > 0) {
+        const int64_t gx128 = (static_cast<int64_t>(n_out) + 127ll) / 128ll;
+        if (gx128 * static_cast<int64_t>(n_tiles) < static_cast<int64_t>(scale_n_cu)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 uint64_t q4g_pf_tc_carveout_failures() {
@@ -484,7 +540,7 @@ bool q4g_pf_tc_ampere_enabled() {
 
 void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reuse_x, int32_t x_div, bool fuse_swiglu,
                int32_t x_rows, float clamp_limit, bool fuse_sqrelu, const float * down_wts, int32_t down_k0,
-               int32_t max_experts) {
+               int32_t max_experts, const int32_t * x_sel) {
     const int32_t eff_max_experts = (max_experts > 0) ? max_experts : a.max_experts;
     q4a_mm a_chk = a;
     a_chk.max_experts = eff_max_experts;
@@ -533,6 +589,8 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reu
         xa.x16    = b.x16;
         xa.x16_lo = nullptr;
         xa.inv_cs = b.inv_cs;
+        xa.sel    = x_sel;
+        xa.sel_k  = (x_div > 1) ? x_div : 1;
         auto *   kx  = &q4k_pftc_x_entry<Q4_TC_NT>;
         unsigned gx  = (unsigned) n_xr;
         size_t   lds = 16 * sizeof(float);
@@ -587,7 +645,10 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reu
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     const bool use_ampere = q4g_pf_tc_ampere_ready();
     if (use_ampere) {
-        if (a.w.n_out <= 512) {
+        int cur_dev_a = 0;
+        Q4G_CHECK(Q4G(GetDevice)(&cur_dev_a));
+        const int amp_scale_cu = q4g_pf_tc_dev_scale_n_cu_cached(cur_dev_a);
+        if (q4g_pf_tc_ampere_use_bm64(a.w.n_out, a.n_tiles, amp_scale_cu)) {
             nt = 128;
             bm = 64;
             switch (a.w.type) {
@@ -709,8 +770,9 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reu
             int cur_dev = 0;
             Q4G_CHECK(Q4G(GetDevice)(&cur_dev));
             const bool is_iq_bm128 = (a.w.type == q4::T_IQ2_XXS || a.w.type == q4::T_IQ1_S ||
-                                      a.w.type == q4::T_IQ2_S || a.w.type == q4::T_IQ3_XXS ||
-                                      a.w.type == q4::T_IQ3_S);
+                                      a.w.type == q4::T_IQ2_XS || a.w.type == q4::T_IQ2_S ||
+                                      a.w.type == q4::T_IQ3_XXS || a.w.type == q4::T_IQ3_S ||
+                                      a.w.type == q4::T_MXFP4);
             if (is_iq_bm128) {
                 void (*k16_128)(const q4a_pf_tc) = nullptr;
                 void (*k32_128)(const q4a_pf_tc) = nullptr;
@@ -728,9 +790,11 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reu
         break;
                     Q4_IQ128(IQ2_XXS)
                     Q4_IQ128(IQ1_S)
+                    Q4_IQ128(IQ2_XS)
                     Q4_IQ128(IQ2_S)
                     Q4_IQ128(IQ3_XXS)
                     Q4_IQ128(IQ3_S)
+                    Q4_IQ128(MXFP4)
 #undef Q4_IQ128
                     default: break;
                 }
@@ -813,7 +877,12 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reu
         int cur_dev = 0;
         Q4G_CHECK(Q4G(GetDevice)(&cur_dev));
         const int cur_cc = q4g_pf_tc_dev_cc_cached(cur_dev);
-        if (a.n_tiles > 0 && cur_cc == 70 && q4g_pf_tc_volta_type_ok(a.w.type)) {
+        static const int32_t volta_narrow_max_t = []() -> int32_t {
+            const char *ev = std::getenv("MAYA_Q4_VOLTA_NARROW_MAX_T");
+            if (ev && ev[0]) return std::atoi(ev);
+            return 32;
+        }();
+        if (a.n_tiles > 0 && a.T <= volta_narrow_max_t && cur_cc == 70 && q4g_pf_tc_volta_type_ok(a.w.type)) {
             void (*k16)(const q4a_pf_tc) = nullptr;
             void (*k32)(const q4a_pf_tc) = nullptr;
             size_t lds16 = 0u, lds32 = 0u;
@@ -827,7 +896,12 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reu
             lds32 = q4k_pf_tc_volta_bn_lds<128, 64, 32, q4::T_##T>();                         \
             break;
                     Q4_VBN_CASE(IQ2_XXS)
+                    Q4_VBN_CASE(IQ2_XS)
+                    Q4_VBN_CASE(IQ2_S)
                     Q4_VBN_CASE(IQ3_XXS)
+                    Q4_VBN_CASE(IQ3_S)
+                    Q4_VBN_CASE(MXFP4)
+                    Q4_VBN_CASE(Q3_K)
                     Q4_VBN_CASE(Q4_K)
                     Q4_VBN_CASE(Q6_K)
                     Q4_VBN_CASE(Q8_0)
@@ -845,7 +919,12 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reu
             lds32 = q4k_pf_tc_volta_bn_lds<Q4_PFTC_NT, Q4_PFTC_A_BM, 32, q4::T_##T>();        \
             break;
                     Q4_VBN_CASE(IQ2_XXS)
+                    Q4_VBN_CASE(IQ2_XS)
+                    Q4_VBN_CASE(IQ2_S)
                     Q4_VBN_CASE(IQ3_XXS)
+                    Q4_VBN_CASE(IQ3_S)
+                    Q4_VBN_CASE(MXFP4)
+                    Q4_VBN_CASE(Q3_K)
                     Q4_VBN_CASE(Q4_K)
                     Q4_VBN_CASE(Q6_K)
                     Q4_VBN_CASE(Q8_0)
@@ -1069,6 +1148,76 @@ void q4g_pf_tc_reset_check_invocations() {
     }
 }
 
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+void q4g_pf_tc_gu(q4g_stream_t s, const q4a_mm & a, const q4_wdesc & w_up, const q4g_tc_bufs & b, bool reuse_x,
+                  int32_t x_div, int32_t x_rows, int32_t max_experts) {
+    const int32_t eff_max_experts = (max_experts > 0) ? max_experts : a.max_experts;
+    q4a_mm a_chk = a;
+    a_chk.max_experts = eff_max_experts;
+    q4a_check_pf_gemm(a_chk, "gemm_pf_tc_gu");
+    if (a.w.n_out <= 0) {
+        return;
+    }
+    const int32_t ldk  = q4k_tc_ldk(a.w.n_in);
+    const int32_t n_xr = (x_rows > 0) ? x_rows : ((x_div > 1) ? ((a.T + x_div - 1) / x_div) : a.T);
+    if (!reuse_x) {
+        q4a_tc_x xa{};
+        xa.x      = a.x;
+        xa.ldx    = a.ldx;
+        xa.n_in   = a.w.n_in;
+        xa.ldk    = ldk;
+        xa.T      = n_xr;
+        xa.x16    = b.x16;
+        xa.x16_lo = nullptr;
+        xa.inv_cs = b.inv_cs;
+        auto *   kx  = &q4k_pftc_x_entry<Q4_TC_NT>;
+        unsigned gx  = (unsigned) n_xr;
+        size_t   lds = 16 * sizeof(float);
+        if ((a.w.n_in & 7) == 0 && (ldk & 7) == 0) {
+            if (a.w.n_in <= 512) {
+                kx  = &q4k_pftc_x_512_entry<Q4_TC_NT>;
+                gx  = (unsigned) ((n_xr + 7) / 8);
+                lds = 0;
+            } else if (a.w.n_in <= 2048) {
+                kx = &q4k_pftc_x_2048_entry<Q4_TC_NT>;
+                gx = (unsigned) ((n_xr + 1) / 2);
+            } else if (a.w.n_in <= 8192) {
+                kx = &q4k_pftc_x_8192_entry<Q4_TC_NT>;
+                gx = (unsigned) n_xr;
+            }
+        }
+        Q4_LAUNCH(kx, dim3(gx, 1u, 1u), dim3((unsigned) Q4_TC_NT), lds, s, xa);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+    q4a_pf_tc_gu pa{};
+    pa.mm          = a_chk;
+    pa.w_up        = w_up;
+    pa.x16         = b.x16;
+    pa.inv_cs      = b.inv_cs;
+    pa.ldk         = ldk;
+    pa.is_f8_g     = (a.w.type == q4::T_F8_E4M3) ? 1 : 0;
+    pa.is_f8_u     = (w_up.type == q4::T_F8_E4M3) ? 1 : 0;
+    pa.x_div       = x_div > 1 ? x_div : 1;
+    pa.max_experts = eff_max_experts;
+
+    void (*k)(const q4a_pf_tc_gu) = nullptr;
+    switch (a.w.type) {
+#define Q4_CASE(T)                                               \
+    case q4::T_##T:                                              \
+        k = &q4k_pftc_wmma_gu_entry<Q4_PFTC_NT, q4::T_##T>;      \
+        break;
+        Q4_WTYPES(Q4_CASE)
+#undef Q4_CASE
+        default:
+            throw q4::error("q4g_pf_tc_gu: no decoder for type " + std::to_string(a.w.type));
+    }
+    const size_t lds = q4k_pf_tc_amd_gu_lds();
+    const dim3   grid((unsigned) ((a.w.n_out + 63) / 64), (unsigned) a.n_tiles, 1u);
+    Q4_LAUNCH(k, grid, dim3((unsigned) Q4_PFTC_NT), lds, s, pa);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+#endif
+
 void q4g_pf_tc_check() {
     // B06: Propagate failed device query instead of swallowing it.
     int dev = -1;
@@ -1127,7 +1276,12 @@ void q4g_pf_tc_check() {
         (void) q4g_pf_tc_probe_optional_kernel((const void *) &q4k_pftc_volta_bn_entry<Q4_PFTC_NT, Q4_PFTC_A_BM, 32, q4::T_##T>,\
                                                Q4_PFTC_NT);
             Q4_VBN_CHECK(IQ2_XXS)
+            Q4_VBN_CHECK(IQ2_XS)
+            Q4_VBN_CHECK(IQ2_S)
             Q4_VBN_CHECK(IQ3_XXS)
+            Q4_VBN_CHECK(IQ3_S)
+            Q4_VBN_CHECK(MXFP4)
+            Q4_VBN_CHECK(Q3_K)
             Q4_VBN_CHECK(Q4_K)
             Q4_VBN_CHECK(Q6_K)
             Q4_VBN_CHECK(Q8_0)
@@ -1142,6 +1296,9 @@ void q4g_pf_tc_check() {
         q4g_check_kernel(&q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_IQ1_S>, Q4_PFTC_NT, "q4k_pf_tc_wmma<256, IQ1_S>");
         q4g_check_kernel(&q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_IQ2_XXS>, Q4_PFTC_NT, "q4k_pf_tc_wmma<256, IQ2_XXS>");
         q4g_check_kernel(&q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_Q4_K>, Q4_PFTC_NT, "q4k_pf_tc_wmma<256, Q4_K>");
+        q4g_check_kernel(&q4k_pftc_wmma_gu_entry<Q4_PFTC_NT, q4::T_Q4_K>, Q4_PFTC_NT, "q4k_pf_tc_wmma_gu<256, Q4_K>");
+        q4g_check_kernel(&q4k_pftc_wmma_gu_entry<Q4_PFTC_NT, q4::T_Q5_K>, Q4_PFTC_NT, "q4k_pf_tc_wmma_gu<256, Q5_K>");
+        q4g_check_kernel(&q4k_pftc_wmma_gu_entry<Q4_PFTC_NT, q4::T_IQ4_NL>, Q4_PFTC_NT, "q4k_pf_tc_wmma_gu<256, IQ4_NL>");
         q4g_check_kernel(&q4k_pftc_wmma_bm128_bn16_entry<q4::T_NVFP4>, 256, "q4k_pf_tc_wmma_bm128_bn16<256, NVFP4>");
         q4g_check_kernel(&q4k_pftc_wmma_bm128_bn32_entry<q4::T_NVFP4>, 256, "q4k_pf_tc_wmma_bm128_bn32<256, NVFP4>");
         q4g_check_kernel(&q4k_pftc_wmma_bm128_bn64_entry<q4::T_NVFP4>, 256, "q4k_pf_tc_wmma_bm128_bn64<256, NVFP4>");
@@ -1151,9 +1308,11 @@ void q4g_pf_tc_check() {
         q4g_check_kernel(&q4k_pftc_wmma_bm128_bn64_entry<q4::T_##T>, 256, "q4k_pf_tc_wmma_bm128_bn64<256, " #T ">");
         Q4_CHK_BM128(IQ2_XXS)
         Q4_CHK_BM128(IQ1_S)
+        Q4_CHK_BM128(IQ2_XS)
         Q4_CHK_BM128(IQ2_S)
         Q4_CHK_BM128(IQ3_XXS)
         Q4_CHK_BM128(IQ3_S)
+        Q4_CHK_BM128(MXFP4)
 #undef Q4_CHK_BM128
     }
 #endif

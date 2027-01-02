@@ -785,5 +785,13 @@
   "web.ctxFewer": "显存可容纳的专家约减少 {n} 个。",
   "web.ctxExtra": "显存可额外容纳约 {n} 个专家。",
   "web.exact": "精确",
-  "web.presetHint": "温度为 0 时，相同问题会得到相同回答。"
+  "web.presetHint": "温度为 0 时，相同问题会得到相同回答。",
+  "web.prompt_read": "已读提示词",
+  "web.showAll": "显示全部 {n} 条",
+  "web.showFewer": "收起列表",
+  "web.loopGuard": "循环保护",
+  "web.stopAnswerEsc": "停止回答 (Esc)",
+  "web.controlKeyNeeded": "需要控制密钥",
+  "web.controlAccessMonitor": "查看监控需要控制权限。请在“设置 > 连接你的工具”中添加控制密钥。",
+  "web.modelUnloaded": "模型已卸载 - 请在“模型”页面加载，或发送一条消息。"
 }

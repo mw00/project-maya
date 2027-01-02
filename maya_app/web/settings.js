@@ -103,6 +103,7 @@ function ModelCtx() {
     : ctxHint(v, {live: true, now: c && c.context, win: glmWin, whole: true, ram: glmWin ? GLM_KV_BYTES : 0,
                   host: cpuKv});
   const warns = [];
+  const reloads = !!(c && c.reloads);
   if (c && changed) {
     const tested = c.tested || 1048576;   // (the largest context run end to end on this engine)
     if (v > tested) warns.push(`Beyond ${ctxfmt(tested)} is untested on this engine.`);
@@ -113,7 +114,9 @@ function ModelCtx() {
     const hw = (S.metrics && S.metrics.hardware) || {}, more = cpuKv ? (cpuKv * (v - c.context)) / 2 ** 30 : 0;
     if (more > 0 && hw.ram_total && hw.ram_used != null && more > (hw.ram_total - hw.ram_used) / 2 ** 30 - 8)
       warns.push("That takes more RAM than is free now: less of the model file stays cached (answers slower), and it may not start (the current size then comes back).");
-    warns.push(t("web.applyNext"));
+    warns.push(reloads
+      ? `Reloading takes ${loadTime()}; your chats stay, and other apps are asked to try again meanwhile.`
+      : t("web.applyNext"));
   }
   const engine = ENGINES[eng.engine_kind] || eng.engine_kind;
   const reload = async () => {
@@ -124,11 +127,11 @@ function ModelCtx() {
     <div class="model-card"><${ModelLogo} model=${h.model} size=${36}/>
       <span><b>${modelName(h.model)}</b><span>${[h.model, engine, h.version ? `MayaEngine v${h.version}` : ""].filter(Boolean).join(" · ")}</span></span></div>
     ${c ? html`<div class="set-block">
-      ${c.saved_context && c.saved_context !== c.context ? html`<span class="set-row__sub">${t("web.nextStart")} · ${ctxfmt(c.saved_context)}</span>` : null}
+      ${c.saved_context && c.saved_context !== c.context && !reloads ? html`<span class="set-row__sub">${t("web.nextStart")} · ${ctxfmt(c.saved_context)}</span>` : null}
       <${CtxSlider} id="set-ctx" value=${v} now=${c.context} stops=${stops} disabled=${!!S.reload} hint=${est}
         onChange=${(n) => setCtx(stops.indexOf(n))}/>
       ${changed ? html`<div class="callout callout--warn"><span>${warns.join(" ")}</span>
-        <button type="button" class="btn btn--primary btn--sm" onClick=${reload}>${t("web.saveNamed", {value: ctxfmt(v)})}</button></div>` : null}
+        <button type="button" class="btn btn--primary btn--sm" onClick=${reload}>${reloads ? `Reload with ${ctxfmt(v)}` : t("web.saveNamed", {value: ctxfmt(v)})}</button></div>` : null}
     </div>` : html`<p class="set-note">This server does not say its context range, so it can't be changed from here.</p>`}
     ${c ? html`<${Row} label=${uiText("Engine settings")} sub=${t("web.contextHint")}>
       <button type="button" class="btn btn--ghost btn--sm" onClick=${() => { S.settings = null; openModelSheet("engine"); }}>
@@ -159,9 +162,12 @@ function ThinkBudget() {
   useEffect(() => { if (tb) setText(String(tb.budget ?? 0)); }, [tb && tb.budget]);
   if (!tb || !tb.supported) return null;
   const bad = budgetError(text), changed = text.trim() !== String(tb.budget ?? 0);
+  const extraHint = (tb.max_level
+    ? ` A Max you pick yourself (in a chat, or as Thinking above) may think longer, up to ${fmt(tb.max_level)}, while this is the default; a number saved here applies at every level.`
+    : "") + (tb.saved === false ? " Not saved: this server runs without a config." : "");
   return html`<div class="set-block">
     <label class="field"><span class="field__label">${t("web.budget")}</span>
-      <span class="set-row__sub">${t("web.budgetHint")}</span>
+      <span class="set-row__sub">${t("web.budgetHint")}${extraHint}</span>
       <span class="set-row__ctl"><input id="set-think-budget" class="input input--num" inputmode="numeric" value=${text}
         aria-invalid=${changed && bad ? "true" : "false"} aria-label=${t("web.budget")}
         onInput=${(e) => setText(e.target.value.replace(/\D/g, ""))}
@@ -205,6 +211,14 @@ function ChatDefaults() {
             on ? "API clients use these settings from their next request." : "Other apps use their own settings again.");
     } catch (e) { toast("error", "Not saved for other apps", e.message, 6000); }
   };
+  const sharedNames = {
+    reasoning_effort: "thinking", temperature: "temperature", top_p: "top-p", top_k: "top-k", min_p: "min-p",
+    seed: "seed", max_tokens: "max tokens", repeat_penalty: "repetition penalty",
+    repetition_penalty: "repetition penalty", frequency_penalty: "frequency penalty", presence_penalty: "presence penalty",
+  };
+  const sharedNow = S.shared.on && S.shared.now && Object.keys(S.shared.now).length
+    ? "API clients get now: " + Object.entries(S.shared.now).map(([k, v]) => `${sharedNames[k] || k} ${v}`).join(", ")
+    : t("web.shareHint");
   return html`<${Head} title=${html`${uiText("Chat defaults")}<${Saved} on=${saved}/>`}
       intro=${t("web.chatIntro", {model: modelName(S.health.model)})}>
       <//>
@@ -246,7 +260,7 @@ function ChatDefaults() {
           onInput=${(e) => set({[k]: e.target.value.replace(/[^\d.]/g, "")})}/></label>`)}
     </div></div><//>
     <${Group} cap=${uiText("Other apps")}>
-    <${Row} label=${t("web.share")} sub=${t("web.shareHint")}>
+    <${Row} label=${t("web.share")} sub=${sharedNow}>
       <${Switch} label=${t("web.share")} on=${S.shared.on} onChange=${share}/><//><//>
     <div class="set-foot"><button type="button" class="btn btn--secondary btn--sm" onClick=${() => {
       resetPrefs(["thinking", "temperature", "top_p", "top_k", "min_p", "max", "seed", ...PENALTIES]);   // (the model's own again)

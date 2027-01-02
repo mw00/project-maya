@@ -539,21 +539,69 @@ Q4_DEV void q4k_nc_gdp_step_rdna_body(const q4_item & it, const q4a_nc a) {
 }
 
 // -----------------------------------------------------------------------------
-// 4. RDNA fast IQ2_S / IQ3_XXS / IQ3_S decode helper + wave32 w2 accum
+// 4. RDNA fast IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S decode helper + wave32 w2 accum
 // -----------------------------------------------------------------------------
 
 template <uint32_t TYPE>
 Q4_DEV void q4k_nc_rdna_decode(const uint8_t * b, int i0, int (&c)[8], float (&sc)[q4fq<TYPE>::NS], float & off) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
-    if constexpr (TYPE == q4::T_IQ2_S) {
-        const float    d   = q4_f16_to_f32(q4q_ld16(b));
+    auto ld16 = [](const uint8_t * p) -> uint16_t {
+        uint16_t v = 0u;
+        __builtin_memcpy(&v, p, 2);
+        return v;
+    };
+    auto ld32 = [](const uint8_t * p) -> uint32_t {
+        uint32_t v = 0u;
+        __builtin_memcpy(&v, p, 4);
+        return v;
+    };
+    auto ld64 = [](const uint8_t * p) -> uint64_t {
+        uint64_t v = 0u;
+        __builtin_memcpy(&v, p, 8);
+        return v;
+    };
+    if constexpr (TYPE == q4::T_IQ2_XXS) {
+        const float    d   = q4_f16_to_f32(ld16(b));
+        const int      ib  = i0 >> 5;
+        const uint64_t g64 = ld64(b + 2 + 8 * ib);
+        const uint32_t idx = (uint32_t) g64;
+        const uint32_t aux = (uint32_t) (g64 >> 32);
+        sc[0]              = d * (0.5f + (float) (aux >> 28)) * 0.25f;
+        Q4_UNROLL
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t grid  = mq::grids.twoRows256[(idx >> (8 * l)) & 0xffu];
+            const uint32_t s7    = (aux >> (7 * l)) & 127u;
+            const uint32_t signs = s7 | (((uint32_t) __popc(s7) & 1u) << 7);
+            c[2 * l]             = (int) q4f_signed4((uint32_t) grid, signs);
+            c[2 * l + 1]         = (int) q4f_signed4((uint32_t) (grid >> 32), signs >> 4);
+        }
+        return;
+    } else if constexpr (TYPE == q4::T_IQ2_XS) {
+        const float    d   = q4_f16_to_f32(ld16(b));
+        const int      ib  = i0 >> 5;
+        const uint32_t s   = b[66 + ib];
+        sc[0]              = d * (0.5f + (float) (s & 15u)) * 0.25f;
+        sc[1]              = d * (0.5f + (float) (s >> 4)) * 0.25f;
+        const uint64_t q64 = ld64(b + 2 + 8 * ib);
+        Q4_UNROLL
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t q     = (uint32_t) ((q64 >> (16 * l)) & 0xffffu);
+            const uint64_t grid  = mq::grids.twoRows512[q & 511u];
+            const uint32_t s7    = q >> 9;
+            const uint32_t signs = s7 | (((uint32_t) __popc(s7) & 1u) << 7);
+            c[2 * l]             = (int) q4f_signed4((uint32_t) grid, signs);
+            c[2 * l + 1]         = (int) q4f_signed4((uint32_t) (grid >> 32), signs >> 4);
+        }
+        return;
+    } else if constexpr (TYPE == q4::T_IQ2_S) {
+        const float    d   = q4_f16_to_f32(ld16(b));
         const int      ib  = i0 >> 5;
         const uint32_t s   = b[74 + ib];
         const uint32_t qh  = b[66 + ib];
         sc[0]              = d * (0.5f + (float) (s & 15u)) * 0.25f;
         sc[1]              = d * (0.5f + (float) (s >> 4)) * 0.25f;
-        const uint32_t idx = (uint32_t) q4q_ld16(b + 2 + 4 * ib) | ((uint32_t) q4q_ld16(b + 4 + 4 * ib) << 16);
-        const uint32_t sg  = (uint32_t) q4q_ld16(b + 34 + 4 * ib) | ((uint32_t) q4q_ld16(b + 36 + 4 * ib) << 16);
+        const uint32_t idx = ld32(b + 2 + 4 * ib);
+        const uint32_t sg  = ld32(b + 34 + 4 * ib);
         Q4_UNROLL
         for (int l = 0; l < 4; ++l) {
             const uint64_t grid = mq::grids.twoRows1024[((idx >> (8 * l)) & 0xffu) | ((qh << (8 - 2 * l)) & 0x300u)];
@@ -563,12 +611,13 @@ Q4_DEV void q4k_nc_rdna_decode(const uint8_t * b, int i0, int (&c)[8], float (&s
         }
         return;
     } else if constexpr (TYPE == q4::T_IQ3_XXS) {
-        const float    d   = q4_f16_to_f32(q4q_ld16(b));
+        const float    d   = q4_f16_to_f32(ld16(b));
         const int      ib  = i0 >> 5;
-        const uint32_t aux = (uint32_t) q4q_ld16(b + 66 + 4 * ib) | ((uint32_t) q4q_ld16(b + 68 + 4 * ib) << 16);
+        const uint32_t aux = ld32(b + 66 + 4 * ib);
         sc[0]              = d * (0.5f + (float) (aux >> 28)) * 0.5f;
-        const uint32_t q0  = (uint32_t) q4q_ld16(b + 2 + 8 * ib) | ((uint32_t) q4q_ld16(b + 4 + 8 * ib) << 16);
-        const uint32_t q1  = (uint32_t) q4q_ld16(b + 6 + 8 * ib) | ((uint32_t) q4q_ld16(b + 8 + 8 * ib) << 16);
+        const uint64_t q64 = ld64(b + 2 + 8 * ib);
+        const uint32_t q0  = (uint32_t) q64;
+        const uint32_t q1  = (uint32_t) (q64 >> 32);
         Q4_UNROLL
         for (int l = 0; l < 4; ++l) {
             const uint32_t s7    = (aux >> (7 * l)) & 127u;
@@ -580,15 +629,16 @@ Q4_DEV void q4k_nc_rdna_decode(const uint8_t * b, int i0, int (&c)[8], float (&s
         }
         return;
     } else if constexpr (TYPE == q4::T_IQ3_S) {
-        const float    d  = q4_f16_to_f32(q4q_ld16(b));
-        const int      p  = i0 >> 6;
-        const int      t  = (i0 >> 5) & 1;
-        const uint32_t s4 = (b[106 + p] >> (4 * t)) & 15u;
-        sc[0]             = d * (float) (int) (1u + 2u * s4);
-        const uint32_t hb = b[66 + 2 * p + t];
-        const uint32_t q0 = (uint32_t) q4q_ld16(b + 2 + 16 * p + 8 * t) | ((uint32_t) q4q_ld16(b + 4 + 16 * p + 8 * t) << 16);
-        const uint32_t q1 = (uint32_t) q4q_ld16(b + 6 + 16 * p + 8 * t) | ((uint32_t) q4q_ld16(b + 8 + 16 * p + 8 * t) << 16);
-        const uint32_t sg = (uint32_t) q4q_ld16(b + 74 + 8 * p + 4 * t) | ((uint32_t) q4q_ld16(b + 76 + 8 * p + 4 * t) << 16);
+        const float    d   = q4_f16_to_f32(ld16(b));
+        const int      p   = i0 >> 6;
+        const int      t   = (i0 >> 5) & 1;
+        const uint32_t s4  = (b[106 + p] >> (4 * t)) & 15u;
+        sc[0]              = d * (float) (int) (1u + 2u * s4);
+        const uint32_t hb  = b[66 + 2 * p + t];
+        const uint64_t q64 = ld64(b + 2 + 16 * p + 8 * t);
+        const uint32_t q0  = (uint32_t) q64;
+        const uint32_t q1  = (uint32_t) (q64 >> 32);
+        const uint32_t sg  = ld32(b + 74 + 8 * p + 4 * t);
         Q4_UNROLL
         for (int l = 0; l < 4; ++l) {
             const uint32_t q   = l < 2 ? q0 : q1;

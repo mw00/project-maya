@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Spec: docs/maya-core/spec/test-runner.md
 """Phase 5A App Paired Product & Packaging Pass Round 2 regression suite.
 
 Targeted regression coverage for all 18 findings (1 P0, 10 P1, 7 P2):
@@ -70,17 +71,20 @@ from maya_app.chat.dialects import (
 from maya_app.chat.renderer import TemplateRenderError
 from maya_app.serve import http_server, mcp
 from maya_app.serve.engine_process import DoneStats, EngineEvent
-from tools import check_legacy_retirement, export_release_catalogue, maya_core_release_pack
+if __package__:
+    from . import test_v2_phase5_app_hardening_r9 as _r9  # noqa: E402
+    from . import test_v2_phase5a_paired_pass as _paired_pass  # noqa: E402
+else:
+    _THIS_DIR = str(Path(__file__).resolve().parent)
+    if _THIS_DIR not in sys.path:
+        sys.path.insert(0, _THIS_DIR)
+    import test_v2_phase5_app_hardening_r9 as _r9  # noqa: E402
+    import test_v2_phase5a_paired_pass as _paired_pass  # noqa: E402
 
-
-def _load_linux_install_module() -> Any:
-    path = REPO_ROOT / "packaging" / "linux" / "install.py"
-    loader = importlib.machinery.SourceFileLoader("_maya_linux_install_r2", str(path))
-    spec = importlib.util.spec_from_loader("_maya_linux_install_r2", loader)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+check_legacy_retirement = _r9.check_legacy_retirement
+export_release_catalogue = _paired_pass.export_release_catalogue
+maya_core_release_pack = _r9.maya_core_release_pack
+_load_linux_install_module = _r9._load_linux_install_module
 
 
 VERSION = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
@@ -458,6 +462,14 @@ def _release_app_fixture(directory: Path, engine: Path, version: str) -> Tuple[O
 
 
 class TestM1M2M3ModularStagingAndPackaging(unittest.TestCase):
+    def setUp(self) -> None:
+        for patcher in (
+            mock.patch.object(inst_mgr.InstallManager, "_detect_gpu_vendors", return_value={"cuda"}),
+            mock.patch.object(inst_mgr.InstallManager, "_detect_cuda_pack", return_value="cuda13"),
+            mock.patch.object(inst_mgr.InstallManager, "_linux_rocm_available", return_value=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
     def test_m1_live_c_elf_stub_online_1model_upgrade_rollback_readonly_and_monolith(self) -> None:
         if os.name == "nt":
             self.skipTest("Linux C ELF stub E2E")
@@ -4202,6 +4214,14 @@ class TestC1ToC7MCPHardening(unittest.TestCase):
 
 
 class TestT1AndL1ToL5(unittest.TestCase):
+    def setUp(self) -> None:
+        for patcher in (
+            mock.patch.object(inst_mgr.InstallManager, "_detect_gpu_vendors", return_value={"cuda"}),
+            mock.patch.object(inst_mgr.InstallManager, "_detect_cuda_pack", return_value="cuda13"),
+            mock.patch.object(inst_mgr.InstallManager, "_linux_rocm_available", return_value=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
     def test_t1_readable_turboderp_in_de_and_es_readmes(self) -> None:
         for name in ("README.md", "README.pt-BR.md", "README.zh-CN.md", "README.ja.md", "README.es.md", "README.de.md"):
             with self.subTest(name=name):
@@ -9612,17 +9632,22 @@ class TestT1AndL1ToL5(unittest.TestCase):
             head = "\n".join(p.read_text(encoding="utf-8").splitlines()[:5])
             self.assertIn("SPDX-License-Identifier: MIT", head, f"missing MIT SPDX header in {p}")
             self.assertNotIn("LicenseRef-Maya-Attribution-1.0", head, f"mislabelled Attribution SPDX header in {p}")
-        for rel in (
-            "packaging/linux/build-installer.sh",
-            "packaging/linux/install.py",
-            "packaging/windows/MayaEngine.iss",
-            "packaging/windows/build-installer.ps1",
-            "packaging/windows/install-per-user.ps1",
-            "packaging/windows/launcher.pyw",
-            "packaging/windows/uninstall.ps1",
+        mit_scripts = [
             "pyproject.toml",
             "tools/export_release_catalogue.py",
-        ):
+            *[f"packaging/linux/{name}" for name in ("build-installer.sh", "install.py")],
+            *[
+                f"packaging/windows/{name}"
+                for name in (
+                    "MayaEngine.iss",
+                    "build-installer.ps1",
+                    "install-per-user.ps1",
+                    "launcher.pyw",
+                    "uninstall.ps1",
+                )
+            ],
+        ]
+        for rel in mit_scripts:
             head = "\n".join((REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()[:5])
             self.assertIn("SPDX-License-Identifier: MIT", head, f"missing MIT SPDX header in {rel}")
             self.assertNotIn("LicenseRef-Maya-Attribution-1.0", head, f"mislabelled Attribution SPDX header in {rel}")

@@ -617,7 +617,7 @@ def parse_inspect_json(payload: Any) -> InspectReport:
 
 def classify_file_role(path: str) -> str:
     name = Path(path).name.lower()
-    if name.startswith("mmproj"):
+    if name.startswith("mmproj") or name in ("vision.json", "vision.bin"):
         return "mmproj"
     if name.startswith("mtp-") or name == "mtp.gguf" or ".mtp." in name:
         return "mtp"
@@ -1127,7 +1127,7 @@ def build_core_command(engine_path: str, model_path: str, *, config: Optional[Ma
     cmd: List[str] = [engine, ENGINE_MODES[mode], "--model", model]
     if config:
         if manifest is not None and manifest.id == "nemochonk":
-            # Enforce NemoChonk's unified f16/f32 KV policy before building launch argv.
+            # Enforce NemoChonk's unified f16/q8/f32 KV policy before building launch argv.
             rep = bool(config.get("repeatable", False))
             kv_vals = {}
             for kname in ("kv", "kv_type", "kv_k", "kv_v"):
@@ -1137,12 +1137,14 @@ def build_core_command(engine_path: str, model_path: str, *, config: Optional[Ma
                         kv_vals[kname] = "f32" if rep else "f16"
                     elif raw_s in ("f16", "fp16"):
                         kv_vals[kname] = "f16"
+                    elif raw_s in ("q8", "q8_0", "int8", "i8"):
+                        kv_vals[kname] = "q8"
                     elif raw_s in ("f32", "fp32"):
                         kv_vals[kname] = "f32"
                     else:
                         raise CommandError(
                             f"module nemochonk: unsupported {kname} format {config[kname]!r} "
-                            "(NemoChonk kernels support f16 and f32 only; q8 is not supported)"
+                            "(NemoChonk kernels support f16, q8, and f32)"
                         )
             if "kv" in kv_vals and "kv_type" in kv_vals and kv_vals["kv"] != kv_vals["kv_type"]:
                 raise CommandError(f"module nemochonk: conflicting kv ({kv_vals['kv']!r}) and kv_type ({kv_vals['kv_type']!r})")
@@ -1152,7 +1154,7 @@ def build_core_command(engine_path: str, model_path: str, *, config: Optional[Ma
             if eff_k != eff_v:
                 raise CommandError(
                     f"module nemochonk: asymmetric KV types (K={eff_k!r}, V={eff_v!r}) "
-                    "are not supported (supported formats: f16, f32)"
+                    "are not supported (supported formats: f16, q8, f32)"
                 )
         for key in sorted(config):
             value = config[key]

@@ -3421,16 +3421,17 @@ void test_j01_j02_j13_b06_b08_b09_predicates_and_emu_mla() {
         !q4k_hy4_mla_volta_tc_eligible(70, 70, 70, true, false, 49152u, 0u, hy4_lds);
     check(elig_ok, "J01/B06 q4k_hy4_mla_volta_tc_eligible & q4g_cuda_cap_version_ok truth table incl. upper PTX bound");
 
-    // J13: Narrow tile & fused SwiGLU 6-type Volta SM 70 rollout policy matrix.
-    const uint32_t allowed6[] = {
-        q4::T_IQ2_XXS, q4::T_IQ3_XXS, q4::T_Q4_K, q4::T_Q6_K, q4::T_Q8_0, q4::T_Q4_0
+    // J13: Narrow tile & fused SwiGLU 11-type Volta SM 70 rollout policy matrix.
+    const uint32_t allowed11[] = {
+        q4::T_IQ2_XXS, q4::T_IQ2_XS, q4::T_IQ2_S, q4::T_IQ3_XXS, q4::T_IQ3_S,
+        q4::T_MXFP4, q4::T_Q3_K, q4::T_Q4_K, q4::T_Q6_K, q4::T_Q8_0, q4::T_Q4_0
     };
     const uint32_t disallowed[] = {
         q4::T_F32, q4::T_F16, q4::T_BF16, q4::T_Q5_K, q4::T_IQ4_XS, q4::T_IQ1_S,
-        q4::T_IQ2_XS, q4::T_IQ3_S, q4::T_IQ2_S, q4::T_NVFP4
+        q4::T_NVFP4
     };
     bool j13_ok = true;
-    for (uint32_t wt : allowed6) {
+    for (uint32_t wt : allowed11) {
         if (!q4g_pf_tc_volta_type_ok(wt)) j13_ok = false;
         if (!q4g_pf_tc_volta_narrow_policy(70, false, true, wt, true, true)) j13_ok = false;
         if (q4g_pf_tc_volta_narrow_policy(70, true, true, wt, true, true)) j13_ok = false;
@@ -3449,7 +3450,7 @@ void test_j01_j02_j13_b06_b08_b09_predicates_and_emu_mla() {
         if (q4g_pf_tc_volta_narrow_policy(70, false, true, wt, true, true)) j13_ok = false;
         if (q4g_pf_tc_fused_swiglu_policy(70, false, wt, wt)) j13_ok = false;
     }
-    check(j13_ok, "J13 Volta SM 70 narrow-tile & fused-SwiGLU 6-type rollout + image gating matrix");
+    check(j13_ok, "J13 Volta SM 70 narrow-tile & fused-SwiGLU 11-type rollout + image gating matrix");
 
     // J15/B08/B09/B12: Host-callable FP32->FP16 overflow clamping, Inf/NaN sanitization, widened int64 kv_cap key mask.
     const uint16_t f16_pos_ovf = q4k_hy4_safe_f32_to_f16(1.0e20f);

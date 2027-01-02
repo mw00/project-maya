@@ -603,6 +603,61 @@ if(((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu) OR (MAYA_ENABLE_SYC
     add_test(NAME "${_e2e_gpu_name}" COMMAND q4_e2e_gpu_test)
     set_tests_properties("${_e2e_gpu_name}" PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
+    add_executable(q4_v205_wave1_mla_int8_test "${CMAKE_CURRENT_LIST_DIR}/test_v205_wave1_mla_int8.cpp")
+    if(TARGET q4_gpu)
+      target_link_libraries(q4_v205_wave1_mla_int8_test PRIVATE q4_gpu q4_core)
+      target_compile_definitions(q4_v205_wave1_mla_int8_test PRIVATE Q4_TEST_HAS_GPU=1)
+    else()
+      target_link_libraries(q4_v205_wave1_mla_int8_test PRIVATE q4_sycl q4_core)
+      target_compile_definitions(q4_v205_wave1_mla_int8_test PRIVATE Q4_TEST_HAS_SYCL=1)
+    endif()
+    target_include_directories(q4_v205_wave1_mla_int8_test PRIVATE
+      "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+      "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+    if(WIN32)
+      target_compile_definitions(q4_v205_wave1_mla_int8_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
+    if(MSVC)
+      target_compile_options(q4_v205_wave1_mla_int8_test PRIVATE /W4 /WX)
+    else()
+      target_compile_options(q4_v205_wave1_mla_int8_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+    endif()
+    add_test(NAME q4_v205_wave1_mla_int8 COMMAND q4_v205_wave1_mla_int8_test)
+    set_tests_properties(q4_v205_wave1_mla_int8 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # Wave 3B: NemoChonk Tensor-Core WY GDP, MQA DSA, and MoE kernel parity test (CUDA/HIP/SYCL).
+    if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu)
+      add_executable(q4_v205_wave3b_nemochonk_test "${CMAKE_CURRENT_LIST_DIR}/test_v205_wave3b_nemochonk.cpp")
+      if(MAYA_ENABLE_CUDA)
+        set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/test_v205_wave3b_nemochonk.cpp" PROPERTIES LANGUAGE CUDA)
+        set_target_properties(q4_v205_wave3b_nemochonk_test PROPERTIES CUDA_ARCHITECTURES "${Q4_CUDA_ARCHITECTURES}" CUDA_STANDARD 17)
+        target_compile_options(q4_v205_wave3b_nemochonk_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
+      else()
+        set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/test_v205_wave3b_nemochonk.cpp" PROPERTIES LANGUAGE HIP)
+        set_target_properties(q4_v205_wave3b_nemochonk_test PROPERTIES HIP_ARCHITECTURES "${Q4_HIP_ARCHITECTURES}")
+        target_compile_options(q4_v205_wave3b_nemochonk_test PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=off>)
+      endif()
+      target_link_libraries(q4_v205_wave3b_nemochonk_test PRIVATE q4_gpu q4_core)
+      target_include_directories(q4_v205_wave3b_nemochonk_test PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+        "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+      if(WIN32)
+        target_compile_definitions(q4_v205_wave3b_nemochonk_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+      endif()
+      add_test(NAME q4_v205_wave3b_nemochonk COMMAND q4_v205_wave3b_nemochonk_test)
+      set_tests_properties(q4_v205_wave3b_nemochonk PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    elseif(MAYA_ENABLE_SYCL AND TARGET q4_sycl)
+      add_executable(q4_v205_wave3b_nemochonk_test "${CMAKE_CURRENT_LIST_DIR}/test_v205_wave3b_nemochonk.cpp")
+      target_link_libraries(q4_v205_wave3b_nemochonk_test PRIVATE q4_sycl q4_core)
+      target_include_directories(q4_v205_wave3b_nemochonk_test PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+        "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+      target_compile_options(q4_v205_wave3b_nemochonk_test PRIVATE -fsycl)
+      target_link_options(q4_v205_wave3b_nemochonk_test PRIVATE -fsycl)
+      add_test(NAME q4_v205_wave3b_nemochonk COMMAND q4_v205_wave3b_nemochonk_test)
+      set_tests_properties(q4_v205_wave3b_nemochonk PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
+
     if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu)
       add_executable(q4_test_ik2_decode_bench
         "${CMAKE_CURRENT_LIST_DIR}/cuda_ik2_decode_bench_test.cpp"
@@ -1359,6 +1414,18 @@ if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu AND TARGET q4_core)
   endif()
   add_test(NAME q4_test_h29f_hy4_speed COMMAND q4_test_h29f_hy4_speed)
   set_tests_properties(q4_test_h29f_hy4_speed PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+
+  add_executable(q4_test_v205_wave1_kernels "${CMAKE_CURRENT_LIST_DIR}/cuda_v205_wave1_kernels_test.cpp")
+  target_link_libraries(q4_test_v205_wave1_kernels PRIVATE q4_gpu q4_core)
+  target_include_directories(q4_test_v205_wave1_kernels PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(NOT MSVC)
+    target_compile_options(q4_test_v205_wave1_kernels PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_test_v205_wave1_kernels COMMAND q4_test_v205_wave1_kernels)
+  set_tests_properties(q4_test_v205_wave1_kernels PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 
 if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu AND TARGET q4_core)
@@ -1743,6 +1810,42 @@ if(TARGET q4_core)
     endif()
     add_test(NAME q4_test_nc_8gb_vram_fixes_gpu COMMAND q4_test_nc_8gb_vram_fixes_gpu)
     set_tests_properties(q4_test_nc_8gb_vram_fixes_gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+
+    # v2.0.4 #2498 regression fixes (pin-budget fallback, Hy4/ik2 multi-stage vision embd, NemoChonk ablate) live GPU test.
+    add_executable(q4_test_v204_2498_fixes_gpu
+                   "${CMAKE_CURRENT_LIST_DIR}/test_v204_2498_fixes.cpp")
+    target_link_libraries(q4_test_v204_2498_fixes_gpu PRIVATE q4_core q4_gpu)
+    target_include_directories(q4_test_v204_2498_fixes_gpu PRIVATE
+      "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+      "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+      "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+      "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+    target_compile_definitions(q4_test_v204_2498_fixes_gpu PRIVATE Q4_TEST_LIVE_GPU=1)
+    if(MSVC)
+      target_compile_options(q4_test_v204_2498_fixes_gpu PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+    else()
+      target_compile_options(q4_test_v204_2498_fixes_gpu PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+    endif()
+    add_test(NAME q4_test_v204_2498_fixes_gpu COMMAND q4_test_v204_2498_fixes_gpu)
+    set_tests_properties(q4_test_v204_2498_fixes_gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+
+    # V1-Speed Blitz Lane B live GPU parity test (PR #2463 MXFP4/Q3_K/IQ2_XS, 2-bank run_gpu_dma_split + CPU split,
+    # bounded multi-wave run_gpu_disk_staged_masked with d_sout once, and PR #2482 >65535 Engram decode).
+    add_executable(q4_test_v205_blitz_gpu_parity
+                   "${CMAKE_CURRENT_LIST_DIR}/cuda_v205_blitz_gpu_parity_test.cpp")
+    target_link_libraries(q4_test_v205_blitz_gpu_parity PRIVATE q4_core q4_gpu)
+    target_include_directories(q4_test_v205_blitz_gpu_parity PRIVATE
+      "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+      "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+      "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+      "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+    if(MSVC)
+      target_compile_options(q4_test_v205_blitz_gpu_parity PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+    else()
+      target_compile_options(q4_test_v205_blitz_gpu_parity PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+    endif()
+    add_test(NAME q4_test_v205_blitz_gpu_parity COMMAND q4_test_v205_blitz_gpu_parity)
+    set_tests_properties(q4_test_v205_blitz_gpu_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   endif()
 
   # v2.0.0 NemoChonk 8 GB VRAM/CLI fixes host/CPU & CLI test.
@@ -2026,6 +2129,259 @@ if(TARGET q4_core)
   endif()
   add_test(NAME q4_ds4_raw_profile COMMAND q4_ds4_raw_profile_test)
   set_tests_properties(q4_ds4_raw_profile PROPERTIES TIMEOUT 120)
+
+  # PR #2514: run_parts_check compares prompt last logits row before decode loop
+  add_executable(q4_v202_parts_check_prompt_row_test "${CMAKE_CURRENT_LIST_DIR}/test_v202_parts_check_prompt_row.cpp")
+  target_link_libraries(q4_v202_parts_check_prompt_row_test PRIVATE q4_core)
+  target_include_directories(q4_v202_parts_check_prompt_row_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(WIN32)
+    target_compile_definitions(q4_v202_parts_check_prompt_row_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(NOT MSVC)
+    target_compile_options(q4_v202_parts_check_prompt_row_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v202_parts_check_prompt_row COMMAND q4_v202_parts_check_prompt_row_test)
+  set_tests_properties(q4_v202_parts_check_prompt_row PROPERTIES TIMEOUT 60)
+
+  # PR #2515: sharded_file_source closes opened shard descriptors on all error paths
+  add_executable(q4_v202_side_table_shard_fd_cleanup_test "${CMAKE_CURRENT_LIST_DIR}/test_v202_side_table_shard_fd_cleanup.cpp")
+  target_link_libraries(q4_v202_side_table_shard_fd_cleanup_test PRIVATE q4_core)
+  target_include_directories(q4_v202_side_table_shard_fd_cleanup_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(WIN32)
+    target_compile_definitions(q4_v202_side_table_shard_fd_cleanup_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(NOT MSVC)
+    target_compile_options(q4_v202_side_table_shard_fd_cleanup_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v202_side_table_shard_fd_cleanup COMMAND q4_v202_side_table_shard_fd_cleanup_test)
+  set_tests_properties(q4_v202_side_table_shard_fd_cleanup PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
+  # v2.0.4 #2498 regression fixes (pin-budget fallback, Hy4/ik2 multi-stage vision embd, NemoChonk ablate) CPU/EMU test.
+  add_executable(q4_v204_2498_fixes_test
+    "${CMAKE_CURRENT_LIST_DIR}/test_v204_2498_fixes.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/p3e_1692_emu_ops.cpp")
+  target_link_libraries(q4_v204_2498_fixes_test PRIVATE q4_core)
+  target_include_directories(q4_v204_2498_fixes_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya"
+    "${CMAKE_CURRENT_LIST_DIR}/gpu")
+  if(UNIX)
+    target_compile_definitions(q4_v204_2498_fixes_test PRIVATE Q4_TEST_HAS_EMU=1 Q4_GPU_EMU Q4_EMU_WARP=32)
+  endif()
+  if(WIN32)
+    target_compile_definitions(q4_v204_2498_fixes_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(NOT MSVC)
+    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/test_v204_2498_fixes.cpp" PROPERTIES
+      COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-ffp-contract=off")
+    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/p3e_1692_emu_ops.cpp" PROPERTIES
+      COMPILE_OPTIONS "-Wall;-Wextra;-Wno-array-bounds;-ffp-contract=off")
+  endif()
+  add_test(NAME q4_v204_2498_fixes COMMAND q4_v204_2498_fixes_test)
+  set_tests_properties(q4_v204_2498_fixes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+
+  # V1-Speed Blitz Lane A (Pool/DMA/CPU): Windows >64-LP multi-group physical-core affinity,
+  # discrete HIP DMA enablement, CpuVsPcieSplit solver, bounded multi-wave disk staging,
+  # 2-bank async PCIe split, dynamic chunk=1 group scheduling, and adaptive prefill chunking.
+  add_executable(q4_v205_blitz_cpu_pool_test "${CMAKE_CURRENT_LIST_DIR}/test_v205_blitz_cpu_pool.cpp")
+  target_link_libraries(q4_v205_blitz_cpu_pool_test PRIVATE q4_core)
+  target_include_directories(q4_v205_blitz_cpu_pool_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(WIN32)
+    target_compile_definitions(q4_v205_blitz_cpu_pool_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(NOT MSVC)
+    target_compile_options(q4_v205_blitz_cpu_pool_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v205_blitz_cpu_pool COMMAND q4_v205_blitz_cpu_pool_test)
+  set_tests_properties(q4_v205_blitz_cpu_pool PROPERTIES TIMEOUT 120)
+
+  # v2.0.5 Jupiter GLM-5.3 hybrid speed levers: AVX-512 IQ2/IQ3 microkernel parity,
+  # NUMA interleaved RAM init + lock-free static CpuRamExpertLane, 2-bank VRAM-first DMA overlap.
+  add_executable(q4_v205_glm53_hybrid_speed_test "${CMAKE_CURRENT_LIST_DIR}/test_v205_glm53_hybrid_speed.cpp")
+  target_link_libraries(q4_v205_glm53_hybrid_speed_test PRIVATE q4_core)
+  target_include_directories(q4_v205_glm53_hybrid_speed_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(WIN32)
+    target_compile_definitions(q4_v205_glm53_hybrid_speed_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(NOT MSVC)
+    target_compile_options(q4_v205_glm53_hybrid_speed_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v205_glm53_hybrid_speed COMMAND q4_v205_glm53_hybrid_speed_test)
+  set_tests_properties(q4_v205_glm53_hybrid_speed PROPERTIES TIMEOUT 120)
+
+  # PR #2482: Split oversized DS4 Engram row launches (> 65535 grid.y) across CUDA and HIP.
+  add_executable(q4_ds4_engram_rows_test "${CMAKE_CURRENT_LIST_DIR}/test_ds4_engram_rows.cpp")
+  target_include_directories(q4_ds4_engram_rows_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/gpu"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include")
+  if(WIN32)
+    target_compile_definitions(q4_ds4_engram_rows_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(MSVC)
+    target_compile_options(q4_ds4_engram_rows_test PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+  else()
+    target_compile_options(q4_ds4_engram_rows_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_ds4_engram_rows COMMAND q4_ds4_engram_rows_test)
+  set_tests_properties(q4_ds4_engram_rows PROPERTIES TIMEOUT 60)
+
+  # V1.2.48-parity per-model/per-quant defaults, auto KV thresholds, and drafter VRAM policy.
+  add_executable(q4_v205_v1_defaults_policy_test "${CMAKE_CURRENT_LIST_DIR}/test_v205_v1_defaults_policy.cpp")
+  target_link_libraries(q4_v205_v1_defaults_policy_test PRIVATE q4_core)
+  target_include_directories(q4_v205_v1_defaults_policy_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(WIN32)
+    target_compile_definitions(q4_v205_v1_defaults_policy_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(MSVC)
+    target_compile_options(q4_v205_v1_defaults_policy_test PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+  else()
+    target_compile_options(q4_v205_v1_defaults_policy_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v205_v1_defaults_policy COMMAND q4_v205_v1_defaults_policy_test)
+  set_tests_properties(q4_v205_v1_defaults_policy PROPERTIES TIMEOUT 60)
+
+  # v2.0.5 needmorevram C++ kernel, loader & mixed-pack integration tests (#1868, #1940/#2467, #2009).
+  add_executable(q4_v205_needmorevram_cpp_test "${CMAKE_CURRENT_LIST_DIR}/test_v205_needmorevram_cpp.cpp")
+  target_link_libraries(q4_v205_needmorevram_cpp_test PRIVATE q4_core)
+  target_include_directories(q4_v205_needmorevram_cpp_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(WIN32)
+    target_compile_definitions(q4_v205_needmorevram_cpp_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(MSVC)
+    target_compile_options(q4_v205_needmorevram_cpp_test PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+  else()
+    target_compile_options(q4_v205_needmorevram_cpp_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v205_needmorevram_cpp COMMAND q4_v205_needmorevram_cpp_test)
+  set_tests_properties(q4_v205_needmorevram_cpp PROPERTIES TIMEOUT 120)
+
+  # Wave 3A: Hy4.1-Flash + Qwen4-35B-A3B kernel, SYCL, >80-SM scaling, and MTP+Lookup switcher parity test.
+  add_executable(q4_v205_wave3a_hy4_qwen4_test "${CMAKE_CURRENT_LIST_DIR}/test_v205_wave3a_hy4_qwen4.cpp")
+  target_link_libraries(q4_v205_wave3a_hy4_qwen4_test PRIVATE q4_core)
+  if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu)
+    target_link_libraries(q4_v205_wave3a_hy4_qwen4_test PRIVATE q4_gpu)
+    target_compile_definitions(q4_v205_wave3a_hy4_qwen4_test PRIVATE Q4_WAVE3A_HAS_GPU=1)
+  elseif(MAYA_ENABLE_SYCL AND TARGET q4_sycl)
+    target_link_libraries(q4_v205_wave3a_hy4_qwen4_test PRIVATE q4_sycl)
+    target_compile_definitions(q4_v205_wave3a_hy4_qwen4_test PRIVATE Q4_WAVE3A_HAS_SYCL=1)
+  endif()
+  target_include_directories(q4_v205_wave3a_hy4_qwen4_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(WIN32)
+    target_compile_definitions(q4_v205_wave3a_hy4_qwen4_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(MSVC)
+    target_compile_options(q4_v205_wave3a_hy4_qwen4_test PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+  else()
+    target_compile_options(q4_v205_wave3a_hy4_qwen4_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v205_wave3a_hy4_qwen4 COMMAND q4_v205_wave3a_hy4_qwen4_test)
+  set_tests_properties(q4_v205_wave3a_hy4_qwen4 PROPERTIES TIMEOUT 300)
+
+  # Wave 2: hybrid pipeline, live hot-expert promotion, #2465 RAM sub-tier, hetero TP, and #2522 PLE offset tests.
+  add_executable(q4_v205_wave2_hybrid_promote_test "${CMAKE_CURRENT_LIST_DIR}/test_v205_wave2_hybrid_promote.cpp")
+  target_link_libraries(q4_v205_wave2_hybrid_promote_test PRIVATE q4_core)
+  target_include_directories(q4_v205_wave2_hybrid_promote_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(WIN32)
+    target_compile_definitions(q4_v205_wave2_hybrid_promote_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(MSVC)
+    target_compile_options(q4_v205_wave2_hybrid_promote_test PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+  else()
+    target_compile_options(q4_v205_wave2_hybrid_promote_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v205_wave2_hybrid_promote COMMAND q4_v205_wave2_hybrid_promote_test)
+  set_tests_properties(q4_v205_wave2_hybrid_promote PROPERTIES TIMEOUT 120)
+
+  # GitHub #2522: DS4 shared PLE/Engram binding, 264-byte MXFP8 row stride, and loud-failure contracts.
+  add_executable(q4_v205_2522_ds4_ple_engram_test "${CMAKE_CURRENT_LIST_DIR}/test_v205_2522_ds4_ple_engram.cpp")
+  target_link_libraries(q4_v205_2522_ds4_ple_engram_test PRIVATE q4_core)
+  target_include_directories(q4_v205_2522_ds4_ple_engram_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(WIN32)
+    target_compile_definitions(q4_v205_2522_ds4_ple_engram_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(MSVC)
+    target_compile_options(q4_v205_2522_ds4_ple_engram_test PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+  else()
+    target_compile_options(q4_v205_2522_ds4_ple_engram_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v205_2522_ds4_ple_engram COMMAND q4_v205_2522_ds4_ple_engram_test)
+  set_tests_properties(q4_v205_2522_ds4_ple_engram PROPERTIES TIMEOUT 120)
+
+  # GitHub #2524 Item 1: mixed-quant DS4 UD-Q2_K_XL bounded multi-wave disk staging at VRAM reserve floor.
+  add_executable(q4_v205_2524_ds4_disk_ring_test "${CMAKE_CURRENT_LIST_DIR}/test_v205_2524_ds4_disk_ring.cpp")
+  target_link_libraries(q4_v205_2524_ds4_disk_ring_test PRIVATE q4_core)
+  target_include_directories(q4_v205_2524_ds4_disk_ring_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(WIN32)
+    target_compile_definitions(q4_v205_2524_ds4_disk_ring_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(MSVC)
+    target_compile_options(q4_v205_2524_ds4_disk_ring_test PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+  else()
+    target_compile_options(q4_v205_2524_ds4_disk_ring_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v205_2524_ds4_disk_ring COMMAND q4_v205_2524_ds4_disk_ring_test)
+  set_tests_properties(q4_v205_2524_ds4_disk_ring PROPERTIES TIMEOUT 120)
+
+  # GitHub #2476 + #2527-#2533: DS4 10-GPU TP groups, staged DSpark attach, finalize single-deduction,
+  # exact 512K KV headroom, verify_window=0 auto guard, MoonViT vision pack entrypoints, and IQ2 runtime ISA.
+  add_executable(q4_v205_ds4_2527_2533_test "${CMAKE_CURRENT_LIST_DIR}/test_v205_ds4_2527_2533.cpp")
+  target_link_libraries(q4_v205_ds4_2527_2533_test PRIVATE q4_core)
+  target_include_directories(q4_v205_ds4_2527_2533_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(WIN32)
+    target_compile_definitions(q4_v205_ds4_2527_2533_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(MSVC)
+    target_compile_options(q4_v205_ds4_2527_2533_test PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+  else()
+    target_compile_options(q4_v205_ds4_2527_2533_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v205_ds4_2527_2533 COMMAND q4_v205_ds4_2527_2533_test)
+  set_tests_properties(q4_v205_ds4_2527_2533 PROPERTIES TIMEOUT 180)
 
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)

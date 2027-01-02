@@ -47,7 +47,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from maya_app.serve import DoneStats, EngineEvent, SimpleTokenizer, create_server  # noqa: E402
+from maya_app import cli as maya_cli  # noqa: E402
+from maya_app.serve import DoneStats, EngineEvent, ModelRuntimeSpec, SimpleTokenizer, create_server  # noqa: E402
 
 FAMILIES: Tuple[str, ...] = ("qwen4moe", "ik2", "nemochonk", "glm53", "ds4", "hy4")
 LOCALES: Tuple[str, ...] = ("en", "pt-BR", "zh-CN", "ja", "es", "de")
@@ -573,7 +574,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                 configs_dir=root / "configs",
                 models_dir=root / "models",
                 settings_file=root / "settings.json",
-                active_config_file="maya-qwen4moe.json",
+                active_config_file=cfg_paths["qwen4moe"].name,
                 max_body_mib=64,
             )
 
@@ -848,7 +849,7 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                 browser.eval_js("document.querySelector('.mdl-edit__foot .btn--primary').click()", await_promise=False)
                 browser.wait_for("!document.querySelector('.mdl-sheet')", desc="sheet closed after save")
 
-                # Verify persisted maya-ds4.json on disk!
+                # Verify persisted ds4 config on disk!
                 saved_ds4 = json.loads(cfg_paths["ds4"].read_text(encoding="utf-8"))
                 self.assertEqual(saved_ds4["env"].get("MAYA_MULTI_GPU_MODE"), "tp")
                 self.assertEqual(saved_ds4["env"].get("MAYA_Q4_CPU_RAM_LANE"), "1")
@@ -923,6 +924,362 @@ class TestWebUIV1ParitySmoke(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=3.0)
+
+    def test_context_reload_sync_all_four_surfaces_and_model_switch(self) -> None:
+        chromium_bin = find_chromium_binary()
+        try:
+            import playwright.sync_api  # noqa: F401
+            has_pw = True
+        except ImportError:
+            has_pw = False
+        if chromium_bin is None and not has_pw:
+            self.skipTest("Headless Chromium / Playwright not installed on this host")
+
+        class _CtxReloadEngine(_ScriptedParityEngine):
+            def __init__(self, model_id: str = "qwen4moe", max_context: int = 32768) -> None:
+                super().__init__(model_id=model_id)
+                self.max_context = int(max_context)
+                self.info = {
+                    "model": model_id,
+                    "vision": "clip",
+                    "ablate": "1",
+                    "ablate_default": "0",
+                    "engine_kind": model_id,
+                }
+                self.handshake = SimpleNamespace(
+                    max_context=self.max_context,
+                    can_stop=True,
+                    can_pause=False,
+                    parallel=1,
+                    raw="READY",
+                    info=dict(self.info),
+                )
+
+            def start(self) -> Any:
+                self.is_running = True
+                return self.handshake
+
+            def health(self) -> Dict[str, Any]:
+                out = super().health()
+                out["running"] = self.is_running
+                return out
+
+        def _start_ctx_server(root: Path, *, explicit_cli_ctx: int = 32768) -> Tuple[Any, threading.Thread, List[str], List[Tuple[str, int]]]:
+            cfg_paths = _stage_six_family_configs(root)
+            # Set second model ds4 to 65536 on disk so we can assert it is not clobbered.
+            ds4_doc = json.loads(cfg_paths["ds4"].read_text(encoding="utf-8"))
+            ds4_doc["settings"]["ctx_max"] = 65536
+            cfg_paths["ds4"].write_text(json.dumps(ds4_doc, indent=2) + "\n", encoding="utf-8")
+
+            q4_doc = json.loads(cfg_paths["qwen4moe"].read_text(encoding="utf-8"))
+            init_eng = _CtxReloadEngine("qwen4moe", max_context=explicit_cli_ctx)
+            init_spec = ModelRuntimeSpec(
+                model_id="qwen4moe",
+                model_path=str(q4_doc["model_path"]),
+                config_file=cfg_paths["qwen4moe"].name,
+                max_context=explicit_cli_ctx,
+                config=q4_doc,
+            )
+            srv = create_server(
+                init_eng,
+                tokenizer=SimpleTokenizer(),
+                host="127.0.0.1",
+                port=0,
+                model_id="qwen4moe",
+                data_dir=root,
+                configs_dir=root / "configs",
+                models_dir=root / "models",
+                settings_file=root / "settings.json",
+                active_config_file=cfg_paths["qwen4moe"].name,
+                initial_spec=init_spec,
+                explicit_cli_context=explicit_cli_ctx,
+                max_body_mib=64,
+            )
+            self.assertTrue(srv.ui_ready, "ui_ready must be True with updated web assets")
+
+            server_http_errors: List[str] = []
+            orig_handler_cls = srv.RequestHandlerClass
+
+            class _ObservingHandler(orig_handler_cls):  # type: ignore[valid-type,misc]
+                def send_response(self, code: int, message: Optional[str] = None) -> None:
+                    if int(code) >= 400:
+                        server_http_errors.append(f"{code} {self.command} {self.path}")
+                    super().send_response(code, message)
+
+            srv.RequestHandlerClass = _ObservingHandler
+            _orig_handle_error = srv.handle_error
+
+            def _quiet_handle_error(request: Any, client_address: Any) -> None:
+                if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+                    return
+                _orig_handle_error(request, client_address)
+
+            srv.handle_error = _quiet_handle_error  # type: ignore[method-assign]
+
+            spawned: List[Tuple[str, int]] = []
+
+            def _factory(spec: ModelRuntimeSpec) -> _CtxReloadEngine:
+                scfg = dict(spec.config) if isinstance(spec.config, Mapping) else {}
+                sset = dict(scfg.get("settings") or {}) if isinstance(scfg.get("settings"), Mapping) else {}
+                target_cfg_ctx = (
+                    int(sset["ctx_max"])
+                    if isinstance(sset.get("ctx_max"), int)
+                    else (int(spec.max_context) if int(spec.max_context or 0) >= 16 else None)
+                )
+                eff_ctx = maya_cli._resolve_effective_context(
+                    srv._explicit_cli_context,
+                    srv._context_override,
+                    target_cfg_ctx,
+                )
+                resolved = int(eff_ctx or 32768)
+                spawned.append((spec.model_id, resolved))
+                return _CtxReloadEngine(spec.model_id, max_context=resolved)
+
+            srv.supervisor.set_engine_factory(_factory)
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            th.start()
+            return srv, th, server_http_errors, spawned
+
+        def _set_ctx_slider_to(browser: Any, target_label: str) -> None:
+            ok = browser.eval_js(
+                f"""(async () => {{
+                    const inp = document.querySelector('.mdl-edit input[type="range"][aria-label="Context size"]');
+                    if (!inp) return false;
+                    const max = Number(inp.max || 0);
+                    for (let i = 0; i <= max; i++) {{
+                        inp.value = String(i);
+                        inp.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        await new Promise(r => setTimeout(r, 25));
+                        const cur = document.querySelector('.mdl-edit input[type="range"][aria-label="Context size"]');
+                        if (cur && (cur.getAttribute('aria-valuetext') || '').includes({json.dumps(target_label)})) {{
+                            return true;
+                        }}
+                    }}
+                    return false;
+                }})()""",
+                await_promise=True,
+            )
+            self.assertTrue(ok, f"Failed to move Context size slider to {target_label}")
+
+        def _assert_all_four_surfaces(browser: Any, *, family_file: str, short_ctx: str, full_tokens: str) -> None:
+            # 1) Models card shows Context <short_ctx>
+            browser.eval_js("location.hash = '#models'; window.dispatchEvent(new HashChangeEvent('hashchange'));", await_promise=False)
+            browser.wait_for(
+                f"""[...document.querySelectorAll('.mdl-card')].some(c =>
+                    c.textContent.includes({json.dumps(family_file)}) &&
+                    [...c.querySelectorAll('.mdl-chip')].some(ch => ch.textContent.includes('Context') && ch.textContent.includes({json.dumps(short_ctx)}))
+                )""",
+                timeout=12.0,
+                desc=f"Models card Context {short_ctx}",
+            )
+            # 2) Left expandable sidebar shows <short_ctx> context (without manual reload)
+            browser.wait_for(
+                f"(document.querySelector('.side__foot')?.textContent || '').includes({json.dumps(short_ctx + ' context')})",
+                timeout=12.0,
+                desc=f"Left sidebar {short_ctx} context",
+            )
+            # 3) Engine settings shows <short_ctx>
+            opened = browser.eval_js(
+                f"""(() => {{
+                    const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes({json.dumps(family_file)}));
+                    const btn = card && [...card.querySelectorAll('button')].find(b => b.textContent.includes('Engine settings'));
+                    if (!btn) return false;
+                    btn.click();
+                    return true;
+                }})()""",
+                await_promise=False,
+            )
+            self.assertTrue(opened, f"Engine settings button missing for {family_file}")
+            browser.wait_for(
+                f"(document.querySelector('.mdl-edit .ctx-slider label')?.textContent || '').includes({json.dumps(short_ctx)})",
+                timeout=10.0,
+                desc=f"Engine settings {short_ctx}",
+            )
+            browser.eval_js("document.querySelector('.mdl-sheet .dialog__close').click()", await_promise=False)
+            browser.wait_for("!document.querySelector('.mdl-sheet')", desc="Engine settings sheet closed")
+            # 4) Monitor shows / <full_tokens> tokens
+            browser.eval_js("location.hash = '#monitor'; window.dispatchEvent(new HashChangeEvent('hashchange'));", await_promise=False)
+            browser.wait_for(
+                f"document.body.textContent.includes('/ ' + {json.dumps(full_tokens)} + ' tokens')",
+                timeout=12.0,
+                desc=f"Monitor / {full_tokens} tokens",
+            )
+
+        # Phase 1: Loaded server with explicit_cli_context=32768 -> Engine settings 128K reload
+        with tempfile.TemporaryDirectory(prefix="maya-ctx-reload-loaded-") as td1:
+            root1 = Path(td1)
+            srv1, th1, http_errs1, spawned1 = _start_ctx_server(root1, explicit_cli_ctx=32768)
+            browser1 = None
+            try:
+                browser1, driver1 = _open_browser(chromium_bin, root1 / "chrome-profile")
+                browser1.goto(f"http://127.0.0.1:{srv1.server_port}/#models")
+                browser1.wait_for(
+                    "window.maya && window.maya.S && window.maya.S.health && window.maya.S.health.max_context === 32768",
+                    desc="initial 32768 health",
+                )
+                browser1.wait_for(
+                    "(document.querySelector('.side__foot')?.textContent || '').includes('32K context')",
+                    desc="initial sidebar 32K context",
+                )
+                browser1.wait_for(
+                    "[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes('maya-qwen4moe.json') && c.textContent.includes('Engine settings'))",
+                    desc="phase1 qwen4moe card rendered",
+                )
+                browser1.eval_js(
+                    """(() => {
+                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes('maya-qwen4moe.json'));
+                        const btn = card && [...card.querySelectorAll('button')].find(b => b.textContent.includes('Engine settings'));
+                        if (btn) btn.click();
+                    })()""",
+                    await_promise=False,
+                )
+                browser1.wait_for("!!document.querySelector('.mdl-edit')", desc="qwen4moe engine settings open")
+                _set_ctx_slider_to(browser1, "128K")
+                time.sleep(0.4)
+                browser1.wait_for(
+                    "!!document.querySelector('.mdl-edit__foot .btn--primary:not([disabled])')",
+                    desc="Reload with 128K button enabled",
+                )
+                browser1.eval_js("document.querySelector('.mdl-edit__foot .btn--primary').click()", await_promise=False)
+                browser1.wait_for("!!document.querySelector('.dialog:not(.mdl-sheet) .btn--primary')", desc="confirm 128K reload dialog")
+                browser1.eval_js("document.querySelector('.dialog:not(.mdl-sheet) .btn--primary').click()", await_promise=False)
+                browser1.wait_for(
+                    "window.maya && window.maya.S && window.maya.S.health && window.maya.S.health.max_context === 131072",
+                    timeout=15.0,
+                    desc="loaded reload updated S.health.max_context to 131072",
+                )
+                self.assertEqual(srv1.engine.max_context, 131072)
+                self.assertIsNone(srv1._explicit_cli_context)
+                self.assertIn(("qwen4moe", 131072), spawned1)
+                _assert_all_four_surfaces(browser1, family_file="maya-qwen4moe.json", short_ctx="128K", full_tokens="131,072")
+                self.assertEqual(browser1.console_errors, [])
+                self.assertEqual(browser1.page_errors, [])
+                self.assertEqual(browser1.http_errors, [])
+                self.assertEqual(http_errs1, [])
+            finally:
+                if browser1 is not None:
+                    browser1.close()
+                srv1.shutdown()
+                srv1.server_close()
+                th1.join(timeout=3.0)
+
+        # Phase 2: Fresh server with explicit_cli_context=32768 -> Unload -> Edit 128K -> Save -> Load
+        #          Verify all 4 surfaces update without reload, then switch to ds4 (65536) without clobbering.
+        with tempfile.TemporaryDirectory(prefix="maya-ctx-reload-unload-") as td2:
+            root2 = Path(td2)
+            srv2, th2, http_errs2, spawned2 = _start_ctx_server(root2, explicit_cli_ctx=32768)
+            browser2 = None
+            try:
+                browser2, driver2 = _open_browser(chromium_bin, root2 / "chrome-profile")
+                browser2.goto(f"http://127.0.0.1:{srv2.server_port}/#models")
+                browser2.wait_for(
+                    "window.maya && window.maya.S && window.maya.S.health && window.maya.S.health.max_context === 32768",
+                    desc="phase2 initial 32768 health",
+                )
+                browser2.wait_for(
+                    "[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes('maya-qwen4moe.json') && c.textContent.includes('Unload'))",
+                    desc="phase2 qwen4moe card and Unload button rendered",
+                )
+                # Click Unload on qwen4moe card.
+                unloaded_clicked = browser2.eval_js(
+                    """(() => {
+                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes('maya-qwen4moe.json'));
+                        const btn = card && [...card.querySelectorAll('button')].find(b => b.textContent.trim() === 'Unload');
+                        if (!btn) return false;
+                        btn.click();
+                        return true;
+                    })()""",
+                    await_promise=False,
+                )
+                self.assertTrue(unloaded_clicked, "Unload button missing")
+                browser2.wait_for(
+                    """[...document.querySelectorAll('.mdl-card')].some(c =>
+                        c.textContent.includes('maya-qwen4moe.json') && c.textContent.includes('Unloaded')
+                    )""",
+                    desc="qwen4moe Unloaded pill",
+                )
+                # Open Engine settings while unloaded, set Context size to 128K, click Save.
+                browser2.eval_js(
+                    """(() => {
+                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes('maya-qwen4moe.json'));
+                        const btn = card && [...card.querySelectorAll('button')].find(b => b.textContent.includes('Engine settings'));
+                        if (btn) btn.click();
+                    })()""",
+                    await_promise=False,
+                )
+                browser2.wait_for("!!document.querySelector('.mdl-edit')", desc="unloaded engine settings open")
+                _set_ctx_slider_to(browser2, "128K")
+                time.sleep(0.4)
+                browser2.wait_for(
+                    "(document.querySelector('.mdl-edit__foot .btn--primary:not([disabled])')?.textContent || '').trim() === 'Save'",
+                    desc="Save button enabled while unloaded",
+                )
+                browser2.eval_js("document.querySelector('.mdl-edit__foot .btn--primary').click()", await_promise=False)
+                browser2.wait_for("!document.querySelector('.mdl-sheet')", desc="sheet closed after unloaded save")
+                self.assertFalse(srv2.engine.is_running, "model must stay unloaded until Load is clicked")
+
+                # Click Load on qwen4moe card -> _load_active_from_disk re-reads 131072 from disk.
+                load_clicked = browser2.eval_js(
+                    """(() => {
+                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes('maya-qwen4moe.json'));
+                        const btn = card && [...card.querySelectorAll('button')].find(b => b.textContent.trim() === 'Load');
+                        if (!btn) return false;
+                        btn.click();
+                        return true;
+                    })()""",
+                    await_promise=False,
+                )
+                self.assertTrue(load_clicked, "Load button missing")
+                browser2.wait_for(
+                    "window.maya && window.maya.S && window.maya.S.health && window.maya.S.health.loaded === true && window.maya.S.health.max_context === 131072",
+                    timeout=15.0,
+                    desc="poll() refreshed S.health.max_context to 131072 after Load",
+                )
+                self.assertEqual(srv2.engine.max_context, 131072)
+                self.assertIsNone(srv2._explicit_cli_context)
+                self.assertIsNone(srv2._context_override)
+                self.assertEqual(spawned2[-1], ("qwen4moe", 131072))
+                _assert_all_four_surfaces(browser2, family_file="maya-qwen4moe.json", short_ctx="128K", full_tokens="131,072")
+
+                # Switch to ds4 (settings.ctx_max = 65536) and verify 65536 is used, NOT clobbered to 131072 or 32768.
+                browser2.eval_js("location.hash = '#models'; window.dispatchEvent(new HashChangeEvent('hashchange'));", await_promise=False)
+                browser2.wait_for(
+                    "[...document.querySelectorAll('.mdl-card')].some(c => c.textContent.includes('maya-ds4.json'))",
+                    desc="ds4 card visible",
+                )
+                sw_clicked = browser2.eval_js(
+                    """(() => {
+                        const card = [...document.querySelectorAll('.mdl-card')].find(c => c.textContent.includes('maya-ds4.json'));
+                        const btn = card && [...card.querySelectorAll('button')].find(b => b.textContent.includes('Switch to this'));
+                        if (!btn) return false;
+                        btn.click();
+                        return true;
+                    })()""",
+                    await_promise=False,
+                )
+                self.assertTrue(sw_clicked, "Switch to this button missing for ds4")
+                browser2.wait_for("!!document.querySelector('.dialog .btn--primary')", desc="confirm switch to ds4")
+                browser2.eval_js("document.querySelector('.dialog .btn--primary').click()", await_promise=False)
+                browser2.wait_for(
+                    "window.maya && window.maya.S && window.maya.S.health && window.maya.S.health.model === 'ds4' && window.maya.S.health.max_context === 65536",
+                    timeout=15.0,
+                    desc="ds4 switched at 65536 without clobbering",
+                )
+                self.assertEqual(srv2.engine.max_context, 65536)
+                self.assertEqual(spawned2[-1], ("ds4", 65536))
+                _assert_all_four_surfaces(browser2, family_file="maya-ds4.json", short_ctx="64K", full_tokens="65,536")
+
+                self.assertEqual(browser2.console_errors, [])
+                self.assertEqual(browser2.page_errors, [])
+                self.assertEqual(browser2.http_errors, [])
+                self.assertEqual(http_errs2, [])
+                print(f"[webui-ctx-reload-sync] PASS driver={driver2} loaded_reload=128K unload_edit_load=128K switch_ds4=64K")
+            finally:
+                if browser2 is not None:
+                    browser2.close()
+                srv2.shutdown()
+                srv2.server_close()
+                th2.join(timeout=3.0)
 
 
 if __name__ == "__main__":

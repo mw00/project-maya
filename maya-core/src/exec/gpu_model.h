@@ -429,6 +429,10 @@ public:
     void set_hy4_expert_helper_device(int helper_dev);
     bool hy4_expert_helper_active() const;
     int  hy4_expert_helper_device() const;
+    bool hy4_has_ram_experts() const;
+    uint64_t hy4_ram_expert_count() const;
+    uint64_t hy4_vram_expert_count() const;
+    uint64_t hy4_lend_cold_experts_to_peer(int peer_dev, uint64_t peer_reserve_bytes, uint32_t plan_max_t = 512u);
     bool is_unusable() const;
     struct hy4_helper_group_tables {
         const uint8_t *const *lead_d_ptrs[3]   = {nullptr, nullptr, nullptr};
@@ -623,6 +627,8 @@ public:
         size_t   ik_bytes    = 0;
     };
     bool is_ds4_real() const;
+    bool is_glm53_real() const;
+    bool has_offloaded_experts() const;
     void *ds4_pre_ptr() const;
     size_t ds4_pre_row_bytes() const;
     void *ds4_cand_ptr() const;
@@ -999,6 +1005,7 @@ struct multi_stage_exec_options {
     bool     lm_head_on_lead      = false; // true when stage 0 (Lead) holds LM head
     int      ds4_cand_stage       = -1;    // stage index owning ds4 candidate source layer
     bool     sync_yoco_kv         = true;  // stage remote YOCO/DS4 KV slices before consumer execution
+    uint32_t pipeline_chunk       = 0u;    // >0: chunk size for 2-stage overlapped multi-chunk prefill
 };
 
 struct multi_stage_exec_stats {
@@ -1207,5 +1214,28 @@ private:
 // multi-GPU communicators (MultiGpuAllReduce / TpGraphCoordinator) share the per-physical-device
 // R3 memory ledger with gpu_model stages and outlive communicator teardown cleanly.
 std::unique_ptr<q4_dev_ops> make_ledger_dev_ops_proxy(q4_dev_ops &raw_ops, int default_local_dev = 0);
+
+// Wave 2 pure/zero-symbol-coupling helpers (testable standalone without coupling to CUDA/HIP pack symbols):
+// - GLM-5.3 INT8 latent KV record stride: KVR + KVR/16 bytes (544 B for KVR=512: 512 int8 + 16 FP16 scales).
+uint64_t glm53_q8_row_bytes(uint32_t kv_lora_rank) noexcept;
+uint64_t glm53_kv_row_bytes(maya_kv_format fmt, uint32_t kv_lora_rank);
+
+// Zero-symbol-coupling 128-byte 0xA5-sentinel device self-probe for GLM-5.3 kv_fmt=3 (544 B Q8 latent KV).
+// Returns true iff q4_glm53_dsa_cache_append (T=1, KVR=32, kv_fmt=3) writes the 34-byte Q8 payload
+// (zero-padded up to 16 B alignment = 48 B) while preserving sentinel bytes 48..127 == 0xA5
+// (whereas F16 writes 64 bytes and pre-Wave-1 F32 fallback writes all 128 bytes).
+bool probe_glm53_backend_kv_q8(q4_dev_ops &ops, int dev, const q4_launch &launch) noexcept;
+
+// #2522: Compute layer-partition row offset into shared `per_layer_token_embd.weight`, avoiding
+// double-counting when `head_offsets` already carries global row offsets vs per-layer local offsets.
+uint64_t compute_ds4_ple_partition_row_offset(uint32_t eg_li, uint32_t cols,
+                                              const std::vector<int64_t> &engram_offsets,
+                                              const std::vector<int64_t> &engram_primes) noexcept;
+
+// #2465: Compute DS4 GGUF deferred extra GPU scratch headroom (excluding split gate/up buffers when
+// fused q4_ds4_moe_gu_clamp is active and excluding host_pinned Engram stager buffers from GPU VRAM).
+uint64_t compute_ds4_gguf_extra_scratch_bytes(uint32_t chunk, uint32_t k_exp, uint32_t ff, uint32_t embd,
+                                              bool needs_split_gu, uint32_t n_engram_layers,
+                                              uint32_t engram_cols, uint32_t engram_raw_bytes) noexcept;
 
 }  // namespace maya::e2e

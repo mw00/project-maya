@@ -10,6 +10,7 @@
 #include "include/maya/model_recipe.h"
 #include "include/maya/ops.h"
 #include "q4_ablate_capture.h"
+#include "q4_exact.h"
 #include "q4_quant.h"
 #include "q4_steer.h"
 #include "q4_threads.h"
@@ -270,6 +271,10 @@ struct ds4_cpu_cfg {
     std::vector<int64_t> engram_multipliers;
     std::vector<int64_t> engram_primes;
     std::vector<int64_t> engram_offsets;
+    std::vector<int64_t> engram_base_offsets;
+    std::vector<int64_t> engram_part_rows;
+    bool engram_shared_table = false;
+    bool engram_offsets_global = true;
 
     std::vector<int32_t> layer_src;
     std::vector<uint32_t> layer_ratio;
@@ -921,6 +926,78 @@ uint32_t align_kv_values_cpu(uint64_t raw_vals, maya_kv_format fmt) {
     return static_cast<uint32_t>(aligned);
 }
 
+void nc_q8_quant_dequant_rows_cpu(float * data, uint32_t rows, uint32_t cols) {
+    if (!data || rows == 0u || cols == 0u) return;
+    auto f32_to_f16 = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof(u));
+        const uint32_t s = (u >> 16) & 0x8000u;
+        const uint32_t a = u & 0x7fffffffu;
+        if (a > 0x7f800000u) return static_cast<uint16_t>(s | 0x7e00u);
+        if (a >= 0x477ff000u) return static_cast<uint16_t>(s | 0x7c00u);
+        if (a < 0x38800000u) {
+            float af = 0.0f;
+            std::memcpy(&af, &a, sizeof(af));
+            const float r  = af * 16777216.0f;
+            const float fl = std::floor(r);
+            const float df = r - fl;
+            uint32_t    q  = static_cast<uint32_t>(fl);
+            if (df > 0.5f || (df == 0.5f && (q & 1u) != 0u)) ++q;
+            return static_cast<uint16_t>(s | q);
+        }
+        const uint32_t r = a + 0xfffu + ((a >> 13) & 1u) - (112u << 23);
+        return static_cast<uint16_t>(s | (r >> 13));
+    };
+    auto f16_to_f32 = [](uint16_t h) -> float {
+        const uint32_t s     = static_cast<uint32_t>(h & 0x8000u) << 16;
+        const uint32_t e     = (h >> 10) & 0x1fu;
+        uint32_t       m     = h & 0x3ffu;
+        uint32_t       out_u = 0;
+        if (e == 0x1fu) {
+            out_u = s | 0x7f800000u | (m << 13) | (m ? 0x400000u : 0u);
+        } else if (e == 0u) {
+            if (m == 0u) {
+                out_u = s;
+            } else {
+                int ex = -1;
+                do {
+                    m <<= 1;
+                    ++ex;
+                } while ((m & 0x400u) == 0u);
+                out_u = s | (static_cast<uint32_t>(112 - ex) << 23) | ((m & 0x3ffu) << 13);
+            }
+        } else {
+            out_u = s | ((e + 112u) << 23) | (m << 13);
+        }
+        float out = 0.0f;
+        std::memcpy(&out, &out_u, sizeof(out));
+        return out;
+    };
+    for (uint32_t r = 0u; r < rows; ++r) {
+        float * row = data + static_cast<size_t>(r) * cols;
+        for (uint32_t d0 = 0u; d0 < cols; d0 += 32u) {
+            const uint32_t d1 = std::min<uint32_t>(d0 + 32u, cols);
+            float amax = 0.0f;
+            for (uint32_t d = d0; d < d1; ++d) {
+                if (std::isfinite(row[d])) {
+                    const float av = std::fabs(row[d]);
+                    if (av > amax) amax = av;
+                }
+            }
+            const uint16_t sf16 = f32_to_f16(amax * (1.0f / 127.0f));
+            const float    sc   = f16_to_f32(sf16);
+            const float    inv  = (sc > 0.0f && std::isfinite(sc)) ? (1.0f / sc) : 0.0f;
+            for (uint32_t d = d0; d < d1; ++d) {
+                const float v  = std::isfinite(row[d]) ? row[d] : 0.0f;
+                float       qf = (inv > 0.0f) ? q4x_roundf(v * inv) : 0.0f;
+                if (qf > 127.0f) qf = 127.0f;
+                if (qf < -127.0f) qf = -127.0f;
+                row[d] = static_cast<float>(static_cast<int8_t>(static_cast<int32_t>(qf))) * sc;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 struct cpu_model::impl {
@@ -992,6 +1069,7 @@ struct cpu_model::impl {
     bool kv_spill_on = false;
     uint64_t kv_spill_limit = 0;
     maya_kv_format kv_ring_fmt = MAYA_KV_F32;
+    maya_kv_format nc_kv_fmt_  = MAYA_KV_F32;
     static constexpr uint32_t kHy4UnavailableToken = std::numeric_limits<uint32_t>::max();
     std::vector<uint32_t> current_tokens_;
     struct shared_decoded_cache {
@@ -2462,6 +2540,7 @@ struct cpu_model::impl {
             lane->kv_spill_on = kv_spill_on;
             lane->kv_spill_limit = kv_spill_limit;
             lane->kv_ring_fmt = kv_ring_fmt;
+            lane->nc_kv_fmt_  = nc_kv_fmt_;
             batch_lanes_.push_back(std::move(lane));
             lane_owner_.push_back(-1);
         }
@@ -7555,20 +7634,8 @@ std::vector<float> cpu_model::impl::forward_nc_real(const uint32_t * tokens, uin
         return out;
     };
 
-    auto wide_write = [&](uint32_t il_cur, const gguf_tensor * ret_t, const gguf_tensor * wr_t,
-                          const std::vector<float> & delta_in) {
-        std::vector<float> ab_buf;
-        const std::vector<float> * dptr = &delta_in;
-        if (ablate_active_) {
-            if (q4::ablate_capture_on()) {
-                q4::ablate_capture_record(T, delta_in.data() + static_cast<size_t>(T - 1u) * E, E);
-            } else if (steer_.n_embd == static_cast<int32_t>(E)) {
-                ab_buf = delta_in;
-                q4::steer_rows(steer_, static_cast<int64_t>(il_cur), ab_buf.data(), T, E);
-                dptr = &ab_buf;
-            }
-        }
-        const std::vector<float> & delta = *dptr;
+    auto wide_write = [&](const gguf_tensor * ret_t, const gguf_tensor * wr_t,
+                          const std::vector<float> & delta) {
         if (!ret_t || !wr_t || WR <= 1) {
             for (uint32_t t = 0; t < T; ++t)
                 for (uint32_t e = 0; e < E; ++e)
@@ -7742,7 +7809,8 @@ std::vector<float> cpu_model::impl::forward_nc_real(const uint32_t * tokens, uin
             auto sh_out = project_otf(need(role(il, nc_moe_shexp_w2), "nc shared w2"), sh.data(), T);
             for (size_t i = 0; i < ffn_out.size(); ++i) ffn_out[i] += sh_out[i];
         }
-        wide_write(il, role(il, nc_ffn_conn_retain), role(il, nc_ffn_conn_write), ffn_out);
+        apply_ablate_write(il, ffn_out.data(), T, E);
+        wide_write(role(il, nc_ffn_conn_retain), role(il, nc_ffn_conn_write), ffn_out);
     };
 
     bool persistent_mutated = false;
@@ -7858,8 +7926,9 @@ std::vector<float> cpu_model::impl::forward_nc_real(const uint32_t * tokens, uin
                     }
                 }
             }
-            const auto attn_out = project_otf(need(role(il, nc_gdp_wo), "nc gdp wo"), yn.data(), T);
-            wide_write(il, role(il, nc_attn_conn_retain), role(il, nc_attn_conn_write), attn_out);
+            auto attn_out = project_otf(need(role(il, nc_gdp_wo), "nc gdp wo"), yn.data(), T);
+            apply_ablate_write(il, attn_out.data(), T, E);
+            wide_write(role(il, nc_attn_conn_retain), role(il, nc_attn_conn_write), attn_out);
             if (nc_cfg_.has_paired_moe(il)) run_moe(il, has_sc_pre ? &sc_pre : nullptr);
         } else if (k == '*') {
             const auto x_in = wide_read(role(il, nc_attn_conn_read));
@@ -7875,9 +7944,13 @@ std::vector<float> cpu_model::impl::forward_nc_real(const uint32_t * tokens, uin
                 }
             }
             const auto q = project_otf(need(role(il, nc_dsa_wq), "nc dsa wq"), x_norm.data(), T);
-            const auto kn = project_otf(need(role(il, nc_dsa_wk), "nc dsa wk"), x_norm.data(), T);
-            const auto vn = project_otf(need(role(il, nc_dsa_wv), "nc dsa wv"), x_norm.data(), T);
+            auto kn = project_otf(need(role(il, nc_dsa_wk), "nc dsa wk"), x_norm.data(), T);
+            auto vn = project_otf(need(role(il, nc_dsa_wv), "nc dsa wv"), x_norm.data(), T);
             const size_t kv_w = static_cast<size_t>(KVH) * HD;
+            if (nc_kv_fmt_ == MAYA_KV_Q8) {
+                nc_q8_quant_dequant_rows_cpu(kn.data(), T, static_cast<uint32_t>(kv_w));
+                nc_q8_quant_dequant_rows_cpu(vn.data(), T, static_cast<uint32_t>(kv_w));
+            }
             persistent_mutated = true;
             maya::kv::Store * nc_store = nullptr;
             if (kv_ring_on) {
@@ -7906,6 +7979,9 @@ std::vector<float> cpu_model::impl::forward_nc_real(const uint32_t * tokens, uin
                 auto kin = project_otf(iwk, x_norm.data(), T);
                 kin = layernorm_mat(kin, nc_cfg_.dsa_head_dim, role(il, nc_dsa_idx_k_norm),
                                     role(il, nc_dsa_idx_k_norm_bias), nc_cfg_.dsa_norm_eps);
+                if (nc_kv_fmt_ == MAYA_KV_Q8) {
+                    nc_q8_quant_dequant_rows_cpu(kin.data(), T, nc_cfg_.dsa_head_dim);
+                }
                 append_cache(st.ki_cache, kin.data(), nc_cfg_.dsa_head_dim, T);
                 idx_w = project_otf(iwp, x_norm.data(), T);
             }
@@ -7982,16 +8058,18 @@ std::vector<float> cpu_model::impl::forward_nc_real(const uint32_t * tokens, uin
                     }
                 }
             }
-            const auto attn_out = project_otf(need(role(il, nc_dsa_wo), "nc dsa wo"), ctx.data(), T);
-            wide_write(il, role(il, nc_attn_conn_retain), role(il, nc_attn_conn_write), attn_out);
+            auto attn_out = project_otf(need(role(il, nc_dsa_wo), "nc dsa wo"), ctx.data(), T);
+            apply_ablate_write(il, attn_out.data(), T, E);
+            wide_write(role(il, nc_attn_conn_retain), role(il, nc_attn_conn_write), attn_out);
             if (nc_cfg_.has_paired_moe(il)) run_moe(il, has_sc_pre ? &sc_pre : nullptr);
         } else if (k == '-') {
             const auto ffn_in = wide_read(role(il, nc_ffn_conn_read));
             const auto ffn_normed = rms_mat_w(ffn_in, E, need(role(il, nc_ffn_norm), "nc dense ffn_norm"), nc_cfg_.rms_eps);
             auto h1 = project_otf(need(role(il, nc_dense_w1), "nc dense w1"), ffn_normed.data(), T);
             sq_relu_inplace(h1);
-            const auto ffn_out = project_otf(need(role(il, nc_dense_w2), "nc dense w2"), h1.data(), T);
-            wide_write(il, role(il, nc_ffn_conn_retain), role(il, nc_ffn_conn_write), ffn_out);
+            auto ffn_out = project_otf(need(role(il, nc_dense_w2), "nc dense w2"), h1.data(), T);
+            apply_ablate_write(il, ffn_out.data(), T, E);
+            wide_write(role(il, nc_ffn_conn_retain), role(il, nc_ffn_conn_write), ffn_out);
         } else if (k == 'E') {
             run_moe(il, nullptr);
         }
@@ -8728,9 +8806,18 @@ void cpu_model::impl::init_ds4_real() {
     if (source.get_u32(p + "hyper_connection.sinkhorn_iterations", u)) ds4_cfg_.hc_sinkhorn_iters = u;
     if (source.get_f32(p + "hyper_connection.epsilon", f)) ds4_cfg_.hc_eps = f;
     if (source.get_u32(p + "engram.max_ngram_size", u)) ds4_cfg_.engram_max_ngram = u;
+    else if (source.get_u32(p + "ple.ngram_size", u)) ds4_cfg_.engram_max_ngram = u;
     if (source.get_u32(p + "engram.head_count", u)) ds4_cfg_.engram_heads = u;
+    else if (source.get_u32(p + "ple.heads_per_ngram", u)) ds4_cfg_.engram_heads = u;
     if (source.get_u32(p + "engram.head_dim", u)) ds4_cfg_.engram_head_dim = u;
+    else if (source.get_u32(p + "embedding_length_per_layer_input", u)) ds4_cfg_.engram_head_dim = u;
+    else if (source.get_u32(p + "ple.head_dim", u)) ds4_cfg_.engram_head_dim = u;
+    else if (const gguf_tensor * pte = source.file().tensor("per_layer_token_embd.weight");
+             pte && pte->n_dims == 2 && pte->ne[0] > 0) {
+        ds4_cfg_.engram_head_dim = static_cast<uint32_t>(pte->ne[0]);
+    }
     if (source.get_u32(p + "engram.pad_token_id", u)) ds4_cfg_.engram_pad_token_id = u;
+    else if (source.get_u32(p + "ple.pad_token_id", u)) ds4_cfg_.engram_pad_token_id = u;
     if (source.get_f32(p + "attention.layer_norm_rms_epsilon", f)) ds4_cfg_.rms_eps = f;
     if (source.get_f32(p + "rope.freq_base", f)) ds4_cfg_.rope_theta = f;
     ds4_cfg_.compress_rope_theta = ds4_cfg_.rope_theta;
@@ -8755,12 +8842,191 @@ void cpu_model::impl::init_ds4_real() {
     };
     read_u32_vec(p + "attention.compress_ratios", ds4_cfg_.compress_ratios);
     read_u32_vec(p + "engram.layers", ds4_cfg_.engram_layers);
+    if (ds4_cfg_.engram_layers.empty()) {
+        read_u32_vec(p + "ple.layers", ds4_cfg_.engram_layers);
+    }
     read_u32_vec(p + "attention.kv_source_layers", ds4_cfg_.kv_source_layers);
     read_u32_vec(p + "attention.indexer.source_layers", ds4_cfg_.indexer_source_layers);
     ds4_read_i32_kv_cpu(source.file(), p + "engram.token_map", ds4_cfg_.engram_token_map);
-    ds4_read_i64_kv_cpu(source.file(), p + "engram.multipliers", ds4_cfg_.engram_multipliers);
-    ds4_read_i64_kv_cpu(source.file(), p + "engram.primes", ds4_cfg_.engram_primes);
-    ds4_read_i64_kv_cpu(source.file(), p + "engram.offsets", ds4_cfg_.engram_offsets);
+    if (!ds4_read_i64_kv_cpu(source.file(), p + "engram.multipliers", ds4_cfg_.engram_multipliers)) {
+        ds4_read_i64_kv_cpu(source.file(), p + "ple.layer_multipliers", ds4_cfg_.engram_multipliers);
+    }
+    if (!ds4_read_i64_kv_cpu(source.file(), p + "engram.primes", ds4_cfg_.engram_primes)) {
+        ds4_read_i64_kv_cpu(source.file(), p + "ple.head_vocab_sizes", ds4_cfg_.engram_primes);
+    }
+    if (!ds4_read_i64_kv_cpu(source.file(), p + "engram.offsets", ds4_cfg_.engram_offsets)) {
+        ds4_read_i64_kv_cpu(source.file(), p + "ple.head_offsets", ds4_cfg_.engram_offsets);
+    }
+
+    // Fail loudly if Engram/PLE tensors or metadata exist but fail to bind completely.
+    bool has_any_engram_tensor = (source.file().tensor("per_layer_token_embd.weight") != nullptr);
+    for (uint32_t il = 0; il < ds4_cfg_.n_layer; ++il) {
+        const std::string ep = "blk." + std::to_string(il) + ".";
+        if (source.file().tensor(ep + "engram_kv.weight") || source.file().tensor(ep + "engram_gate.weight") ||
+            source.file().tensor(ep + "engram_embd.weight")) {
+            has_any_engram_tensor = true;
+            if (std::find(ds4_cfg_.engram_layers.begin(), ds4_cfg_.engram_layers.end(), il) ==
+                ds4_cfg_.engram_layers.end()) {
+                throw std::runtime_error("CPU reference(ds4): layer " + std::to_string(il) +
+                                         " carries Engram tensors but is absent from engram.layers / ple.layers");
+            }
+        }
+    }
+    const bool has_any_engram_meta =
+        !ds4_cfg_.engram_multipliers.empty() || !ds4_cfg_.engram_primes.empty() ||
+        !ds4_cfg_.engram_offsets.empty() || !ds4_cfg_.engram_token_map.empty() ||
+        (source.view().has_key_prefix &&
+         (source.view().has_key_prefix(source.view().context, "deepseek41.engram.") == 1 ||
+          source.view().has_key_prefix(source.view().context, "deepseek41.ple.") == 1));
+    if (ds4_cfg_.engram_layers.empty()) {
+        if (has_any_engram_tensor || has_any_engram_meta) {
+            throw std::runtime_error(
+                "CPU reference(ds4): Engram/PLE tensors or metadata present, but no Engram layers were declared");
+        }
+    } else {
+        const size_t n_eg = ds4_cfg_.engram_layers.size();
+        const uint32_t ngram = ds4_cfg_.engram_max_ngram;
+        if (ngram < 2u || ngram > 8u || ds4_cfg_.engram_heads == 0u || ds4_cfg_.engram_head_dim == 0u) {
+            throw std::runtime_error("CPU reference(ds4): invalid Engram/PLE geometry");
+        }
+        const size_t cols = static_cast<size_t>(ngram - 1u) * static_cast<size_t>(ds4_cfg_.engram_heads);
+        ds4_cfg_.engram_base_offsets.assign(n_eg, 0);
+        ds4_cfg_.engram_part_rows.assign(n_eg, 0);
+
+        size_t bound_embd = 0;
+        size_t shared_embd = 0;
+        int64_t shared_rows = 0;
+        for (size_t li = 0; li < n_eg; ++li) {
+            const uint32_t il = ds4_cfg_.engram_layers[li];
+            if (il >= ds4_cfg_.n_layer) {
+                throw std::runtime_error("CPU reference(ds4): Engram layer index out of range");
+            }
+            const gguf_tensor * ekv_t = role(il, ds4_engram_kv);
+            const gguf_tensor * egw_t = role(il, ds4_engram_gate);
+            if (!ekv_t || !egw_t) {
+                throw std::runtime_error("CPU reference(ds4): missing bound engram_kv or engram_gate on layer " +
+                                         std::to_string(il));
+            }
+            const gguf_tensor * eemb_t = role(il, ds4_engram_embd);
+            if (eemb_t) {
+                ++bound_embd;
+                if (eemb_t->name == "per_layer_token_embd.weight") {
+                    ++shared_embd;
+                    shared_rows = eemb_t->ne[1];
+                }
+                if (eemb_t->type == 43u || eemb_t->type == 67u) {
+                    if ((ds4_cfg_.engram_head_dim % 32u) != 0u) {
+                        throw std::runtime_error("CPU reference(ds4): packed MXFP8 Engram head_dim not divisible by 32");
+                    }
+                    const uint64_t mxfp8_rb = static_cast<uint64_t>(ds4_cfg_.engram_head_dim / 32u) * 33ull;
+                    const uint64_t need_bytes = mxfp8_rb * static_cast<uint64_t>(eemb_t->ne[1]);
+                    if (eemb_t->nbytes < need_bytes) {
+                        throw std::runtime_error(
+                            "CPU reference(ds4): packed MXFP8 Engram table " + eemb_t->name + " truncated (" +
+                            std::to_string(eemb_t->nbytes) + " < " + std::to_string(need_bytes) + " bytes)");
+                    }
+                } else {
+                    const uint64_t rb = q4::row_bytes(eemb_t->type, eemb_t->ne[0]);
+                    if (eemb_t->nbytes < rb * static_cast<uint64_t>(eemb_t->ne[1])) {
+                        throw std::runtime_error("CPU reference(ds4): Engram table " + eemb_t->name + " truncated");
+                    }
+                }
+            }
+        }
+        if (bound_embd != 0 && bound_embd != n_eg) {
+            throw std::runtime_error("CPU reference(ds4): incomplete Engram embedding bindings across layers");
+        }
+        if (shared_embd != 0 && shared_embd != n_eg) {
+            throw std::runtime_error("CPU reference(ds4): mixed shared and layer-local Engram embedding tables");
+        }
+        if (bound_embd == 0 &&
+            (source.file().tensor("per_layer_token_embd.weight") != nullptr || !ds4_cfg_.engram_multipliers.empty() ||
+             !ds4_cfg_.engram_primes.empty() || !ds4_cfg_.engram_offsets.empty())) {
+            throw std::runtime_error(
+                "CPU reference(ds4): Engram hash metadata or per_layer_token_embd.weight present but unbound");
+        }
+        if (bound_embd == n_eg) {
+            if (ds4_cfg_.engram_multipliers.size() != n_eg * ngram ||
+                ds4_cfg_.engram_primes.size() != n_eg * cols ||
+                ds4_cfg_.engram_offsets.size() != n_eg * cols) {
+                throw std::runtime_error("CPU reference(ds4): incomplete Engram/PLE hash metadata arrays");
+            }
+            if (shared_embd == n_eg) {
+                ds4_cfg_.engram_shared_table = true;
+                std::vector<int64_t> min_off(n_eg, std::numeric_limits<int64_t>::max());
+                std::vector<int64_t> max_end(n_eg, 0);
+                for (size_t li = 0; li < n_eg; ++li) {
+                    for (size_t c = 0; c < cols; ++c) {
+                        const int64_t off = ds4_cfg_.engram_offsets[li * cols + c];
+                        const int64_t pr = ds4_cfg_.engram_primes[li * cols + c];
+                        if (off < 0 || pr <= 0 || pr > std::numeric_limits<int64_t>::max() - off) {
+                            throw std::runtime_error("CPU reference(ds4): invalid PLE head_offsets/head_vocab_sizes");
+                        }
+                        if (off < min_off[li]) min_off[li] = off;
+                        if (off + pr > max_end[li]) max_end[li] = off + pr;
+                    }
+                }
+                bool offsets_global = true;
+                if (n_eg > 1u) {
+                    if (min_off[1] >= max_end[0]) {
+                        offsets_global = true;
+                        for (size_t li = 1; li < n_eg; ++li) {
+                            if (min_off[li] < max_end[li - 1]) {
+                                throw std::runtime_error(
+                                    "CPU reference(ds4): overlapping global PLE head_offsets across layers");
+                            }
+                        }
+                    } else if (min_off[1] == 0) {
+                        offsets_global = false;
+                        for (size_t li = 0; li < n_eg; ++li) {
+                            if (min_off[li] != 0) {
+                                throw std::runtime_error(
+                                    "CPU reference(ds4): inconsistent per-layer PLE head_offsets (expected base 0)");
+                            }
+                        }
+                    } else {
+                        throw std::runtime_error(
+                            "CPU reference(ds4): ambiguous PLE head_offsets between layer 0 and layer 1");
+                    }
+                }
+                ds4_cfg_.engram_offsets_global = offsets_global;
+                int64_t total_required = 0;
+                if (offsets_global) {
+                    for (size_t li = 0; li < n_eg; ++li) {
+                        ds4_cfg_.engram_part_rows[li] = max_end[li] - min_off[li];
+                        ds4_cfg_.engram_base_offsets[li] = 0;
+                        if (max_end[li] > total_required) total_required = max_end[li];
+                    }
+                } else {
+                    int64_t cursor = 0;
+                    for (size_t li = 0; li < n_eg; ++li) {
+                        ds4_cfg_.engram_part_rows[li] = max_end[li];
+                        ds4_cfg_.engram_base_offsets[li] = cursor;
+                        cursor += max_end[li];
+                    }
+                    total_required = cursor;
+                }
+                if (total_required <= 0 || total_required > shared_rows) {
+                    throw std::runtime_error(
+                        "CPU reference(ds4): PLE partitions exceed per_layer_token_embd.weight row count");
+                }
+            } else {
+                for (size_t li = 0; li < n_eg; ++li) {
+                    const gguf_tensor * eemb_t = role(ds4_cfg_.engram_layers[li], ds4_engram_embd);
+                    ds4_cfg_.engram_part_rows[li] = eemb_t->ne[1];
+                    ds4_cfg_.engram_base_offsets[li] = 0;
+                    for (size_t c = 0; c < cols; ++c) {
+                        const int64_t off = ds4_cfg_.engram_offsets[li * cols + c];
+                        const int64_t pr = ds4_cfg_.engram_primes[li * cols + c];
+                        if (off < 0 || pr <= 0 || off + pr > eemb_t->ne[1]) {
+                            throw std::runtime_error(
+                                "CPU reference(ds4): Engram offsets/primes exceed layer-local table rows");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if (ds4_cfg_.hc_mult < 1u || ds4_cfg_.hc_mult > 8u)
         throw std::runtime_error("CPU reference(ds4): hc_mult out of range 1..8");
@@ -9064,12 +9330,19 @@ std::vector<float> cpu_model::impl::forward_ds4_real(const uint32_t * tokens, ui
                                 const uint32_t c = (n - 1u) * ds4_cfg_.engram_heads + eh;
                                 const int64_t pr = ds4_cfg_.engram_primes[static_cast<size_t>(eg_li) * cols + c];
                                 const int64_t off = ds4_cfg_.engram_offsets[static_cast<size_t>(eg_li) * cols + c];
-                                const int64_t id = (pr > 0) ? (rolling % pr + off) : 0;
+                                const int64_t row_base = (static_cast<size_t>(eg_li) < ds4_cfg_.engram_base_offsets.size())
+                                                             ? ds4_cfg_.engram_base_offsets[static_cast<size_t>(eg_li)]
+                                                             : 0;
+                                const int64_t id = (pr > 0) ? (row_base + (rolling % pr) + off) : 0;
                                 if (id >= 0 && id < embd_rows) {
                                     float * dst = eg_x.data() + (static_cast<size_t>(t) * cols + c) * ehd;
                                     if (eemb_t->type == 43u || eemb_t->type == 67u) {
-                                        ds4_decode_mxfp8_row_cpu(static_cast<const uint8_t *>(eemb_t->data) +
-                                                                     static_cast<uint64_t>(id) * mxfp8_rb,
+                                        const uint64_t row_off = static_cast<uint64_t>(id) * mxfp8_rb;
+                                        if (row_off + mxfp8_rb > eemb_t->nbytes) {
+                                            throw std::runtime_error(
+                                                "CPU reference(ds4): engram MXFP8 row read out of tensor bounds");
+                                        }
+                                        ds4_decode_mxfp8_row_cpu(static_cast<const uint8_t *>(eemb_t->data) + row_off,
                                                                  dst, ehd);
                                     } else {
                                         decode_row_f32(eemb_t, static_cast<uint64_t>(id), dst);
@@ -10943,6 +11216,17 @@ cpu_model::~cpu_model() = default;
 
 void cpu_model::reset() { impl_->reset(); }
 void cpu_model::set_max_layers(uint32_t max_layers) { impl_->max_layers_ = max_layers; }
+void cpu_model::set_kv_format(maya_kv_format format) {
+    impl_->flush_batch_lanes();
+    impl_->nc_kv_fmt_ = format;
+    for (auto & lane : impl_->batch_lanes_) {
+        if (lane) lane->nc_kv_fmt_ = format;
+    }
+}
+
+maya_kv_format cpu_model::kv_format() const {
+    return impl_->nc_kv_fmt_;
+}
 void cpu_model::attach_side_table(maya::side::Reader * reader) { impl_->side_reader = reader; }
 uint32_t kv_ring_aligned_row_width(uint32_t n_kv_head, uint32_t head_dim, maya_kv_format format) {
     return align_kv_values_cpu(checked_kv_row_values_cpu(n_kv_head, head_dim), format);

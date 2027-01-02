@@ -249,8 +249,26 @@ export function previewHtml(code) {
   const f = document.createElement("iframe");
   f.className = "preview__frame";
   f.setAttribute("sandbox", "allow-scripts allow-pointer-lock allow-modals");
+  f.setAttribute("src", "web/preview-frame.html");
   f.setAttribute("title", "Preview");
-  f.srcdoc = code;
+  let sent = false;
+  const send = () => {
+    if (sent || !f.contentWindow) return;
+    sent = true;
+    f.contentWindow.postMessage({mayaPreviewHtml: code}, "*");
+  };
+  const onReady = (ev) => {
+    if (ev.source !== f.contentWindow) return;
+    if (ev.data && ev.data.mayaPreviewReady) {
+      window.removeEventListener("message", onReady);
+      send();
+    }
+  };
+  window.addEventListener("message", onReady);
+  f.addEventListener("load", () => {
+    send();
+    window.removeEventListener("message", onReady);
+  }, {once: true});
   wrap.appendChild(f);
   openDialog({title: "Preview", node: wrap, wide: true});
 }

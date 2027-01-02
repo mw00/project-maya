@@ -242,6 +242,39 @@ export function authHeaders(withJson = false) {
   return hdrs;
 }
 
+export async function authedFetch(path, opts = {}) {
+  const withJson = Boolean(opts.json);
+  const extraHeaders = opts.headers || {};
+  const buildInit = () => {
+    const hdrs = {...authHeaders(withJson), ...extraHeaders};
+    const tok = getSessionToken();
+    if (tok) hdrs["X-Maya-Session"] = tok;
+    const csrf = getCsrfToken();
+    if (csrf) hdrs["X-Maya-CSRF"] = csrf;
+    const init = {
+      method: opts.method || "GET",
+      headers: hdrs,
+      cache: opts.cache || "no-store",
+      credentials: "same-origin",
+    };
+    if (opts.signal) init.signal = opts.signal;
+    if (opts.body !== undefined) init.body = opts.body;
+    return init;
+  };
+  let resp = await fetch(path, buildInit());
+  if ((resp.status === 401 || resp.status === 403) && !_disconnected && !opts._retried && path !== "api/session") {
+    try {
+      await establishSession("");
+      if (!_disconnected) {
+        resp = await fetch(path, buildInit());
+      }
+    } catch (_renewErr) {
+      // Surface the original auth response so the caller can prompt for an API key if needed.
+    }
+  }
+  return resp;
+}
+
 export async function requestJson(path, opts = {}) {
   if (typeof document !== "undefined" && !hasControl() && !path.startsWith("api/upgrade-notice") && path !== "api/tokens" && path !== "v1/models") {
     throw new Error("Connect with a control key in Settings to use this feature.");

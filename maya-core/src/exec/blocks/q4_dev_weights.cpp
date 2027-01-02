@@ -21,6 +21,14 @@
 #include <unordered_set>
 #if defined(__linux__)
 #    include <sys/mman.h>
+#elif defined(_WIN32)
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
 #endif
 
 namespace {
@@ -1593,9 +1601,9 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
         }
         st.finish();
-#if defined(__linux__)
-        // Drop clean file-backed mmap pages of tensors already uploaded to VRAM (Pascal default / MAYA_Q4_GPU_DROP_MMAP=1)
-        // so constrained-RAM hosts do not hold a duplicate 5-6 GiB copy in page cache.
+#if defined(__linux__) || defined(_WIN32)
+        // Drop clean file-backed mmap pages of tensors already uploaded to VRAM (Pascal / Windows HIP default /
+        // MAYA_Q4_GPU_DROP_MMAP=1) so hosts do not hold a duplicate multi-tens-of-GiB copy in active working set.
         if (p.drop_mmap) {
             auto drop_vram_src = [](const uint8_t * src, uint64_t n) {
                 if (src == nullptr || n < 8192) {
@@ -1604,9 +1612,13 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 const uintptr_t p0 = ((uintptr_t) src + 4095u) & ~(uintptr_t) 4095u;
                 const uintptr_t p1 = ((uintptr_t) src + (uintptr_t) n) & ~(uintptr_t) 4095u;
                 if (p1 > p0) {
+#    if defined(__linux__)
                     (void) ::madvise(reinterpret_cast<void *>(p0), (size_t) (p1 - p0), MADV_DONTNEED);
-#    ifdef MADV_PAGEOUT
+#        ifdef MADV_PAGEOUT
                     (void) ::madvise(reinterpret_cast<void *>(p0), (size_t) (p1 - p0), MADV_PAGEOUT);
+#        endif
+#    elif defined(_WIN32)
+                    (void) ::VirtualUnlock(reinterpret_cast<LPVOID>(p0), static_cast<SIZE_T>(p1 - p0));
 #    endif
                 }
             };

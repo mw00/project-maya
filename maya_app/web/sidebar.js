@@ -2,7 +2,7 @@
 // Spec: docs/maya-core/spec/web-ui.md
 // maya_app/web/sidebar.js - the sidebar (new chat, search, Models, Monitor, Settings; the chats: pinned, in folders, then by day;
 // the model's status and what it saved against its API), a chat's ⋯ menu, and the search dialog.
-import {uiText} from "./i18n.js";
+import {t, uiText} from "./i18n.js";
 import {savingsView} from "./server.js";
 import {modelName} from "./state.js";
 import {html, useEffect, useLayoutEffect, useMemo, useRef, useState} from "./preact.js";
@@ -21,11 +21,12 @@ export const setSide = (open) => { S.sideOpen = open; store.set("side-open", ope
 export function status(plain = false) {
   const m = S.metrics, live = (m && m.live) || {};
   const ctx = S.health.max_context ? `${ctxfmt(S.health.max_context)} context` : "";
-  if (S.conn === "down") return {tone: "danger", text: "Server not reachable"};
-  if (S.conn === "key") return {tone: "warn", text: "API key needed"};
-  if (S.updateWatch) return {tone: "info", text: "Updating"};
-  if (S.reload) return {tone: "info", text: "Reloading"};
-  if (!m) return {tone: "muted", text: "Connecting…"};
+  if (S.conn === "down") return {tone: "danger", text: uiText("Server not reachable")};
+  if (S.conn === "forbidden") return {tone: "warn", text: t("web.controlKeyNeeded")};
+  if (S.conn === "key") return {tone: "warn", text: uiText("API key needed")};
+  if (S.updateWatch) return {tone: "info", text: uiText("Updating")};
+  if (S.reload) return {tone: "info", text: uiText("Reloading")};
+  if (!m) return {tone: "muted", text: uiText("Connecting…")};
   // the requests themselves (live.requests: the server's per-request bars): writing, reading, or only waiting - counted
   // from them, not from the single status that follows the latest request and switches between them (--parallel)
   const rows = Array.isArray(live.requests) ? live.requests : null;

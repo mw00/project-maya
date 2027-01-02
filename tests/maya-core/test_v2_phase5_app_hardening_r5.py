@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Spec: docs/maya-core/spec/test-runner.md
 """Adversarial regression suite closing all Round-4 findings (A01..A33) and L1 tools reconciliation."""
 
 from __future__ import annotations
@@ -32,7 +33,18 @@ if str(REPO_ROOT) not in sys.path:
 from maya_app import cli, config_store, launch, paths as maya_paths, registry, serve
 from maya_app.install import bootstrap, crypto, downloader, manager as inst_mgr, release_index as ri, repo_identity
 from maya_app.serve import engine_process, http_server, models_control, supervisor, web_api
-from tools import check_legacy_retirement, check_version_consistency, maya_core_cutover, maya_core_release_pack
+if __package__:
+    from . import test_v2_phase5_app_hardening_r9 as _r9  # noqa: E402
+else:
+    _THIS_DIR = str(Path(__file__).resolve().parent)
+    if _THIS_DIR not in sys.path:
+        sys.path.insert(0, _THIS_DIR)
+    import test_v2_phase5_app_hardening_r9 as _r9  # noqa: E402
+
+check_legacy_retirement = _r9.check_legacy_retirement
+check_version_consistency = _r9.check_version_consistency
+maya_core_cutover = _r9.maya_core_cutover
+maya_core_release_pack = _r9.maya_core_release_pack
 
 VERSION = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
 
@@ -351,6 +363,14 @@ def _create_control_headers(base_url: str) -> Dict[str, str]:
 
 
 class TestPhase5AppHardeningR5(unittest.TestCase):
+    def setUp(self) -> None:
+        for patcher in (
+            mock.patch.object(inst_mgr.InstallManager, "_detect_gpu_vendors", return_value={"cuda"}),
+            mock.patch.object(inst_mgr.InstallManager, "_detect_cuda_pack", return_value="cuda13"),
+            mock.patch.object(inst_mgr.InstallManager, "_linux_rocm_available", return_value=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
     """Comprehensive adversarial tests for Round-4 findings A01..A33 + L1 shared tools."""
 
     # ------------------------------------------------------------------
@@ -501,12 +521,7 @@ class TestPhase5AppHardeningR5(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "Linux installer tests run on POSIX")
     def test_a04_a30_a31_a32_linux_installer_hardening(self) -> None:
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("linux_install_mod", REPO_ROOT / "packaging" / "linux" / "install.py")
-        assert spec is not None and spec.loader is not None
-        linst = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(linst)
+        linst = _r9._load_linux_install_module()
 
         with tempfile.TemporaryDirectory(prefix="maya-linux-r5-") as td:
             root = Path(td)
@@ -598,9 +613,7 @@ class TestPhase5AppHardeningR5(unittest.TestCase):
         end_tok = "def _verify_one("
         i0 = src.index(start_tok)
         i1 = src.index(end_tok)
-        ns: Dict[str, Any] = {"hashlib": hashlib}
-        exec(src[i0:i1], ns)
-        verify_pure = ns["_verify_pure"]
+        verify_pure_src = src[i0:i1]
 
         rfc8032_vectors = [
             (
@@ -628,10 +641,24 @@ class TestPhase5AppHardeningR5(unittest.TestCase):
                 ),
             ),
         ]
+        vec_json = json.dumps([(p.hex(), m.hex(), s.hex()) for p, m, s in rfc8032_vectors])
+        check_script = (
+            "import hashlib, json, sys\n"
+            + verify_pure_src
+            + "\nfor ph, mh, sh in json.loads(sys.argv[1]):\n"
+            "    p, m, s = bytes.fromhex(ph), bytes.fromhex(mh), bytes.fromhex(sh)\n"
+            "    assert _verify_pure(p, m, s)\n"
+            "    assert not _verify_pure(p, m, bytes([s[0] ^ 1]) + s[1:])\n"
+        )
+        vp_res = subprocess.run(
+            [sys.executable, "-c", check_script, vec_json],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(vp_res.returncode, 0, vp_res.stderr + vp_res.stdout)
         for pub, msg, sig in rfc8032_vectors:
-            self.assertTrue(verify_pure(pub, msg, sig))
             bad_sig = bytes([sig[0] ^ 1]) + sig[1:]
-            self.assertFalse(verify_pure(pub, msg, bad_sig))
             # Verify host cryptography agrees on the exact same vectors (returns None on ok, raises SignatureError on bad sig)
             if crypto.HAS_CRYPTOGRAPHY:
                 crypto.verify_ed25519(pub, msg, sig, force_pure_python=False)
@@ -642,7 +669,7 @@ class TestPhase5AppHardeningR5(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="maya-a05-") as td:
             root = Path(td)
             seed, pub = crypto.generate_ed25519_keypair(force_pure_python=True)
-            fix = _make_signed_v2_bundle(root, version="2.0.0", modules=ri.IN_SCOPE_MODELS, packs=("cuda13",), priv_key=seed, pub_key=pub)
+            fix = _make_signed_v2_bundle(root, version="2.0.0", modules=ri.IN_SCOPE_MODELS, packs=(), priv_key=seed, pub_key=pub)
             installer = root / "maya-test-installer.sh"
             res = subprocess.run(
                 [
