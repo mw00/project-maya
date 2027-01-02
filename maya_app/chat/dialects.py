@@ -1,3 +1,5 @@
+# Spec: docs/maya-core/spec/model-template.md
+# Image reference contract: docs/app/image-references.md
 # SPDX-License-Identifier: MIT
 """Clean-room per-model chat dialect plugins across all 6 in-scope Maya models.
 
@@ -195,6 +197,12 @@ VISION_IMAGE_MARKER = "<|maya_image|>"
 def _extract_image_item(item: Mapping[str, Any]) -> dict[str, Any] | None:
     """Normalize an OpenAI ``image_url`` or Anthropic ``image`` content block."""
     btype = str(item.get("type") or "").strip().lower()
+    if btype in ("image_url", "input_image") and "uuid" in item:
+        image_id = item["uuid"]
+        if not isinstance(image_id, str) or not image_id or len(image_id) > 256:
+            raise ValueError("image uuid must be a nonempty string of at most 256 characters")
+        source = _extract_image_item({k: v for k, v in item.items() if k != "uuid"})
+        return {**(source or {"kind": "reference"}), "uuid": image_id}
     if btype in ("image_url", "input_image"):
         raw_url = item.get("image_url")
         if isinstance(raw_url, Mapping):

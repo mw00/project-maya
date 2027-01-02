@@ -1,3 +1,4 @@
+# Spec: docs/maya-core/spec/packs.md
 # SPDX-License-Identifier: MIT
 # Spec: docs/maya-core/spec/packs.md
 """Installed package resource resolution and verification for MayaEngine (P1-D3)."""
@@ -65,6 +66,7 @@ REQUIRED_APP_PYTHON_MODULES: Tuple[str, ...] = (
     "serve/attach.py",
     "serve/engine_process.py",
     "serve/http_server.py",
+    "serve/image_refs.py",
     "serve/loop_guard.py",
     "serve/mcp.py",
     "serve/models_control.py",
