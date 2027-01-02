@@ -4724,9 +4724,22 @@ void q4g_ops_base::graph_launch(const q4_launch & l, int graph) {
         }
     }
 
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    // ROCm/clr on Windows WDDM dispatches single-stream captured graphs via flat AQL batches without
+    // an entry wait Marker for preceding async H2D copies or an exit ActiveSignal / system-scope L2
+    // flush for trailing >64 KiB SDMA D2H / peer copies (e.g. StepGraph::run_logits). Drain `s`
+    // across top-level GraphLaunch so opt-in HIP graphs execute with strict DMA ordering.
+    if (!in_cap) {
+        p_->use(l.dev);
+        Q4G_CTX(Q4G(StreamSynchronize)(s));
+    }
+#endif
     Q4G_CTX(Q4G(GraphLaunch)(x, s));
     if (!in_cap) {
         p_->use(l.dev);
+#if defined(_WIN32) && defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        Q4G_CTX(Q4G(StreamSynchronize)(s));
+#endif
         // A08: Track exact queues actually joined onto the replay stream; never clear failure bits of skipped queues.
         uint32_t joined_queues_mask = (1u << (unsigned) l.queue);
         for (int qi = 0; qi < q4_n_queues; ++qi) {

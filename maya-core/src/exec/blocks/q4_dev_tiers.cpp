@@ -694,10 +694,12 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
     }
 
 #if defined(_WIN32)
-    if (k.drop_mmap < 0 && n_dev > 0 && !any_integrated && dis[0].backend == "hip") {
-        wo.drop_mmap = true;
-    } else if (k.drop_mmap >= 0) {
-        wo.drop_mmap = (k.drop_mmap == 1);
+    if (n_dev > 0 && dis[0].backend == "hip") {
+        if (k.drop_mmap < 0 && !any_integrated) {
+            wo.drop_mmap = true;
+        } else if (k.drop_mmap >= 0) {
+            wo.drop_mmap = (k.drop_mmap == 1);
+        }
     }
 #endif
     // Pass 1: every expert in VRAM on its assigned device; measure per-device fixed and expert weight bytes.
