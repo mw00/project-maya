@@ -61,6 +61,7 @@ REQUIRED_APP_PYTHON_MODULES: Tuple[str, ...] = (
     "install/repo_identity.py",
     "resources/__init__.py",
     "serve/__init__.py",
+    "serve/cuda_checkpoint.py",
     # Spec: docs/maya-core/spec/web-ui.md
     "serve/attach.py",
     "serve/engine_process.py",

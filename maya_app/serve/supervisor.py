@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/web-ui.md
 """Clean-room engine lifecycle supervisor for ``maya_app.serve``.
 
 Coordinates engine startup, draining, shutdown, GPU memory release waiting,
@@ -18,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from .engine_process import EngineError, EngineProcess, EngineStartupError, ReadyHandshake
+from .engine_process import EngineBusyError, EngineError, EngineProcess, EngineStartupError, ReadyHandshake
 
 
 _PROGRESS_PATTERNS: tuple[tuple[re.Pattern[str], str, float], ...] = (
@@ -216,6 +217,14 @@ class AdmissionGate:
         with self._lock:
             self._frozen = True
 
+    def freeze_if_idle(self) -> bool:
+        """Never pulse the barrier closed over already admitted work."""
+        with self._lock:
+            if self._in_flight:
+                return False
+            self._frozen = True
+            return True
+
     def unfreeze(self) -> None:
         with self._lock:
             self._frozen = False
@@ -273,8 +282,15 @@ class EngineSupervisor:
         on_commit: Callable[[ModelRuntimeSpec, EngineProcess, Any, Any, ReadyHandshake | None], None] | None = None,
         drain_timeout: float = 15.0,
         gpu_release_timeout: float = 10.0,
+        enable_cuda_sleep: bool = False,
+        checkpoint_factory: Callable[[], Any] | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        self._enable_cuda_sleep = bool(enable_cuda_sleep)
+        self._checkpoint_factory = checkpoint_factory
+        self._checkpoint = None
+        self._checkpoint_owner = None
+        self._checkpoint_state = "unavailable"
         # N04: Dedicated leaf lock for live progress & status snapshots so stderr reader threads
         # calling update_progress_from_log() NEVER deadlock behind self._lock while engine.start() waits for READY!
         self._progress_lock = threading.Lock()
@@ -469,6 +485,13 @@ class EngineSupervisor:
             last_error=last_error,
             switch_count=switch_count,
         )
+        owner_error = self._checkpoint_owner_error(eng)
+        if st.phase in ("sleeping", "sleep_error") and (not running or owner_error):
+            st.phase = "sleep_error"
+            st.loaded = False
+            st.pid = None
+            st.detail = "checkpoint owner exited or changed; explicit unload/load required"
+            st.last_error = owner_error or "owner_exited"
         if not running and not st.loading and st.phase == "ready":
             # Engine exited unexpectedly (crash or external stop); keep HTTP server alive.
             st.loaded = False
@@ -611,9 +634,173 @@ class EngineSupervisor:
                 return False, f"engine reported model {reported_model!r} (canonical {canon_rep!r}), expected {spec.model_id!r} (canonical {canon_exp!r})"
         return True, ""
 
+    def _checkpoint_owner_error(self, engine: EngineProcess | None) -> str | None:
+        owner = self._checkpoint_owner
+        if owner is None:
+            return None
+        proc, generation = owner
+        if engine is None or engine._proc is not proc or engine.process_generation != generation:
+            return "owner_changed"
+        if proc.poll() is not None:
+            return "owner_exited"
+        return None
+
+    def _require_awake(self) -> None:
+        if self._enable_cuda_sleep and self._checkpoint_owner is not None:
+            proc, generation = self._checkpoint_owner
+            if proc.poll() is not None or self._engine._proc is not proc or self._engine.process_generation != generation:
+                # No retained state can be restored into a different child. Explicit
+                # unload/load is the recovery route; inference never silently reloads.
+                self._checkpoint_owner = None
+                self._set_checkpoint_state("owner_exited")
+                self._engine.resume_cuda_admissions()
+                self.admission_gate.unfreeze()
+                self._set_phase("unloaded", 0.0, "checkpoint owner exited", loading=False, loaded=False)
+            else:
+                raise EngineBusyError("wake the checkpointed engine before changing models")
+
+    def _set_checkpoint_state(self, value: str) -> None:
+        with self._progress_lock:
+            self._checkpoint_state = value
+
+    def sleep_status(self) -> dict[str, Any]:
+        # Never wait behind a potentially slow driver/lifecycle call. Read all
+        # transition fields together so a stale phase cannot mix with new state.
+        with self._progress_lock:
+            phase = self._status.phase
+            state = self._checkpoint_state
+            error = self._status.last_error
+            engine = self._engine
+        running = bool(engine is not None and engine.is_running)
+        pid = self._probe_pid(engine) if running else None
+        owner_error = self._checkpoint_owner_error(engine)
+        if phase in ("sleeping", "sleep_error") and (not running or owner_error):
+            phase, error = "sleep_error", owner_error or "owner_exited"
+            state, pid = error, None
+        return {"enabled": self._enable_cuda_sleep, "sleeping": phase == "sleeping" and running,
+                "state": state, "phase": phase, "pid": pid, "last_error": error}
+
+    def cuda_sleep(self, *, wake: bool = False) -> dict[str, Any]:
+        """Freeze admissions, reject busy work, checkpoint/restore the owned child.
+
+        Busy is non-destructive: requests (including queued slot waiters) finish
+        normally. Driver failures are reconciled from actual state; uncertain or
+        checkpointed state keeps both admission barriers closed for a later wake.
+        """
+        from .cuda_checkpoint import CheckpointError, CudaCheckpoint
+
+        if not self._enable_cuda_sleep:
+            raise CheckpointError("CUDA sleep is disabled")
+        if not self._lock.acquire(blocking=False):
+            raise EngineBusyError("engine lifecycle operation in progress")
+        gate_was_frozen = self.admission_gate.is_frozen
+        keep_frozen = gate_was_frozen
+        try:
+            if not self.admission_gate.freeze_if_idle():
+                raise EngineBusyError("active or queued requests")
+            try:
+                external_active = self._active_request_count() if self._active_request_count else 0
+            except Exception as exc:
+                raise CheckpointError("cannot verify idle engine") from exc
+            if external_active:
+                raise EngineBusyError("active requests")
+            engine = self._engine
+            if self._spec.effective_backend not in ("cuda", "cuda12", "cuda13"):
+                raise CheckpointError("CUDA sleep requires an explicit CUDA backend")
+            with engine.cuda_checkpoint_guard() as proc:
+                called_driver = False
+                running = True  # No checkpoint call yet: safe to reopen on setup failure.
+                try:
+                    if proc is None or proc.poll() is not None:
+                        # Nothing to checkpoint, and no CUDA call was attempted.
+                        self._checkpoint_owner = None
+                        self._set_checkpoint_state("owner_exited" if proc else "unloaded")
+                        raise CheckpointError("owned engine child is not running")
+                    # Popen identity + generation pins the child, not a remembered PID.
+                    owner = (proc, engine.process_generation)
+                    if self._checkpoint_owner is not None and owner != self._checkpoint_owner:
+                        running = False
+                        raise CheckpointError("checkpoint owner changed; unload and reload required")
+                    if self._checkpoint is None:
+                        factory = self._checkpoint_factory or CudaCheckpoint
+                        self._checkpoint = factory()
+                    driver = self._checkpoint
+                    pid = proc.pid
+                    def state():
+                        if proc.poll() is not None or engine._proc is not proc:
+                            raise CheckpointError("checkpoint owner exited")
+                        return driver.state(pid)
+                    # Even a failed first query leaves this child's CUDA state
+                    # unknown, so model load/unload must not bypass recovery.
+                    self._checkpoint_owner = owner
+                    called_driver = True
+                    running = False
+                    actual = state()
+                    self._set_phase("waking" if wake else "suspending", 0.0,
+                                    "restoring CUDA state" if wake else "checkpointing CUDA state",
+                                    loading=False, loaded=False)
+                    if wake:
+                        if actual == driver.CHECKPOINTED:
+                            state()  # Revalidate child identity immediately before mutation.
+                            driver.restore(pid)
+                            actual = state()
+                        if actual == driver.LOCKED:
+                            state()  # Revalidate child identity immediately before mutation.
+                            driver.unlock(pid)
+                    else:
+                        if actual == driver.RUNNING:
+                            state()  # Revalidate child identity immediately before mutation.
+                            driver.lock(pid)
+                            actual = state()
+                        if actual == driver.LOCKED:
+                            state()  # Revalidate child identity immediately before mutation.
+                            driver.checkpoint(pid)
+                    actual = state()
+                    self._set_checkpoint_state(driver.NAMES[actual])
+                    running = actual == driver.RUNNING
+                    expected = driver.RUNNING if wake else driver.CHECKPOINTED
+                    if actual != expected:
+                        raise CheckpointError("CUDA driver did not reach requested state")
+                    self._set_phase("ready" if running else "sleeping", 1.0,
+                                    "ready" if running else "CUDA state retained in host RAM",
+                                    loading=False, loaded=running)
+                    with self._progress_lock:
+                        self._status.last_error = None
+                except Exception as exc:
+                    if called_driver:
+                        # A failed lock/checkpoint can leave the driver LOCKED. Unlock
+                        # that state, but NEVER cold-load over a retained checkpoint.
+                        try:
+                            actual = state()
+                            if actual == driver.LOCKED:
+                                state()  # Revalidate child identity immediately before mutation.
+                                driver.unlock(pid)
+                                actual = state()
+                            self._set_checkpoint_state(driver.NAMES[actual])
+                            running = actual == driver.RUNNING
+                        except Exception:
+                            self._set_checkpoint_state("unknown")
+                            running = False
+                    live = bool(proc is not None and proc.poll() is None)
+                    self._set_phase(("ready" if live else "unloaded") if running else "sleep_error", 1.0 if running and live else 0.0,
+                                    "CUDA sleep/wake failed", loading=False, loaded=running and live,
+                                    last_error=str(exc))
+                    raise
+                finally:
+                    keep_frozen = not running
+                    if running:
+                        self._checkpoint_owner = None
+                        engine.resume_cuda_admissions()
+            return {"ok": True, **self.sleep_status()}
+        finally:
+            if not keep_frozen:
+                self.admission_gate.unfreeze()
+            self._lock.release()
+
     def ensure_started(self) -> ReadyHandshake | None:
         """Ensure the active engine is running and positively verified (used by ``--lazy-load`` and auto-recovery, P1-01)."""
         with self._lock:
+            self._require_awake()
             if self._engine is not None and self._engine.is_running:
                 if self._status.phase != "ready":
                     hs = self._engine.handshake
@@ -629,6 +816,9 @@ class EngineSupervisor:
     def unload(self) -> dict[str, Any]:
         """Freeze admission, drain active requests, stop the owned child, verify GPU release (A09/P1-01)."""
         with self._lock:
+            self._require_awake()
+            if self._enable_cuda_sleep and not self.admission_gate.freeze_if_idle():
+                raise EngineBusyError("active or queued requests")
             self.admission_gate.freeze()
             self._admissions_frozen = True
             try:
@@ -671,6 +861,7 @@ class EngineSupervisor:
         Lock hierarchy (R3-08): ``supervisor._lock`` ALWAYS precedes ``server._runtime_lock``.
         """
         with self._lock:
+            self._require_awake()
             if self._engine is not None and self._engine.is_running:
                 hs = self._handshake_with_engine_info(self._engine.handshake, self._engine)
                 ok_id, why = self._verify_identity(self._spec, hs, self._engine)
@@ -715,6 +906,9 @@ class EngineSupervisor:
         to the previous running model with equally strong identity verification.
         """
         with self._lock:
+            self._require_awake()
+            if self._enable_cuda_sleep and not self.admission_gate.freeze_if_idle():
+                raise EngineBusyError("active or queued requests")
             prev_spec = self._spec
             prev_engine = self._engine
             prev_was_running = bool(prev_engine is not None and prev_engine.is_running)

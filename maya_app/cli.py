@@ -2073,6 +2073,7 @@ def create_unified_runtime_server(
     explicit_dialect: Optional[str] = None,
     tokenizer_path: Optional[UnionPath] = None,
     lazy_load: bool = False,
+    enable_cuda_sleep: bool = False,
     enable_loop_guard: bool = True,
     enable_web_ui: bool = True,
     web_dir: Optional[UnionPath] = None,
@@ -2234,6 +2235,7 @@ def create_unified_runtime_server(
             library_file=paths.library_file,
             data_dir=paths.data_dir,
             lazy_load=bool(lazy_load or not has_model),
+            enable_cuda_sleep=enable_cuda_sleep,
             instance_token=instance_token,
             release_key=release_key,
             maya_version=eff_maya_version,
@@ -2439,7 +2441,7 @@ def build_plan(
         pt = list(decision.translation.passthrough)
         while pi < len(pt):
             tok = pt[pi]
-            if tok in ("--lazy-load", "--strict-scope", "--no-web-ui", "--no-loop-guard", "--no-auto-restart"):
+            if tok in ("--lazy-load", "--enable-cuda-sleep", "--strict-scope", "--no-web-ui", "--no-loop-guard", "--no-auto-restart"):
                 pi += 1
                 continue
             if tok == "--ready-timeout":
@@ -2693,6 +2695,7 @@ def _build_serve_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-auto-restart", action="store_true", help="Disable automatic engine restart on crash")
     ap.add_argument("--max-restarts", type=int, default=3, help="Maximum automatic engine restarts on crash")
     ap.add_argument("--ready-timeout", type=float, default=600.0, help="Engine READY stall timeout in seconds")
+    ap.add_argument("--enable-cuda-sleep", action="store_true", help="Enable Linux CUDA host-RAM checkpoint /sleep and /wake controls (off by default)")
     ap.add_argument("--lazy-load", action="store_true", help="Start HTTP server immediately and load model on first request (#1682)")
     ap.add_argument("--control-api-key", default=None, help="Separate API key authorizing control endpoints and control sessions (P0-S1)")
     return ap
@@ -2890,6 +2893,7 @@ def _cmd_serve(
             explicit_dialect=known.dialect,
             tokenizer_path=known.tokenizer,
             lazy_load=bool(known.lazy_load),
+            enable_cuda_sleep=bool(known.enable_cuda_sleep),
             enable_loop_guard=not known.no_loop_guard,
             enable_web_ui=not known.no_web_ui,
             web_dir=known.web_dir,

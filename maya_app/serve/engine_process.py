@@ -12,6 +12,7 @@ multiplexing, isolated per-slot cancellation, and crash/EOF recovery reporting.
 from __future__ import annotations
 
 import collections
+from contextlib import contextmanager
 import os
 import queue
 import subprocess
@@ -742,6 +743,8 @@ class EngineProcess:
         self._stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
 
         self._lifecycle_lock = threading.RLock()
+        self._cuda_sleep_blocked = False
+        self._pending_submissions = 0
         self._write_lock = threading.Lock()
         self._slot_lock = threading.Lock()
         self._slot_cond = threading.Condition(self._slot_lock)
@@ -830,6 +833,8 @@ class EngineProcess:
     def start(self) -> ReadyHandshake:
         """Spawn the engine subprocess and complete the ``INFO``/``READY`` handshake."""
         with self._lifecycle_lock:
+            if self._cuda_sleep_blocked:
+                raise EngineBusyError("engine suspended; wake before loading")
             if self.is_running and self.handshake is not None:
                 return self.handshake
 
@@ -1003,6 +1008,8 @@ class EngineProcess:
     def restart(self) -> ReadyHandshake:
         """Cleanly close any existing process and start a fresh one."""
         with self._lifecycle_lock:
+            if self._cuda_sleep_blocked:
+                raise EngineBusyError("engine suspended; wake before restarting")
             self.close()
             self.restart_count += 1
             hs = self.start()
@@ -1044,6 +1051,7 @@ class EngineProcess:
 
             self._cleanup_process_locked()
             self._started = False
+            self.resume_cuda_admissions()
 
     def _cleanup_process_locked(self) -> None:
         """Close all stdio handles and join background threads deterministically."""
@@ -1102,7 +1110,41 @@ class EngineProcess:
 
     # -- Request submission & slot control ----------------------------------
 
-    def generate(
+    @contextmanager
+    def cuda_checkpoint_guard(self):
+        """Pin child lifetime and atomically exclude active AND queued GEN operations.
+
+        Lock order: lifecycle -> slot. Never wait for a slot holding lifecycle.
+        The caller clears the barrier only after confirming driver RUNNING state.
+        """
+        with self._lifecycle_lock:
+            # Include commands already writing to the pipe before freezing CUDA.
+            with self._write_lock:
+                with self._slot_cond:
+                    if self._pending_submissions or self._slots_by_rid:
+                        raise EngineBusyError("active or queued engine operations")
+                    self._cuda_sleep_blocked = True
+                yield self._proc
+
+    def resume_cuda_admissions(self) -> None:
+        with self._slot_cond:
+            self._cuda_sleep_blocked = False
+            self._slot_cond.notify_all()
+
+    def generate(self, req: GenerationRequest, *, slot_timeout: float | None = 30.0) -> SlotHandle:
+        # Reserve BEFORE checking running/restarting or waiting for a native slot.
+        with self._slot_cond:
+            if self._cuda_sleep_blocked:
+                raise EngineBusyError("engine suspended; wake before inference")
+            self._pending_submissions += 1
+        try:
+            return self._generate_admitted(req, slot_timeout=slot_timeout)
+        finally:
+            with self._slot_cond:
+                self._pending_submissions -= 1
+                self._slot_cond.notify_all()
+
+    def _generate_admitted(
         self,
         req: GenerationRequest,
         *,
@@ -1345,6 +1387,8 @@ class EngineProcess:
 
     def _write_line(self, line: str, *, target: SlotHandle | None = None) -> bool:
         with self._write_lock:
+            if self._cuda_sleep_blocked and line != "QUIT":
+                raise EngineBusyError("engine suspended; native commands disabled")
             proc = self._proc
             # Recheck slot ownership and generation under the write lock that orders
             # GEN, STOP, and PAUSE. _resolve_handle releases _slot_lock before pipe I/O.

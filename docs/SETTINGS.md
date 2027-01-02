@@ -36,3 +36,11 @@ and [commands](FLAGS.md).
 For existing installs, see [migration and recovery](LEGACY_MODELS.md). The
 [v1.2.48 settings reference](https://github.com/mw00/MayaEngine/blob/v1.2.48/docs/SETTINGS.md)
 documents the old engine-specific variables.
+
+## CUDA sleep
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `--enable-cuda-sleep` / Python `enable_cuda_sleep` | `false` | Allow explicit same-GPU CUDA checkpoint and restore through authenticated controls. Requires a CUDA backend and driver support. |
+
+See [CUDA sleep](CUDA_SLEEP.md) for admission rules, memory requirements and recovery.
