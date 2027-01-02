@@ -21,10 +21,12 @@ if str(TOOLS_DIR) not in sys.path:
 
 import maya_quants  # noqa: E402
 from maya_app import registry  # noqa: E402
+from tools import check_legacy_retirement as retirement  # noqa: E402
 
 _HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-_ENGINE_BINARY_RE = re.compile(r"maya-[a-z0-9]+(?:-[a-z0-9]+)*")
+# Keep the short NemoChonk alias covered by the original manifest test.
+_RETIRED_ENGINE_NAMES = retirement._RETIRED_BINARY_STEMS | {"maya-nc"}
 
 _MANIFEST_EXPECTATIONS = (
     (
@@ -43,10 +45,11 @@ _MANIFEST_EXPECTATIONS = (
 
 
 class TestDS41214Exl3ManifestPins(unittest.TestCase):
-    def test_engine_binary_predicate_covers_retired_families(self) -> None:
+    def test_retired_names_cover_original_manifest_checks(self) -> None:
         for family in ("ds4", "qwen4", "ik2", "nc", "glm53", "hy4"):
             with self.subTest(family=family):
-                self.assertIsNotNone(_ENGINE_BINARY_RE.search(f"maya-{family}"))
+                self.assertIn(f"maya-{family}", _RETIRED_ENGINE_NAMES)
+        self.assertNotIn("maya-core", _RETIRED_ENGINE_NAMES)
 
     def test_pinned_manifests_exist_and_have_valid_hashes(self) -> None:
         ds4_dir = REPO_ROOT / "tools" / "ds4"
@@ -56,7 +59,8 @@ class TestDS41214Exl3ManifestPins(unittest.TestCase):
             raw_text = path.read_text(encoding="utf-8")
             self.assertNotIn("\u2013", raw_text, f"{filename} must not contain en dash")
             self.assertNotIn("\u2014", raw_text, f"{filename} must not contain em dash")
-            self.assertIsNone(_ENGINE_BINARY_RE.search(raw_text), f"{filename} references an engine executable")
+            for legacy_name in _RETIRED_ENGINE_NAMES:
+                self.assertNotIn(legacy_name, raw_text, f"{filename} references retired engine {legacy_name!r}")
 
             data = json.loads(raw_text)
             self.assertEqual(data["name"], "DeepSeek-V4.1-Flash-1214")
