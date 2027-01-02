@@ -24,7 +24,7 @@ from maya_app import registry  # noqa: E402
 
 _HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-_ENGINE_BINARY_RE = re.compile(r"maya-[a-z0-9]+(?:-[a-z0-9]+)*", re.IGNORECASE)
+_ENGINE_BINARY_RE = re.compile(r"maya-[a-z0-9]+(?:-[a-z0-9]+)*")
 
 _MANIFEST_EXPECTATIONS = (
     (
