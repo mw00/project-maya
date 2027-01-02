@@ -3,7 +3,7 @@
 ; Unified unique private staging, activation, ledger, checked uninstall, rollback, and 6-language UI (P0-D1 / R3-02 / 3A).
 
 #define MyAppName "MayaEngine"
-#define MyAppVersion "2.0.3"
+#define MyAppVersion "2.0.4"
 #define MyAppPublisher "MayaEngine Contributors"
 #define MyAppURL "https://github.com/mw00/MayaEngine"
 #define MyAppLauncher "bin\maya.cmd"
@@ -32,7 +32,7 @@ SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=yes
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
-VersionInfoVersion=2.0.3.0
+VersionInfoVersion=2.0.4.0
 VersionInfoProductName={#MyAppName}
 VersionInfoDescription=MayaEngine Zero-Terminal Installer
 

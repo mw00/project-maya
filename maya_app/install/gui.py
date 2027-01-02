@@ -62,7 +62,7 @@ from .hf_models import plan_download
 from .local_gguf import companion_kind, detect_quant, is_gguf, selected_files
 from .manager import InstallManager, ModelImportError, PendingTransactionError
 
-DEFAULT_WINDOW_TITLE: str = "MayaEngine v2.0.3 Setup"
+DEFAULT_WINDOW_TITLE: str = "MayaEngine v2.0.4 Setup"
 
 # Maya dark-violet theme tokens (strictly no green).
 THEME: Dict[str, str] = {
@@ -1679,7 +1679,7 @@ class MayaSetupWizard:
         header_top.pack(fill="x")
         tk.Label(
             header_top,
-            text="MayaEngine v2.0.3",
+            text="MayaEngine v2.0.4",
             font=("Segoe UI", 16, "bold"),
             fg=THEME["fg"],
             bg=THEME["surface"],
