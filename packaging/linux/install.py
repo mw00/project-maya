@@ -4,7 +4,7 @@
 
 Installs into ``~/.local/share/maya-engine`` (or ``--prefix``), writes:
   - ``~/.local/bin/maya`` and ``~/.local/bin/maya-gui`` (isolated ``-I -X utf8`` launchers)
-  - ``~/.local/share/applications/maya-engine.desktop`` (``Terminal=false``, quoted Exec)
+  - ``~/.local/share/applications/maya-engine.desktop`` (``Terminal=true``, quoted Exec)
   - ``~/.local/share/maya-engine/uninstall.py`` (ledger-verified ownership; preserves user models)
 
 Enforces ownership-checked file-by-file promotion (never clobbering unowned user files),
@@ -796,6 +796,8 @@ def _render_shim(*, app_dir: Path, data_dir: Path, python_exe: str, entry: str) 
     q_app = shlex.quote(str(app_dir))
     q_data = shlex.quote(str(data_dir))
     q_py = shlex.quote(str(python_exe))
+    runtime = app_dir.parent / "runtime" / "python"
+    tui_lib = runtime / "site-packages" if Path(python_exe) == runtime / "bin" / "python3" else app_dir
     py_boot = (
         "import os, sys\n"
         "from pathlib import Path\n"
@@ -862,6 +864,7 @@ def _render_shim(*, app_dir: Path, data_dir: Path, python_exe: str, entry: str) 
         "    for k in list(sys.modules):\n"
         "        if k == 'maya_app' or k.startswith('maya_app.'):\n"
         "            sys.modules.pop(k, None)\n"
+        f"sys.path.insert(1, {str(tui_lib / '_tui_deps')!r})\n"
         "dispatch_argv = (['--data-dir', eff_dd] + clean_argv) if cli_dd is not None else clean_argv\n"
         f"from maya_app.launch import {entry}\n"
         f"sys.exit({entry}(dispatch_argv))\n"
@@ -1163,6 +1166,10 @@ def install_maya_linux(
                 stage_pkg,
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.spec"),
             )
+            deps = payload_dir / "_tui_deps"
+            if deps.is_dir():
+                _assert_raw_path_no_symlinks(deps, label="terminal dependencies")
+                shutil.copytree(deps, stage_app_parent / "_tui_deps")
             shutil.copytree(
                 stage_pkg,
                 rollback_helper_pkg,
@@ -1354,10 +1361,10 @@ def install_maya_linux(
                     "Name=MayaEngine\n"
                     'Exec="@EXEC_PATH@" launch\n'
                     "Icon=@ICON_PATH@\n"
-                    "Terminal=false\n"
+                    "Terminal=true\n"
                     "Categories=Utility;Development;\n"
                 )
-            planned_desktop_txt = tpl.replace("@EXEC_PATH@", _desktop_exec_escape(str(maya_gui_bin))).replace(
+            planned_desktop_txt = tpl.replace("@EXEC_PATH@", _desktop_exec_escape(str(maya_bin))).replace(
                 "@ICON_PATH@", str(icon_dest if has_icon else "maya-engine")
             )
             planned_ext_hashes = {
@@ -1613,7 +1620,7 @@ def install_maya_linux(
                         raise
                     _save_file_undo_ledger()
 
-            # Write .desktop launcher (Terminal=false, quoted executable path) inside same rollback scope with A30 guard
+            # Write .desktop launcher (Terminal=true, quoted executable path) inside same rollback scope with A30 guard
             inst_desktop.mkdir(parents=True, exist_ok=True)
             _assert_raw_path_no_symlinks(desktop_file, label="desktop_file")
             exp_desk_sha = preflight_ext_state.get("desktop_file")
@@ -1628,10 +1635,10 @@ def install_maya_linux(
                     "Name=MayaEngine\n"
                     'Exec="@EXEC_PATH@" launch\n'
                     "Icon=@ICON_PATH@\n"
-                    "Terminal=false\n"
+                    "Terminal=true\n"
                     "Categories=Utility;Development;\n"
                 )
-            rendered_desktop = tpl.replace("@EXEC_PATH@", _desktop_exec_escape(str(maya_gui_bin))).replace(
+            rendered_desktop = tpl.replace("@EXEC_PATH@", _desktop_exec_escape(str(maya_bin))).replace(
                 "@ICON_PATH@", str(icon_dest if icon_dest.is_file() else "maya-engine")
             )
             planned_desk_sha = hashlib.sha256(rendered_desktop.encode("utf-8")).hexdigest()
@@ -1704,7 +1711,7 @@ def install_maya_linux(
 
             manifest = {
                 "schema": 4,
-                "version": "2.0.1",
+                "version": "2.0.3",
                 "platform": sys.platform,
                 "prefix": str(inst_prefix),
                 "data_dir": str(inst_data),
@@ -2001,7 +2008,7 @@ def install_maya_linux(
             if cleanup_permitted:
                 shutil.rmtree(backup_root, ignore_errors=True)
         # A04: Keep final progress callback strictly OUTSIDE the committed/rollback cleanup boundary!
-        _prog(1.0, "MayaEngine 2.0.1 installed cleanly.", key="linux.progDone")
+        _prog(1.0, "MayaEngine 2.0.3 installed cleanly.", key="linux.progDone")
         assert final_manifest is not None
         return final_manifest
     finally:
@@ -2327,7 +2334,7 @@ def run_gui_installer(
 
     frame = tk.Frame(root, bg="#11101a", padx=20, pady=18)
     frame.pack(fill="both", expand=True)
-    tk.Label(frame, text="MayaEngine 2.0.1", fg="#f3f1ff", bg="#11101a", font=("TkDefaultFont", 15, "bold")).pack(anchor="w")
+    tk.Label(frame, text="MayaEngine 2.0.3", fg="#f3f1ff", bg="#11101a", font=("TkDefaultFont", 15, "bold")).pack(anchor="w")
     tk.Label(frame, textvariable=status_var, fg="#c9c3e6", bg="#11101a", wraplength=490, justify="left").pack(anchor="w", pady=(10, 12))
     bar = ttk.Progressbar(frame, variable=prog_var, maximum=100.0, length=480)
     bar.pack(fill="x", pady=(0, 16))
@@ -2446,7 +2453,7 @@ _LINUX_FALLBACK_STRINGS: Dict[str, str] = {
     "setup.badLanguage": "Unsupported language. Choose one of {languages}.",
     "linux.missing": "Installer payload missing app/maya_app under {path}",
     "linux.unsigned": "Refusing to activate unsigned pre-staged release without signed_index.json or release-bundle.zip",
-    "linux.description": "MayaEngine v2.0.1 per-user Linux installer & uninstaller",
+    "linux.description": "MayaEngine v{version} per-user Linux installer & uninstaller",
     "linux.payload": "Extracted payload directory",
     "linux.prefix": "Install prefix (default: ~/.local/share/maya-engine)",
     "linux.bin": "Bin directory for maya shim (default: ~/.local/bin)",
@@ -2465,11 +2472,11 @@ _LINUX_FALLBACK_STRINGS: Dict[str, str] = {
     "linux.devKeyRequiresIsolated": "ERROR: --dev-public-key requires an isolated --data-dir outside the default live root.",
     "linux.removed.one": "MayaEngine uninstalled from {path} ({count} item removed).",
     "linux.removed.other": "MayaEngine uninstalled from {path} ({count} items removed).",
-    "linux.installed": "MayaEngine 2.0.1 installed cleanly to {path}",
+    "linux.installed": "MayaEngine 2.0.3 installed cleanly to {path}",
     "linux.cli": "CLI: {path}",
     "linux.desktop": "Desktop: {path}",
-    "linux.guiTitle": "MayaEngine 2.0.1 Installer",
-    "linux.guiReady": "Ready to install MayaEngine 2.0.1 per-user.",
+    "linux.guiTitle": "MayaEngine 2.0.3 Installer",
+    "linux.guiReady": "Ready to install MayaEngine 2.0.3 per-user.",
     "linux.guiLaunch": "Launch MayaEngine",
     "linux.guiRetry": "Retry",
     "linux.guiClose": "Close",
@@ -2481,7 +2488,7 @@ _LINUX_FALLBACK_STRINGS: Dict[str, str] = {
     "linux.progVerifyBundle": "Verifying and activating signed release bundle...",
     "linux.progActivateApp": "Activating MayaEngine application files...",
     "linux.progWriteLaunchers": "Writing isolated launchers and desktop entry...",
-    "linux.progDone": "MayaEngine 2.0.1 installed cleanly.",
+    "linux.progDone": "MayaEngine 2.0.3 installed cleanly.",
 }
 
 
@@ -2630,7 +2637,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(_linux_t(cat, "setup.badLanguage", languages=", ".join(_LINUX_SUPPORTED_LOCALES)), file=sys.stderr)
         return 2
 
-    ap = argparse.ArgumentParser(description=_linux_t(cat, "linux.description"))
+    version = os.environ.get("MAYA_INSTALLER_VERSION")
+    if not version:
+        source_version = Path(__file__).resolve().parents[2] / "VERSION"
+        version = source_version.read_text(encoding="utf-8").strip() if source_version.is_file() else "2.0.3"
+    # Older locale catalogs have a literal version in the success message.
+    cat["linux.installed"] = re.sub(r"^MayaEngine [0-9]+\.[0-9]+\.[0-9]+", "MayaEngine {version}",
+                                     cat["linux.installed"])
+    ap = argparse.ArgumentParser(description=_linux_t(cat, "linux.description", version=version))
     ap.add_argument("--lang", default=None, help=_linux_t(cat, "setup.langHelp"))
     ap.add_argument("--payload-dir", default=str(Path(__file__).resolve().parent), help=_linux_t(cat, "linux.payload"))
     ap.add_argument("--prefix", default=None, help=_linux_t(cat, "linux.prefix"))
@@ -2663,7 +2677,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if ns.gui and not _can_use_gui():
         print(_linux_t(cat, "linux.guiUnavailable"), file=sys.stderr)
         return 2
-    if not ns.headless and not ns.json_out and _can_use_gui():
+    if ns.gui and not ns.headless and not ns.json_out:
         return run_gui_installer(
             payload_dir=Path(ns.payload_dir),
             prefix=Path(ns.prefix) if ns.prefix else None,
@@ -2696,7 +2710,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if ns.json_out:
         print(json.dumps(res, indent=2, sort_keys=True))
     else:
-        print(_linux_t(cat, "linux.installed", path=res["prefix"]))
+        print(_linux_t(cat, "linux.installed", version=version, path=res["prefix"]))
         print("  " + _linux_t(cat, "linux.cli", path=res["maya_bin"]))
         print("  " + _linux_t(cat, "linux.desktop", path=res["desktop_file"]))
         if res.get("outer_ed25519_backend") or res.get("inner_ed25519_backend"):

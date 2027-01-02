@@ -158,6 +158,24 @@ class ImageHTTP(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_concurrent_first_binding_preserves_current_vision_geometry(self):
+        handler = object.__new__(MayaRequestHandler)
+        handler.server = self.server
+        handler._image_scope = 'anonymous:geometry-fixture'
+        red, blue = picture(b'\xff\0\0'), picture(b'\0\0\xff')
+        winner = base64.b64decode(blue.split(',')[1])
+        messages = [{'role': 'user', 'content': [
+            {'type': 'image_url', 'uuid': 'race', 'image_url': {'url': red}}]}]
+        counter = self.server.vision_counter
+        with patch.object(self.server.image_references, 'bind', return_value=winner), \
+             patch.object(counter, 'count_image_geometry', wraps=counter.count_image_geometry) as count:
+            _, images, _, _, _ = handler._prepare_multimodal_prompt(messages)
+        self.assertEqual(len(count.call_args_list), 2)
+        first, retry = count.call_args_list
+        self.assertEqual(retry.args[0], winner)
+        self.assertEqual(retry.kwargs['vision_spec'], first.kwargs['vision_spec'])
+        self.assertEqual(images[0][3], b'\0\0\xff')
+
     def test_register_then_reference_in_one_request(self):
         image = {'type': 'image_url', 'uuid': 'same', 'image_url': {'url': picture(b'\xff\0\0')}}
         reference = {'type': 'image_url', 'uuid': 'same', 'image_url': None}

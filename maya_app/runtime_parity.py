@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Spec: docs/maya-core/spec/packs.md
 """Shared-core runtime parity helpers for ``maya_app`` (H41g).
 
 Closes the 5 ``maya_app`` parity gaps plus GLM-5.3-Flash multi-Arc selection:
@@ -645,18 +646,23 @@ def export_sanitized_benchmark(
 
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}")
+    replaced = False
     try:
-        with tmp_path.open("wb") as fh:
+        fh = tmp_path.open("wb")
+        try:
             fh.write(raw)
             fh.flush()
             os.fsync(fh.fileno())
+        finally:
+            fh.close()
         os.replace(tmp_path, target)
-    except BaseException:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
-        raise
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return target
 
 
@@ -788,14 +794,31 @@ def build_sycl_env(
     Preserves explicit user overrides in ``base_env`` and NEVER overrides
     ``q4s_ctx.cpp``'s deliberate WSL2 ``UR_L0_USE_IMMEDIATE_COMMANDLISTS=0``
     default.
+
+    For zero-based contiguous GPU lists (``[0]``, ``[0, 1]``, ...), sets
+    ``ONEAPI_DEVICE_SELECTOR=level_zero:<idx_csv>``. For empty or non-zero-based /
+    non-contiguous subsets (e.g. ``[1]`` on an iGPU + discrete Arc host), uses
+    ``level_zero:gpu`` so ``maya-core --gpus ...`` indexes into the unfiltered
+    Level Zero GPU list without double-indexing.
     """
     existing = dict(base_env) if base_env is not None else {}
     sycl_prefixes = ("ONEAPI_", "SYCL_", "ZES_", "ZE_", "UR_", "IGC_", "NEOReadDebugKeys", "MAYA_")
     env = {k: v for k, v in existing.items() if k.startswith(sycl_prefixes)}
 
-    if "ONEAPI_DEVICE_SELECTOR" not in existing:
-        if selected_indices:
-            idx_csv = ",".join(str(int(i)) for i in selected_indices)
+    norm_indices: List[int] = []
+    for raw_idx in selected_indices:
+        if isinstance(raw_idx, bool):
+            raise ValueError(f"invalid GPU index: {raw_idx!r}")
+        idx = int(raw_idx)
+        if idx < 0:
+            raise ValueError(f"GPU index must be non-negative: {idx}")
+        if idx not in norm_indices:
+            norm_indices.append(idx)
+
+    existing_sel = str(existing.get("ONEAPI_DEVICE_SELECTOR") or "").strip()
+    if not existing_sel:
+        if norm_indices and norm_indices == list(range(len(norm_indices))):
+            idx_csv = ",".join(str(i) for i in norm_indices)
             env["ONEAPI_DEVICE_SELECTOR"] = f"level_zero:{idx_csv}"
         else:
             env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:gpu"

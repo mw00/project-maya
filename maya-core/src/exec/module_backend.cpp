@@ -301,10 +301,12 @@ public:
                 return;
             }
             if (bundle_.info.module_id == "ds4") {
+                const char *ds4_env = std::getenv("MAYA_DS4_EXPERT_PROFILE");
+                const bool explicit_ds4_env = (ds4_env != nullptr && ds4_env[0] != '\0');
                 const std::string ds4_prof =
                     maya::policy::find_ds4_expert_profile(opt.model_path, opt.profile_path);
                 if (!ds4_prof.empty()) {
-                    m.set_expert_profile(ds4_prof, /*is_auto=*/true);
+                    m.set_expert_profile(ds4_prof, /*is_auto=*/!explicit_ds4_env);
                 }
                 return;
             }
@@ -776,7 +778,8 @@ public:
                         if (opt.has_ram_cap) st.set_ram_budget_cap(opt.ram_cap_bytes);
                         const std::string &eff_kv = !nc_resolved_kv_fmt.empty() ? nc_resolved_kv_fmt : opt.kv_type;
                         if (!eff_kv.empty()) {
-                            st.set_kv_format(maya::kv::GpuStore::parse_format(eff_kv, opt.repeatable));
+                            st.set_kv_format(maya::kv::GpuStore::parse_format(eff_kv, opt.repeatable),
+                                             !opt.kv_is_default);
                         }
                         if (opt.kv_resident > 0u) st.set_kv_resident(opt.kv_resident);
                         if (!opt.kv_cold_dir.empty()) {
@@ -1336,7 +1339,8 @@ public:
                     if (opt.has_ram_cap) gpu_->set_ram_budget_cap(opt.ram_cap_bytes);
                     const std::string &eff_kv = !nc_resolved_kv_fmt.empty() ? nc_resolved_kv_fmt : opt.kv_type;
                     if (!eff_kv.empty()) {
-                        gpu_->set_kv_format(maya::kv::GpuStore::parse_format(eff_kv, opt.repeatable));
+                        gpu_->set_kv_format(maya::kv::GpuStore::parse_format(eff_kv, opt.repeatable),
+                                            !opt.kv_is_default);
                     }
                     if (opt.kv_resident > 0u) gpu_->set_kv_resident(opt.kv_resident);
                     if (!opt.kv_cold_dir.empty()) {
@@ -3878,18 +3882,10 @@ private:
         } else if (!stages_.empty()) {
             uint64_t v_exp = 0u, r_exp = 0u, d_exp = 0u;
             uint64_t v_b = 0u, r_b = 0u, dr_b = 0u, d_b = 0u;
+            uint64_t dup_v_b = 0u;
             std::vector<maya::e2e::gpu_model::tp_expert_placement> tp_ranks;
             tp_ranks.reserve(stages_.size());
-            bool any_ds4_exl3_tp = false;
             if (ds4_tp_active_ && !ds4_tp_groups_.empty()) {
-                for (const auto &st : stages_) {
-                    if (st->ds4_exl3_active()) {
-                        any_ds4_exl3_tp = true;
-                        break;
-                    }
-                }
-            }
-            if (any_ds4_exl3_tp) {
                 for (const auto &g : ds4_tp_groups_) {
                     if (g.rank_count == 0u) continue;
                     const auto &r0 = stages_[g.flat_begin];
@@ -3908,17 +3904,45 @@ private:
                             tp_ranks.push_back(st->tp_expert_stats());
                         }
                     } else {
+                        // DS4 GGUF TP (or non-sliced EXL3):
+                        // - Whole-layer sliced GGUF TP layers report shard_ranges via tp_expert_stats().
+                        // - Fallback pooled GGUF layers enforce per-rank ownership (expert_id % tp_degree == tp_rank),
+                        //   so each rank's trunk_expert_stats() counts only its unique owned experts (unowned_experts > 0).
+                        // - Guard against summing duplicated slots if any rank group is unpartitioned (unowned_experts == 0).
+                        bool group_partitioned = (g.rank_count <= 1u);
+                        std::vector<maya::exec::ExpertPoolStats> rank_ests;
+                        rank_ests.reserve(g.rank_count);
                         for (size_t r = 0; r < g.rank_count; ++r) {
                             const auto &st = stages_[g.flat_begin + r];
                             const auto est = st->trunk_expert_stats();
-                            v_exp += est.vram_experts;
-                            r_exp += est.ram_experts;
-                            d_exp += est.disk_experts;
-                            v_b   += est.vram_bytes;
-                            r_b   += est.ram_bytes;
-                            dr_b  += est.draft_ram_bytes;
-                            d_b   += est.disk_bytes;
+                            if (est.unowned_experts > 0u) group_partitioned = true;
+                            rank_ests.push_back(est);
                             tp_ranks.push_back(st->tp_expert_stats());
+                        }
+                        if (group_partitioned) {
+                            for (const auto &est : rank_ests) {
+                                v_exp += est.vram_experts;
+                                r_exp += est.ram_experts;
+                                d_exp += est.disk_experts;
+                                v_b   += est.vram_bytes;
+                                r_b   += est.ram_bytes;
+                                dr_b  += est.draft_ram_bytes;
+                                d_b   += est.disk_bytes;
+                            }
+                        } else if (!rank_ests.empty()) {
+                            // Unpartitioned replicated pool across TP ranks: count unique logical experts once
+                            // from rank 0 and track duplicated VRAM bytes in replica_bytes rather than summing slots.
+                            const auto &est0 = rank_ests[0];
+                            v_exp += est0.vram_experts;
+                            r_exp += est0.ram_experts;
+                            d_exp += est0.disk_experts;
+                            v_b   += est0.vram_bytes;
+                            r_b   += est0.ram_bytes;
+                            dr_b  += est0.draft_ram_bytes;
+                            d_b   += est0.disk_bytes;
+                            for (size_t r = 1; r < rank_ests.size(); ++r) {
+                                dup_v_b += rank_ests[r].vram_bytes;
+                            }
                         }
                     }
                 }
@@ -3938,11 +3962,11 @@ private:
             const tp_expert_aggregate agg = aggregate_tp_expert_placements(tp_ranks);
             info_.experts_tp_sharded       = agg.distinct_sharded_experts;
             info_.experts_tp_shard_bytes   = agg.shard_bytes;
-            info_.experts_tp_replica_bytes = agg.replica_bytes;
+            info_.experts_tp_replica_bytes = agg.replica_bytes + dup_v_b;
             info_.experts_vram             = v_exp + agg.distinct_sharded_experts;
             info_.experts_ram              = r_exp;
             info_.experts_disk             = d_exp;
-            info_.experts_vram_bytes       = v_b + agg.shard_bytes + agg.replica_bytes;
+            info_.experts_vram_bytes       = v_b + agg.shard_bytes + agg.replica_bytes + dup_v_b;
             info_.experts_ram_bytes        = r_b;
             info_.experts_draft_ram_bytes  = dr_b;
             info_.experts_file_bytes       = d_b;

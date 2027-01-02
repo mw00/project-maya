@@ -1620,6 +1620,10 @@ template <int NT, int TC, int LANES = 16> __global__ void Q4_LAUNCH_BOUNDS(NT) q
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hy4_argmax_val_entry(const q4a_hy4 a) {
     q4k_hy4_argmax_val_body<NT>(q4_item(), a);
 }
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hy4_dfly_conf_entry(const q4a_hy4 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hy4_dfly_conf_body<NT>(q4_item(), lds, a);
+}
 
 namespace {
 std::atomic<uint64_t> & q4g_hy4_splitk_counter() noexcept {
@@ -2124,6 +2128,7 @@ void q4g_hy4_ext(q4g_stream_t s, const q4a_hy4 & a, bool fast_mode, bool prompt_
                     case q4::T_Q8_0:    kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_Q8_0>; break;
                     case q4::T_Q4_K:    if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_Q4_K>; break;
                     case q4::T_Q6_K:    if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_Q6_K>; break;
+                    case q4::T_IQ4_XS:  if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_IQ4_XS>; break;
                     case q4::T_IQ1_S:   if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_IQ1_S>; break;
                     case q4::T_IQ2_XXS: if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_IQ2_XXS>; break;
                     case q4::T_IQ2_S:   if (k256) kf = &q4k_hy4_moe_gu_clamp_iq_fast_entry<NT, q4::T_IQ2_S>; break;
@@ -2373,6 +2378,19 @@ void q4g_hy4_ext(q4g_stream_t s, const q4a_hy4 & a, bool fast_mode, bool prompt_
                 throw q4::error("hy4_ext: argmax_val invalid args");
             }
             Q4_LAUNCH((&q4k_hy4_argmax_val_entry<NT>), dim3((unsigned) a.T), dim3(NT), 0u, s, a);
+            break;
+        }
+        case q4_hy4_dfly_conf: {
+            if (a.E <= 0 || !a.x || !a.out || (a.mode != 0 && a.mode != 1)) {
+                throw q4::error("hy4_ext: dfly_conf invalid args");
+            }
+            if (a.mode == 0 && !a.w) {
+                throw q4::error("hy4_ext: dfly_conf mode 0 requires w");
+            }
+            if (a.mode == 1 && !a.x2) {
+                throw q4::error("hy4_ext: dfly_conf mode 1 requires x2 (max_val)");
+            }
+            Q4_LAUNCH((&q4k_hy4_dfly_conf_entry<NT>), dim3(1u), dim3(NT), red_lds, s, a);
             break;
         }
         default:

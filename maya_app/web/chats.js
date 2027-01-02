@@ -1,463 +1,404 @@
 // SPDX-License-Identifier: MIT
 // Spec: docs/maya-core/spec/web-ui.md
+// maya_app/web/chats.js - the chats (kept in this browser), their folders and pins, and the chat itself: sending, an answer
+// streamed (and taken back up from the server after a reload or a dropped connection), stopping, editing, regenerating,
+// attachments, the context meter and the Markdown export.
+import {getSessionToken, hasControl, isDisconnected, onDisconnect, storeDel, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
+import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, prefsKey, promptDialog, toast} from "./state.js";
+import {mcpOn, refreshMetrics} from "./server.js";
 
-import {
-  authHeaders,
-  establishSession,
-  isDisconnected,
-  makeId,
-  onDisconnect,
-  readFileAsDataUrl,
-  readFileAsText,
-  requestJson,
-  storeDel,
-  storeGet,
-  storeKeys,
-  storeSet,
-} from "./lib.js";
-import { familyProfile, notify, pushToast, store } from "./state.js";
-import { resetLocaleToAuto, t } from "./i18n.js";
-import { refreshMetrics, refreshSavings } from "./server.js";
+// ------------------------------------------------------------------ the chats' list
+let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
+function saveFolders() { store.set("folders", S.folders); store.set("folders-open", S.folderOpen); }
+export const titleOf = (msgs) => {
+  const u = msgs.find((m) => m.role === "user" && (m.text || (m.files || []).length));
+  const t = u ? (u.text || (u.files || []).map((f) => f.name).join(", ")) : "";
+  return t.replace(/\s+/g, " ").trim().slice(0, 60) || "New chat";
+};
+export const chatTitle = (c) => c.title || (c.messages.length ? titleOf(c.messages) : "New chat");
+export function newChatObj() {
+  return {id: uid(), title: "", created: Date.now(), updated: Date.now(), messages: [], system: defaultSystem(), thinking: P.thinking,
+          thinkingFor: modelId()};
+}
+// the thinking level this chat asks for: its own (the box's speedometer), else the Settings default
+// the chat's own level - set under another model (a switch since), this model's default instead: a level does not
+// carry over; a chat from before levels were tied to a model takes the nearest this one has
+export const thinkingOf = (c = S.current) => {
+  if (!c || !c.thinking) return P.thinking;
+  const f = c.thinkingFor;
+  if (f && !f.startsWith("|") && S.health.model && f !== modelId()) return P.thinking;
+  return levelFor(c.thinking) || P.thinking;
+};
+// refusal ablation (the model's direction projected out, GEN ablate=1): the chat's own switch where the running model
+// has a direction loaded (/health's ablate.available), else the model's default (the Models page's); a chat's pick is
+// for the model it was made under (as its thinking level: it does not carry over to another model)
+export const ablateOf = (c = S.current) => {
+  const a = S.health.ablate || {};
+  if (!a.available) return null;                 // (no direction: the request leaves `ablate` out)
+  if (c && typeof c.ablate === "boolean" && c.ablateFor === modelId()) return c.ablate;
+  return !!a.default;
+};
+export function setAblate(on) {
+  const c = S.current;
+  if (!c) return;
+  c.ablate = !!on;
+  c.ablateFor = modelId();
+  if (c.messages.length) persist(c);
+  emit();
+}
+export function setThinking(level) {
+  const c = S.current;
+  c.thinking = level;
+  c.thinkingFor = modelId();
+  c.thinkingPicked = true;                        // (its user's own pick, not the default it started at: levelPicked)
+  if (c.messages.length) persist(c);
+  emit();
+  updateCtxMeter();
+}
+// the level a chat sends (thinkingOf) is its user's own pick - the speedometer's, or the Settings level they chose
+// (kept with their own chat settings) - not the model's own level it was only left at
+export const levelPicked = (c = S.current) => {
+  const level = thinkingOf(c);
+  return !!(c && c.thinkingPicked && c.thinking === level) ||
+    (level === P.thinking && (store.get(prefsKey(), {}) || {}).thinking != null);
+};
+// GLM-5.3 (while the server offers it a long thinking budget, /health's thinking_budget_max): a chat whose level its
+// user did not pick - the server keeps that budget for a Max asked for itself (the owner, 2026-11-07), so the request
+// says so (maya_level_default).  Every other model: never - its requests are as they were.
+export const levelLeftAtDefault = (c = S.current) => !!(S.health && S.health.thinking_budget_max) && !levelPicked(c);
 
-const DB_NAME = "maya-engine-chats";
-const DB_VERSION = 1;
-const DB_STORE = "chats";
-const FALLBACK_KEY = "chats-fallback";
-const STREAM_CKPT_PREFIX = "stream-ckpt.";
-
-let dbHandle = null;
-let dbUnavailable = false;
-const activeStreams = new Map();
-const pendingResumeChats = new Set();
-
-function waitCancellable(ms, signal) {
-  if (!signal) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+const slim = (c) => ({...c, messages: c.messages.map((m) => ({...m, images: (m.images || []).map((i) => ({name: i.name}))}))});
+export async function persist(c = S.current) {
+  if (!c || !c.messages.length) return;
+  if (!S.chats.includes(c)) S.chats.unshift(c);
+  const plain = JSON.parse(JSON.stringify(c));    // no transient fields (the streaming cache is not enumerable)
+  try {
+    if (dbBroken) throw new Error("no IndexedDB");
+    await db.put(plain);
+  } catch (e) {
+    dbBroken = true;
+    try { window.localStorage.setItem("maya.chats-fallback", JSON.stringify(S.chats.slice(0, 30).map(slim))); }
+    catch (e2) { /* full: the newest chats only next time */ }
   }
-  if (signal.aborted) {
-    return Promise.resolve();
-  }
-  return new Promise((resolve) => {
-    let settled = false;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
-
-function saveStreamCheckpoint(chatId, assistantMsg) {
-  if (!assistantMsg || !assistantMsg.jobId) return;
-  storeSet(STREAM_CKPT_PREFIX + chatId, {
-    msgId: assistantMsg.id,
-    jobId: assistantMsg.jobId,
-    cursor: Number(assistantMsg.cursor || 0),
-    content: String(assistantMsg.content || ""),
-    reasoning: String(assistantMsg.reasoning || ""),
-    tools: Array.isArray(assistantMsg.tools) ? assistantMsg.tools : [],
-    usage: assistantMsg.usage || null,
-    decodeTokS: assistantMsg.decodeTokS || null,
-    decodeEstimated: Boolean(assistantMsg.decodeEstimated),
-    finishReason: assistantMsg.finishReason || null,
-    error: assistantMsg.error || null,
-    notice: assistantMsg.notice || null,
-    authRequired: Boolean(assistantMsg.authRequired),
-    streamState: String(assistantMsg.streamState || (assistantMsg.streaming ? "streaming" : "interrupted")),
-    streaming: Boolean(assistantMsg.streaming),
-    updatedAt: Date.now(),
-  });
+export function saveChat(c = S.current) {
+  if (!c) return;
+  c.updated = Date.now();
+  if (!c.title || c.title === "New chat") c.title = titleOf(c.messages);
+  S.chats.sort((a, b) => b.updated - a.updated);
+  persist(c);
+  emit();
 }
-
-function clearStreamCheckpoint(chatId) {
-  storeDel(STREAM_CKPT_PREFIX + chatId);
-}
-
-onDisconnect(() => {
-  pendingResumeChats.clear();
-  for (const [chatId, entry] of activeStreams.entries()) {
-    if (!entry) continue;
-    entry.disconnected = true;
-    entry.resumeAfterExit = false;
-    if (entry.assistantMsg) {
-      saveStreamCheckpoint(chatId, {
-        ...entry.assistantMsg,
-        streamState: "interrupted",
-        streaming: false,
-      });
-    }
-    try {
-      entry.abort.abort();
-    } catch (_err) {
-      // Ignore abort errors.
-    }
-  }
-});
-
-if (typeof window !== "undefined") {
-  const flushCheckpoints = () => {
-    for (const [chatId, entry] of activeStreams.entries()) {
-      if (entry && entry.assistantMsg) {
-        saveStreamCheckpoint(chatId, entry.assistantMsg);
-      }
-    }
-  };
-  window.addEventListener("beforeunload", flushCheckpoints);
-  window.addEventListener("pagehide", flushCheckpoints);
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") flushCheckpoints();
-  });
-}
-
-function openChatDb() {
-  if (dbUnavailable || typeof window.indexedDB === "undefined") {
-    dbUnavailable = true;
-    return Promise.resolve(null);
-  }
-  if (dbHandle) return Promise.resolve(dbHandle);
-  return new Promise((resolve) => {
-    try {
-      const req = window.indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(DB_STORE)) {
-          db.createObjectStore(DB_STORE, { keyPath: "id" });
-        }
-      };
-      req.onsuccess = () => {
-        dbHandle = req.result;
-        resolve(dbHandle);
-      };
-      req.onerror = () => {
-        dbUnavailable = true;
-        resolve(null);
-      };
-    } catch (_err) {
-      dbUnavailable = true;
-      resolve(null);
-    }
-  });
-}
-
-function slimChat(chat) {
-  return {
-    ...chat,
-    messages: (chat.messages || []).map((m) => ({
-      ...m,
-      images: [],
-    })),
-  };
-}
-
-function persistFallback() {
-  storeSet(FALLBACK_KEY, store.chats.slice(0, 30).map(slimChat));
-}
-
-export async function saveChat(chat) {
-  chat.updatedAt = Date.now();
-  const db = await openChatDb();
-  if (!db) {
-    persistFallback();
-    return;
-  }
-  await new Promise((resolve) => {
-    try {
-      const tx = db.transaction(DB_STORE, "readwrite");
-      tx.objectStore(DB_STORE).put(chat);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => {
-        persistFallback();
-        resolve();
-      };
-    } catch (_err) {
-      persistFallback();
-      resolve();
-    }
-  });
-}
-
-async function removeChatFromDb(id) {
-  const db = await openChatDb();
-  if (!db) {
-    persistFallback();
-    return;
-  }
-  await new Promise((resolve) => {
-    try {
-      const tx = db.transaction(DB_STORE, "readwrite");
-      tx.objectStore(DB_STORE).delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    } catch (_err) {
-      resolve();
-    }
-  });
-}
-
 export async function loadChats() {
-  const db = await openChatDb();
-  let rows = [];
-  if (db) {
-    rows = await new Promise((resolve) => {
-      try {
-        const tx = db.transaction(DB_STORE, "readonly");
-        const req = tx.objectStore(DB_STORE).getAll();
-        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
-        req.onerror = () => resolve([]);
-      } catch (_err) {
-        resolve([]);
-      }
-    });
-  } else {
-    const cached = storeGet(FALLBACK_KEY, []);
-    rows = Array.isArray(cached) ? cached : [];
-  }
-  rows.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updatedAt || 0) - (a.updatedAt || 0));
-  store.chats = rows;
-  if (!store.activeChatId && rows.length) {
-    store.activeChatId = rows[0].id;
-  }
-  for (const chat of rows) {
-    const last = chat.messages?.at(-1);
-    const ckpt = storeGet(STREAM_CKPT_PREFIX + chat.id, null);
-    if (last && ckpt && ckpt.msgId === last.id && ckpt.jobId) {
-      if ((ckpt.cursor || 0) >= (last.cursor || 0)) {
-        last.jobId = ckpt.jobId;
-        last.cursor = ckpt.cursor;
-        last.content = ckpt.content;
-        last.reasoning = ckpt.reasoning;
-        if (Array.isArray(ckpt.tools)) last.tools = ckpt.tools;
-        if (ckpt.usage) last.usage = ckpt.usage;
-        last.decodeTokS = ckpt.decodeTokS || null;
-        last.decodeEstimated = Boolean(ckpt.decodeEstimated);
-        if (ckpt.finishReason) last.finishReason = ckpt.finishReason;
-        if (ckpt.error) last.error = ckpt.error;
-        if (ckpt.notice) last.notice = ckpt.notice;
-        if (ckpt.authRequired) last.authRequired = true;
-        if (ckpt.streamState) last.streamState = ckpt.streamState;
-        if (ckpt.streaming || ckpt.streamState === "interrupted") {
-          last.streaming = true;
-        }
-      }
-    }
-    const resumable = Boolean(last && (last.streaming || last.streamState === "interrupted"));
-    if (!resumable || activeStreams.has(chat.id)) continue;
-    if (last.jobId) {
-      if (isDisconnected()) {
-        last.streaming = false;
-        last.streamState = "interrupted";
-        continue;
-      }
-      last.streaming = true;
-      runStream(chat, last);
-    } else {
-      last.streaming = false;
-      last.streamState = "interrupted";
-      last.notice = t("chat.interrupted");
-      saveChat(chat);
+  let chats;
+  try { chats = await db.all(); }
+  catch (e) { dbBroken = true; chats = store.get("chats-fallback", []); }
+  if (!chats.length) {                            // the single chat of earlier versions becomes the first one
+    const old = store.get("chat", []);
+    if (old.length) {
+      const c = newChatObj();
+      c.messages = old;
+      c.title = titleOf(old);
+      chats.push(c);
+      S.chats = chats;
+      await persist(c);
     }
   }
-  notify();
-  return rows;
-}
-
-export function getActiveChat() {
-  return store.chats.find((c) => c.id === store.activeChatId) || null;
-}
-
-export function createChat(title = "") {
-  const model = (store.health && store.health.model) || "qwen4moe";
-  const prof = familyProfile(model);
-  const chat = {
-    id: makeId("chat"),
-    title: title || t("chat.new"),
-    pinned: false,
-    level: prof.defaultLevel,
-    levelTouched: false,
-    messages: [],
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-  };
-  store.chats = [chat, ...store.chats];
-  store.activeChatId = chat.id;
-  notify();
-  saveChat(chat);
-  return chat;
-}
-
-export function selectChat(chatId) {
-  store.activeChatId = chatId;
-  store.sidebarOpen = false;
-  notify();
-}
-
-export async function togglePinChat(chatId) {
-  const chat = store.chats.find((c) => c.id === chatId);
-  if (!chat) return;
-  chat.pinned = !chat.pinned;
-  store.chats = [...store.chats].sort(
-    (a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updatedAt || 0) - (a.updatedAt || 0)
-  );
-  notify();
-  await saveChat(chat);
-}
-
-export async function renameChat(chatId, nextTitle) {
-  const chat = store.chats.find((c) => c.id === chatId);
-  if (!chat) return;
-  const trimmed = String(nextTitle || "").trim();
-  if (!trimmed) return;
-  chat.title = trimmed.slice(0, 120);
-  notify();
-  await saveChat(chat);
-}
-
-export async function deleteChat(chatId) {
-  cancelStream(chatId);
-  store.chats = store.chats.filter((c) => c.id !== chatId);
-  if (store.activeChatId === chatId) {
-    store.activeChatId = store.chats.length ? store.chats[0].id : null;
+  try { localStorage.removeItem("maya.chat"); } catch (e) { /* ignore */ }
+  for (const c of chats) for (const m of c.messages) if (!m.id) m.id = uid();
+  for (const chat of chats) {
+    const reply = chat.messages.at(-1);
+    if (!reply?.pending) continue;
+    const ckpt = store.get("stream-ckpt." + chat.id, null);
+    if (ckpt?.id === reply.id && ckpt.job === reply.job && ckpt.cursor >= (reply.cursor || 0)) Object.assign(reply, ckpt);
   }
-  notify();
-  await removeChatFromDb(chatId);
+  chats.sort((a, b) => b.updated - a.updated);
+  S.chats = chats;
+  const want = store.get("current-chat", null);
+  S.current = chats.find((c) => c.id === want) || chats[0] || newChatObj();
+  emit();
 }
+export const chatById = (id) => S.chats.find((c) => c.id === id);
 
-export function setChatLevel(chatId, levelId) {
-  const chat = store.chats.find((c) => c.id === chatId);
-  if (!chat) return;
-  chat.level = levelId;
-  chat.levelTouched = true;
-  notify();
-  saveChat(chat);
+// an answer being written goes on in its own chat while another one is open (and shows again when its chat is)
+export function openChat(c) {
+  if (S.current === c) { S.view = "chat"; S.drawer = false; emit(); focusInput(); return; }
+  S.current = c;
+  store.set("current-chat", c.id);
+  if (c.folder && !S.folderOpen[c.folder]) { S.folderOpen = {...S.folderOpen, [c.folder]: true}; saveFolders(); }
+  cancelEdit();
+  S.view = "chat";
+  S.drawer = false;
+  S.ctx = {tokens: null, approx: false, why: ""};
+  emit();
+  scrollDown(true);
+  updateCtxMeter();
+  resumePending(true);
 }
-
-export async function prepareAttachments(fileList) {
-  const images = [];
-  const texts = [];
-  for (const file of Array.from(fileList || [])) {
-    if (file.type && file.type.startsWith("image/")) {
-      const dataUrl = await readFileAsDataUrl(file);
-      images.push({ name: file.name, type: file.type, url: dataUrl });
-    } else if (file.size <= 512 * 1024) {
-      const content = await readFileAsText(file);
-      texts.push({ name: file.name, content });
-    } else {
-      pushToast("warn", t("chat.skipped"), t("chat.limit", { file: file.name }));
-    }
+export function newChat() {
+  const c = S.current;
+  if (c && !c.messages.length && c.system === defaultSystem()) {
+    S.view = "chat"; S.drawer = false; emit(); focusInput(); return;
   }
-  return { images, texts };
+  openChat(newChatObj());
+  focusInput();
+}
+export async function deleteChat(c) {
+  if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  S.chats = S.chats.filter((x) => x !== c);
+  try { if (!dbBroken) await db.del(c.id); } catch (e) { /* ignore */ }
+  if (dbBroken) {
+    try { window.localStorage.setItem("maya.chats-fallback", JSON.stringify(S.chats.slice(0, 30).map(slim))); } catch (e) { /* ignore */ }
+  }
+  if (S.current === c) openChat(S.chats[0] || newChatObj());
+  focusInput();
+  emit();
+  toast("info", "Chat deleted", chatTitle(c), 6000, {label: "Undo", run: () => {
+    S.chats.push(c);
+    S.chats.sort((a, b) => b.updated - a.updated);
+    persist(c);
+    emit();
+  }});
+}
+export async function renameChat(c) {
+  const v = await promptDialog({title: "Rename this chat", label: "Name", value: chatTitle(c), okLabel: "Rename"});
+  if (v == null || !v.trim()) return;
+  c.title = v.trim().slice(0, 80);
+  persist(c);
+  emit();
+}
+export async function chatInstructions(c) {
+  const v = await promptDialog({title: "Instructions for this chat", label: "The model reads them before the chat",
+    value: c.system || "", placeholder: "e.g. Answer briefly. Write code in TypeScript.", multiline: true,
+    note: "Settings › Global instructions has the ones new chats start with."});
+  if (v == null) return;
+  c.system = v;
+  persist(c);
+  emit();
+  updateCtxMeter();
+  toast("success", "Instructions saved", v.trim() ? "The next answer reads them first." : "This chat has none now.");
+}
+export function pinChat(c, on) {
+  c.pinned = on || undefined;
+  persist(c);
+  emit();
 }
 
-function buildWireMessages(chat, extraUserMsg = null) {
+// ------------------------------------------------------------------ folders ({id, name}, in this browser)
+export async function newFolder(c = null) {
+  const name = await promptDialog({title: "New folder", label: "Name", placeholder: "e.g. Maya engine", okLabel: "Create"});
+  if (name == null || !name.trim()) return null;
+  const f = {id: uid(), name: name.trim().slice(0, 60)};
+  S.folders = [...S.folders, f];
+  S.folderOpen = {...S.folderOpen, [f.id]: true};
+  saveFolders();
+  if (c) moveToFolder(c, f.id);
+  emit();
+  return f;
+}
+export function moveToFolder(c, id) {
+  c.folder = id || undefined;
+  if (id) S.folderOpen = {...S.folderOpen, [id]: true};
+  saveFolders();
+  persist(c);
+  emit();
+}
+export function toggleFolder(id) {
+  S.folderOpen = {...S.folderOpen, [id]: !S.folderOpen[id]};
+  saveFolders();
+  emit();
+}
+export async function renameFolder(f) {
+  const v = await promptDialog({title: "Rename the folder", label: "Name", value: f.name, okLabel: "Rename"});
+  if (v == null || !v.trim()) return;
+  f.name = v.trim().slice(0, 60);
+  S.folders = [...S.folders];
+  saveFolders();
+  emit();
+}
+export async function deleteFolder(f) {
+  const inIt = S.chats.filter((c) => c.folder === f.id);
+  const ok = await confirmDialog(`Delete the folder “${f.name}”?`,
+    inIt.length ? `<p>Its ${inIt.length} chat${inIt.length > 1 ? "s stay" : " stays"}: they move back to the list.</p>`
+                : "<p>It is empty.</p>", "Delete folder", true);
+  if (!ok) return;
+  for (const c of inIt) { c.folder = undefined; persist(c); }
+  S.folders = S.folders.filter((x) => x !== f);
+  delete S.folderOpen[f.id];
+  saveFolders();
+  emit();
+}
+
+// ------------------------------------------------------------------ the chat as the API sends it
+// a file's text in the message, fenced with more backticks than it contains itself
+function fileBlock(f) {
+  const longest = Math.max(2, ...(f.text.match(/`+/g) || []).map((s) => s.length));
+  const fence = "`".repeat(longest + 1);
+  return `File: ${f.name}\n${fence}\n${f.text}\n${fence}`;
+}
+export function userText(m) {
+  const files = (m.files || []).filter((f) => f.text != null);
+  return [m.text, ...files.map(fileBlock)].filter((s) => s).join("\n\n");
+}
+// `light`: pictures as placeholders (the context meter's count needs only where they are)
+export function apiMessages(chat, msgs = chat.messages, light = false) {
   const out = [];
-  const sys = (store.sampling.system_prompt || "").trim();
-  if (sys) {
-    out.push({ role: "system", content: sys });
-  }
-  const list = extraUserMsg ? [...(chat.messages || []), extraUserMsg] : (chat.messages || []);
-  for (const msg of list) {
-    if (msg.role === "user" && msg.images && msg.images.length) {
-      const parts = [];
-      if (msg.content) {
-        parts.push({ type: "text", text: msg.content });
-      }
-      for (const img of msg.images) {
-        parts.push({ type: "image_url", image_url: { url: img.url } });
-      }
-      out.push({ role: "user", content: parts });
-    } else {
-      out.push({ role: msg.role, content: msg.content || "" });
+  if (chat.system && chat.system.trim()) out.push({role: "system", content: chat.system.trim()});
+  for (const m of msgs) {
+    if (m.role === "user") {
+      const imgs = (m.images || []).filter((i) => i.url);
+      const text = userText(m);
+      out.push({role: "user", content: imgs.length ? [{type: "text", text},
+        ...imgs.map((i) => i.kind === "video" ? {type: "video_url", video_url: {url: i.url}}
+                                              : {type: "image_url", image_url: {url: i.url}})] : text});
+    } else if (!m.error) {
+      out.push(...assistantMessages(m));
     }
   }
   return out;
 }
+// An answer that used MCP tools goes back as the model wrote it: per round the text before the calls, the calls and their
+// results (as the model read them), then the rest - so the next question can build on what the tools found.
+// A model whose template keeps past thinking (the server's `history_thinking`: Qwen4) gets each answer's reasoning back
+// too, as `reasoning_content` - the conversation then reads exactly as the model wrote it, so the next message goes on
+// from where the engine is instead of reading the whole answer again (and it is the template's own default rendering).
+function assistantMessages(m) {
+  const reasoning = S.health && S.health.history_thinking && m.reasoning ? m.reasoning : "";
+  const think = (s) => s.trim() ? {reasoning_content: s} : {};
+  const ran = (m.tools || []).filter((t) => t.round != null && t.result != null && t.state !== "skipped");
+  // (an answer stopped before its text - while the model thought - goes back empty: without it the model reads two
+  //  questions in a row and answers the one that was stopped)
+  if (!ran.length) return m.text ? [{role: "assistant", content: m.text, ...think(reasoning)}] : m.stopped ? [{role: "assistant", content: ""}] : [];
+  const out = [];
+  let pos = 0, rpos = 0;
+  for (const r of [...new Set(ran.map((t) => t.round))]) {
+    const calls = ran.filter((t) => t.round === r);
+    const at = Math.min(Math.max(pos, calls[0].at || 0), m.text.length);
+    const rat = Math.min(Math.max(rpos, calls[0].rat || 0), reasoning.length);
+    out.push({role: "assistant", content: m.text.slice(pos, at).trim(), ...think(reasoning.slice(rpos, rat)),
+              tool_calls: calls.map((t) => ({id: t.id, type: "function", function: {name: t.name, arguments: typeof t.arguments === "string" ? t.arguments : JSON.stringify(t.arguments || {})}}))});
+    for (const t of calls) out.push({role: "tool", tool_call_id: t.id, content: t.result});
+    pos = at;
+    rpos = rat;
+  }
+  const rest = m.text.slice(pos).trim();
+  if (rest) out.push({role: "assistant", content: rest, ...think(reasoning.slice(rpos))});
+  return out;
+}
 
-function buildRequestBody(chat, wireMessages, forTokenCount = false) {
-  const model = (store.health && store.health.model) || "qwen4moe";
-  const prof = familyProfile(model);
-  const lvl = prof.levels.find((x) => x.id === chat.level) || prof.levels.find((x) => x.id === prof.defaultLevel);
-  const s = store.sampling;
-  const body = {
-    model,
-    messages: wireMessages,
-    temperature: Number(s.temperature),
-    top_p: Number(s.top_p),
-    max_tokens: Math.max(1, Math.round(Number(s.max_tokens) || 4096)),
-    enable_thinking: Boolean(lvl && lvl.enableThinking),
-    reasoning_effort: lvl ? lvl.effort : "high",
-  };
-  if (Number(s.top_k) > 0) body.top_k = Math.round(Number(s.top_k));
-  if (Number(s.min_p) > 0) body.min_p = Number(s.min_p);
-  if (Number(s.repetition_penalty) && Number(s.repetition_penalty) !== 1) {
-    body.repetition_penalty = Number(s.repetition_penalty);
+// ------------------------------------------------------------------ the context meter
+// How much of the model's context this chat takes: while an answer is written, the request's own prompt tokens plus the
+// tokens written so far (the server's live count); otherwise the chat with what is being typed, counted by the server with
+// the model's own template and tokenizer (POST /api/tokens).  "≈" only when a count can't be exact.
+let ctxKey = null, ctxTimer = null, ctxSeq = 0;
+function draftChat() {
+  const c = S.current, base = S.editIndex != null ? c.messages.slice(0, S.editIndex) : c.messages;
+  const text = S.draft.trim();
+  if (!text && !S.attachments.length) return base;
+  return [...base, {role: "user", text, images: S.attachments.filter((a) => a.kind !== "file"),
+                    files: S.attachments.filter((a) => a.kind === "file")}];
+}
+export function estimateTokens(msgs, c = S.current) {   // an older server without /api/tokens: about 3.5 characters a token
+  let chars = (c.system || "").length;
+  for (const m of msgs) chars += m.role === "user" ? userText(m).length : (m.text || "").length;
+  return Math.round(chars / 3.5) + 8 * msgs.length;
+}
+// while an answer is written in the open chat: the server's live count (every poll)
+export function liveCtx() {
+  if (!S.busy || S.busy.chat !== S.current) return null;
+  const live = S.metrics?.live?.requests?.find((r) => r.id === S.busy.msg.requestId);
+  if (!live || live.prompt_tokens == null) return null;
+  return {tokens: live.prompt_tokens + (live.generated || 0), approx: false, why: "This request"};
+}
+export function updateCtxMeter() {
+  clearTimeout(ctxTimer);
+  if (liveCtx() || !getSessionToken()) return;
+  const msgs = draftChat();
+  if (!msgs.length) { ctxKey = null; S.ctx = {tokens: null, approx: false, why: ""}; emit(); return; }
+  ctxTimer = setTimeout(async () => {
+    const c = S.current;
+    const body = {messages: apiMessages(c, msgs, true), reasoning_effort: thinkingOf(c)};
+    body.maya_mcp = !!mcpOn();
+    const key = JSON.stringify(body);
+    if (key === ctxKey && S.ctx.tokens != null) return;
+    const seq = ++ctxSeq;
+    let tokens = null, approx = false;
+    try {
+      const j = await api("api/tokens", {method: "POST", body});
+      tokens = j.tokens;
+      approx = !!j.approximate;
+    } catch (e) {
+      tokens = estimateTokens(msgs);
+      approx = true;
+    }
+    if (seq !== ctxSeq || liveCtx()) return;      // typed on, or an answer started meanwhile
+    ctxKey = key;
+    S.ctx = {tokens, approx, why: "This chat"};
+    emit();
+  }, 400);
+}
+// what the meter shows now: {tokens, approx, why, max, pct, level, title} or null
+export function ctxMeter() {
+  const max = S.health.max_context, c = liveCtx() || S.ctx;
+  if (!max || c.tokens == null) return null;
+  const pct = Math.min(100, (100 * c.tokens) / max);
+  return {...c, max, pct, level: pct >= 95 ? "danger" : pct >= 80 ? "warn" : "",
+          title: `${c.why}: ${fmt(c.tokens)} of the ${fmt(max)}-token context (${fmt(pct, pct < 10 ? 1 : 0)}%)` +
+                 (c.approx ? " - approximate (images count once they are read)" : "") +
+                 (pct >= 95 ? ". Nearly full: start a new chat, or raise the context size in Settings." : "")};
+}
+
+// ------------------------------------------------------------------ the view's hooks (the message list registers them)
+export const painters = new Map();     // a message -> repaint its answer (while it streams)
+export const chatView = {el: null, follow: true, held: false, lastTop: 0, onJump: null};
+export function scrollDown(force) {
+  const s = chatView.el;
+  if (force) { chatView.follow = true; chatView.held = false; }
+  if (!s) return;
+  if (chatView.follow && !chatView.held) { s.scrollTop = s.scrollHeight; chatView.lastTop = s.scrollTop; }
+  if (chatView.onJump) chatView.onJump();
+}
+export const focusInput = () => setTimeout(() => { const t = globalThis.document?.getElementById("composer-input"); if (t && !coarse()) t.focus(); }, 0);
+
+// ------------------------------------------------------------------ an answer, streamed
+const TOOL_ROUND_SEP = "\n\n";
+// a tool event from the stream (the `maya_mcp` field of a chunk)
+function onTool(m, x) {
+  x = {...x, event: x.phase || x.event};
+  if (x.event === "limit") { m.limit = x.max_rounds; return; }
+  m.tools = m.tools || [];
+  let t = m.tools.find((y) => y.id === x.id);
+  if (!t) { t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
+  if (x.event === "call") {
+    Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
+  } else if (x.event === "result") {
+    const result = x.content ?? x.text ?? x.error ?? "";
+    Object.assign(t, {result, ok: x.ok, chars: x.chars ?? result.length, truncated: x.truncated, ms: x.duration_ms ?? x.ms,
+                      state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
   }
-  if (Number(s.frequency_penalty)) body.frequency_penalty = Number(s.frequency_penalty);
-  if (Number(s.presence_penalty)) body.presence_penalty = Number(s.presence_penalty);
-  if (String(s.seed || "").trim() !== "") body.seed = Math.round(Number(s.seed));
-  if (store.thinkBudget && store.thinkBudget.budget != null) {
-    body.thinking_budget = Number(store.thinkBudget.budget);
-  }
-  if (store.mcpEnabled && store.health && store.health.mcp_tools) {
-    body.maya_mcp = true;
-  } else {
-    body.maya_mcp = false;
-  }
-  if (!forTokenCount) {
-    body.stream = true;
-    body.stream_options = { include_usage: true };
-    body.maya_resume = true;
-    if (!chat.levelTouched && chat.level === prof.defaultLevel) {
-      body.maya_level_default = true;
+}
+function answerMeta(m, n, secs) {
+  const parts = [];
+  if (n) {
+    const t = m.timings || {};
+    const r = t.predicted_per_second || (secs > 0.25 ? n / secs : null);
+    parts.push(`${fmt(n)} tokens${r ? ` · ${fmt(r, 1)} tok/s` : ""}`);
+    if (t.prompt_n != null && t.prompt_ms) {
+      parts.push(`read ${fmt(t.prompt_n)} new prompt tokens in ${fmt(t.prompt_ms / 1000, 1)} s` +
+                 (t.cache_n ? ` (${fmt(t.cache_n)} reused)` : ""));
     }
   }
-  return body;
+  if (m.stopped) parts.push("stopped");
+  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
+  if (ran) parts.push(`${ran} tool call${ran > 1 ? "s" : ""}`);
+  if (m.limit) parts.push(`stopped at the limit of ${m.limit} tool rounds (mcp.max_rounds)`);
+  const s = parts.join(" · ");   // ("Stopped", not "stopped", when nothing comes before it: a stop has no usage)
+  return s && s[0].toUpperCase() + s.slice(1);
 }
-
-export async function estimateChatTokens(chat, draftText, draftImages = []) {
-  if (!chat && !draftText && !draftImages.length) {
-    store.tokenPreview = null;
-    notify();
-    return null;
-  }
-  const baseChat = chat || { messages: [], level: "on" };
-  const extra = (draftText || draftImages.length)
-    ? { role: "user", content: draftText || "", images: draftImages }
-    : null;
-  const wireMessages = buildWireMessages(baseChat, extra);
-  if (!wireMessages.length) {
-    store.tokenPreview = null;
-    notify();
-    return null;
-  }
-  try {
-    const res = await requestJson("api/tokens", {
-      method: "POST",
-      body: buildRequestBody(baseChat, wireMessages, true),
-    });
-    store.tokenPreview = res;
-    notify();
-    return res;
-  } catch (_err) {
-    return null;
-  }
-}
-
-function recordToolEvent(assistantMsg, evt) {
-  if (!Array.isArray(assistantMsg.tools)) {
-    assistantMsg.tools = [];
-  }
-  assistantMsg.tools = [...assistantMsg.tools, evt];
-}
-
+// when the page was last shown: a phone's page wakes with its Wi-Fi still coming back, so the reconnecting's 10
+// minutes count from the moment the page is seen again, not from before the screen slept
+let shownAt = Date.now();
+globalThis.document?.addEventListener("visibilitychange", () => { if (!document.hidden) shownAt = Date.now(); });
 // Monitor request IDs and resumable job IDs are independent. Never use aggregate
 // throughput or a previous request's speed as the speed of an individual reply.
 function trackDecode(msg, timing, frame) {
@@ -475,8 +416,8 @@ function trackDecode(msg, timing, frame) {
     timing.first ??= now;
     timing.last = now;
     timing.pieces += 1;
-    const row = timing.requestId && store.metrics?.live?.requests?.find((r) => r.id === timing.requestId);
-    if (!store.metricsError && row?.state === "generating" && row.generated > 1 &&
+    const row = timing.requestId && S.metrics?.live?.requests?.find((r) => r.id === timing.requestId);
+    if (!S.metricsError && row?.state === "generating" && row.generated > 1 &&
         Number.isFinite(row.tok_s) && row.tok_s > 0) {
       msg.decodeTokS = row.tok_s;
       msg.decodeEstimated = false;
@@ -499,467 +440,450 @@ function trackDecode(msg, timing, frame) {
 }
 
 async function refreshDecodeRate(chat, msg, timing) {
-  const metrics = await refreshMetrics();
-  if (msg.streamState !== "completed" || store.metricsError || !msg.usage ||
-      !store.chats.includes(chat) || !chat.messages.includes(msg)) return;
+  const metrics = await refreshMetrics().catch(() => null);
+  if (msg.streamState !== "completed" || S.metricsError || !msg.usage ||
+      !S.chats.includes(chat) || !chat.messages.includes(msg)) return;
   const history = metrics?.requests || [];
   const row = timing.requestId && history.find((item) => item.id === timing.requestId);
   if (row && row.output_tokens === msg.usage.completion_tokens && row.prompt_tokens === msg.usage.prompt_tokens &&
       Number.isFinite(row.decode_tok_s) && row.decode_tok_s > 0) {
     msg.decodeTokS = row.decode_tok_s;
     msg.decodeEstimated = false;
-    notify();
-    await saveChat(chat);
+    emit();
+    await persist(chat);
   }
 }
 
-function applyChunk(assistantMsg, parsed) {
-  if (parsed.maya_job_id) {
-    assistantMsg.jobId = parsed.maya_job_id;
+const pendingResumeChats = new Set();
+onDisconnect(() => {
+  pendingResumeChats.clear();
+  if (S.busy) {
+    S.busy.disconnect = true;
+    S.busy.resumeAfterExit = false;
+    S.busy.controller.abort();
   }
-  if (parsed.maya_mcp) {
-    recordToolEvent(assistantMsg, parsed.maya_mcp);
-  }
-  if (parsed.error && parsed.error.message) {
-    assistantMsg.error = parsed.error.message;
-  }
-  if (parsed.usage) {
-    assistantMsg.usage = parsed.usage;
-  }
-  const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : null;
-  if (!choice) return;
-  const delta = choice.delta || {};
-  if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
-    assistantMsg.reasoning = (assistantMsg.reasoning || "") + delta.reasoning_content;
-  }
-  if (typeof delta.content === "string" && delta.content) {
-    assistantMsg.content = (assistantMsg.content || "") + delta.content;
-  }
-  if (Array.isArray(delta.tool_calls)) {
-    for (const tc of delta.tool_calls) {
-      recordToolEvent(assistantMsg, {
-        phase: "tool_call",
-        id: tc.id || "",
-        name: tc.function ? tc.function.name : "",
-        arguments: tc.function ? tc.function.arguments : "",
-      });
-    }
-  }
-  if (choice.finish_reason) {
-    assistantMsg.finishReason = choice.finish_reason;
-  }
+});
+function waitCancellable(ms, signal) {
+  return new Promise((resolve) => {
+    const go = () => {
+      globalThis.document?.removeEventListener("visibilitychange", go);
+      signal.removeEventListener("abort", go);
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(go, ms);
+    signal.addEventListener("abort", go);
+    globalThis.document?.addEventListener("visibilitychange", go);
+    if (signal.aborted) go();
+  });
 }
+function checkpoint(chat, assistantMsg) {
+  store.set("stream-ckpt." + chat.id, {
+    id: assistantMsg.id, cursor: assistantMsg.cursor, job: assistantMsg.job,
+    text: assistantMsg.text, reasoning: assistantMsg.reasoning, tools: assistantMsg.tools,
+    usage: assistantMsg.usage, requestId: assistantMsg.requestId,
+    finishReason: assistantMsg.finishReason || null, decodeTokS: assistantMsg.decodeTokS,
+    decodeEstimated: assistantMsg.decodeEstimated,
+  });
+}
+function clearNotice(assistantMsg) {
+  assistantMsg.notice = null;
+}
+const setHint = (t) => { S.hint = t || ""; emit(); };
 
-async function consumeSseStream(response, onPayload, signal) {
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
+// One answer, streamed: a new one (POST), or - after a page reload - the one still running on the server (resumeJob)
+export async function answer(resumeJob = null) {
+  const chat = S.current, messages = chat.messages;
+  let m;
+  if (resumeJob) {
+    m = messages[messages.length - 1];
+    if (!m.cursor) Object.assign(m, {text: "", reasoning: "", tools: []});
+    clearNotice(m);
+    delete m.error;
+    delete m.lost;
+  } else {
+    m = {id: uid(), role: "assistant", text: "", reasoning: "", time: Date.now()};
+    messages.push(m);
+  }
+  const controller = new AbortController();
+  const timing = {pieces: 0, replay: !!resumeJob, requestId: m.requestId};
+  delete m.lastCheckpoint;
+  m.streaming = true;
+  m.streamState = "streaming";
+  S.busy = {controller, msg: m, chat, job: resumeJob || undefined};
+  emit();
+  scrollDown(true);
 
-  while (true) {
-    if (signal && signal.aborted) {
-      reader.cancel().catch(() => {});
-      break;
+  let body = null;
+  if (!resumeJob) {
+    body = {model: S.health.model, messages: apiMessages(chat, messages.slice(0, -1)), stream: true, reasoning_effort: thinkingOf(chat)};
+    if (P.temperature > 0) {
+      // (top-k and min-p go even when off - 0: no top-k cut, no min-p - else the run config's or the shared ones applied
+      //  while the page said "off")
+      Object.assign(body, {temperature: +P.temperature, top_p: +P.top_p, top_k: Math.max(0, +P.top_k || 0),
+                           min_p: Math.max(0, +P.min_p || 0)});
+    } else {
+      body.temperature = 0;
     }
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let boundary = buffer.indexOf("\n\n");
-    while (boundary !== -1) {
-      const frame = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary + 2);
-      for (const rawLine of frame.split("\n")) {
-        const line = rawLine.trim();
-        if (!line.startsWith("data:")) continue;
+    // the penalties the user set (blank: none sent - no model has any as a standard)
+    for (const k of PENALTIES) if (P[k] !== "" && P[k] != null && Number.isFinite(+P[k])) body[k] = +P[k];
+    if (P.seed) body.seed = +P.seed;
+    if (P.max) body.max_tokens = +P.max;
+    const abl = ablateOf(chat);                    // (only with a direction loaded: else the body as before)
+    if (abl !== null) body.ablate = abl;
+    body.stream_options = {include_usage: true};
+    body.maya_mcp = !!mcpOn();           // this server may run MCP tools for it
+    // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
+    // the page reconnects to it by id and carries on from the last chunk it read (maya_resume)
+    body.maya_resume = true;
+    if (levelLeftAtDefault(chat)) body.maya_level_default = true;   // (GLM-5.3: not its user's own Max)
+  }
+  let firstAt = null, thinkStart = null, usage = m.usage, pending = false, lastPaint = 0, jobId = resumeJob, nRecv = m.cursor || 0, finished = false;
+  let ended = false;                               // a repaint queued while streaming must not land after the end
+  let keep = false;                                // given up on the connection, not the answer: its id stays for later
+  const paint = () => {
+    pending = false;
+    if (ended || chat !== S.current) return;
+    const f = painters.get(m);
+    if (!f) return;
+    lastPaint = performance.now();
+    f();
+    scrollDown();
+  };
+  const schedule = () => {                         // a long answer repaints at most ten times a second
+    if (pending) return;
+    pending = true;
+    const wait = m.text.length > 20000 ? Math.max(0, 100 - (performance.now() - lastPaint)) : 0;
+    setTimeout(() => (globalThis.requestAnimationFrame || setTimeout)(paint), wait);
+  };
+  const consume = async (r) => {
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;              // ": keep-alive" comments while a long prompt is read
         const data = line.slice(5).trim();
-        if (data === "[DONE]") {
-          return true;
+        if (data === "[DONE]") { finished = true; return; }
+        let j;
+        try { j = JSON.parse(data); } catch (e) { continue; }
+        m.cursor = ++nRecv;
+        trackDecode(m, timing, j);
+        m.requestId = timing.requestId;
+        m.finishReason = j.choices?.[0]?.finish_reason || m.finishReason;
+        if (j.error) { finished = true; throw new Error(j.error.message || "the engine reported an error"); }
+        if (j.usage) m.usage = usage = j.usage;
+        if (j.timings) m.timings = j.timings;
+        if (j.maya_mcp) { onTool(m, j.maya_mcp); emit(); }
+        const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
+        const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
+        if (d.reasoning_content) {
+          if (!firstAt) firstAt = performance.now();
+          if (!thinkStart) thinkStart = performance.now();
+          if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += TOOL_ROUND_SEP;
+          m.reasoning += d.reasoning_content;
         }
-        onPayload(JSON.parse(data));
+        if (d.content) {
+          if (!firstAt) firstAt = performance.now();
+          if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
+          if (lastTool && m.text && lastTool.at === m.text.length) m.text += TOOL_ROUND_SEP;
+          m.text += d.content;
+        }
+        if (m.job && (j.usage || m.finishReason || m.lastCheckpoint == null || performance.now() - m.lastCheckpoint >= 500)) {
+          m.lastCheckpoint = performance.now();
+          checkpoint(chat, m);
+        }
+        schedule();
       }
-      boundary = buffer.indexOf("\n\n");
     }
-  }
-  return false;
-}
-
-export function isChatStreaming(chatId) {
-  return activeStreams.has(chatId);
-}
-
-export function cancelStream(chatId) {
-  pendingResumeChats.delete(chatId);
-  const entry = activeStreams.get(chatId);
-  if (!entry || entry.stopped) return;
-  entry.stopped = true;
-  entry.resumeAfterExit = false;
-  // Keep the initial request alive until its job ID arrives so Stop reaches the engine.
-  if (entry.jobId) {
-    entry.abort.abort();
-    stopJob(entry.jobId);
-  }
-  notify();
-}
-
-function stopJob(id) {
-  requestJson("v1/maya/cancel", { method: "POST", body: { id } })
-    .catch((err) => pushToast("warn", t("chat.cancelUnknown"), err.message));
-}
-
-export async function sendMessage(chat, text, attachments = { images: [], texts: [] }) {
-  const target = chat || createChat();
-  if (isChatStreaming(target.id)) return;
-  const parts = [];
-  if (text && text.trim()) parts.push(text.trim());
-  for (const tf of (attachments.texts || [])) {
-    parts.push("```" + tf.name + "\n" + tf.content + "\n```");
-  }
-  const combined = parts.join("\n\n");
-  if (!combined && !(attachments.images && attachments.images.length)) {
-    return;
-  }
-
-  if (target.messages.length === 0 && combined) {
-    target.title = combined.replace(/\s+/g, " ").slice(0, 60);
-  }
-
-  const userMsg = {
-    id: makeId("msg"),
-    role: "user",
-    content: combined,
-    images: attachments.images || [],
-    createdAt: Date.now(),
   };
-  const assistantMsg = {
-    id: makeId("msg"),
-    role: "assistant",
-    content: "",
-    reasoning: "",
-    tools: [],
-    streaming: true,
-    decodeTokS: null,
-    createdAt: Date.now(),
-  };
-
-  target.messages = [...target.messages, userMsg];
-  const wireMessages = buildWireMessages(target);
-  const body = buildRequestBody(target, wireMessages, false);
-  target.messages = [...target.messages, assistantMsg];
-  return runStream(target, assistantMsg, body);
-}
-
-export function resumePendingStreams() {
-  if (isDisconnected()) return 0;
-  let resumed = 0;
-  for (const chat of store.chats) {
-    const last = chat.messages?.at(-1);
-    if (!last || last.role !== "assistant" || !last.jobId) continue;
-    const existing = activeStreams.get(chat.id);
-    if (existing) {
-      // A26: If an earlier disconnected/interrupted stream task is still unwinding
-      // (for example during its retry backoff), mark it to schedule exactly ONE
-      // resume as soon as it releases its activeStreams entry.
-      if (!existing.stopped && (existing.disconnected || last.streamState === "interrupted" || last.authRequired)) {
-        existing.resumeAfterExit = true;
-        pendingResumeChats.add(chat.id);
-        try {
-          existing.abort.abort();
-        } catch (_err) {
-          // Ignore abort errors.
+  // reconnect to the running answer by id (every 2 s, at once when the page is shown again); only the server's "no such
+  // answer" ends it for good - after 10 minutes without reaching the server the page stops trying but keeps the id, so
+  // coming back to it (or a reload) takes the answer up again
+  const follow = async (gone) => {
+    timing.replay = true;
+    let t0 = Date.now();
+    setHint(resumeJob ? "Taking the answer back up…" : "Connection lost - reconnecting to the answer…");
+    for (;;) {
+      if (controller.signal.aborted) throw new DOMException("stopped", "AbortError");
+      try {
+        const r2 = await fetch(`v1/maya/stream?id=${encodeURIComponent(jobId)}&from=${nRecv}`,
+                               {headers: headers(false), signal: controller.signal});
+        if ([401, 403, 404].includes(r2.status)) throw gone;
+        if (r2.ok) {
+          setHint("");
+          t0 = Date.now();                         // (it reached the answer: the 10 minutes count from here again)
+          await consume(r2);
+          if (finished) return;
         }
-        resumed += 1;
+      } catch (e2) {
+        if (e2.name === "AbortError" || e2 === gone || finished) throw e2;
+        /* still offline: try again */
       }
+      // (checked after a try, not before one: a page woken from a long sleep tries once before it gives up)
+      if (Date.now() - Math.max(t0, shownAt) > 600000) { keep = true; throw gone; }
+      await waitCancellable(2000, controller.signal);
+    }
+  };
+  const failed = async (r) => {
+    let msg = `HTTP ${r.status}`;
+    try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
+    if (r.status === 401) msg = "This server needs an API key: add it in Settings › Connect your tools.";
+    return new Error(msg);
+  };
+  try {
+    if (resumeJob) {
+      await follow(new Error("This answer was cut off when the page was reloaded, and the server no longer has it."));
+    } else {
+      const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
+                                                     signal: controller.signal});
+      if (!r.ok) throw await failed(r);
+      jobId = r.headers.get("X-Maya-Job-Id");
+      if (jobId) {
+        S.busy.job = m.job = jobId;
+        m.pending = true;
+        saveChat(chat);
+      }
+      try {
+        await consume(r);
+        if (!finished) throw new Error("the connection closed early");
+      } catch (e) {
+        if (e.name === "AbortError" || finished || !jobId) throw e;
+        await follow(e);
+      }
+    }
+  } catch (e) {
+    if (S.busy.disconnect) {
+      keep = !!m.job;
+      m.notice = "Disconnected. Connect again to resume.";
+    } else if (e.name === "AbortError") m.stopped = true;
+    else if (keep) {
+      m.notice = `The connection to the answer was lost (${e.message || e}). Come back to this page or reload it to take ` +
+                "the answer up again - it runs to its end on the server, which keeps it for a day.";
+      toast("error", "Connection lost", m.notice, 6000);
+    } else { m.error = e.message || String(e); toast("error", "The request failed", m.error, 6000); }
+  }
+  if (S.hint && !S.reload) S.hint = "";
+  if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
+  if (m.finishReason === "length") m.notice = "The answer reached its token limit.";
+  if (m.finishReason === "cancelled") m.stopped = true;
+  const n = usage ? usage.completion_tokens : null;
+  if (usage) m.usage = {...usage, prompt: usage.prompt_tokens, completion: usage.completion_tokens,
+                        cached: (usage.prompt_tokens_details || {}).cached_tokens || 0};
+  for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
+  m.meta = answerMeta(m, n, firstAt ? (performance.now() - firstAt) / 1000 : 0);
+  if (keep) m.lost = true;                         // (pending and its id stay: resumePending(true) takes it up later)
+  else { delete m.pending; delete m.job; delete m.lost; }
+  if (m._md) m._md = null;
+  ended = true;
+  m.streaming = false;
+  m.streamState = keep ? "pending" : m.error ? "failed" : m.stopped || !finished ? "cancelled" : "completed";
+  if (keep) checkpoint(chat, m);
+  else storeDel("stream-ckpt." + chat.id);
+  const resumeAfterExit = S.busy.resumeAfterExit && pendingResumeChats.delete(chat.id);
+  S.busy = null;
+  saveChat(chat);
+  emit();
+  if (chat === S.current) { scrollDown(); updateCtxMeter(); }
+  if (m.streamState === "completed") void refreshDecodeRate(chat, m, timing);
+  queueMicrotask(() => resumePending(resumeAfterExit));
+}
+export function resumePendingStreams() {
+  if (S.busy?.disconnect) {
+    S.busy.resumeAfterExit = true;
+    pendingResumeChats.add(S.busy.chat.id);
+  } else resumePending(true);
+}
+// after a reload: an answer the page was streaming when it went away is taken back up from the server; one whose
+// connection was given up on (lost) only when the reader comes back - a reload, its chat opened, the page shown again
+export function resumePending(again = false) {
+  if (!S.current || isDisconnected() || !getSessionToken()) return;
+  const ms = S.current.messages, m = ms[ms.length - 1];
+  if (!S.busy && m && m.role === "assistant" && m.pending && m.job && (again || !m.lost)) answer(m.job);
+}
+globalThis.document?.addEventListener("visibilitychange", () => { if (!document.hidden) resumePending(true); });
+if (typeof globalThis.addEventListener === "function")              // the network back (a phone off Wi-Fi a while)
+  globalThis.addEventListener("online", () => resumePending(true));
+
+// Programmatic chat entry points share the composer and the same resumable stream.
+export const createChat = newChatObj;
+export async function sendMessage(chat, text) {
+  if (S.busy) return;
+  S.current = chat;
+  S.draft = text;
+  await send();
+}
+export async function send() {
+  const text = S.draft.trim();
+  if (!getSessionToken()) { S.settings = "connect"; emit(); return; }
+  if (S.reload) { toast("info", "The model is reloading", "Send it once the new context size is loaded."); return; }
+  if ((!text && !S.attachments.length) || S.busy) return;
+  const c = S.current;
+  if (S.editIndex != null) c.messages.splice(S.editIndex);       // the edited message and every answer after it
+  c.messages.push({id: uid(), role: "user", text, images: S.attachments.filter((a) => a.kind !== "file"),
+                   files: S.attachments.filter((a) => a.kind === "file"), time: Date.now()});
+  S.editIndex = null;
+  S.attachments = [];
+  S.draft = "";
+  S.view = "chat";
+  saveChat(c);
+  store.set("current-chat", c.id);
+  focusInput();
+  await answer();
+}
+export function regenerate() {
+  const ms = S.current.messages;
+  if (S.busy || S.reload) return;
+  while (ms.length && ms[ms.length - 1].role === "assistant") ms.pop();
+  if (!ms.length) return;
+  answer();
+}
+export function editMessage(i) {
+  if (S.busy) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  const m = S.current.messages[i];
+  S.editIndex = i;
+  S.draft = m.text || "";
+  S.attachments = [...(m.images || []).filter((a) => a.url).map((a) => ({...a, kind: a.kind === "video" ? "video" : "image"})),
+                   ...(m.files || []).filter((f) => f.text != null).map((f) => ({...f, kind: "file"}))];
+  emit();
+  focusInput();
+  updateCtxMeter();
+}
+export function cancelEdit(clear = true) {
+  if (S.editIndex == null) return;
+  S.editIndex = null;
+  if (clear) { S.draft = ""; S.attachments = []; }
+  emit();
+  updateCtxMeter();
+}
+export function stopAnswer() {
+  const b = S.busy;
+  if (!b) return;
+  // the server runs a dropped answer on, so Stop says so explicitly (then the stream ends with it)
+  if (b.job) fetch("v1/maya/cancel", {method: "POST", headers: headers(true), body: JSON.stringify({id: b.job})}).catch(() => {});
+  b.controller.abort();
+}
+
+// ------------------------------------------------------------------ attachments: the + menu, a drop, a pasted picture, any file
+const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;
+// the server says how big a text file the context holds (health.max_text_file: about 4 bytes a token); 512 KB before it did
+const textLimit = () => S.health.max_text_file || 512 * 1024;
+const sizeLabel = (n) => n >= 1048576 ? `${(n / 1048576).toFixed(n >= 10485760 ? 0 : 1)} MB` : `${Math.round(n / 1024)} KB`;
+function isTextFile(f) {
+  return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||
+         TEXT_EXT.test(f.name) || /(^|[\\/])(makefile|dockerfile|readme|license)$/i.test(f.name);
+}
+// Everything else goes to the server (POST /attach, serve/attach.py), which reads what the browser cannot: a PDF's text
+// (or a scanned one's pages as pictures, for a model that reads them), Word / Excel / PowerPoint / OpenDocument / EPUB /
+// RTF text, a text file of any name and encoding - and says plainly what it does not read (#837).
+const ATTACH_MAX = 64 * 1048576;   // the server's cap (attach.MAX_BYTES in serve/attach.py), checked here before the read
+const VIDEO_MAX = 100 * 1048576;   // a video goes in the request as a data URL: the server's request cap is 256 MB
+const attached = (a) => { S.attachments = [...S.attachments, a]; emit(); updateCtxMeter(); };
+function asDataUrl(f, kind) {
+  const r = new FileReader();
+  r.onload = () => attached({kind, name: f.name || `pasted ${kind}`, url: r.result});
+  r.onerror = () => toast("error", "The file could not be read", `${f.name}: ${r.error ? r.error.message : "the browser could not open it"}.`);
+  r.readAsDataURL(f);
+}
+export function addFiles(files) {
+  for (const f of files) {
+    if (f.type.startsWith("image/")) {
+      // (a model with no vision tower at all - GLM-5.3, the server's text_only - has no setting that turns images on)
+      if (!S.health.images && S.health.text_only) { toast("warn", "Text only", `${f.name}: this model reads text only - it has no vision tower to read pictures.`); continue; }
+      if (!S.health.images) { toast("warn", "Images are off", "This model runs without images: Models › Engine settings turns them on when it can."); continue; }
+      if (f.size > 20e6) { toast("warn", "Picture too large", `${f.name} is over 20 MB.`); continue; }
+      asDataUrl(f, "image");
       continue;
     }
-    if (last.streamState === "interrupted" || last.authRequired) {
-      pendingResumeChats.delete(chat.id);
-      last.streaming = true;
-      last.authRequired = false;
-      last.notice = null;
-      runStream(chat, last);
-      resumed += 1;
+    if (f.type.startsWith("video/")) {
+      if (!S.health.videos) {
+        toast("warn", "Videos are not read here", S.health.images ? `${f.name}: this model reads pictures, not videos.`
+          : S.health.text_only ? `${f.name}: this model reads text only - it has no vision tower.`
+          : `${f.name}: this model runs without images or videos (Models › Engine settings turns images on when it can).`);
+        continue;
+      }
+      if (f.size > VIDEO_MAX) { toast("warn", "Video too large", `${f.name} is over ${sizeLabel(VIDEO_MAX)}.`); continue; }
+      asDataUrl(f, "video");
+      continue;
     }
+    if (!isTextFile(f)) { addViaServer(f); continue; }
+    if (f.size > textLimit()) {
+      const ctx = S.health.max_context;
+      toast("warn", "File too large", `${f.name} (${sizeLabel(f.size)}) is over the limit for this model's ${ctx ? ctxfmt(ctx) + "-token " : ""}context ` +
+        `(${sizeLabel(textLimit())}).${ctx ? " A larger context size in Settings raises it; or attach a part of the file." : ""}`);
+      continue;
+    }
+    const r = new FileReader();
+    r.onload = () => {
+      const text = String(r.result);
+      // a text name on a file that is not UTF-8 text (UTF-16, Latin-1, a binary): the server knows more encodings and
+      // says what it is
+      if (text.includes("\u0000") || text.includes("\ufffd")) { addViaServer(f); return; }
+      attached({kind: "file", name: f.name, text});
+    };
+    r.readAsText(f);
   }
-  if (resumed > 0) notify();
-  return resumed;
 }
-
-async function runStream(target, assistantMsg, body = null) {
-  const abort = new AbortController();
-  const timing = { first: null, last: null, pieces: 0, replay: !body };
-  const state = {
-    abort,
-    jobId: assistantMsg.jobId,
-    stopped: false,
-    disconnected: false,
-    resumeAfterExit: false,
-    assistantMsg,
-  };
-  activeStreams.set(target.id, state);
-  assistantMsg.streamState = "streaming";
-  assistantMsg.notice = null;
-  assistantMsg.authRequired = false;
-  notify();
-
-  // Keep the replay position on the same record as the text it describes.
-  const onChunk = (parsed) => {
-    // Successful live/replayed frame clears any transient reconnect notice while preserving genuine model errors (R3-10).
-    assistantMsg.notice = null;
-    assistantMsg.authRequired = false;
-    applyChunk(assistantMsg, parsed);
-    trackDecode(assistantMsg, timing, parsed);
-    assistantMsg.cursor = (assistantMsg.cursor || 0) + 1;
-    if (!state.jobId && assistantMsg.jobId) {
-      state.jobId = assistantMsg.jobId;
-    }
-    // Synchronously checkpoint cursor + text + finishReason together so page refresh resumes accurately (R3-10).
-    saveStreamCheckpoint(target.id, assistantMsg);
-    if (assistantMsg.cursor === 1 || assistantMsg.cursor % 8 === 0) {
-      saveChat(target);
-    }
-    notify();
-  };
-
-  let terminalReached = false;
-  let renewedAuth = false;
+// one file read by the server: its text arrives as an ordinary text part, a scanned PDF's pages as pictures for the
+// vision path like any attached image; the toast says what came of it, and anything unreadable says why
+export async function addViaServer(f) {
+  if (f.size > ATTACH_MAX) { toast("warn", "File too large", `${f.name} is over ${sizeLabel(ATTACH_MAX)}.`); return; }
+  let j;
   try {
-    let response;
-    if (body) {
-      await saveChat(target);
-      if (state.stopped || state.disconnected) return;
-      response = await fetch("v1/chat/completions", {
-        method: "POST",
-        headers: authHeaders(true),
-        body: JSON.stringify(body),
-        signal: abort.signal,
-        credentials: "same-origin",
-      });
-      if ((response.status === 401 || response.status === 403) && !renewedAuth && !isDisconnected() && !state.disconnected) {
-        renewedAuth = true;
-        try {
-          await establishSession("");
-        } catch (_renewErr) {
-          const authErr = new Error(t("chat.authExpired"));
-          authErr.authRequired = true;
-          throw authErr;
-        }
-        if (isDisconnected() || state.disconnected) return;
-        response = await fetch("v1/chat/completions", {
-          method: "POST",
-          headers: authHeaders(true),
-          body: JSON.stringify(body),
-          signal: abort.signal,
-          credentials: "same-origin",
-        });
-      }
-      if (response.status === 401 || response.status === 403) {
-        const authErr = new Error(t("chat.authExpired"));
-        authErr.authRequired = true;
-        throw authErr;
-      }
-      if (!response.ok) {
-        const error = await response.json().catch(() => null);
-        const reqErr = new Error(error?.error?.message || "HTTP " + response.status);
-        reqErr.terminal = true;
-        throw reqErr;
-      }
-      state.jobId = response.headers.get("X-Maya-Job-Id");
-      if (state.stopped) {
-        if (state.jobId) stopJob(state.jobId);
-        abort.abort();
-        return;
-      }
-      if (state.jobId) {
-        assistantMsg.jobId = state.jobId;
-        saveStreamCheckpoint(target.id, assistantMsg);
-        await saveChat(target);
-      }
-    }
-
-    // A network failure may reject read() or end the response without a final frame.
-    for (let attempt = 0; !state.stopped && !state.disconnected; attempt += 1) {
-      try {
-        if (!response) {
-          timing.replay = true;
-          assistantMsg.decodeTokS = null;
-          if (isDisconnected() || state.disconnected) {
-            state.disconnected = true;
-            break;
-          }
-          response = await fetch(
-            "v1/maya/stream?id=" + encodeURIComponent(state.jobId) + "&from=" + (assistantMsg.cursor || 0),
-            { headers: authHeaders(), signal: abort.signal, credentials: "same-origin" }
-          );
-          if ((response.status === 401 || response.status === 403) && !renewedAuth && !isDisconnected() && !state.disconnected) {
-            renewedAuth = true;
-            try {
-              await establishSession("");
-            } catch (_renewErr) {
-              const authErr = new Error(t("chat.authExpired"));
-              authErr.authRequired = true;
-              throw authErr;
-            }
-            if (isDisconnected() || state.disconnected) {
-              state.disconnected = true;
-              break;
-            }
-            response = await fetch(
-              "v1/maya/stream?id=" + encodeURIComponent(state.jobId) + "&from=" + (assistantMsg.cursor || 0),
-              { headers: authHeaders(), signal: abort.signal, credentials: "same-origin" }
-            );
-          }
-        }
-        if (response.status === 401 || response.status === 403) {
-          const authErr = new Error(t("chat.authExpired"));
-          authErr.authRequired = true;
-          throw authErr;
-        }
-        if (response.status === 410) {
-          assistantMsg.streamState = "expired";
-          const expErr = new Error(t("chat.streamExpired"));
-          expErr.terminal = true;
-          throw expErr;
-        }
-        if (response.status === 404) {
-          assistantMsg.streamState = "expired";
-          const nfErr = new Error(t("chat.streamMissing"));
-          nfErr.terminal = true;
-          throw nfErr;
-        }
-        if (!response.ok) throw new Error(t("chat.resume", { status: response.status }));
-        // Successful HTTP 200 reconnect clears any prior transient connection notice (R3-10).
-        assistantMsg.notice = null;
-        assistantMsg.authRequired = false;
-        if (await consumeSseStream(response, onChunk, abort.signal)) {
-          terminalReached = true;
-          assistantMsg.notice = null;
-          assistantMsg.authRequired = false;
-          assistantMsg.streamState = assistantMsg.error ? "failed" : "completed";
-          break;
-        }
-        if (state.stopped || state.disconnected) break;
-        assistantMsg.streamState = "interrupted";
-        throw new Error(t("chat.lost"));
-      } catch (err) {
-        if (state.stopped || state.disconnected || err?.terminal || err?.authRequired || !state.jobId || attempt >= 3) throw err;
-        assistantMsg.notice = t("chat.reconnecting");
-        notify();
-        response = null;
-        await waitCancellable(400 * 2 ** attempt, abort.signal);
-        if (state.stopped || state.disconnected) break;
-      }
-    }
-  } catch (err) {
-    if (state.stopped) {
-      assistantMsg.streamState = "cancelled";
-      assistantMsg.notice = null;
-      terminalReached = true;
-    } else if (state.disconnected) {
-      assistantMsg.streamState = "interrupted";
-      assistantMsg.notice = t("chat.disconnected");
-    } else if (err && err.authRequired) {
-      assistantMsg.streamState = "interrupted";
-      assistantMsg.authRequired = true;
-      assistantMsg.notice = err.message || t("chat.authExpired");
-      pushToast("warn", t("chat.authRequired"), assistantMsg.notice);
-    } else if (err && err.name !== "AbortError") {
-      if (err.terminal) {
-        terminalReached = true;
-        if (!assistantMsg.streamState || assistantMsg.streamState === "streaming") {
-          assistantMsg.streamState = "failed";
-        }
-        assistantMsg.error = err.message || String(err);
-        pushToast("error", t("chat.failed"), assistantMsg.error);
-      } else {
-        // Transient transport failure: record as notice (NEVER as a permanent model error, R3-10).
-        assistantMsg.streamState = "interrupted";
-        assistantMsg.notice = err.message || String(err);
-        pushToast("warn", t("chat.interruptedTitle"), assistantMsg.notice);
-      }
-    }
-  } finally {
-    if (state.stopped) {
-      assistantMsg.streamState = "cancelled";
-      terminalReached = true;
-    } else if (state.disconnected && !terminalReached) {
-      assistantMsg.streamState = "interrupted";
-      if (!assistantMsg.notice) {
-        assistantMsg.notice = t("chat.disconnected");
-      }
-    }
-    const keepResumable = !terminalReached && assistantMsg.streamState === "interrupted" && Boolean(assistantMsg.jobId);
-    const shouldResumeOnce =
-      keepResumable &&
-      !state.stopped &&
-      !isDisconnected() &&
-      (state.resumeAfterExit || pendingResumeChats.has(target.id));
-    pendingResumeChats.delete(target.id);
-    assistantMsg.streaming = false;
-    activeStreams.delete(target.id);
-    if (terminalReached || assistantMsg.streamState === "expired" || assistantMsg.streamState === "failed" || assistantMsg.streamState === "completed") {
-      clearStreamCheckpoint(target.id);
-    } else if (keepResumable) {
-      // Persist resumable interrupted checkpoint so refresh or reconnect resumes from exact cursor (P1-S5/R3-10).
-      saveStreamCheckpoint(target.id, { ...assistantMsg, streamState: "interrupted", streaming: false });
-    } else {
-      saveStreamCheckpoint(target.id, assistantMsg);
-    }
-    notify();
-    if (store.chats.includes(target)) await saveChat(target);
-    refreshDecodeRate(target, assistantMsg, timing);
-    refreshSavings();
-    if (shouldResumeOnce && !isDisconnected() && !activeStreams.has(target.id) && store.chats.includes(target)) {
-      queueMicrotask(() => {
-        if (isDisconnected() || activeStreams.has(target.id) || !store.chats.includes(target)) return;
-        const latest = target.messages?.at(-1);
-        if (!latest || latest.id !== assistantMsg.id || !latest.jobId) return;
-        if (latest.streamState !== "interrupted" && !latest.authRequired) return;
-        latest.streaming = true;
-        latest.authRequired = false;
-        latest.notice = null;
-        runStream(target, latest);
-      });
-    }
+    if (!hasControl()) { S.settings = "connect"; emit(); return; }
+    const r = await fetch("attach", {method: "POST", headers: {...headers(), "Content-Type": "application/octet-stream",
+                                                               "X-File-Name": encodeURIComponent(f.name || "file")},
+                                     body: await f.arrayBuffer()});
+    j = await r.json();
+  } catch (e) { toast("error", "The file could not be read", `${f.name}: ${e.message || e}.`); return; }
+  if (!j || j.error) { toast("error", `Not attached: ${f.name}`, (j && j.error && j.error.message) || "the server did not say why", 9000); return; }
+  const what = j.format || "File";
+  if (j.kind === "images") {
+    for (const [k, im] of (j.images || []).entries()) attached({kind: "image", name: `${f.name} · page ${k + 1}`, url: im.data});
+    toast("info", `${what} attached as pictures`, `${f.name}: ${j.pages} page${j.pages > 1 ? "s" : ""}` +
+      (j.note ? ` (${j.note})` : "") + ". It has no text layer; dense pages read better as text than as pictures.", 9000);
+    return;
   }
+  attached({kind: "file", name: f.name, text: j.text});
+  if (j.format !== "text file" || j.truncated)
+    toast(j.truncated ? "warn" : "success", `${what} attached`, `${f.name}: ${fmt(j.text.length)} characters${j.pages ? ` from ${j.pages} pages` : ""}` +
+      (j.truncated ? " - the rest is over the limit for this model's context." : "."), 8000);
+}
+export function removeAttachment(i) {
+  S.attachments = S.attachments.filter((_, k) => k !== i);
+  emit();
+  updateCtxMeter();
 }
 
-export async function regenerateLast(chat) {
-  if (!chat || !chat.messages.length || isChatStreaming(chat.id)) return;
-  const msgs = [...chat.messages];
-  if (msgs[msgs.length - 1].role === "assistant") {
-    msgs.pop();
-  }
-  const lastUser = msgs.pop();
-  if (!lastUser || lastUser.role !== "user") return;
-  chat.messages = msgs;
-  notify();
-  await sendMessage(chat, lastUser.content, { images: lastUser.images || [], texts: [] });
+// ------------------------------------------------------------------ export (Markdown)
+export function exportChat(c = S.current) {
+  if (!c.messages.length) { toast("info", "Nothing to save yet"); return; }
+  const tools = (m) => (m.tools || []).filter((t) => t.result != null).map((t) =>
+    `<details><summary>Tool ${t.server ? `${t.server} / ` : ""}${t.tool || t.name}${t.ok ? "" : " (error)"}</summary>\n\n` +
+    `\`\`\`json\n${JSON.stringify(t.arguments || {}, null, 2)}\n\`\`\`\n\n\`\`\`\n${t.result}\n\`\`\`\n\n</details>\n\n`).join("");
+  const head = `# ${chatTitle(c)}\n\n` + (c.system ? `> Instructions: ${c.system.replace(/\n/g, " ")}\n\n` : "");
+  const md = head + c.messages.map((m) => m.role === "user" ? `## You\n\n${m.text}\n` :
+    `## ${S.health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${m.text || m.error || ""}\n`).join("\n");
+  download(`maya-chat-${new Date(c.updated || Date.now()).toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`, md, "text/markdown");
 }
 
-export async function clearAllBrowserData() {
-  for (const chatId of Array.from(activeStreams.keys())) {
-    cancelStream(chatId);
-  }
-  store.chats = [];
-  store.activeChatId = null;
-  const db = await openChatDb();
-  if (db) {
-    await new Promise((resolve) => {
-      try {
-        const tx = db.transaction(DB_STORE, "readwrite");
-        tx.objectStore(DB_STORE).clear();
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch (_err) {
-        resolve();
-      }
-    });
-  }
-  for (const k of storeKeys("")) {
-    if (k !== "theme" && k !== "scheme") {
-      storeDel(k);
-    }
-  }
-  await resetLocaleToAuto();
-  notify();
-  pushToast("info", t("chat.cleared"), t("chat.clearedDetail"));
+// ------------------------------------------------------------------ clear this browser
+export async function clearBrowser() {
+  const ok = await confirmDialog("Clear this browser's chats and settings?",
+    "<p>Every chat, its folders, the chat settings and instructions in this browser are removed. " +
+    "The model, its files and the server's own settings are not touched.</p>", "Clear everything", true);
+  if (!ok) return;
+  try { await db.clear(); } catch (e) { /* nothing stored there */ }
+  try {
+    for (const k of Object.keys(localStorage)) if (k.startsWith("maya.") && k !== "maya.theme" && k !== "maya.scheme") localStorage.removeItem(k);
+  } catch (e) { /* ignore */ }
+  location.reload();
 }
+
+export const ctxLabel = () => (S.health.max_context ? ctxfmt(S.health.max_context) : "");
+export {SPRITE};

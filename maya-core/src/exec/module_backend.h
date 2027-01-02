@@ -53,6 +53,7 @@ struct module_backend_options {
     std::string kv_k_type;    // optional typed K precision (when distinct from kv_type)
     std::string kv_v_type;    // optional typed V precision (when distinct from kv_type)
     int32_t kv_tail_tokens = 0; // optional FP16 tail window for quantized KV
+    bool kv_is_default = false; // true when kv_type came from CLI default (preserves ds4 mla_fp4 auto-promotion)
     std::string profile_path; // optional --profile path for ExpertPool
     std::string mmproj_path;  // optional --mmproj vision projector GGUF (refused on text-only hy4)
     bool enable_vision_lend = true; // enable VLEND/VRECLAIM on vision-capable modules

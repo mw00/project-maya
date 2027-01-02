@@ -52,6 +52,12 @@ namespace {
 
 constexpr uint64_t kAlign = 256u;
 
+// RAM tier bytes held by every pool of this process that may use pageable RAM (the pools of one
+// process share the machine's RAM, and the system's available figure does not fall with their memory).
+std::atomic<uint64_t> g_pageable_ram_tier_bytes{0};
+// Serializes host-side pageable RAM budget planning + reservation across concurrent pool finalizations.
+std::mutex g_pageable_ram_plan_mtx;
+
 void advise_seq_read(const uint8_t *src, uint64_t n) {
 #if defined(__linux__)
     if (!src || n < (16ull << 20)) return;
@@ -630,13 +636,26 @@ VramBudgetBreakdown compute_vram_budget(const q4_dev_info &di, const q4::os::mem
 // ---- ExpertPoolPolicy -------------------------------------------------------
 
 uint32_t ExpertPoolPolicy::add_group(const GroupSpec &spec) {
-    if (spec.n_expert == 0 || spec.expert_bytes == 0) {
+    if (spec.n_expert == 0 || spec.expert_bytes == 0 || spec.owner_mod == 0 ||
+        spec.owner_rank >= spec.owner_mod) {
         throw std::runtime_error("ExpertPoolPolicy: invalid group spec");
     }
     GroupState gs;
     gs.spec = spec;
     gs.entries.resize(spec.n_expert);
-    gs.disk_count = spec.n_expert;
+    uint32_t owned = 0u;
+    for (uint32_t e = 0u; e < spec.n_expert; ++e) {
+        if (spec.owns_expert(e)) {
+            gs.entries[e].tier      = ExpertTier::Disk;
+            gs.entries[e].init_tier = ExpertTier::Disk;
+            ++owned;
+        } else {
+            gs.entries[e].tier      = ExpertTier::Unowned;
+            gs.entries[e].init_tier = ExpertTier::Unowned;
+        }
+    }
+    gs.owned_count = owned;
+    gs.disk_count  = owned;
     const uint32_t id = static_cast<uint32_t>(groups_.size());
     groups_.push_back(std::move(gs));
     recompute_tier_stats();
@@ -657,18 +676,25 @@ void ExpertPoolPolicy::set_hysteresis(uint64_t cooldown_steps, uint64_t cool_int
 }
 
 void ExpertPoolPolicy::recompute_tier_stats() {
-    stats_.total_experts = 0;
-    stats_.vram_experts  = 0;
-    stats_.ram_experts   = 0;
-    stats_.disk_experts  = 0;
-    stats_.vram_bytes    = 0;
-    stats_.ram_bytes     = 0;
-    stats_.disk_bytes    = 0;
+    stats_.total_experts   = 0;
+    stats_.unowned_experts = 0;
+    stats_.vram_experts    = 0;
+    stats_.ram_experts     = 0;
+    stats_.disk_experts    = 0;
+    stats_.vram_bytes      = 0;
+    stats_.ram_bytes       = 0;
+    stats_.disk_bytes      = 0;
     for (auto &gs : groups_) {
-        gs.vram_count = 0;
-        gs.ram_count  = 0;
-        gs.disk_count = 0;
+        gs.owned_count = 0;
+        gs.vram_count  = 0;
+        gs.ram_count   = 0;
+        gs.disk_count  = 0;
         for (const auto &en : gs.entries) {
+            if (en.tier == ExpertTier::Unowned) {
+                ++stats_.unowned_experts;
+                continue;
+            }
+            ++gs.owned_count;
             ++stats_.total_experts;
             if (en.tier == ExpertTier::Vram) {
                 ++gs.vram_count;
@@ -697,9 +723,9 @@ void ExpertPoolPolicy::plan(uint64_t vram_budget_bytes, uint64_t ram_budget_byte
         uint64_t bytes;
     };
     std::vector<Item> items;
-    size_t total = 0;
-    for (const auto &gs : groups_) total += gs.spec.n_expert;
-    items.reserve(total);
+    size_t total_owned = 0;
+    for (const auto &gs : groups_) total_owned += gs.owned_count;
+    items.reserve(total_owned);
 
     size_t flat = 0;
     for (uint32_t g = 0; g < groups_.size(); ++g) {
@@ -707,8 +733,15 @@ void ExpertPoolPolicy::plan(uint64_t vram_budget_bytes, uint64_t ram_budget_byte
         for (uint32_t e = 0; e < gs.spec.n_expert; ++e) {
             gs.entries[e] = Entry{};
             const uint64_t sc = (flat < hot_scores.size()) ? hot_scores[flat] : 0u;
-            items.push_back(Item{g, e, sc, gs.spec.expert_bytes});
             ++flat;
+            if (!gs.spec.owns_expert(e)) {
+                gs.entries[e].tier      = ExpertTier::Unowned;
+                gs.entries[e].init_tier = ExpertTier::Unowned;
+                gs.entries[e].slot      = -1;
+                gs.entries[e].init_slot = -1;
+                continue;
+            }
+            items.push_back(Item{g, e, sc, gs.spec.expert_bytes});
         }
     }
 
@@ -766,6 +799,7 @@ void ExpertPoolPolicy::record_picks(uint32_t group, const int32_t *sel, size_t c
         const int32_t ei = sel[i];
         if (ei < 0 || static_cast<uint32_t>(ei) >= gs.spec.n_expert) continue;
         Entry &en = gs.entries[static_cast<uint32_t>(ei)];
+        if (en.tier == ExpertTier::Unowned) continue;
         ++en.recent_picks;
         ++en.total_picks;
         en.last_step = step_clock_;
@@ -962,7 +996,7 @@ bool ExpertPoolPolicy::apply_promotion_to_vram(uint32_t group, uint32_t expert, 
     auto &gs = groups_[group];
     if (expert >= gs.spec.n_expert) return false;
     Entry &en = gs.entries[expert];
-    if (en.tier == ExpertTier::Vram) return false;
+    if (en.tier == ExpertTier::Vram || en.tier == ExpertTier::Unowned) return false;
     en.tier                = ExpertTier::Vram;
     en.slot                = new_vram_slot;
     en.cooldown_until_step = restore_cooldown_until;
@@ -1034,15 +1068,18 @@ std::vector<uint64_t> ExpertPoolPolicy::load_profile(const std::string &path) co
     std::vector<uint64_t> scores(total, 0u);
     if (path.empty()) return scores;
 
-    // Support binary NCEPROF1 expert profiles (24-byte CRC32C and legacy 20-byte w/ optional MTP row)
-    // alongside text q4-expert-profile files.
+    // Support binary NCEPROF1 expert profiles (24-byte CRC32C and legacy 20-byte w/ optional MTP row),
+    // text q4-expert-profile files, and (for DS4 GGUF only) exact-dimension raw uint32 starter profiles.
+    bool looks_like_text_header = false;
     {
-        std::ifstream probe(path, std::ios::binary);
+        std::ifstream probe(maya::policy::utf8_path(path), std::ios::binary);
         if (!probe) {
             throw std::runtime_error("ExpertPool: failed to open profile " + path);
         }
-        char magic[8] = {};
-        if (probe.read(magic, 8) && std::memcmp(magic, "NCEPROF1", 8) == 0) {
+        char prefix[64] = {};
+        probe.read(prefix, sizeof(prefix));
+        const std::streamsize n_read = probe.gcount();
+        if (n_read >= 8 && std::memcmp(prefix, "NCEPROF1", 8) == 0) {
             NcExpertProfile prof{};
             if (!load_nceprof1_file(path, prof)) {
                 throw std::runtime_error("ExpertPool: invalid NCEPROF1 profile in " + path);
@@ -1130,9 +1167,79 @@ std::vector<uint64_t> ExpertPoolPolicy::load_profile(const std::string &path) co
             }
             return scores;
         }
+        std::streamsize p = 0;
+        while (p < n_read && (prefix[p] == ' ' || prefix[p] == '\t' || prefix[p] == '\r' || prefix[p] == '\n')) {
+            ++p;
+        }
+        constexpr const char kTextMagic[] = "q4-expert-profile";
+        constexpr std::streamsize kTextMagicLen = 17;
+        if (n_read - p >= kTextMagicLen && std::memcmp(prefix + p, kTextMagic, static_cast<size_t>(kTextMagicLen)) == 0) {
+            looks_like_text_header = true;
+        }
     }
 
-    std::ifstream in(path);
+    if (profile_map_.allow_raw_u32 && !looks_like_text_header) {
+        const uint32_t exp_layers = profile_map_.raw_u32_layers;
+        const uint32_t exp_extra  = profile_map_.raw_u32_extra_layers;
+        const uint32_t exp_nexp   = profile_map_.raw_u32_n_expert;
+        if (exp_layers == 0u || exp_nexp == 0u || exp_extra > (UINT32_MAX - exp_layers)) {
+            throw std::runtime_error("ExpertPool: invalid raw DS4 profile configuration for " + path);
+        }
+        for (const auto &gs : groups_) {
+            if (gs.spec.n_expert != exp_nexp) {
+                throw std::runtime_error(
+                    "ExpertPool: raw DS4 profile expert count mismatch in " + path +
+                    " (profile expects " + std::to_string(exp_nexp) +
+                    ", model group has " + std::to_string(gs.spec.n_expert) + ")");
+            }
+            if (gs.spec.layer_id >= exp_layers) {
+                throw std::runtime_error(
+                    "ExpertPool: raw DS4 profile layer out of range in " + path +
+                    " (profile has " + std::to_string(exp_layers) +
+                    " layers, model group requires layer_id " + std::to_string(gs.spec.layer_id) + ")");
+            }
+        }
+        const uint64_t row_bytes = static_cast<uint64_t>(exp_nexp) * sizeof(uint32_t);
+        if (row_bytes == 0ull || static_cast<uint64_t>(exp_layers + exp_extra) > (UINT64_MAX / row_bytes)) {
+            throw std::runtime_error("ExpertPool: raw DS4 profile byte size overflow for " + path);
+        }
+        const uint64_t trunk_bytes = static_cast<uint64_t>(exp_layers) * row_bytes;
+        const uint64_t mtp_bytes   = static_cast<uint64_t>(exp_layers + exp_extra) * row_bytes;
+
+        const std::filesystem::path fp = maya::policy::utf8_path(path);
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(fp, ec) || ec) {
+            throw std::runtime_error("ExpertPool: failed to stat raw DS4 profile " + path);
+        }
+        const uint64_t fsz = std::filesystem::file_size(fp, ec);
+        if (ec) {
+            throw std::runtime_error("ExpertPool: failed to read raw DS4 profile size " + path);
+        }
+        const bool size_ok = (fsz == trunk_bytes) || (exp_extra > 0u && fsz == mtp_bytes);
+        if (!size_ok) {
+            std::string msg = "ExpertPool: invalid raw DS4 profile size in " + path + " (got " +
+                              std::to_string(fsz) + " bytes, expected " + std::to_string(trunk_bytes);
+            if (exp_extra > 0u) {
+                msg += " or " + std::to_string(mtp_bytes);
+            }
+            msg += " bytes for " + std::to_string(exp_layers) + "x" + std::to_string(exp_nexp) + " uint32)";
+            throw std::runtime_error(msg);
+        }
+
+        maya::policy::Ds4ExpertProfile ds4_prof{};
+        if (!maya::policy::load_ds4_expert_profile_file(path, exp_layers, exp_nexp, ds4_prof) || !ds4_prof.valid()) {
+            throw std::runtime_error("ExpertPool: failed to decode raw DS4 profile " + path);
+        }
+        for (size_t g = 0; g < groups_.size(); ++g) {
+            const uint32_t layer = groups_[g].spec.layer_id;
+            for (uint32_t e = 0; e < groups_[g].spec.n_expert; ++e) {
+                scores[offsets[g] + e] = ds4_prof.count_at(layer, e);
+            }
+        }
+        return scores;
+    }
+
+    std::ifstream in(maya::policy::utf8_path(path));
     if (!in) {
         throw std::runtime_error("ExpertPool: failed to open profile " + path);
     }
@@ -1257,7 +1364,7 @@ uint64_t ExpertPoolPolicy::cooldown_until(uint32_t g, uint32_t e) const {
 
 bool ExpertPoolPolicy::all_vram(uint32_t g) const {
     const auto &gs = groups_.at(g);
-    return gs.vram_count == gs.spec.n_expert;
+    return gs.vram_count == gs.owned_count;
 }
 
 bool ExpertPoolPolicy::all_gpu_accessible(uint32_t g) const {
@@ -1267,6 +1374,11 @@ bool ExpertPoolPolicy::all_gpu_accessible(uint32_t g) const {
 
 bool ExpertPoolPolicy::has_ram_experts(uint32_t g) const {
     return groups_.at(g).ram_count > 0;
+}
+
+bool ExpertPoolPolicy::owns_expert(uint32_t g, uint32_t e) const {
+    const auto &gs = groups_.at(g);
+    return e < gs.spec.n_expert && gs.spec.owns_expert(e);
 }
 
 // ---- ExpertPool (GPU Runtime) -----------------------------------------------
@@ -1897,20 +2009,29 @@ void ExpertPool::set_hysteresis(uint64_t cooldown_steps, uint64_t cool_interval)
 }
 
 uint32_t ExpertPool::register_group(uint32_t layer_id, uint32_t n_expert,
-                                    const std::vector<const q4::gguf_tensor *> &tensors) {
+                                    const std::vector<const q4::gguf_tensor *> &tensors,
+                                    uint32_t owner_mod, uint32_t owner_rank) {
     std::lock_guard<std::mutex> lk(pool_mtx_);
     throw_if_poisoned();
     if (finalized_) throw std::runtime_error("ExpertPool: cannot register group after finalize");
     if (n_expert == 0 || tensors.empty()) throw std::runtime_error("ExpertPool: empty group");
+    if (owner_mod == 0u || owner_rank >= owner_mod) {
+        throw std::invalid_argument("ExpertPool: invalid owner partition (owner_mod/owner_rank)");
+    }
     if (static_cast<size_t>(n_expert) > (SIZE_MAX / sizeof(const uint8_t *)) ||
         tensors.size() > (SIZE_MAX / (static_cast<size_t>(n_expert) * sizeof(const uint8_t *)))) {
         throw std::overflow_error("ExpertPool: pointer table size overflow");
     }
 
     GroupRuntime gr;
-    gr.group_id = static_cast<uint32_t>(groups_.size());
-    gr.layer_id = layer_id;
-    gr.n_expert = n_expert;
+    gr.group_id   = static_cast<uint32_t>(groups_.size());
+    gr.layer_id   = layer_id;
+    gr.n_expert   = n_expert;
+    gr.owner_mod  = owner_mod;
+    gr.owner_rank = owner_rank;
+    gr.owned_experts = (owner_mod <= 1u)
+                           ? n_expert
+                           : ((owner_rank < n_expert) ? (1u + (n_expert - 1u - owner_rank) / owner_mod) : 0u);
     gr.expert_bytes = 0;
 
     for (const q4::gguf_tensor *t : tensors) {
@@ -1982,7 +2103,8 @@ uint32_t ExpertPool::register_group(uint32_t layer_id, uint32_t n_expert,
     gr.expert_ring_slot.assign(n_expert, -1);
     gr.expert_ring_gen.assign(n_expert, 0ull);
 
-    const uint32_t gid = policy_.add_group(ExpertPoolPolicy::GroupSpec{layer_id, n_expert, gr.expert_bytes});
+    const uint32_t gid = policy_.add_group(
+        ExpertPoolPolicy::GroupSpec{layer_id, n_expert, gr.expert_bytes, owner_mod, owner_rank});
     groups_.push_back(std::move(gr));
     return gid;
 }
@@ -2338,10 +2460,10 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
         }
     } fguard{this, false};
 
-    // Compute total expert bytes across all registered groups.
+    // Compute total owned expert bytes across all registered groups.
     uint64_t total_expert_bytes = 0;
     for (const auto &gr : groups_) {
-        total_expert_bytes += static_cast<uint64_t>(gr.n_expert) * gr.expert_bytes;
+        total_expert_bytes += static_cast<uint64_t>(gr.owned_experts) * gr.expert_bytes;
     }
 
     const q4_dev_info di         = ops.info(dev);
@@ -2381,6 +2503,11 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
     vram_budget_.usable_vram_bytes = vram_budget;
 
     allow_pageable_ram_  = (!di.integrated && !disable_ram_tier && di.backend == "sycl");
+    const bool track_process_pageable_ram = (allow_pageable_ram_ && !has_ram_cap_ && ram_budget_override == 0u);
+    std::unique_lock<std::mutex> pageable_plan_lk(g_pageable_ram_plan_mtx, std::defer_lock);
+    if (track_process_pageable_ram) {
+        pageable_plan_lk.lock();
+    }
     uint64_t os_pin_cap  = 0;
     uint64_t ram_pin_cap = UINT64_MAX;
     uint64_t ram_budget  = disable_ram_tier ? 0ull : ram_budget_override;
@@ -2397,8 +2524,9 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
         ram_pin_cap             = os_pin_cap;
         if (ram_budget == 0) {
             if (allow_pageable_ram_ && !has_ram_cap_) {
-                // Respect tier_cap without letting a larger pin_cap raise it (P1.9).
-                ram_budget = tier_cap;
+                // Respect tier_cap without letting a larger pin_cap raise it (P1.9); the pools of one
+                // process share the machine's RAM, so what they already hold is not available here.
+                ram_budget = sub_sat(tier_cap, g_pageable_ram_tier_bytes.load(std::memory_order_acquire));
                 if (knobs.experts_ram_pct >= 0) {
                     const uint64_t pct_cap =
                         (total_expert_bytes / 100u) * static_cast<uint64_t>(knobs.experts_ram_pct);
@@ -2518,7 +2646,11 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
             }
             const size_t rem_groups = disk_groups.size() - idx;
             const uint64_t per_group_budget = rem_cap / rem_groups;
-            uint32_t slots = std::min<uint32_t>(groups_[g].n_expert, 32u);
+            uint32_t slots = std::min<uint32_t>(groups_[g].owned_experts, 32u);
+            if (slots == 0u) {
+                planned_ring_slots[g] = 0u;
+                continue;
+            }
             if (per_group_budget < static_cast<uint64_t>(slots) * eb) {
                 const uint32_t fair_slots = static_cast<uint32_t>(per_group_budget / eb);
                 slots = (fair_slots > 0u) ? fair_slots : 1u;
@@ -2533,14 +2665,49 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
         return total_ring_bytes;
     };
 
+    stage_arena_planned_bytes_ = 0u;
     policy_.plan(vram_budget, eff_ram_budget, hot_scores);
-    for (int pass = 0; pass < 2; ++pass) {
+    // On SYCL, layers share one staging area sized to the largest layer's owned non-VRAM experts;
+    // it is paid from the same budget as the experts, so tiers are replanned with it held out.
+    const bool use_stage_arena = (di.backend == "sycl");
+    auto compute_stage_arena_need = [&]() -> uint64_t {
+        uint64_t need = 0;
+        for (uint32_t g = 0; g < groups_.size(); ++g) {
+            if (groups_[g].expert_bytes == 0u || policy_.all_gpu_accessible(g)) continue;
+            uint64_t n_staged = 0;
+            for (uint32_t e = 0; e < groups_[g].n_expert; ++e) {
+                const ExpertTier et = policy_.tier(g, e);
+                if (et == ExpertTier::Disk || et == ExpertTier::Ram) ++n_staged;
+            }
+            need = std::max<uint64_t>(need, n_staged * groups_[g].expert_bytes);
+        }
+        return need;
+    };
+    uint64_t held_out_before = UINT64_MAX;
+    for (int pass = 0; pass < (use_stage_arena ? 4 : 2); ++pass) {
         const uint64_t ring_bytes = compute_ring_plan(vram_budget);
+        const uint64_t arena_cap  = vram_budget / 2u;
+        const uint64_t arena_bytes =
+            (!use_stage_arena)
+                ? 0u
+                : ((stage_arena_ptr_ != nullptr)
+                       ? stage_arena_bytes_
+                       : ((ring_bytes == 0u) ? 0u : std::min<uint64_t>(compute_stage_arena_need(), arena_cap)));
+        stage_arena_planned_bytes_ = arena_bytes;
         if (ring_bytes == 0u) break;
-        const uint64_t vram_for_experts = sub_sat(vram_budget, ring_bytes);
+        const uint64_t held_out = ring_bytes + arena_bytes;
+        if (use_stage_arena && held_out == held_out_before) break;
+        held_out_before = held_out;
+        const uint64_t vram_for_experts = sub_sat(vram_budget, held_out);
         policy_.plan(vram_for_experts, eff_ram_budget, hot_scores);
     }
     (void) compute_ring_plan(vram_budget);
+    if (allow_pageable_ram_ && !has_ram_cap_) {
+        account_pageable_ram_tier_locked();
+    }
+    if (pageable_plan_lk.owns_lock()) {
+        pageable_plan_lk.unlock();
+    }
     residency_gen_.store(policy_.residency_generation(), std::memory_order_release);
     structural_residency_gen_.fetch_add(1u, std::memory_order_release);
 
@@ -2837,7 +3004,9 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
         const bool keep_chunked_tail =
             !integrated_ && all_v && groups_.size() >= 2u && (g + 2u >= groups_.size()) &&
             (vram_headroom_after < (2ull << 30)) && (total_expert_bytes >= (256ull << 20));
-        bool can_contig = all_v && !knobs.expert_tables && !keep_chunked_tail;
+        // Never use contiguous whole-tensor upload when this rank owns only a modulo partition
+        // of the group (owner_mod > 1): uploading the full tensor would duplicate unowned experts.
+        bool can_contig = all_v && (gr.owner_mod <= 1u) && !knobs.expert_tables && !keep_chunked_tail;
         if (can_contig) {
             for (const auto &tr : gr.tensors) {
                 if (!tr.spec.native_ok || static_cast<uint64_t>(tr.spec.tensor->nbytes) > max_chunk) {
@@ -2877,7 +3046,7 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
             const ExpertTier t = policy_.tier(g, e);
             if (t == ExpertTier::Vram) ++vram_slots;
             else if (t == ExpertTier::Ram) ++ram_slots;
-            else ++disk_cnt;
+            else if (t == ExpertTier::Disk) ++disk_cnt;
         }
         gr.vram_slot_ptrs.resize(vram_slots, nullptr);
         gr.vram_slot_chunk.resize(vram_slots, -1);
@@ -3056,13 +3225,39 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
         }
         sync_ptr_tables(ops, launch, gr);
 
+        // Allocate the shared staging area once on SYCL, before the layers' own rings.
+        if (use_stage_arena && stage_arena_ptr_ == nullptr && stage_arena_planned_bytes_ > 0u && disk_cnt > 0u) {
+            try {
+                void *p = alloc_tracked(static_cast<size_t>(stage_arena_planned_bytes_), q4_mem::device);
+                if (p == nullptr) throw std::runtime_error("allocation returned null");
+                stage_arena_ptr_   = p;
+                stage_arena_bytes_ = stage_arena_planned_bytes_;
+                std::fprintf(stderr, "maya-core: expert pool: one staging area for the experts a layer keeps on the drive: %llu MiB\n",
+                             static_cast<unsigned long long>(stage_arena_bytes_ >> 20));
+            } catch (const std::exception &ex) {
+                stage_arena_ptr_   = nullptr;
+                stage_arena_bytes_ = 0;
+                std::fprintf(stderr,
+                             "maya-core: warning: expert pool: the shared staging area of %llu MiB was not admitted (%s); "
+                             "experts on the drive fall back to a ring a layer\n",
+                             static_cast<unsigned long long>(stage_arena_planned_bytes_ >> 20), ex.what());
+            } catch (...) {
+                stage_arena_ptr_   = nullptr;
+                stage_arena_bytes_ = 0;
+                std::fprintf(stderr,
+                             "maya-core: warning: expert pool: the shared staging area of %llu MiB was not admitted; "
+                             "experts on the drive fall back to a ring a layer\n",
+                             static_cast<unsigned long long>(stage_arena_planned_bytes_ >> 20));
+            }
+        }
+
         // Allocate pre-budgeted bounded disk-staging ring only if any experts are in Disk tier
         // AND live free VRAM above the effective reserve floor can admit at least one expert pair.
         // Under tight VRAM budget after unexpected host pin failure, shrink ring slots down to 1 before failing (P0-2).
         if ((disk_cnt > 0u || gr.ram_slot_ptrs.size() < ram_slots) && gr.expert_bytes > 0u) {
             uint32_t ring_slots = (planned_ring_slots[g] > 0u)
                                       ? planned_ring_slots[g]
-                                      : std::min<uint32_t>(gr.n_expert, 32u);
+                                      : std::min<uint32_t>(gr.owned_experts, 32u);
             if (!integrated_) {
                 const q4_dev_info live_di = ops.info(dev);
                 const uint64_t eff_free   = sub_sat(live_di.mem_free, effective_bank_reserve_locked(0u));
@@ -3106,6 +3301,9 @@ void ExpertPool::finalize(q4_dev_ops &ops, int dev, const q4_launch &launch, uin
     }
 
     ops.sync(launch);
+    if (allow_pageable_ram_ && !has_ram_cap_) {
+        account_pageable_ram_tier_locked();
+    }
     finalized_       = true;
     invalidate_access_cache_locked();
     fguard.committed = true;
@@ -3184,7 +3382,7 @@ void ExpertPool::dump_placement_stats_locked(const char *tag, bool dump_groups) 
                     fnv_mix(vram_id_hash, (static_cast<uint64_t>(e) << 32) | static_cast<uint32_t>(s));
                 } else if (t == ExpertTier::Ram) {
                     ++ram_n;
-                } else {
+                } else if (t == ExpertTier::Disk) {
                     ++disk_n;
                 }
             }
@@ -3319,6 +3517,7 @@ const uint8_t *ExpertPool::expected_gpu_visible_ptr(uint32_t group, uint32_t ten
     const auto &gr = groups_[group];
     if (tensor_idx >= gr.tensors.size() || expert >= gr.n_expert) return nullptr;
     const ExpertTier tier = policy_.tier(group, expert);
+    if (tier == ExpertTier::Unowned) return nullptr;
     if (!integrated_ && tier == ExpertTier::Ram) return nullptr;
     const auto &tr = gr.tensors[tensor_idx];
     if (tr.contiguous_vram) {
@@ -3432,6 +3631,7 @@ void ExpertPool::ensure_access_cache_locked() const {
         if (g_gpu_ok && !gr.tensors.empty()) {
             const auto &t0 = gr.tensors[0];
             for (uint32_t e = 0; e < gr.n_expert; ++e) {
+                if (!gr.owns_expert(e)) continue;
                 if (e >= t0.d_ptrs.size() || t0.d_ptrs[e] == nullptr) {
                     g_gpu_ok = false;
                     break;
@@ -3487,6 +3687,7 @@ void ExpertPool::classify_selection(uint32_t group, const int32_t *sel, size_t c
         if (ei < 0 || static_cast<uint32_t>(ei) >= gr.n_expert) continue;
         const uint32_t   e = static_cast<uint32_t>(ei);
         const ExpertTier t = policy_.tier(group, e);
+        if (t == ExpertTier::Unowned) continue;
         if (t == ExpertTier::Vram) {
             ++vram_hits_out;
         } else if (t == ExpertTier::Ram) {
@@ -4090,6 +4291,9 @@ bool ExpertPool::run_gpu_dma_staged(
         }
         const uint32_t eu = static_cast<uint32_t>(e);
         const ExpertTier tier = policy_.tier(group, eu);
+        if (tier == ExpertTier::Unowned) {
+            continue;
+        }
         if (tier == ExpertTier::Vram) {
             any_vram = true;
         } else if (tier == ExpertTier::Ram) {
@@ -4695,7 +4899,10 @@ bool ExpertPool::run_gpu_disk_staged(
         auto skip_invalid = [&](size_t r) {
             while (row_pos[r] < K) {
                 const int32_t e = h_sel[r * K + row_pos[r]];
-                if (e >= 0 && static_cast<uint32_t>(e) < gr.n_expert) break;
+                if (e >= 0 && static_cast<uint32_t>(e) < gr.n_expert &&
+                    policy_.tier(group, static_cast<uint32_t>(e)) != ExpertTier::Unowned) {
+                    break;
+                }
                 ++row_pos[r];
             }
         };
@@ -4972,6 +5179,7 @@ void ExpertPool::prepare_disk_experts(q4_dev_ops &ops, const q4_launch &launch, 
             throw std::out_of_range("ExpertPool::prepare_disk_experts: expert id out of range");
         }
         const uint32_t e = static_cast<uint32_t>(ei);
+        if (policy_.tier(group, e) == ExpertTier::Unowned) continue;
         keep[e] = 1u;
         if (!expert_missing_any_tensor(e)) continue;
         if (policy_.tier(group, e) == ExpertTier::Disk) {
@@ -4997,13 +5205,14 @@ void ExpertPool::prepare_disk_experts(q4_dev_ops &ops, const q4_launch &launch, 
     // GPU pointer tables succeed! Also respect the effective reserve floor when sizing/growing rings.
     ScopedTrackedAlloc pending_ring(nullptr, [this](void *&p) { free_tracked(p, q4_mem::device); });
     bool               replacing_ring   = false;
+    bool               leased_ring      = false;
     uint32_t           target_slots     = gr.disk_ring_slots;
     uint64_t           target_bytes     = gr.disk_ring_bytes;
     void              *target_ring_ptr  = gr.disk_ring_ptr;
 
     if (gr.disk_ring_ptr == nullptr) {
         uint32_t init_slots = std::min<uint32_t>(
-            gr.n_expert, std::max<uint32_t>(32u, static_cast<uint32_t>(need_unique.size())));
+            gr.owned_experts, std::max<uint32_t>(32u, static_cast<uint32_t>(need_unique.size())));
         const q4_dev_info di      = ops.info(dev_);
         const uint64_t    reserve = effective_bank_reserve_locked(0u);
         if (!integrated_ && reserve > 0u) {
@@ -5051,31 +5260,43 @@ void ExpertPool::prepare_disk_experts(q4_dev_ops &ops, const q4_launch &launch, 
         }
         const uint32_t need_slots = active_in_ring + static_cast<uint32_t>(need_unique.size());
         if (need_slots > gr.disk_ring_slots) {
-            uint32_t new_slots = std::min<uint32_t>(gr.n_expert, std::max(need_slots, gr.disk_ring_slots * 2u));
-            const q4_dev_info di      = ops.info(dev_);
-            const uint64_t    reserve = effective_bank_reserve_locked(0u);
-            if (!integrated_ && reserve > 0u) {
-                const uint64_t avail    = (di.mem_free > reserve) ? (di.mem_free - reserve) : 0ull;
-                const uint64_t min_need = static_cast<uint64_t>(need_slots) * gr.expert_bytes;
-                if (avail < min_need) {
-                    throw std::runtime_error(
-                        "ExpertPool::prepare_disk_experts: disk staging ring growth exceeds VRAM reserve floor");
+            uint32_t new_slots = std::min<uint32_t>(gr.owned_experts, std::max(need_slots, gr.disk_ring_slots * 2u));
+            // The area is paid for from the plan's budget: it is taken before the card's free memory is
+            // looked at, and the reserve floor is asked only when no area can be had.
+            void *arena = lease_stage_arena_locked(
+                ops, launch, group, static_cast<uint64_t>(need_slots) * gr.expert_bytes);
+            if (arena != nullptr) {
+                leased_ring     = true;
+                target_slots    = std::min<uint32_t>(gr.owned_experts,
+                                                     static_cast<uint32_t>(stage_arena_bytes_ / gr.expert_bytes));
+                target_bytes    = static_cast<uint64_t>(target_slots) * gr.expert_bytes;
+                target_ring_ptr = arena;
+            } else {
+                const q4_dev_info di      = ops.info(dev_);
+                const uint64_t    reserve = effective_bank_reserve_locked(0u);
+                if (!integrated_ && reserve > 0u) {
+                    const uint64_t avail    = (di.mem_free > reserve) ? (di.mem_free - reserve) : 0ull;
+                    const uint64_t min_need = static_cast<uint64_t>(need_slots) * gr.expert_bytes;
+                    if (avail < min_need) {
+                        throw std::runtime_error(
+                            "ExpertPool::prepare_disk_experts: disk staging ring growth exceeds VRAM reserve floor");
+                    }
+                    const uint32_t fit_slots = static_cast<uint32_t>(avail / gr.expert_bytes);
+                    if (fit_slots < new_slots) {
+                        new_slots = std::max<uint32_t>(need_slots, fit_slots);
+                    }
                 }
-                const uint32_t fit_slots = static_cast<uint32_t>(avail / gr.expert_bytes);
-                if (fit_slots < new_slots) {
-                    new_slots = std::max<uint32_t>(need_slots, fit_slots);
+                const uint64_t new_bytes = static_cast<uint64_t>(new_slots) * gr.expert_bytes;
+                // Allocate replacement ring while keeping OLD ring & published GPU tables 100% live!
+                pending_ring.ptr = alloc_tracked(static_cast<size_t>(new_bytes), q4_mem::device);
+                if (!pending_ring.ptr) {
+                    throw std::runtime_error("ExpertPool::prepare_disk_experts: disk ring replacement allocation returned null");
                 }
+                target_slots    = new_slots;
+                target_bytes    = new_bytes;
+                target_ring_ptr = pending_ring.ptr;
             }
-            const uint64_t new_bytes = static_cast<uint64_t>(new_slots) * gr.expert_bytes;
-            // Allocate replacement ring while keeping OLD ring & published GPU tables 100% live!
-            pending_ring.ptr = alloc_tracked(static_cast<size_t>(new_bytes), q4_mem::device);
-            if (!pending_ring.ptr) {
-                throw std::runtime_error("ExpertPool::prepare_disk_experts: disk ring replacement allocation returned null");
-            }
-            replacing_ring   = true;
-            target_slots     = new_slots;
-            target_bytes     = new_bytes;
-            target_ring_ptr  = pending_ring.ptr;
+            replacing_ring = true;
         }
     }
 
@@ -5338,8 +5559,27 @@ void ExpertPool::prepare_disk_experts(q4_dev_ops &ops, const q4_launch &launch, 
     // then free the old ring only after the GPU has switched to the new tables!
     void *old_ring = nullptr;
     if (replacing_ring) {
-        old_ring             = gr.disk_ring_ptr;
-        gr.disk_ring_ptr     = pending_ring.release();
+        old_ring = gr.disk_ring_ptr;
+        if (leased_ring) {
+            // The layer's own small ring is kept beside the leased area; the area itself is never freed here.
+            if (!gr.disk_ring_leased) {
+                gr.disk_ring_own_ptr   = old_ring;
+                gr.disk_ring_own_bytes = gr.disk_ring_bytes;
+                gr.disk_ring_own_slots = gr.disk_ring_slots;
+            }
+            stage_arena_holder_ = static_cast<int32_t>(group);
+            old_ring            = nullptr;
+        } else if (gr.disk_ring_leased) {
+            // The lease ends for a dedicated ring: the area stays, the layer's small ring is retired with the
+            // old rings.
+            old_ring               = gr.disk_ring_own_ptr;
+            stage_arena_holder_    = -1;
+            gr.disk_ring_own_ptr   = nullptr;
+            gr.disk_ring_own_bytes = 0;
+            gr.disk_ring_own_slots = 0;
+        }
+        gr.disk_ring_leased  = leased_ring;
+        gr.disk_ring_ptr     = leased_ring ? target_ring_ptr : pending_ring.release();
         gr.disk_ring_slots   = target_slots;
         gr.disk_ring_bytes   = target_bytes;
         gr.disk_ring_missing = false;
@@ -5363,16 +5603,142 @@ void ExpertPool::prepare_disk_experts(q4_dev_ops &ops, const q4_launch &launch, 
         free_tracked(old_ring, q4_mem::device);
     }
 
-    // Fail closed before dispatch if any selected expert still lacks a validated device pointer.
+    // Fail closed before dispatch if any selected owned expert still lacks a validated device pointer.
     for (size_t i = 0; i < count; ++i) {
         const int32_t ei = sel[i];
         if (ei < 0) continue;
         const uint32_t e = static_cast<uint32_t>(ei);
+        if (policy_.tier(group, e) == ExpertTier::Unowned) continue;
         for (const auto &tr : gr.tensors) {
             if (tr.d_ptrs[e] == nullptr) {
                 throw std::runtime_error("ExpertPool::prepare_disk_experts: selected expert lacks GPU storage");
             }
         }
+    }
+}
+
+void *ExpertPool::lease_stage_arena_locked(q4_dev_ops &ops, const q4_launch &launch, uint32_t group,
+                                           uint64_t need_bytes) {
+    if (stage_arena_ptr_ == nullptr || stage_arena_bytes_ == 0u || stage_arena_bytes_ < need_bytes) return nullptr;
+    if (stage_arena_holder_ >= 0 && static_cast<uint32_t>(stage_arena_holder_) != group) {
+        detach_stage_arena_holder_locked(ops, launch);
+    }
+    return stage_arena_ptr_;
+}
+
+void ExpertPool::detach_stage_arena_holder_locked(q4_dev_ops &ops, const q4_launch &launch) {
+    if (stage_arena_holder_ < 0) return;
+    const uint32_t h = static_cast<uint32_t>(stage_arena_holder_);
+    stage_arena_holder_ = -1;
+    if (h >= groups_.size()) return;
+    GroupRuntime &gr = groups_[h];
+    if (!gr.disk_ring_leased || gr.disk_ring_ptr != stage_arena_ptr_) return;
+
+    const size_t n_t = gr.tensors.size();
+    std::vector<std::vector<const uint8_t *>> next_d_ptrs(n_t);
+    std::vector<std::vector<const uint8_t *>> next_h_ptrs(n_t);
+    std::vector<std::vector<const uint8_t *>> next_vram_ptrs(
+        n_t, std::vector<const uint8_t *>(gr.n_expert, nullptr));
+    std::vector<std::vector<const uint8_t *>> next_vis_ptrs(
+        n_t, std::vector<const uint8_t *>(gr.n_expert, nullptr));
+    for (size_t t = 0; t < n_t; ++t) {
+        next_d_ptrs[t] = gr.tensors[t].d_ptrs;
+        next_h_ptrs[t] = gr.tensors[t].h_ptrs;
+    }
+    // Every expert the holder had staged into the area loses its device storage; the card's own experts
+    // keep theirs. Only an expert still backed by its exact slot generation is touched (F0.2).
+    for (uint32_t s = 0; s < gr.disk_ring_slots; ++s) {
+        const int32_t  prev = (s < gr.disk_ring_owner.size()) ? gr.disk_ring_owner[s] : -1;
+        const uint64_t sgen = (s < gr.disk_ring_slot_gen.size()) ? gr.disk_ring_slot_gen[s] : 0ull;
+        if (prev < 0 || static_cast<uint32_t>(prev) >= gr.n_expert) continue;
+        const uint32_t pu = static_cast<uint32_t>(prev);
+        const bool exact_owner =
+            (pu < gr.expert_ring_slot.size() && gr.expert_ring_slot[pu] == static_cast<int32_t>(s) &&
+             pu < gr.expert_ring_gen.size() && sgen != 0ull && gr.expert_ring_gen[pu] == sgen);
+        if (!exact_owner) continue;
+        if (policy_.tier(h, pu) == ExpertTier::Vram) continue;
+        const bool      is_disk = (policy_.tier(h, pu) == ExpertTier::Disk);
+        const uintptr_t slot_lo =
+            reinterpret_cast<uintptr_t>(stage_arena_ptr_) + static_cast<uintptr_t>(s) * static_cast<uintptr_t>(gr.expert_bytes);
+        const uintptr_t slot_hi = slot_lo + static_cast<uintptr_t>(gr.expert_bytes);
+        for (size_t t = 0; t < n_t; ++t) {
+            const uintptr_t dp = reinterpret_cast<uintptr_t>(next_d_ptrs[t][pu]);
+            if (dp >= slot_lo && dp < slot_hi) {
+                if (is_disk) next_h_ptrs[t][pu] = nullptr;
+                next_d_ptrs[t][pu] = nullptr;
+            }
+        }
+    }
+    for (size_t t = 0; t < n_t; ++t) {
+        for (uint32_t e = 0; e < gr.n_expert; ++e) {
+            const ExpertTier etier = policy_.tier(h, e);
+            next_vram_ptrs[t][e] = (etier == ExpertTier::Vram) ? next_d_ptrs[t][e] : nullptr;
+            next_vis_ptrs[t][e]  = (integrated_ || etier != ExpertTier::Ram) ? next_d_ptrs[t][e] : nullptr;
+        }
+    }
+
+    const uint64_t exposed_gen_before = residency_gen_.load(std::memory_order_acquire);
+    try {
+        run_device_swap_fence(
+            ops, launch,
+            [&](const q4_launch &l_copy) {
+                upload_staged_ptr_tables(ops, l_copy, gr, next_d_ptrs, next_vram_ptrs, next_vis_ptrs);
+            });
+    } catch (...) {
+        quarantine_all_locked();
+        const uint64_t fail_gen = std::max(policy_.residency_generation(), exposed_gen_before) + 1u;
+        residency_gen_.store(fail_gen, std::memory_order_release);
+        structural_residency_gen_.fetch_add(1u, std::memory_order_release);
+        throw;
+    }
+    for (size_t t = 0; t < n_t; ++t) {
+        gr.tensors[t].d_ptrs.swap(next_d_ptrs[t]);
+        gr.tensors[t].h_ptrs.swap(next_h_ptrs[t]);
+        gr.tensors[t].d_vram_ptrs.swap(next_vram_ptrs[t]);
+        gr.tensors[t].d_gpu_visible_ptrs.swap(next_vis_ptrs[t]);
+    }
+    gr.disk_ring_leased    = false;
+    gr.disk_ring_ptr       = gr.disk_ring_own_ptr;
+    gr.disk_ring_bytes     = gr.disk_ring_own_bytes;
+    gr.disk_ring_slots     = gr.disk_ring_own_slots;
+    gr.disk_ring_own_ptr   = nullptr;
+    gr.disk_ring_own_bytes = 0;
+    gr.disk_ring_own_slots = 0;
+    if (gr.disk_ring_slots > 0u) {
+        gr.disk_ring_owner.assign(gr.disk_ring_slots, -1);
+        gr.disk_ring_slot_gen.assign(gr.disk_ring_slots, 0ull);
+    } else {
+        gr.disk_ring_ptr   = nullptr;
+        gr.disk_ring_bytes = 0;
+        gr.disk_ring_owner.clear();
+        gr.disk_ring_slot_gen.clear();
+    }
+    std::fill(gr.expert_ring_slot.begin(), gr.expert_ring_slot.end(), -1);
+    std::fill(gr.expert_ring_gen.begin(), gr.expert_ring_gen.end(), 0ull);
+    gr.disk_ring_cursor = 0;
+    residency_gen_.store(std::max(policy_.residency_generation(), exposed_gen_before) + 1u, std::memory_order_release);
+    structural_residency_gen_.fetch_add(1u, std::memory_order_release);
+}
+
+void ExpertPool::account_pageable_ram_tier_locked() noexcept {
+    const uint64_t now = policy_.stats().ram_bytes;
+    if (now >= pageable_ram_tier_counted_) {
+        g_pageable_ram_tier_bytes.fetch_add(now - pageable_ram_tier_counted_, std::memory_order_acq_rel);
+    } else {
+        g_pageable_ram_tier_bytes.fetch_sub(pageable_ram_tier_counted_ - now, std::memory_order_acq_rel);
+    }
+    pageable_ram_tier_counted_ = now;
+}
+
+uint64_t ExpertPool::test_pageable_ram_tier_bytes_held() noexcept {
+    return g_pageable_ram_tier_bytes.load(std::memory_order_acquire);
+}
+
+void ExpertPool::test_add_pageable_ram_tier_bytes_held(int64_t delta) noexcept {
+    if (delta >= 0) {
+        g_pageable_ram_tier_bytes.fetch_add(static_cast<uint64_t>(delta), std::memory_order_acq_rel);
+    } else {
+        g_pageable_ram_tier_bytes.fetch_sub(static_cast<uint64_t>(-(delta + 1)) + 1u, std::memory_order_acq_rel);
     }
 }
 
@@ -8650,7 +9016,7 @@ void ExpertPool::reset_cold(q4_dev_ops &ops, const q4_launch &launch) {
             try {
                 for (uint32_t e = 0; e < gr.n_expert; ++e) {
                     const ExpertTier itier = policy_.init_tier(g, e);
-                    if (itier == ExpertTier::Disk) continue;
+                    if (itier == ExpertTier::Disk || itier == ExpertTier::Unowned) continue;
                     const ExpertTier ctier = policy_.tier(g, e);
                     if (ctier == ExpertTier::Ram) {
                         const int32_t rs = policy_.slot(g, e);
@@ -8982,6 +9348,10 @@ ExpertPoolStats ExpertPool::trunk_stats_snapshot(uint32_t n_trunk_layers) const 
         const bool is_draft = (gr.layer_id >= n_trunk_layers);
         for (uint32_t e = 0; e < gr.n_expert; ++e) {
             const ExpertTier t = policy_.tier(g, e);
+            if (t == ExpertTier::Unowned) {
+                ++st.unowned_experts;
+                continue;
+            }
             if (is_draft) {
                 if (t == ExpertTier::Vram) {
                     ++st.draft_vram_experts;
@@ -9107,11 +9477,20 @@ void ExpertPool::release_locked() noexcept {
                 tr.wdesc_vram        = q4_wdesc{};
                 tr.wdesc_gpu_visible = q4_wdesc{};
             }
-            if (gr.disk_ring_ptr != nullptr) {
+            if (gr.disk_ring_leased) {
+                gr.disk_ring_ptr = nullptr;
+                if (gr.disk_ring_own_ptr != nullptr) {
+                    free_tracked(gr.disk_ring_own_ptr, q4_mem::device);
+                    gr.disk_ring_own_ptr = nullptr;
+                }
+                gr.disk_ring_own_bytes = 0;
+                gr.disk_ring_own_slots = 0;
+            } else if (gr.disk_ring_ptr != nullptr) {
                 free_tracked(gr.disk_ring_ptr, q4_mem::device);
                 gr.disk_ring_ptr   = nullptr;
                 gr.disk_ring_bytes = 0;
             }
+            gr.disk_ring_leased  = false;
             gr.disk_ring_slots   = 0;
             gr.disk_ring_missing = false;
             gr.disk_ring_owner.clear();
@@ -9158,6 +9537,17 @@ void ExpertPool::release_locked() noexcept {
         chunks_.clear();
         pinned_ram_bytes_      = 0;
         pinned_ram_peak_bytes_ = 0;
+    }
+    if (ops_ != nullptr && stage_arena_ptr_ != nullptr) {
+        free_tracked(stage_arena_ptr_, q4_mem::device);
+    }
+    stage_arena_ptr_           = nullptr;
+    stage_arena_bytes_         = 0;
+    stage_arena_planned_bytes_ = 0;
+    stage_arena_holder_        = -1;
+    if (pageable_ram_tier_counted_ != 0u) {
+        g_pageable_ram_tier_bytes.fetch_sub(pageable_ram_tier_counted_, std::memory_order_acq_rel);
+        pageable_ram_tier_counted_ = 0;
     }
     groups_.clear();
     policy_.clear();

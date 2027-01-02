@@ -27,7 +27,7 @@ import shutil
 import signal
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -760,6 +760,16 @@ def validate_engine_flag_value(key: str, raw_val: Any, *, require_nonempty: bool
         if s not in ("on", "off"):
             raise ValueError(f"unsupported ablate_default value {raw_val!r} (expected on or off)")
         return
+    if key == "ram_gb":
+        from decimal import Decimal
+
+        value = str(raw_val).strip()
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+            raise ValueError("--ram-gb requires a nonnegative decimal number of GiB")
+        size = Decimal(value)
+        if size > 1048576 or (size and size * 2**30 <= Decimal("0.5")):
+            raise ValueError("--ram-gb must be zero or at least one byte, up to 1048576 GiB")
+        return
     if key == "ablate_scale":
         fv = _parse_strict_c_float(raw_val, key="ablate_scale", single_precision=False)
         if fv <= 0.0:
@@ -893,6 +903,7 @@ _NATIVE_FLAG_TO_KEY: Mapping[str, str] = {
     "--dflash-tree": "dflash_tree",
     "--prompt-cache": "prompt_cache",
     "--vram-reserve-mib": "vram_reserve_mib",
+    "--ram-gb": "ram_gb",
     "--prefix-block-tokens": "prefix_block_tokens",
     "--kv-warm-cache-mib": "kv_warm_cache_mib",
     "--kv-tail": "kv_tail",
@@ -1077,6 +1088,7 @@ NATIVE_SERVE_COMPATIBLE_OPTIONS: frozenset[str] = frozenset(
         "--dflash-tree",
         "--prompt-cache",
         "--vram-reserve-mib",
+        "--ram-gb",
         "--prefix-block-tokens",
         "--kv-warm-cache-mib",
         "--kv-tail",
@@ -1233,7 +1245,7 @@ def _current_app_version() -> str:
     """Return authoritative maya_app.__version__ dynamically."""
     from . import __version__ as _app_ver
 
-    return str(_app_ver or "2.0.1").strip() or "2.0.1"
+    return str(_app_ver or "2.0.3").strip() or "2.0.3"
 
 
 _DRAFTER_MODE_ONLY_TOKENS = frozenset({"on", "off", "none", "auto", "true", "false", "builtin"})
@@ -1766,6 +1778,7 @@ def build_engine_command(
         ("ablate_scale", "--ablate-scale"),
         ("reserve_gb", "--reserve-gb"),
         ("vram_reserve_mib", "--vram-reserve-mib"),
+        ("ram_gb", "--ram-gb"),
         ("config", "--config"),
     ):
         if opt_key == "config" and options.get("_config_has_mcp"):
@@ -2077,6 +2090,7 @@ def create_unified_runtime_server(
     explicit_cli_context: Optional[int] = None,
     mcp_config: Optional[config_store.MCPConfig] = None,
     require_existing_companions: Optional[bool] = None,
+    terminal: Optional[Any] = None,
 ) -> Tuple[Any, serve.EngineProcess, Optional[Any], LaunchSpec]:
     """ONE shared runtime factory used by BOTH ``launch.py`` and ``cli.py serve`` (A10/A18/A25/P0-08/P1-01).
 
@@ -2159,6 +2173,8 @@ def create_unified_runtime_server(
         require_existing_companions=eff_require_existing_companions,
     )
     engine = create_engine_from_launch_spec(base_launch_spec)
+    if terminal is not None:
+        terminal.watch_engine(engine)
     hs = None
     tokenizer: Any = None
     dialect: Any = None
@@ -2285,7 +2301,8 @@ def create_unified_runtime_server(
             )
             return create_engine_from_launch_spec(
                 target_launch,
-                on_stderr_line=http_srv.supervisor.update_progress_from_log,
+                on_stderr_line=(terminal.live_line if terminal is not None
+                                else http_srv.supervisor.update_progress_from_log),
             )
 
         def _unified_tokenizer_loader(spec: serve.ModelRuntimeSpec, _hs: Any) -> Tuple[Any, Any]:
@@ -2321,6 +2338,8 @@ def create_unified_runtime_server(
             return new_tok, new_dialect
 
         if hasattr(http_srv, "supervisor") and http_srv.supervisor is not None:
+            if terminal is not None:
+                terminal.monitor = http_srv.supervisor.update_progress_from_log
             http_srv.supervisor.set_engine_factory(_unified_engine_factory)
             http_srv.supervisor.set_tokenizer_loader(_unified_tokenizer_loader)
         return http_srv, engine, hs, base_launch_spec
@@ -2357,6 +2376,8 @@ def build_plan(
     reg, _ = _load_registry_safe(root)
 
     decision = detect_routing_decision(filtered_argv, reg=reg, env=env)
+    if decision.target == "maya_app":
+        _reject_unknown_options(decision.translation.passthrough)
     opts = dict(decision.translation.options)
     core_path = find_maya_core_binary(
         explicit=core_bin,
@@ -2696,6 +2717,14 @@ def get_serve_cli_flags() -> List[str]:
     return sorted(flags)
 
 
+def _reject_unknown_options(tokens: Sequence[str]) -> None:
+    allowed = set(get_serve_cli_flags()) | NATIVE_SERVE_COMPATIBLE_OPTIONS | {"--strict-scope"}
+    for token in tokens:
+        flag = token.partition("=")[0]
+        if re.match(r"^-[a-zA-Z-]", flag) and flag not in allowed:
+            raise ValueError(f"unrecognized argument: {flag}")
+
+
 def _cmd_serve(
     args: Sequence[str],
     *,
@@ -2715,7 +2744,10 @@ def _cmd_serve(
     except config_store.MCPConfigError as exc:
         print(f"maya_app serve: error: {exc}", file=sys.stderr)
         return 2
-    known, remainder = ap.parse_known_args(serve_args)
+    try:
+        known, remainder = ap.parse_known_args(serve_args)
+    except SystemExit as exc:
+        return int(exc.code or 0)
     _, remainder = _strip_global_options(remainder)
 
     eff_allow_dev = bool(allow_dev_binary or known.allow_dev_binary)
@@ -2730,6 +2762,11 @@ def _cmd_serve(
             return 2
 
     trans = cli_aliases.translate_cli_args(remainder, registry=reg, reject_out_of_scope=True)
+    try:
+        _reject_unknown_options(trans.passthrough)
+    except ValueError as exc:
+        print(f"maya_app serve: error: {exc}", file=sys.stderr)
+        return 2
     for w in trans.warnings:
         print(f"maya_app: warning: {w}", file=sys.stderr)
 
@@ -3233,6 +3270,86 @@ def _cmd_bundle(args: Sequence[str], *, data_dir: Path, env: Optional[Mapping[st
     return 0
 
 
+def _add_setup_options(ap: argparse.ArgumentParser) -> None:
+    """Shared by source setup, installed launch and both help screens."""
+    def integer(raw: str) -> int:
+        return _parse_strict_ascii_int(raw, key="option")
+
+    ap.add_argument("--host", default="127.0.0.1", help="Bind to loopback (default) or all interfaces (0.0.0.0 or ::)")
+    ap.add_argument("--port", type=integer, help="Preferred HTTP port (default: saved port or 8080)")
+    ap.add_argument("--no-browser", action="store_true", help="Leave the browser closed after launch")
+    ap.add_argument("--api-key", help="API key for this launch")
+    ap.add_argument("--yes", action="store_true", help="Use defaults without prompts. Downloads still need --download-model")
+    ap.add_argument("--check", action="store_true", help="Check this PC and exit before setup or launch")
+    ap.add_argument("--models-dir", metavar="DIR", help="Folder for downloaded models")
+    ap.add_argument("--download-model", action="store_true", help="Download the selected model and companions")
+    ap.add_argument("--gpus", "--gpu", metavar="IDS", help="GPU indices in order, e.g. 0 or 0,1")
+    ap.add_argument("--max-context", "--context", dest="context_tokens", metavar="TOKENS", type=integer,
+                    help="Context length in tokens (16 to 1048576)")
+    ap.add_argument("--parallel", type=integer, metavar="N", help="Answers at once (1 to 8)")
+    ap.add_argument("--kv", metavar="FORMAT", help="KV cache format, e.g. auto, q8 or f16")
+    ap.add_argument("--vram-reserve-mib", metavar="MIB", help="VRAM kept free, one value or a comma-separated list")
+    ap.add_argument("--ram-gb", metavar="GIB", help="Expert RAM budget in GiB (0 for disk only)")
+    ap.add_argument("--ablation", choices=("on", "off"), dest="ablate_default",
+                    help="Default refusal ablation for a configured direction")
+    ap.add_argument("--ablate", metavar="FILE", help="Local refusal direction file")
+
+
+def setup_help() -> str:
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, usage=argparse.SUPPRESS)
+    _add_setup_options(parser)
+    return parser.format_help()
+
+
+def _setup_preferences(ns: argparse.Namespace, paths: maya_paths.MayaPaths) -> maya_paths.MayaPaths:
+    from .launch import _normalize_bind_host
+
+    if ns.host is not None:
+        ns.host = _normalize_bind_host(ns.host)
+    if ns.port is not None and not 1 <= ns.port <= 65535:
+        raise ValueError("--port must be between 1 and 65535")
+    if ns.gpus is not None:
+        validate_engine_flag_value("gpus", ns.gpus, require_nonempty=True)
+        if ns.cpu:
+            raise ValueError("--gpus cannot be combined with --cpu")
+        indices = tuple(runtime_parity.parse_gpu_index_list(ns.gpus))
+        if len(indices) != len(ns.gpus.split(",")):
+            raise ValueError("--gpus requires distinct indices")
+        ns.gpus = indices
+    if ns.context_tokens is not None and not 16 <= ns.context_tokens <= 1_048_576:
+        raise ValueError("--context must be between 16 and 1048576")
+    if ns.parallel is not None and not 1 <= ns.parallel <= 8:
+        raise ValueError("--parallel must be between 1 and 8")
+    if ns.kv is not None and ns.kv not in config_store.SUPPORTED_KV_VALUES:
+        raise ValueError(f"unsupported --kv format {ns.kv!r}")
+    if ns.download_model and (ns.model_dir or getattr(ns, "from_bundle", None) or getattr(ns, "from_zip", None)):
+        raise ValueError("--download-model requires an online source and cannot be combined with --model-dir")
+    if ns.ablate is not None:
+        direction = Path(ns.ablate).expanduser()
+        if not direction.is_file():
+            raise ValueError("--ablate requires a local direction file")
+        ns.ablate = str(direction.resolve())
+    ns.model_settings = {}
+    for key in ("kv", "parallel", "vram_reserve_mib", "ram_gb", "ablate", "ablate_default"):
+        value = getattr(ns, key)
+        if value is not None:
+            validate_engine_flag_value(key, value, require_nonempty=True)
+            ns.model_settings[key] = value
+    if ns.models_dir is not None:
+        if not ns.models_dir.strip():
+            raise ValueError("--models-dir requires a folder")
+        return replace(paths, models_dir=Path(ns.models_dir).expanduser().resolve())
+    return paths
+
+
+def _check_pc(paths: maya_paths.MayaPaths) -> int:
+    from dataclasses import asdict
+
+    report = install.bootstrap.run_preflight(paths)
+    print(json.dumps(asdict(report), indent=2, default=str))
+    return 0 if report.writable else 1
+
+
 def _cmd_setup(
     args: Sequence[str],
     *,
@@ -3244,6 +3361,7 @@ def _cmd_setup(
     _ = repo_root, legacy_runner
     data_dir = paths.data_dir
     ap = argparse.ArgumentParser(prog="maya_app setup", allow_abbrev=False)
+    _add_setup_options(ap)
     ap.add_argument("--from", "--offline", dest="from_zip", default=None, help="Offline bundle .zip to install from")
     ap.add_argument("--index", dest="index_url", default=None, help="Signed release index URL or path")
     ap.add_argument("--data-dir", default=None, help="Installer data directory")
@@ -3251,7 +3369,7 @@ def _cmd_setup(
     ap.add_argument("--core-version", default=None, help="Core version inside bundle")
     ap.add_argument("--pack", action="append", default=None, help="Specific backend pack ID(s) to install")
     ap.add_argument("--module", action="append", default=None, help="Specific module ID(s) to install")
-    ap.add_argument("--model-dir", default=None, help="Import an existing local model directory")
+    ap.add_argument("--model-dir", "--import-model", default=None, help="Use an existing GGUF file or model folder")
     ap.add_argument("--model", dest="model_id", default=None, help="Model ID from the 6-model catalog")
     ap.add_argument("--quant", dest="quant_id", default=None, help="Optional quant ID to select inside --model-dir")
     ap.add_argument("--backend", default=None, help="Optional backend override (use --cpu for explicit CPU opt-in)")
@@ -3259,6 +3377,7 @@ def _cmd_setup(
     modes = ap.add_mutually_exclusive_group()
     modes.add_argument("--headless", action="store_true", help="Run setup without prompts")
     modes.add_argument("--gui", action="store_true", help="Open the graphical setup wizard")
+    modes.add_argument("--plain", action="store_true", help="Use plain terminal prompts")
     ap.add_argument("--dry-run", action="store_true", help="Inspect setup plan without modifying disk or running probes")
     ap.add_argument("--allow-loopback", action="store_true", help="Allow loopback HTTP test servers (testing only)")
     ap.add_argument("--allow-dry-run-index", action="store_true", help="Allow non-production bundle (testing only)")
@@ -3270,6 +3389,11 @@ def _cmd_setup(
 
     eff_data_dir = Path(ns.data_dir).expanduser().resolve() if ns.data_dir else data_dir
     eff_paths = paths if ns.data_dir is None else maya_paths.resolve_paths(data_dir=eff_data_dir, env=env)
+    try:
+        eff_paths = _setup_preferences(ns, eff_paths)
+    except ValueError as exc:
+        print(f"maya_app setup: error: {exc}", file=sys.stderr)
+        return 2
     has_dev = bool(ns.public_key or ns.allow_dry_run_index or ns.allow_loopback or ns.no_probe)
     dev_err = install.repo_identity.guard_isolated_dev_root(
         data_dir=eff_data_dir,
@@ -3318,6 +3442,14 @@ def _cmd_setup(
                     "from_bundle": str(ns.from_zip) if ns.from_zip else None,
                     "index_url": str(ns.index_url) if ns.index_url else None,
                     "model_dir": str(ns.model_dir) if ns.model_dir else None,
+                    "models_dir": str(eff_paths.models_dir),
+                    "download_weights": ns.download_model,
+                    "gpus": ns.gpus,
+                    "context_tokens": ns.context_tokens,
+                    "settings": ns.model_settings,
+                    "host": ns.host,
+                    "port": ns.port,
+                    "open_browser": not ns.no_browser,
                     "model_id": ns.model_id,
                     "quant_id": ns.quant_id,
                     "backend": ("cpu" if ns.cpu else req_backend),
@@ -3330,45 +3462,32 @@ def _cmd_setup(
         )
         return 0
 
-    from . import tui_setup
+    if ns.check:
+        return _check_pc(eff_paths)
 
-    if ns.gui or (not ns.headless and tui_setup.interactive()):
-        if ns.gui:
-            from . import launch as _launch
+    from . import launch as _launch, tui_setup
 
-            gui_args = ["--from" if arg == "--offline" else arg for arg in args]
-            return _launch.main(["wizard", *gui_args], paths=eff_paths)
-        return tui_setup.run_setup(install.bootstrap.BootstrapOptions(
-            paths=eff_paths, data_dir=eff_data_dir, index_url=ns.index_url,
-            from_bundle=Path(ns.from_zip) if ns.from_zip else None, version=ns.core_version,
-            model_dir=Path(ns.model_dir) if ns.model_dir else None, model_id=ns.model_id, quant_id=ns.quant_id,
-            backend="cpu" if ns.cpu else req_backend, allow_cpu=ns.cpu,
-            packs=tuple(ns.pack) if ns.pack else None, modules=tuple(ns.module) if ns.module else None,
-            public_key=_read_public_key_arg(ns.public_key) if ns.public_key else None,
-            production=not ns.allow_dry_run_index, allow_loopback_urls=ns.allow_loopback, probe_binary=not ns.no_probe,
-        ))
+    wizard_args = ["--from" if arg == "--offline" else arg for arg in args]
+    if ns.gui:
+        return _launch.main(["wizard", *wizard_args], paths=eff_paths)
+    interactive = not (ns.headless or ns.yes) and tui_setup.interactive()
+    b_opts = install.bootstrap.BootstrapOptions(
+        paths=eff_paths, data_dir=eff_data_dir, index_url=ns.index_url,
+        from_bundle=Path(ns.from_zip) if ns.from_zip else None, version=ns.core_version,
+        model_dir=Path(ns.model_dir) if ns.model_dir else None, model_id=ns.model_id, quant_id=ns.quant_id,
+        backend="cpu" if ns.cpu else req_backend, allow_cpu=ns.cpu,
+        packs=tuple(ns.pack) if ns.pack else None, modules=tuple(ns.module) if ns.module else None,
+        public_key=_read_public_key_arg(ns.public_key) if ns.public_key else install.repo_identity.get_trusted_public_keys(),
+        production=not ns.allow_dry_run_index, allow_loopback_urls=bool(ns.allow_loopback or ns.allow_dry_run_index),
+        probe_binary=not ns.no_probe, context_tokens=ns.context_tokens, download_weights=ns.download_model,
+        gpus=ns.gpus, model_settings=ns.model_settings,
+    )
+    if interactive:
+        return tui_setup.run_setup(b_opts, plain=ns.plain, launch_options={
+            "host": ns.host, "port": ns.port, "open_browser": not ns.no_browser, "api_key": ns.api_key,
+        })
 
-    # A17 / N02: Route combined --from/--offline + (--model-dir / --model / --quant / --backend / --cpu)
-    # through the unified BootstrapRunner, passing --core-version & --index through and reading ONE BootstrapResult contract!
     if ns.from_zip and (ns.model_dir or ns.model_id or ns.quant_id or ns.backend or ns.cpu):
-        b_opts = install.bootstrap.BootstrapOptions(
-            data_dir=eff_data_dir,
-            paths=eff_paths,
-            from_bundle=Path(ns.from_zip),
-            index_url=ns.index_url,
-            version=ns.core_version,
-            model_dir=Path(ns.model_dir) if ns.model_dir else None,
-            model_id=ns.model_id,
-            quant_id=ns.quant_id,
-            backend=("cpu" if ns.cpu else req_backend),
-            allow_cpu=bool(ns.cpu),
-            packs=tuple(ns.pack) if ns.pack else None,
-            modules=tuple(ns.module) if ns.module else None,
-            public_key=_read_public_key_arg(ns.public_key) if ns.public_key else install.repo_identity.get_trusted_public_keys(),
-            production=not ns.allow_dry_run_index,
-            allow_loopback_urls=bool(ns.allow_loopback or ns.allow_dry_run_index),
-            probe_binary=not ns.no_probe,
-        )
         bres = install.bootstrap.BootstrapRunner().run(b_opts)
         if not bres.ok:
             print(f"maya_app setup: error: {bres.error}", file=sys.stderr)
@@ -3448,25 +3567,9 @@ def _cmd_setup(
             or ns.quant_id
             or ns.backend
             or ns.cpu
+            or ns.gpus or ns.model_settings or ns.context_tokens or ns.download_model
             or mgr_check.get_active_release() is not None
         ):
-            b_opts = install.bootstrap.BootstrapOptions(
-                data_dir=eff_data_dir,
-                paths=eff_paths,
-                index_url=ns.index_url,
-                version=ns.core_version,
-                model_dir=Path(ns.model_dir) if ns.model_dir else None,
-                model_id=ns.model_id,
-                quant_id=ns.quant_id,
-                backend=("cpu" if ns.cpu else req_backend),
-                allow_cpu=bool(ns.cpu),
-                packs=tuple(ns.pack) if ns.pack else None,
-                modules=tuple(ns.module) if ns.module else None,
-                public_key=_read_public_key_arg(ns.public_key) if ns.public_key else install.repo_identity.get_trusted_public_keys(),
-                production=not ns.allow_dry_run_index,
-                allow_loopback_urls=bool(ns.allow_loopback or ns.allow_dry_run_index),
-                probe_binary=not ns.no_probe,
-            )
             bres = install.bootstrap.BootstrapRunner().run(b_opts)
             if not bres.ok:
                 print(f"maya_app setup: error: {bres.error}", file=sys.stderr)
@@ -3485,37 +3588,8 @@ def _cmd_setup(
         print(json.dumps(entry, indent=2, sort_keys=True))
         return 0
 
-    # P0-01 / M1 / L4: Plain `maya setup` dispatches to the unified v2 wizard preserving
-    # the ONCE-resolved MayaPaths (without synthesizing --data-dir!) AND forwarding ALL setup
-    # selectors (--core-version, --pack, --module, --model, --quant, --backend, --cpu, dev flags).
-    from . import launch as _launch
-
-    w_args: List[str] = ["wizard"]
-    if ns.headless:
-        w_args.append("--headless")
-    if ns.core_version:
-        w_args.extend(["--core-version", ns.core_version])
-    for pack_id in ns.pack or ():
-        w_args.extend(["--pack", pack_id])
-    for mod_spec in ns.module or ():
-        w_args.extend(["--module", mod_spec])
-    if ns.model_id:
-        w_args.extend(["--model", ns.model_id])
-    if ns.quant_id:
-        w_args.extend(["--quant", ns.quant_id])
-    if req_backend:
-        w_args.extend(["--backend", req_backend])
-    if ns.cpu:
-        w_args.append("--cpu")
-    if ns.public_key:
-        w_args.extend(["--public-key", ns.public_key])
-    if ns.allow_dry_run_index:
-        w_args.append("--allow-dry-run-index")
-    if ns.allow_loopback:
-        w_args.append("--allow-loopback")
-    if ns.no_probe:
-        w_args.append("--no-probe")
-    return _launch.main(w_args, paths=eff_paths)
+    # Preserve every validated selector and the already resolved per-user paths.
+    return _launch.main(["wizard", *wizard_args], paths=eff_paths)
 
 
 def _print_help() -> None:
@@ -3526,7 +3600,10 @@ def _print_help() -> None:
         f"  {', '.join(registry.IN_SCOPE_MODEL_IDS)})\n"
         "\n"
         "commands:\n"
-        "  launch               Launch MayaEngine zero-terminal bootstrap and Web UI\n"
+        "  launch               Start MayaEngine and its terminal dashboard\n"
+        "  setup, --setup       Review model and installation choices\n"
+        "  --plain, --headless  Use plain prompts or run without prompts\n"
+        "  --gui                Open the graphical setup wizard\n"
         "  serve                Start HTTP/1.1 API + Web UI driving maya-core --serve\n"
         "  install              Install signed core/modules or import --model-dir\n"
         "  update               Upgrade core/modules or --rollback\n"
@@ -3540,7 +3617,8 @@ def _print_help() -> None:
         "  --strict-scope       Reject out-of-scope legacy models instead of delegating\n"
         "  --data-dir DIR       Override installer data directory\n"
         "  --core-bin PATH      Override maya-core binary path\n"
-        "  -h, --help           Show this help message and exit\n"
+        "  -h, --help           Show this help message and exit\n\n"
+        "setup and launch " + setup_help()
     )
 
 
@@ -3595,7 +3673,10 @@ def main(
         _print_help()
         return 0
     if raw_argv and raw_argv[0] == "--version":
-        print("MayaEngine 2.0.1")
+        if len(raw_argv) != 1:
+            print("maya_app: error: --version takes no additional arguments", file=sys.stderr)
+            return 2
+        print("MayaEngine 2.0.3")
         return 0
     if not raw_argv and bench_export_dest is None:
         # Unified empty-invocation behavior across maya.sh, START-MAYA.bat, __main__.py, cli.py, and launch.py (P0-01).
@@ -3641,7 +3722,16 @@ def main(
         print(json.dumps({"exported": str(out_file), "sanitized": True}, indent=2, sort_keys=True))
         return 0
 
+    options = raw_argv[:raw_argv.index("--")] if "--" in raw_argv else raw_argv
+    if raw_argv[0].startswith("-") and "--setup" in options:
+        setup_args = list(raw_argv)
+        setup_args.remove("--setup")
+        return _cmd_setup(setup_args, repo_root=root, paths=resolved_paths, legacy_runner=legacy_runner, env=env)
+
     if "--probe" in raw_argv:
+        if raw_argv != ["--probe"]:
+            print("maya_app: error: --probe takes no additional arguments", file=sys.stderr)
+            return 2
         report = build_probe_report(
             repo_root=root,
             data_dir=d_dir,
@@ -3670,7 +3760,9 @@ def main(
     # Shorthand: `maya_app --from <zip> ...` -> `setup --from <zip> ...`, `maya_app --dry-run ...` -> `launch --dry-run ...` (P0-08).
     if raw_argv[0] == "--from" or raw_argv[0].startswith("--from="):
         return _cmd_setup(raw_argv, repo_root=root, paths=resolved_paths, legacy_runner=legacy_runner, env=env)
-    if raw_argv[0] in ("--dry-run", "--gui", "--headless"):
+    launch_flags = {"--dry-run", "--gui", "--headless", "--plain", "--yes", "--check", "--download-model",
+                    "--no-browser", "--models-dir", "--import-model"}
+    if raw_argv[0].startswith("-") and any(t.partition("=")[0] in launch_flags for t in options):
         from . import launch as _launch
 
         return _launch.main(["launch", *raw_argv], paths=resolved_paths)
@@ -3724,7 +3816,16 @@ def main(
             return _cmd_bundle(sub_args, data_dir=d_dir, env=env)
         if subcmd == "setup":
             return _cmd_setup(sub_args, repo_root=root, paths=resolved_paths, legacy_runner=legacy_runner, env=env)
-        # Default bare invocation with flags (e.g. `--model-path ... --port 8080` or `--engine core ...`)
+        # Bare launcher flags use the verified saved selection. A model path,
+        # direct config or native options still select the low-level serve route.
+        launch_keys = {"--gpus", "--gpu", "--host", "--port", "--max-context", "--context", "--parallel",
+                       "--kv", "--vram-reserve-mib", "--ram-gb", "--ablation", "--ablate"}
+        flags = {arg.partition("=")[0] for arg in options if arg.startswith("--")}
+        if (flags & launch_keys and not explicit_core_bin and not allow_dev_binary
+                and flags <= launch_keys | {"--model", "--quant", "--backend", "--cpu", "--api-key", "--model-dir"}):
+            from . import launch as _launch
+
+            return _launch.main(["launch", *raw_argv], paths=resolved_paths)
         serve_args = (["--core-bin", str(explicit_core_bin)] if explicit_core_bin is not None else []) + list(sub_args)
         return _cmd_serve(serve_args, repo_root=root, paths=resolved_paths, allow_dev_binary=allow_dev_binary, env=env)
     except (

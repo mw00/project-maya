@@ -135,7 +135,15 @@ foreach ($lic in $RequiredLicences) {
 
 if ($RuntimeDir -and (Test-Path $RuntimeDir)) {
     Copy-Item -Recurse -Force $RuntimeDir (Join-Path $StageDir "runtime")
+    $TuiLib = Join-Path $StageDir "runtime\python\Lib\site-packages"
+    New-Item -ItemType Directory -Force -Path $TuiLib | Out-Null
+} else {
+    $TuiLib = Join-Path $StageDir "app"
 }
+& $BuildPy -B -I -X utf8 (Join-Path $SrcMayaApp "tui\__init__.py") --vendor (Join-Path $TuiLib "_tui_deps")
+if ($LASTEXITCODE -ne 0) { throw "Offline terminal dependencies could not be staged." }
+
+
 if ($SignedBundle -and (Test-Path $SignedBundle)) {
     # Verify signed bundle via the production InstallManager.verify_bundle verifier
     # targeting windows-x86_64 BEFORE staging (P0-D1 / P0-05 / P1-S4).
@@ -188,9 +196,9 @@ set "PYTHONIOENCODING=utf-8"
 if not defined MAYA_DATA_DIR set "MAYA_DATA_DIR=%LOCALAPPDATA%\MayaEngine"
 set "MAYA_APP_DIR=%~dp0..\app"
 if exist "%~dp0..\runtime\python\python.exe" (
-  "%~dp0..\runtime\python\python.exe" -I -X utf8 -c "import os, sys; sys.path.insert(0, os.environ['MAYA_APP_DIR']); from maya_app.launch import main; sys.exit(main(sys.argv[1:]))" %*
+  "%~dp0..\runtime\python\python.exe" -I -X utf8 -c "import os, sys; sys.path.insert(0, os.environ['MAYA_APP_DIR']); sys.path.insert(1, os.path.join(sys.path[0], '..', 'runtime', 'python', 'Lib', 'site-packages', '_tui_deps')); from maya_app.launch import main; sys.exit(main(sys.argv[1:]))" %*
 ) else (
-  py -3 -I -X utf8 -c "import os, sys; sys.path.insert(0, os.environ['MAYA_APP_DIR']); from maya_app.launch import main; sys.exit(main(sys.argv[1:]))" %*
+  py -3 -I -X utf8 -c "import os, sys; sys.path.insert(0, os.environ['MAYA_APP_DIR']); sys.path.insert(1, os.path.join(sys.path[0], '_tui_deps')); from maya_app.launch import main; sys.exit(main(sys.argv[1:]))" %*
 )
 set "RC=%errorlevel%"
 endlocal & exit /b %RC%
@@ -262,7 +270,7 @@ if ($Iscc) {
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC.exe failed with exit code $LASTEXITCODE"
     }
-    $BuiltExe = Join-Path $OutDir "dist\MayaEngine-Setup-2.0.1-win-x64.exe"
+    $BuiltExe = Join-Path $OutDir "dist\MayaEngine-Setup-2.0.3-win-x64.exe"
     if (-not (Test-Path $BuiltExe)) {
         throw "Expected compiled installer executable missing at '$BuiltExe'."
     }

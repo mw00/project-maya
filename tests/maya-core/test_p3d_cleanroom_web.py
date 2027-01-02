@@ -305,7 +305,7 @@ for (status of [400, 409, 500, 503]) {
         srv_src = HTTP_SERVER_PY.read_text(encoding="utf-8")
         server_routes = set(re.findall(r'"(/[a-zA-Z0-9_./-]+)"', srv_src))
 
-        call_re = re.compile(r'\b(?:fetch|requestJson)\(\s*(?:"([^"]+)"|`([^`]+)`)')
+        call_re = re.compile(r'\b(?:fetch|requestJson|api)\(\s*(?:"([^"]+)"|`([^`]+)`)')
         found_routes: set[str] = set()
         for js_file in sorted(WEB_DIR.glob("*.js")):
             if js_file.name == "preact.js":
@@ -316,7 +316,9 @@ for (status of [400, 409, 500, 503]) {
                 if not raw_url or raw_url.startswith("http"):
                     continue
                 route = "/" + raw_url.split("?", 1)[0].lstrip("/")
-                if route == "/models/":
+                if route == "/${location.protocol}//${location.hostname}:${n}/health":
+                    found_routes.add("/health")
+                elif route == "/models/${op}":
                     found_routes.add("/models/load")
                     found_routes.add("/models/unload")
                 else:
@@ -330,6 +332,7 @@ for (status of [400, 409, 500, 503]) {
             "/v1/maya/stream",
             "/v1/maya/cancel",
             "/api/tokens",
+            "/attach",
             "/api/mcp",
             "/api/models",
             "/api/models/switch",
@@ -395,16 +398,17 @@ for (status of [400, 409, 500, 503]) {
             self.assertTrue(spec.is_file(), f"missing sidecar {spec.name}")
             self.assertIn("Spec: docs/maya-core/spec/web-ui.md", spec.read_text(encoding="utf-8"))
 
-        # Verify dark-first violet theme and zero green hues in CSS.
+        # Verify dark-first violet theme and reserve green for the original success status tokens.
         tokens_css = (WEB_DIR / "tokens.css").read_text(encoding="utf-8")
         self.assertIn('html[data-theme="dark"]', tokens_css)
-        self.assertIn("--me-accent: #7c6af7", tokens_css)
+        self.assertIn("--st-accent:#8b7cff", tokens_css)
         self.assertIn('data-scheme="violet"', tokens_css)
         forbidden_green_hex = ("#00ff00", "#22c55e", "#10b981", "#16a34a", "#4ade80", "#34d399")
         for css_file in sorted(WEB_DIR.glob("*.css")):
             css_text = css_file.read_text(encoding="utf-8")
             self.assertEqual(css_text.count("{"), css_text.count("}"), f"unbalanced braces in {css_file.name}")
             low_css = css_text.lower()
+            low_css = re.sub(r"--st-ok:\s*#(?:34d399|10b981);", "", low_css)
             for ghex in forbidden_green_hex:
                 self.assertNotIn(ghex, low_css, f"forbidden green color {ghex} in {css_file.name}")
 
@@ -447,7 +451,7 @@ class TestPhase3DLiveWebAndMayaStreamRoutes(unittest.TestCase):
             for path, want_ct, want_sub in (
                 ("/", "text/html", b"MayaEngine"),
                 ("/web/app.js", "javascript", b"SPDX-License-Identifier: MIT"),
-                ("/web/tokens.css", "text/css", b"--me-accent: #7c6af7"),
+                ("/web/tokens.css", "text/css", b"--st-accent:#8b7cff"),
                 ("/web/manifest.webmanifest", "application/manifest+json", b'"MayaEngine"'),
                 ("/fonts/outfit-latin-wght.woff2", "font/woff2", b"wOF2"),
             ):

@@ -8,7 +8,7 @@ Provides:
   - Per-user single-instance lock with identity verification so a second launch
     reuses only the verified local Maya instance.
   - Busy-port recovery that skips unrelated listeners without disturbing them.
-  - Graphical dark-violet first-run wizard trigger (with headless fallback)
+  - Terminal first-run wizard and dashboard (with plain and headless fallback)
     when no verified active installation exists yet.
   - Safe no-console UTF-8 logging for Windows ``pythonw.exe`` / desktop shortcuts.
 """
@@ -1469,11 +1469,13 @@ def _start_real_http_controller(
     pending_selection: Optional[Mapping[str, Any]] = None,
     backend_override: Optional[str] = None,
     gpus_override: Optional[Sequence[int]] = None,
+    model_settings: Optional[Mapping[str, Any]] = None,
     allow_cpu: bool = False,
     mcp_config: Optional[Any] = None,
     api_key: Optional[str] = None,
     force_lazy_standby: bool = False,
     ready_timeout: float = 600.0,
+    terminal: Optional[Any] = None,
 ) -> Tuple[Any, threading.Thread, Any, int, str, Dict[str, Any]]:
     """Start and own the real ``MayaHTTPServer`` through the ONE unified runtime factory shared with ``cli.py serve`` (A22 / P0-08 / P1-01 / R6-1)."""
     import copy as _copy
@@ -1534,7 +1536,8 @@ def _start_real_http_controller(
                 base_mcp_cfg = _cs.extract_mcp_config_from_raw_config_file(saved_cfg_path)
                 if base_mcp_cfg is not None:
                     opts["_config_has_mcp"] = True
-        extra_args = _cli._merge_saved_config_into_opts(opts, saved_doc)
+        _cs.apply_setup_settings(eff_saved_doc, model_settings or {})
+        extra_args = _cli._merge_saved_config_into_opts(opts, eff_saved_doc)
         if not opts.get("model"):
             opts["model"] = Path(active_cfg_name or "maya-core").stem
 
@@ -1615,8 +1618,10 @@ def _start_real_http_controller(
             maya_version=verified.version,
             active_config_file=active_cfg_name,
             active_config_doc=eff_saved_doc or None,
+            explicit_cli_context=(model_settings or {}).get("ctx_max"),
             production=production,
             mcp_config=effective_mcp_cfg,
+            **({"terminal": terminal} if terminal is not None else {}),
         )
 
         bound_host = str(srv.server_address[0])
@@ -1723,7 +1728,7 @@ def run_launch(
     port: Optional[int] = None,
     strict_port: bool = False,
     open_browser: bool = True,
-    headless: bool = False,
+    headless: bool = True,
     force_wizard: bool = False,
     dry_run: bool = False,
     from_bundle: Optional[Path] = None,
@@ -1735,6 +1740,8 @@ def run_launch(
     explicit_target_override: Optional[bool] = None,
     backend: Optional[str] = None,
     gpus: Optional[Sequence[int]] = None,
+    model_settings: Optional[Mapping[str, Any]] = None,
+    download_weights: bool = False,
     allow_cpu: bool = False,
     public_key: Optional[str] = None,
     production: bool = True,
@@ -1752,6 +1759,7 @@ def run_launch(
     browser_opener: Callable[[str], Any] = webbrowser.open,
     server_starter: Optional[Callable[..., Tuple[int, str]]] = None,
     on_server_ready: Optional[Callable[[Any, str, InstanceLock], None]] = None,
+    terminal: Optional[Any] = None,
 ) -> LaunchOutcome:
     """Coordinate single-instance reuse, first-run bootstrap, busy-port recovery, and real server launch (A12 / A22 / 1A / C1 / L1)."""
     from . import config_store as _cfg_store
@@ -2704,7 +2712,7 @@ def run_launch(
             and saved_cfg_name is None
             and (model_dir is not None or model_id is not None or quant_id is not None)
         )
-        if force_wizard or verified is None or need_model_bootstrap:
+        if force_wizard or download_weights or verified is None or need_model_bootstrap:
             append_utf8_log(paths.launch_log_file, "starting bootstrap (missing installation or requested model selection)")
             b_opts = BootstrapOptions(
                 data_dir=paths.data_dir,
@@ -2723,6 +2731,10 @@ def run_launch(
                 probe_binary=probe_binary,
                 discover_official_if_unset=(from_bundle is None and not index_url),
                 defer_selection_until_loaded=True,
+                download_weights=download_weights,
+                gpus=tuple(gpus) if gpus else None,
+                context_tokens=(model_settings or {}).get("ctx_max"),
+                model_settings=model_settings or {},
             )
             try:
                 bres: BootstrapResult = run_wizard(b_opts, headless=headless, translator=eff_translator)
@@ -2910,11 +2922,13 @@ def run_launch(
                 pending_selection=pending_selection,
                 backend_override=eff_backend_override,
                 gpus_override=gpus,
+                **({"model_settings": model_settings} if model_settings else {}),
                 allow_cpu=allow_cpu,
                 mcp_config=validated_mcp_cfg,
                 api_key=api_key,
                 force_lazy_standby=force_lazy_standby,
                 ready_timeout=float(ready_timeout),
+                **({"terminal": terminal} if terminal is not None else {}),
             )
         except _cfg_store.MCPConfigError as exc:
             return LaunchOutcome(
@@ -3047,18 +3061,19 @@ def _build_launch_arg_parser(*, translator: Optional[Any] = None, for_wizard: bo
     )
     ap.add_argument("--data-dir", default=None, help="Override per-user MayaEngine data directory")
     ap.add_argument("--lang", default=None, help=lang_help)
-    ap.add_argument("--host", default=DEFAULT_HOST, help=f"Bind host (default: {DEFAULT_HOST})")
-    ap.add_argument("--port", type=int, default=None, help=f"Preferred port (default: saved port or {DEFAULT_PORT})")
+    from .cli import _add_setup_options
+
+    _add_setup_options(ap)
     ap.add_argument("--strict-port", action="store_true", help="Fail instead of picking another port when busy")
     ap.add_argument("--allow-empty", action="store_true", help="Allow starting UI without a verified selected model")
-    ap.add_argument("--no-browser", action="store_true", help="Do not open a web browser after launch")
     modes = ap.add_mutually_exclusive_group()
     modes.add_argument("--headless", action="store_true", help="Run without setup prompts")
     modes.add_argument("--gui", action="store_true", help="Open the graphical setup wizard")
+    modes.add_argument("--plain", action="store_true", help="Use plain terminal prompts")
     ap.add_argument("--dry-run", action="store_true", help="Verify installation and port without starting server")
     ap.add_argument("--from", dest="from_bundle", default=None, help="Install offline bundle .zip on first run")
     ap.add_argument("--index", dest="index_url", default=None, help="Signed release index URL for first-run setup")
-    ap.add_argument("--model-dir", default=None, help="Optional local GGUF file or model directory to import")
+    ap.add_argument("--model-dir", "--import-model", default=None, help="Optional local GGUF file or model directory to import")
     ap.add_argument("--model", dest="model_id", default=None, help="Optional model ID from the 6-model catalog")
     ap.add_argument("--quant", dest="quant_id", default=None, help="Optional quantisation ID to require")
     ap.add_argument("--backend", default=None, help="Optional backend override (use --cpu for explicit CPU opt-in)")
@@ -3112,14 +3127,18 @@ def _parse_launch_args(
 
 
 def _print_top_help() -> None:
+    from .cli import setup_help
+
     print(
         "usage: maya [command] [options]\n"
         "\n"
-        "MayaEngine v2.0.1 installed launcher & CLI\n"
+        "MayaEngine v2.0.3 installed launcher & CLI\n"
         "\n"
         "commands:\n"
         "  launch               Start verified MayaEngine installation (default when no command given)\n"
-        "  wizard               Open first-run setup / offline install / rollback wizard\n"
+        "  wizard, --setup      Review model and installation choices\n"
+        "  --plain, --headless  Use plain prompts or run without prompts\n"
+        "  --gui                Open the graphical setup wizard\n"
         "  serve                Start HTTP/1.1 API + Web UI server\n"
         "  install              Install signed release set, core, pack, or module\n"
         "  update               Upgrade active release or --rollback\n"
@@ -3127,7 +3146,8 @@ def _print_top_help() -> None:
         "  setup --from <zip>   Install offline from a signed bundle .zip\n"
         "  paths                Print resolved OS-standard per-user paths as JSON\n"
         "  --version            Print version and exit\n"
-        "  -h, --help           Show this help message and exit\n"
+        "  -h, --help           Show this help message and exit\n\n"
+        "setup and launch " + setup_help()
     )
 
 
@@ -3213,6 +3233,11 @@ def _extract_cli_data_dir(args: Sequence[str]) -> Optional[str]:
     return found
 
 
+def _terminal_launch_options(ns, translator) -> Dict[str, Any]:
+    return dict(host=ns.host, port=ns.port, strict_port=ns.strict_port, open_browser=not ns.no_browser, api_key=ns.api_key,
+                mcp_config_path=ns.mcp_config, ready_timeout=ns.ready_timeout, lang=ns.lang, translator=translator)
+
+
 def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = None) -> int:
     """Console entry point for installed ``maya`` command (resolves CLI > env > default data root ONCE, A18 / P0-01)."""
     ensure_safe_utf8_runtime()
@@ -3224,17 +3249,18 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
         return 2
     eff_paths = resolve_paths(data_dir=cli_data_dir) if cli_data_dir is not None else (paths or resolve_paths())
 
-    if not clean_raw:
-        from . import tui_setup
+    from . import cli as _cli, tui_setup
 
-        if tui_setup.interactive():
-            return tui_setup.run_setup(BootstrapOptions(paths=eff_paths, data_dir=eff_paths.data_dir))
+    options = clean_raw[:clean_raw.index("--")] if "--" in clean_raw else clean_raw
+    if options and options[0].startswith("-") and "--setup" in options:
+        clean_raw.remove("--setup")
+        clean_raw.insert(0, "setup")
 
     if clean_raw and clean_raw[0] in ("-h", "--help"):
         _print_top_help()
         return 0
     if clean_raw and clean_raw[0] == "--version":
-        print("MayaEngine 2.0.1")
+        print("MayaEngine 2.0.3")
         return 0
     if clean_raw and clean_raw[0] == "paths":
         paths_tail = clean_raw[1:]
@@ -3254,6 +3280,9 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
         launch_args = clean_raw[1:] if (clean_raw and clean_raw[0] == "launch") else clean_raw
         try:
             ns = _parse_launch_args(launch_args, data_dir=eff_paths.data_dir)
+            eff_paths = _cli._setup_preferences(ns, eff_paths)
+        except SystemExit as exc:
+            return int(exc.code or 0)
         except (ValueError, _cs.ConfigStoreError) as exc:
             print(f"maya launch: error: {exc}", file=sys.stderr)
             return 2
@@ -3261,6 +3290,8 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
         if dev_err:
             print(f"maya launch: error: {dev_err}", file=sys.stderr)
             return 2
+        if ns.check and not ns.dry_run:
+            return _cli._check_pc(eff_paths)
         allow_cpu_launch = bool(getattr(ns, "cpu", False))
         eff_backend_launch, be_launch_err = _normalize_and_validate_backend_override(
             getattr(ns, "backend", None), allow_cpu_launch
@@ -3269,6 +3300,26 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
             print(f"maya launch: error: {be_launch_err}", file=sys.stderr)
             return 2
         tr_launch = get_translator(cli=getattr(ns, "lang", None), data_dir=eff_paths.data_dir)
+        if not (ns.gui or ns.headless or ns.yes or ns.dry_run or ns.json_out or ns.allow_empty) and tui_setup.interactive():
+            opts = BootstrapOptions(
+                paths=eff_paths, data_dir=eff_paths.data_dir, model_id=ns.model_id, quant_id=ns.quant_id,
+                gpus=ns.gpus, context_tokens=ns.context_tokens, model_settings=ns.model_settings,
+                download_weights=ns.download_model,
+                model_dir=Path(ns.model_dir) if ns.model_dir else None,
+                from_bundle=Path(ns.from_bundle) if ns.from_bundle else None, index_url=ns.index_url,
+                public_key=_read_key_arg(ns.public_key) if ns.public_key else get_trusted_public_keys(),
+                backend=eff_backend_launch, allow_cpu=allow_cpu_launch, production=not ns.allow_dry_run_index,
+                probe_binary=not ns.no_probe, allow_loopback_urls=ns.allow_loopback,
+            )
+            # Only choose the screen here. run_launch verifies the release and
+            # weights on its worker, so multi-GB hashes never block Textual startup.
+            configs = eff_paths.managed_configs_dir
+            configured = (not (opts.from_bundle or opts.index_url or opts.model_dir or opts.download_weights)
+                          and eff_paths.active_release_file.is_file()
+                          and (any(configs.glob("*.json")) if not opts.model_id else
+                               (configs / f"{Path(opts.model_id).name}.json").is_file()))
+            return tui_setup.run_setup(opts, plain=ns.plain, configured=configured,
+                                       launch_options=_terminal_launch_options(ns, tr_launch))
         try:
             outcome = run_launch(
                 paths=eff_paths,
@@ -3276,8 +3327,12 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
                 port=ns.port,
                 strict_port=ns.strict_port,
                 open_browser=not ns.no_browser,
-                headless=ns.headless,
+                headless=not ns.gui,
                 force_wizard=ns.gui,
+                api_key=ns.api_key,
+                download_weights=ns.download_model,
+                gpus=ns.gpus,
+                model_settings={**ns.model_settings, **({"ctx_max": ns.context_tokens} if ns.context_tokens else {})},
                 dry_run=ns.dry_run,
                 from_bundle=Path(ns.from_bundle) if ns.from_bundle else None,
                 index_url=ns.index_url,
@@ -3320,6 +3375,9 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
     if clean_raw[0] == "wizard":
         try:
             ns = _parse_launch_args(clean_raw[1:], data_dir=eff_paths.data_dir, for_wizard=True)
+            eff_paths = _cli._setup_preferences(ns, eff_paths)
+        except SystemExit as exc:
+            return int(exc.code or 0)
         except (ValueError, _cs.ConfigStoreError) as exc:
             print(f"maya wizard: error: {exc}", file=sys.stderr)
             return 2
@@ -3327,6 +3385,8 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
         if dev_err:
             print(f"maya wizard: error: {dev_err}", file=sys.stderr)
             return 2
+        if ns.check and not ns.dry_run:
+            return _cli._check_pc(eff_paths)
         allow_cpu_wiz = bool(getattr(ns, "cpu", False))
         eff_backend_wiz, be_wiz_err = _normalize_and_validate_backend_override(
             getattr(ns, "backend", None), allow_cpu_wiz
@@ -3349,6 +3409,8 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
             modules=tuple(ns.module) if getattr(ns, "module", None) else None,
             version=getattr(ns, "core_version", None),
             backend=eff_backend_wiz,
+            gpus=ns.gpus, context_tokens=ns.context_tokens, model_settings=ns.model_settings,
+            download_weights=ns.download_model,
             allow_cpu=allow_cpu_wiz,
             public_key=_read_key_arg(ns.public_key) if ns.public_key else get_trusted_public_keys(),
             production=not ns.allow_dry_run_index,
@@ -3357,8 +3419,10 @@ def main(argv: Optional[Sequence[str]] = None, *, paths: Optional[MayaPaths] = N
             discover_official_if_unset=(ns.from_bundle is None and not ns.index_url),
             dry_run=bool(ns.dry_run),
         )
+        if not (ns.gui or ns.headless or ns.yes or ns.dry_run or ns.json_out) and tui_setup.interactive():
+            return tui_setup.run_setup(b_opts, plain=ns.plain, launch_options=_terminal_launch_options(ns, tr))
         try:
-            res = run_wizard(b_opts, headless=(ns.headless or ns.dry_run), translator=tr)
+            res = run_wizard(b_opts, headless=(not ns.gui or ns.dry_run), translator=tr)
         except (InstallError, _cs.ConfigStoreError, OSError, ValueError, RuntimeError) as exc:
             res = BootstrapResult(ok=False, mode="headless", error=str(exc))
         if ns.json_out:

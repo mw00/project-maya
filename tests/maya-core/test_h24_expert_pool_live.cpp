@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
@@ -3197,6 +3198,702 @@ void test_vision_vram_borrow_fault_injection_and_guards() {
     std::cout << "  PASS  h24_vision_borrow_guards  B-01..B-04,B-06,B-07,B-09 fault-injection/UMA/exclusivity leaks=0\n";
 }
 
+// -----------------------------------------------------------------------------
+// v2.0.3 Lane A: DS4 pooled GGUF per-rank expert ownership (TP=2 and TP=4)
+// -----------------------------------------------------------------------------
+q4::gguf_tensor make_f32_expert_tensor(const std::string &name, uint32_t ne0, uint32_t ne1, uint32_t ne2,
+                                       uint32_t seed, std::vector<uint8_t> &buf) {
+    const size_t n = static_cast<size_t>(ne0) * ne1 * ne2;
+    buf.resize(n * sizeof(float));
+    float *p = reinterpret_cast<float *>(buf.data());
+    uint32_t s = seed ^ 0x9e3779b9u;
+    for (size_t i = 0; i < n; ++i) {
+        s = s * 1664525u + 1013904223u;
+        p[i] = (static_cast<float>(s >> 16) / 32768.0f - 1.0f) * 0.15f;
+    }
+    return make_3d_tensor(name.c_str(), q4::T_F32, ne0, ne1, ne2, buf);
+}
+
+void test_ds4_tp_per_rank_expert_ownership() {
+    using namespace maya::exec;
+
+    constexpr uint32_t NL = 2, NE = 16, E = 64, NFF = 32;
+    std::vector<std::vector<uint8_t>> g_buf(NL), u_buf(NL), d_buf(NL);
+    std::vector<q4::gguf_tensor>      gt(NL), ut(NL), dt(NL);
+    for (uint32_t l = 0; l < NL; ++l) {
+        gt[l] = make_f32_expert_tensor("blk." + std::to_string(l) + ".ffn_gate_exps.weight", E, NFF, NE, 100 + l * 31, g_buf[l]);
+        ut[l] = make_f32_expert_tensor("blk." + std::to_string(l) + ".ffn_up_exps.weight", E, NFF, NE, 200 + l * 37, u_buf[l]);
+        dt[l] = make_f32_expert_tensor("blk." + std::to_string(l) + ".ffn_down_exps.weight", NFF, E, NE, 300 + l * 41, d_buf[l]);
+    }
+    const uint64_t exp_b =
+        ((static_cast<uint64_t>(NFF) * E * sizeof(float) + 255u) & ~255ull) * 3u;
+
+    // Write a raw uint32 starter profile (NL x NE) with distinct global scores per expert.
+    const std::string prof_path =
+        (std::filesystem::temp_directory_path() / "maya_h24_ds4_tp_owner_prof.bin").string();
+    {
+        std::vector<uint32_t> counts(static_cast<size_t>(NL) * NE, 0u);
+        for (uint32_t l = 0; l < NL; ++l) {
+            for (uint32_t e = 0; e < NE; ++e) {
+                // Deliberately give higher IDs higher scores so ranking differs from index order.
+                counts[static_cast<size_t>(l) * NE + e] = 100u + (l * 17u) + ((e * 13u + 5u) % NE) * 10u;
+            }
+        }
+        std::ofstream pf(prof_path, std::ios::binary | std::ios::trunc);
+        pf.write(reinterpret_cast<const char *>(counts.data()),
+                 static_cast<std::streamsize>(counts.size() * sizeof(uint32_t)));
+    }
+
+    auto run_tp_check = [&](uint32_t tp_deg) {
+        H24MockDevOps ops(2ull << 30, 2ull << 30, static_cast<int>(tp_deg), /*integrated=*/false, "cuda");
+        // Give each rank VRAM for exactly 2 owned experts per layer (total 4 per rank), RAM for the rest.
+        const uint64_t vram_per_rank = exp_b * 2u * NL;
+        const uint64_t ram_per_rank  = exp_b * (NE / tp_deg) * NL;
+
+        std::vector<std::unique_ptr<ExpertPool>> pools;
+        std::vector<q4_launch> launches(tp_deg);
+        for (uint32_t r = 0; r < tp_deg; ++r) {
+            launches[r].dev = static_cast<int>(r);
+            auto p = std::make_unique<ExpertPool>();
+            ExpertPoolPolicy::ProfileLayerMap pmap{};
+            pmap.physical_layers  = NL;
+            pmap.allow_raw_u32    = true;
+            pmap.raw_u32_layers   = NL;
+            pmap.raw_u32_n_expert = NE;
+            p->set_profile_layer_map(pmap);
+            for (uint32_t l = 0; l < NL; ++l) {
+                const uint32_t gid = p->register_group(l, NE, {&gt[l], &ut[l], &dt[l]}, tp_deg, r);
+                require(gid == l, "ds4 tp owner: group id mismatch");
+            }
+            p->finalize(ops, static_cast<int>(r), launches[r], 0, prof_path, vram_per_rank, ram_per_rank);
+            p->set_hysteresis(0, 0);
+            pools.push_back(std::move(p));
+        }
+
+        // 1. Verify exact modulo ownership, zero cross-rank hot/RAM duplication, and Unowned != Disk.
+        uint64_t sum_vram = 0, sum_ram = 0, sum_disk = 0;
+        uint64_t sum_vram_b = 0, sum_ram_b = 0;
+        for (uint32_t l = 0; l < NL; ++l) {
+            std::vector<uint32_t> owner_count(NE, 0u);
+            std::vector<uint32_t> vram_owner_count(NE, 0u);
+            for (uint32_t r = 0; r < tp_deg; ++r) {
+                const auto &pol = pools[r]->policy();
+                for (uint32_t e = 0; e < NE; ++e) {
+                    const ExpertTier t = pol.tier(l, e);
+                    if ((e % tp_deg) == r) {
+                        require(t != ExpertTier::Unowned, "ds4 tp owner: owned expert marked Unowned");
+                        ++owner_count[e];
+                        if (t == ExpertTier::Vram) {
+                            ++vram_owner_count[e];
+                            require(pools[r]->wdesc(l, 0).experts[e] != nullptr,
+                                    "ds4 tp owner: owned VRAM expert has null device ptr");
+                        }
+                    } else {
+                        require(t == ExpertTier::Unowned,
+                                "ds4 tp owner: unowned expert must be ExpertTier::Unowned, not Disk/RAM/VRAM");
+                        require(pools[r]->wdesc(l, 0).experts[e] == nullptr &&
+                                    pools[r]->ram_host_ptr(l, 0, e) == nullptr,
+                                "ds4 tp owner: unowned expert must hold zero GPU/RAM pointers");
+                    }
+                }
+            }
+            for (uint32_t e = 0; e < NE; ++e) {
+                require(owner_count[e] == 1u, "ds4 tp owner: every global expert must have exactly 1 owner");
+                require(vram_owner_count[e] <= 1u, "ds4 tp owner: hot VRAM expert duplicated across TP ranks");
+            }
+        }
+        for (uint32_t r = 0; r < tp_deg; ++r) {
+            const auto st = pools[r]->trunk_stats_snapshot(NL);
+            require(st.total_experts == NL * (NE / tp_deg), "ds4 tp owner: per-rank total_experts mismatch");
+            require(st.unowned_experts == NL * (NE - NE / tp_deg), "ds4 tp owner: per-rank unowned_experts mismatch");
+            require(st.disk_experts == 0u, "ds4 tp owner: unowned experts must not be counted as Disk");
+            require(pools[r]->all_gpu_accessible(0u), "ds4 tp owner: owned VRAM+RAM group should be gpu-accessible");
+            sum_vram   += st.vram_experts;
+            sum_ram    += st.ram_experts;
+            sum_disk   += st.disk_experts;
+            sum_vram_b += st.vram_bytes;
+            sum_ram_b  += st.ram_bytes;
+        }
+        require(sum_vram + sum_ram + sum_disk == NL * NE,
+                "ds4 tp owner: summed unique owned experts across ranks must equal NL*NE");
+        require(sum_vram == 2u * NL * tp_deg && sum_vram_b == sum_vram * exp_b && sum_ram_b == sum_ram * exp_b,
+                "ds4 tp owner: summed VRAM/RAM counts and bytes mismatch");
+
+        // 2. Verify rebalance/promotion never promotes or counts unowned experts.
+        for (uint32_t r = 0; r < tp_deg; ++r) {
+            std::vector<int32_t> remote_picks;
+            for (uint32_t e = 0; e < NE; ++e) {
+                if ((e % tp_deg) != r) remote_picks.push_back(static_cast<int32_t>(e));
+            }
+            const uint32_t sw = pools[r]->note_and_rebalance(ops, launches[r], 0u, remote_picks.data(),
+                                                             remote_picks.size(), 4u, 1u);
+            require(sw == 0u, "ds4 tp owner: unowned picks must never trigger promotion/eviction");
+            require(pools[r]->stats_snapshot().disk_hits == 0u && pools[r]->stats_snapshot().lookups == 0u,
+                    "ds4 tp owner: unowned picks must not count as disk_hits or lookups");
+        }
+
+        // 3. Merged output parity: run masked TP execution per rank and sum partials vs unpartitioned reference.
+        constexpr int32_t T = 3, K = 4;
+        std::vector<float> h_x(static_cast<size_t>(T) * E);
+        std::vector<float> h_sh(static_cast<size_t>(T) * E);
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            h_x[i]  = std::sin(static_cast<float>(i) * 0.13f + 0.2f);
+            h_sh[i] = std::cos(static_cast<float>(i) * 0.07f) * 0.25f;
+        }
+        const std::vector<int32_t> h_sel = {
+            0, 1, 2, 3,
+            4, 5, 6, 7,
+            1, 5, 9, 13,
+        };
+        const std::vector<float> h_wts = {
+            0.40f, 0.30f, 0.20f, 0.10f,
+            0.25f, 0.25f, 0.25f, 0.25f,
+            0.50f, 0.20f, 0.15f, 0.15f,
+        };
+
+        // Reference unpartitioned single-rank pool (tp_deg = 1).
+        ExpertPool ref_pool;
+        {
+            ExpertPoolPolicy::ProfileLayerMap ref_pmap{};
+            ref_pmap.physical_layers  = NL;
+            ref_pmap.allow_raw_u32    = true;
+            ref_pmap.raw_u32_layers   = NL;
+            ref_pmap.raw_u32_n_expert = NE;
+            ref_pool.set_profile_layer_map(ref_pmap);
+        }
+        ref_pool.register_group(0u, NE, {&gt[0], &ut[0], &dt[0]}, 1u, 0u);
+        q4_launch ref_l{};
+        ref_pool.finalize(ops, 0, ref_l, 0, prof_path, exp_b * 4u, exp_b * NE);
+        require(ref_pool.stats().unowned_experts == 0u, "tp=1 reference must have 0 unowned experts");
+
+        CpuRamExpertLane ref_lane(2);
+        void *d_x_ref  = ops.alloc(0, h_x.size() * sizeof(float), q4_mem::device);
+        void *d_sh_ref = ops.alloc(0, h_sh.size() * sizeof(float), q4_mem::device);
+        void *d_o_ref  = ops.alloc(0, h_x.size() * sizeof(float), q4_mem::device);
+        ops.copy(ref_l, d_x_ref, h_x.data(), h_x.size() * sizeof(float));
+        ops.copy(ref_l, d_sh_ref, h_sh.data(), h_sh.size() * sizeof(float));
+        HybridMoEArgs ra{};
+        ra.group = 0u; ra.merged_gu = false; ra.gate_idx = 0u; ra.up_idx = 1u; ra.down_idx = 2u;
+        ra.act = MoEActKind::SwiGLU; ra.swiglu_clamp = 7.0f;
+        ra.T = T; ra.E = static_cast<int32_t>(E); ra.NFF = static_cast<int32_t>(NFF); ra.k_used = K;
+        ra.d_x = static_cast<const float *>(d_x_ref);
+        ra.d_shared_add = static_cast<const float *>(d_sh_ref);
+        ra.d_out = static_cast<float *>(d_o_ref);
+        ra.h_sel = h_sel.data(); ra.h_wts = h_wts.data(); ra.allow_rebalance = false;
+        ref_lane.execute(ops, ref_l, ref_pool, ra);
+        std::vector<float> ref_out(h_x.size(), 0.0f);
+        ops.copy(ref_l, ref_out.data(), d_o_ref, ref_out.size() * sizeof(float));
+        ops.sync(ref_l);
+        ref_lane.release_device(ops, 0);
+        ops.release(0, d_x_ref, q4_mem::device);
+        ops.release(0, d_sh_ref, q4_mem::device);
+        ops.release(0, d_o_ref, q4_mem::device);
+        ref_pool.release();
+
+        std::vector<float> merged(h_x.size(), 0.0f);
+        for (uint32_t r = 0; r < tp_deg; ++r) {
+            std::vector<int32_t> r_sel(h_sel.size(), -1);
+            std::vector<float>   r_wts(h_wts.size(), 0.0f);
+            for (size_t i = 0; i < h_sel.size(); ++i) {
+                if ((static_cast<uint32_t>(h_sel[i]) % tp_deg) == r) {
+                    r_sel[i] = h_sel[i];
+                    r_wts[i] = h_wts[i];
+                }
+            }
+            CpuRamExpertLane lane(2);
+            void *dx = ops.alloc(static_cast<int>(r), h_x.size() * sizeof(float), q4_mem::device);
+            void *ds = (r == 0u) ? ops.alloc(static_cast<int>(r), h_sh.size() * sizeof(float), q4_mem::device) : nullptr;
+            void *do_ = ops.alloc(static_cast<int>(r), h_x.size() * sizeof(float), q4_mem::device);
+            ops.copy(launches[r], dx, h_x.data(), h_x.size() * sizeof(float));
+            if (ds != nullptr) ops.copy(launches[r], ds, h_sh.data(), h_sh.size() * sizeof(float));
+            HybridMoEArgs a{};
+            a.group = 0u; a.merged_gu = false; a.gate_idx = 0u; a.up_idx = 1u; a.down_idx = 2u;
+            a.act = MoEActKind::SwiGLU; a.swiglu_clamp = 7.0f;
+            a.T = T; a.E = static_cast<int32_t>(E); a.NFF = static_cast<int32_t>(NFF); a.k_used = K;
+            a.d_x = static_cast<const float *>(dx);
+            a.d_shared_add = static_cast<const float *>(ds);
+            a.d_out = static_cast<float *>(do_);
+            a.h_sel = r_sel.data(); a.h_wts = r_wts.data();
+            a.allow_masked_sel = true; a.allow_rebalance = false;
+            lane.execute(ops, launches[r], *pools[r], a);
+            std::vector<float> part(h_x.size(), 0.0f);
+            ops.copy(launches[r], part.data(), do_, part.size() * sizeof(float));
+            ops.sync(launches[r]);
+            for (size_t i = 0; i < merged.size(); ++i) merged[i] += part[i];
+            lane.release_device(ops, static_cast<int>(r));
+            ops.release(static_cast<int>(r), dx, q4_mem::device);
+            if (ds != nullptr) ops.release(static_cast<int>(r), ds, q4_mem::device);
+            ops.release(static_cast<int>(r), do_, q4_mem::device);
+        }
+        double max_err = 0.0;
+        const double cos = cosine_sim(ref_out, merged, max_err);
+        require(cos > 0.99999 && max_err < 1e-4,
+                "ds4 tp=" + std::to_string(tp_deg) + " merged output parity failed (cos=" +
+                    std::to_string(cos) + ", max_err=" + std::to_string(max_err) + ")");
+
+        for (auto &p : pools) p->release();
+        require(ops.live_allocs == 0 && ops.double_frees == 0 && ops.live_event_count() == 0,
+                "ds4 tp owner: leaked allocations or events");
+    };
+
+    run_tp_check(2u);
+    run_tp_check(4u);
+    std::error_code ec;
+    std::filesystem::remove(prof_path, ec);
+    std::cout << "  PASS  h24_ds4_tp_per_rank_expert_ownership  TP=2/TP=4 zero-dup + merged parity\n";
+}
+
+// -----------------------------------------------------------------------------
+// v2.0.3 Lane A: DS4 pooled GGUF batched resident GPU callback (plain + fused)
+// Covers all-hot, all-cold, mixed (T<=8 and T>8 masked prefill), empty-rank,
+// repeated routes, clamping, shared contribution, and safe fallback.
+// -----------------------------------------------------------------------------
+void test_ds4_batched_resident_gpu_callback() {
+    using namespace maya::exec;
+
+    constexpr uint32_t NE = 8, E = 64, NFF = 32;
+    constexpr float    kClamp = 3.5f;
+
+    auto run_mode = [&](bool fused_gu) {
+        std::vector<uint8_t> g_buf, u_buf, d_buf, gu_buf;
+        q4::gguf_tensor gt{}, ut{}, dt{}, gut{};
+        dt = make_f32_expert_tensor("blk.0.ffn_down_exps.weight", NFF, E, NE, 711, d_buf);
+        if (fused_gu) {
+            gut = make_f32_expert_tensor("blk.0.ffn_gate_up_exps.weight", E, 2u * NFF, NE, 509, gu_buf);
+        } else {
+            gt = make_f32_expert_tensor("blk.0.ffn_gate_exps.weight", E, NFF, NE, 503, g_buf);
+            ut = make_f32_expert_tensor("blk.0.ffn_up_exps.weight", E, NFF, NE, 607, u_buf);
+        }
+
+        const uint64_t gu_aligned = ((static_cast<uint64_t>(2u * NFF) * E * sizeof(float) + 255u) & ~255ull);
+        const uint64_t s_aligned  = ((static_cast<uint64_t>(NFF) * E * sizeof(float) + 255u) & ~255ull);
+        const uint64_t exp_b      = fused_gu ? (gu_aligned + s_aligned) : (s_aligned * 3u);
+
+        H24MockDevOps ops(2ull << 30, 2ull << 30, 1, /*integrated=*/false, "cuda");
+        q4_launch launch{};
+        ExpertPool pool;
+        const uint32_t gid = fused_gu ? pool.register_group(0u, NE, {&gut, &dt})
+                                      : pool.register_group(0u, NE, {&gt, &ut, &dt});
+        // Put experts 0..3 in VRAM (hot) and experts 4..7 in RAM (cold).
+        pool.finalize(ops, 0, launch, 0, {}, exp_b * 4u, exp_b * 4u);
+        pool.set_hysteresis(0, 0);
+        for (uint32_t e = 0; e < 4u; ++e) {
+            require(pool.is_vram_resident(gid, e), "ds4 batch cb: expected experts 0..3 in VRAM");
+        }
+        for (uint32_t e = 4u; e < NE; ++e) {
+            require(pool.is_ram_resident(gid, e), "ds4 batch cb: expected experts 4..7 in RAM");
+        }
+
+        auto swiglu_clamped = [](float g, float u, float lim) -> float {
+            if (lim > 0.0f) {
+                if (g > lim) g = lim;
+                if (u > lim) u = lim;
+                if (u < -lim) u = -lim;
+            }
+            const float sig = 1.0f / (1.0f + std::exp(-g));
+            return (g * sig) * u;
+        };
+
+        auto host_reference = [&](int32_t T, int32_t K, const std::vector<float> &x,
+                                  const std::vector<float> *sh,
+                                  const std::vector<int32_t> &sel,
+                                  const std::vector<float> &wts) -> std::vector<float> {
+            std::vector<float> out(static_cast<size_t>(T) * E, 0.0f);
+            if (sh != nullptr) out = *sh;
+            for (int32_t t = 0; t < T; ++t) {
+                const float *xt = x.data() + static_cast<size_t>(t) * E;
+                float       *yt = out.data() + static_cast<size_t>(t) * E;
+                for (int32_t k = 0; k < K; ++k) {
+                    const int32_t e = sel[static_cast<size_t>(t) * K + k];
+                    if (e < 0) continue;
+                    const float wt = wts[static_cast<size_t>(t) * K + k];
+                    const float *wg = fused_gu
+                                          ? (reinterpret_cast<const float *>(gu_buf.data()) +
+                                             static_cast<size_t>(e) * (2u * NFF) * E)
+                                          : (reinterpret_cast<const float *>(g_buf.data()) +
+                                             static_cast<size_t>(e) * NFF * E);
+                    const float *wu = fused_gu
+                                          ? (wg + static_cast<size_t>(NFF) * E)
+                                          : (reinterpret_cast<const float *>(u_buf.data()) +
+                                             static_cast<size_t>(e) * NFF * E);
+                    const float *wd = reinterpret_cast<const float *>(d_buf.data()) +
+                                      static_cast<size_t>(e) * E * NFF;
+                    std::vector<float> h(NFF, 0.0f);
+                    for (uint32_t r = 0; r < NFF; ++r) {
+                        float gv = 0.0f, uv = 0.0f;
+                        for (uint32_t c = 0; c < E; ++c) {
+                            gv += wg[static_cast<size_t>(r) * E + c] * xt[c];
+                            uv += wu[static_cast<size_t>(r) * E + c] * xt[c];
+                        }
+                        h[r] = swiglu_clamped(gv, uv, kClamp);
+                    }
+                    for (uint32_t r = 0; r < E; ++r) {
+                        float dv = 0.0f;
+                        for (uint32_t c = 0; c < NFF; ++c) {
+                            dv += wd[static_cast<size_t>(r) * NFF + c] * h[c];
+                        }
+                        yt[r] += wt * dv;
+                    }
+                }
+            }
+            return out;
+        };
+
+        CpuRamExpertLane lane(2);
+
+        auto run_case = [&](const char *tag, int32_t T, int32_t K,
+                            const std::vector<int32_t> &sel, const std::vector<float> &wts,
+                            bool with_shared, bool use_batch_cb,
+                            int expected_cb_calls, bool expect_masked_prefill_sel) {
+            std::vector<float> h_x(static_cast<size_t>(T) * E);
+            std::vector<float> h_sh(static_cast<size_t>(T) * E);
+            for (size_t i = 0; i < h_x.size(); ++i) {
+                h_x[i]  = std::sin(static_cast<float>(i) * 0.19f + 0.3f) * 2.0f;
+                h_sh[i] = std::cos(static_cast<float>(i) * 0.11f - 0.1f) * 0.5f;
+            }
+            void *dx   = ops.alloc(0, h_x.size() * sizeof(float), q4_mem::device);
+            void *dsh  = with_shared ? ops.alloc(0, h_sh.size() * sizeof(float), q4_mem::device) : nullptr;
+            void *dout = ops.alloc(0, h_x.size() * sizeof(float), q4_mem::device);
+            void *dsel = ops.alloc(0, sel.size() * sizeof(int32_t), q4_mem::device);
+            ops.copy(launch, dx, h_x.data(), h_x.size() * sizeof(float));
+            if (dsh != nullptr) ops.copy(launch, dsh, h_sh.data(), h_sh.size() * sizeof(float));
+            ops.copy(launch, dsel, sel.data(), sel.size() * sizeof(int32_t));
+
+            int  cb_calls         = 0;
+            bool saw_masked_sel   = false;
+            HybridMoEArgs a{};
+            a.group = gid; a.merged_gu = fused_gu;
+            a.gate_idx = 0u; a.up_idx = fused_gu ? 0u : 1u; a.down_idx = fused_gu ? 1u : 2u;
+            a.act = MoEActKind::SwiGLU; a.swiglu_clamp = kClamp;
+            a.T = T; a.E = static_cast<int32_t>(E); a.NFF = static_cast<int32_t>(NFF); a.k_used = K;
+            a.d_x = static_cast<const float *>(dx);
+            a.d_shared_add = static_cast<const float *>(dsh);
+            a.d_out = static_cast<float *>(dout);
+            a.h_sel = sel.data(); a.h_wts = wts.data();
+            a.allow_masked_sel = true; a.allow_rebalance = false;
+
+            if (use_batch_cb) {
+                a.gpu_vram_inits_out           = true;
+                a.gpu_needs_masked_sel_prefill = true;
+                a.gpu_vram_batch_fn = [&](int32_t *d_sel_vram) {
+                    ++cb_calls;
+                    if (d_sel_vram != nullptr) saw_masked_sel = true;
+                    const int32_t *use_sel = (d_sel_vram != nullptr) ? d_sel_vram : static_cast<const int32_t *>(dsel);
+                    const q4_wdesc &w0     = pool.wdesc_gpu_visible(gid, 0u);
+                    const q4_wdesc &w1     = fused_gu ? w0 : pool.wdesc_gpu_visible(gid, 1u);
+                    const q4_wdesc &wd     = pool.wdesc_gpu_visible(gid, fused_gu ? 1u : 2u);
+                    float *out_p           = static_cast<float *>(dout);
+                    const float *x_p       = static_cast<const float *>(dx);
+                    const float *sh_p      = static_cast<const float *>(dsh);
+                    for (int32_t t = 0; t < T; ++t) {
+                        for (uint32_t r = 0; r < E; ++r) {
+                            out_p[static_cast<size_t>(t) * E + r] =
+                                (sh_p != nullptr) ? sh_p[static_cast<size_t>(t) * E + r] : 0.0f;
+                        }
+                        for (int32_t k = 0; k < K; ++k) {
+                            const int32_t e = use_sel[static_cast<size_t>(t) * K + k];
+                            if (e < 0 || static_cast<uint32_t>(e) >= NE) continue;
+                            const uint8_t *bg = w0.experts[e];
+                            const uint8_t *bu = fused_gu ? bg : w1.experts[e];
+                            const uint8_t *bd = wd.experts[e];
+                            if (bg == nullptr || bu == nullptr || bd == nullptr) continue;
+                            // Disjointness invariant: callback must never see CPU RAM-resident experts.
+                            require(pool.is_vram_resident(gid, static_cast<uint32_t>(e)),
+                                    "ds4 batch cb: callback observed non-VRAM expert");
+                            const float *fg = reinterpret_cast<const float *>(bg);
+                            const float *fu = fused_gu ? (fg + static_cast<size_t>(NFF) * E)
+                                                       : reinterpret_cast<const float *>(bu);
+                            const float *fd = reinterpret_cast<const float *>(bd);
+                            std::vector<float> h(NFF, 0.0f);
+                            for (uint32_t r = 0; r < NFF; ++r) {
+                                float gv = 0.0f, uv = 0.0f;
+                                for (uint32_t c = 0; c < E; ++c) {
+                                    gv += fg[static_cast<size_t>(r) * E + c] * x_p[static_cast<size_t>(t) * E + c];
+                                    uv += fu[static_cast<size_t>(r) * E + c] * x_p[static_cast<size_t>(t) * E + c];
+                                }
+                                h[r] = swiglu_clamped(gv, uv, kClamp);
+                            }
+                            const float wt = wts[static_cast<size_t>(t) * K + k];
+                            for (uint32_t r = 0; r < E; ++r) {
+                                float dv = 0.0f;
+                                for (uint32_t c = 0; c < NFF; ++c) {
+                                    dv += fd[static_cast<size_t>(r) * NFF + c] * h[c];
+                                }
+                                out_p[static_cast<size_t>(t) * E + r] += wt * dv;
+                            }
+                        }
+                    }
+                };
+            }
+
+            lane.execute(ops, launch, pool, a);
+            std::vector<float> got(h_x.size(), 0.0f);
+            ops.copy(launch, got.data(), dout, got.size() * sizeof(float));
+            ops.sync(launch);
+
+            require(cb_calls == expected_cb_calls,
+                    std::string("ds4 batch cb [") + tag + "]: expected " + std::to_string(expected_cb_calls) +
+                        " callback calls, got " + std::to_string(cb_calls));
+            if (expect_masked_prefill_sel) {
+                require(saw_masked_sel, std::string("ds4 batch cb [") + tag + "]: expected masked d_sel_vram for T>8");
+            }
+            const auto ref = host_reference(T, K, h_x, with_shared ? &h_sh : nullptr, sel, wts);
+            double max_err = 0.0;
+            const double cos = cosine_sim(ref, got, max_err);
+            require(cos > 0.99999 && max_err < 1e-4,
+                    std::string("ds4 batch cb [") + tag + "] parity mismatch (cos=" +
+                        std::to_string(cos) + ", max_err=" + std::to_string(max_err) + ")");
+
+            ops.release(0, dx, q4_mem::device);
+            if (dsh != nullptr) ops.release(0, dsh, q4_mem::device);
+            ops.release(0, dout, q4_mem::device);
+            ops.release(0, dsel, q4_mem::device);
+        };
+
+        // 1. All-hot (VRAM-only): 1 batched callback call.
+        run_case("all_hot", 2, 3, {0, 1, 2, 3, 0, 2}, {0.5f, 0.3f, 0.2f, 0.6f, 0.25f, 0.15f}, true, true, 1, false);
+        // 2. All-cold (RAM-only): 0 callback calls.
+        run_case("all_cold", 2, 3, {4, 5, 6, 7, 4, 6}, {0.5f, 0.3f, 0.2f, 0.6f, 0.25f, 0.15f}, true, true, 0, false);
+        // 3. Mixed T<=8 (VRAM + RAM + masked -1): 1 batched callback call.
+        run_case("mixed_t3", 3, 3, {0, 4, -1, 5, 2, 6, -1, 1, 7},
+                 {0.4f, 0.6f, 0.0f, 0.3f, 0.5f, 0.2f, 0.0f, 0.7f, 0.3f}, true, true, 1, false);
+        // 4. Mixed T>8 prefill (masked d_sel_vram path): 1 batched callback call with d_sel_vram != nullptr.
+        {
+            std::vector<int32_t> sel10(10 * 2);
+            std::vector<float>   wts10(10 * 2);
+            for (int t = 0; t < 10; ++t) {
+                sel10[static_cast<size_t>(t) * 2 + 0] = (t % 4);
+                sel10[static_cast<size_t>(t) * 2 + 1] = 4 + (t % 4);
+                wts10[static_cast<size_t>(t) * 2 + 0] = 0.6f;
+                wts10[static_cast<size_t>(t) * 2 + 1] = 0.4f;
+            }
+            run_case("mixed_t10_prefill", 10, 2, sel10, wts10, true, true, 1, true);
+        }
+        // 5. Empty-rank (all slots masked -1): 0 callback calls, preserves d_shared_add and zero without shared.
+        run_case("empty_rank_shared", 2, 3, {-1, -1, -1, -1, -1, -1}, {0, 0, 0, 0, 0, 0}, true, true, 0, false);
+        run_case("empty_rank_noshared", 2, 3, {-1, -1, -1, -1, -1, -1}, {0, 0, 0, 0, 0, 0}, false, true, 0, false);
+        // 6. Repeated routes (duplicate hot & cold expert IDs in same token and across tokens).
+        run_case("repeated_routes", 2, 4, {1, 1, 5, 5, 2, 5, 2, 1},
+                 {0.25f, 0.35f, 0.15f, 0.25f, 0.4f, 0.3f, 0.2f, 0.1f}, true, true, 1, false);
+        // 7. Safe fallback without callback (generic per-expert GPU path).
+        run_case("safe_fallback", 2, 3, {0, 4, -1, 1, 5, 2}, {0.4f, 0.6f, 0.0f, 0.3f, 0.5f, 0.2f}, true, false, 0, false);
+
+        // 8. Negative sel still rejected when allow_masked_sel == false.
+        {
+            std::vector<float> h_x(E, 1.0f);
+            std::vector<int32_t> bad_sel = {-1, 0};
+            std::vector<float>   bad_wts = {0.0f, 1.0f};
+            void *dx = ops.alloc(0, E * sizeof(float), q4_mem::device);
+            void *do_ = ops.alloc(0, E * sizeof(float), q4_mem::device);
+            HybridMoEArgs bad{};
+            bad.group = gid; bad.merged_gu = fused_gu;
+            bad.gate_idx = 0u; bad.up_idx = fused_gu ? 0u : 1u; bad.down_idx = fused_gu ? 1u : 2u;
+            bad.act = MoEActKind::SwiGLU; bad.swiglu_clamp = kClamp;
+            bad.T = 1; bad.E = static_cast<int32_t>(E); bad.NFF = static_cast<int32_t>(NFF); bad.k_used = 2;
+            bad.d_x = static_cast<const float *>(dx); bad.d_out = static_cast<float *>(do_);
+            bad.h_sel = bad_sel.data(); bad.h_wts = bad_wts.data();
+            bad.allow_masked_sel = false;
+            bool threw = false;
+            try { lane.execute(ops, launch, pool, bad); } catch (const std::invalid_argument &) { threw = true; }
+            require(threw, "ds4 batch cb: allow_masked_sel=false must reject -1");
+            ops.release(0, dx, q4_mem::device);
+            ops.release(0, do_, q4_mem::device);
+        }
+
+        lane.release_device(ops, 0);
+        pool.release();
+        require(ops.live_allocs == 0 && ops.double_frees == 0 && ops.live_event_count() == 0,
+                "ds4 batch cb: leaked allocations or events");
+    };
+
+    run_mode(/*fused_gu=*/false);
+    run_mode(/*fused_gu=*/true);
+    std::cout << "  PASS  h24_ds4_batched_resident_gpu_callback  plain+fused all-hot/all-cold/mixed/empty-rank/repeated/fallback\n";
+}
+
+// -----------------------------------------------------------------------------
+// Clean-room fold of PR #2504: SYCL shared staging arena + process-wide pageable RAM tier count
+// -----------------------------------------------------------------------------
+void test_shared_stage_arena_and_ram_tier_count() {
+    using namespace maya::exec;
+
+    // A. Forty layers with experts on the drive share one staging area on SYCL: a layer's lease
+    //    stages every pick of a prompt, the next layer's lease takes the area over without
+    //    allocating, the first layer's staged picks lose their device storage while its resident
+    //    experts keep theirs, and a selection within the layer's own ring stages again.
+    {
+        constexpr uint32_t NL = 40, NE = 44, NIN = 64, NOUT = 32;  // 8192 B per expert
+        std::vector<float> raw0(static_cast<size_t>(NE) * NOUT * NIN), raw1(raw0.size());
+        for (size_t i = 0; i < raw0.size(); ++i) {
+            raw0[i] = static_cast<float>((i * 7u + 1u) % 509u) * 0.01f;
+            raw1[i] = static_cast<float>((i * 13u + 5u) % 503u) * 0.02f;
+        }
+        q4::gguf_tensor gt0{}, gt1{};
+        gt0.name = "blk.0.ffn_gate_exps.weight"; gt0.type = q4::T_F32;
+        gt0.ne[0] = NIN; gt0.ne[1] = NOUT; gt0.ne[2] = NE;
+        gt0.nbytes = raw0.size() * sizeof(float); gt0.data = reinterpret_cast<const uint8_t *>(raw0.data());
+        gt1       = gt0;
+        gt1.name  = "blk.1.ffn_gate_exps.weight";
+        gt1.data  = reinterpret_cast<const uint8_t *>(raw1.data());
+        const uint64_t exp_b = static_cast<uint64_t>(NOUT) * NIN * sizeof(float);
+
+        H24MockDevOps ops(64ull << 20, 64ull << 20, 1, /*integrated=*/false, "sycl");
+        q4_launch launch{};
+        ExpertPool pool;
+        for (uint32_t g = 0; g < NL; ++g) {
+            const uint32_t gid = pool.register_group(g, NE, {(g % 2u == 0u) ? &gt0 : &gt1});
+            require(gid == g, "stage arena: layers numbered as registered");
+        }
+        pool.finalize(ops, 0, launch, 0, {}, exp_b * 3u * NL, exp_b * 4u * NL);
+        pool.set_hysteresis(0, 0);
+
+        uint32_t ga = NL, gb = NL;
+        uint64_t most_on_drive = 0;
+        for (uint32_t g = 0; g < NL; ++g) {
+            uint64_t n_disk = 0, n_resident = 0;
+            for (uint32_t e = 0; e < NE; ++e) {
+                if (pool.policy().tier(g, e) == ExpertTier::Disk) ++n_disk; else ++n_resident;
+            }
+            most_on_drive = std::max<uint64_t>(most_on_drive, n_disk);
+            if (n_disk < 36u) continue;
+            if (n_resident >= 1u && ga == NL) ga = g;
+            else if (gb == NL && g != ga) gb = g;
+        }
+        require(ga < NL && gb < NL, "stage arena: expected two disk-heavy layers");
+        const std::vector<float> &raw_a = (ga % 2u == 0u) ? raw0 : raw1;
+        const std::vector<float> &raw_b = (gb % 2u == 0u) ? raw0 : raw1;
+
+        std::vector<int32_t>                             disk_a, disk_b;
+        std::vector<std::pair<uint32_t, const uint8_t *>> kept_a;
+        for (uint32_t e = 0; e < NE; ++e) {
+            if (pool.policy().tier(ga, e) == ExpertTier::Disk) {
+                disk_a.push_back(static_cast<int32_t>(e));
+            } else {
+                kept_a.emplace_back(e, pool.wdesc(ga, 0).experts[e]);
+            }
+            if (pool.policy().tier(gb, e) == ExpertTier::Disk) disk_b.push_back(static_cast<int32_t>(e));
+        }
+        require(disk_a.size() > 32u && disk_b.size() > 32u,
+                "stage arena: expected more disk picks than a single layer ring");
+        for (const auto &[e, p] : kept_a) require(p != nullptr, "stage arena: resident expert has null ptr");
+        require(pool.stage_arena_bytes() >= most_on_drive * exp_b,
+                "stage arena: not planned for largest layer disk picks");
+
+        const uint64_t live_before = pool.live_device_bytes();
+        pool.prepare_disk_experts(ops, launch, ga, disk_a.data(), disk_a.size());
+        for (int32_t e : disk_a) {
+            const uint8_t *p = pool.wdesc(ga, 0).experts[e];
+            require(p != nullptr &&
+                        std::memcmp(p, raw_a.data() + static_cast<size_t>(e) * NOUT * NIN, exp_b) == 0,
+                    "stage arena: first layer pick not staged or corrupted");
+        }
+        require(pool.live_device_bytes() == live_before, "stage arena: first lease must allocate nothing");
+
+        pool.prepare_disk_experts(ops, launch, gb, disk_b.data(), disk_b.size());
+        for (int32_t e : disk_b) {
+            const uint8_t *p = pool.wdesc(gb, 0).experts[e];
+            require(p != nullptr &&
+                        std::memcmp(p, raw_b.data() + static_cast<size_t>(e) * NOUT * NIN, exp_b) == 0,
+                    "stage arena: second layer pick not staged or corrupted");
+        }
+        require(pool.live_device_bytes() == live_before, "stage arena: lease handoff must allocate nothing");
+        for (int32_t e : disk_a) {
+            require(pool.wdesc(ga, 0).experts[e] == nullptr,
+                    "stage arena: detached holder disk picks must be cleared");
+        }
+        for (const auto &[e, p] : kept_a) {
+            require(pool.wdesc(ga, 0).experts[e] == p,
+                    "stage arena: detached holder resident experts must keep storage");
+        }
+
+        const uint32_t own_slots = pool.disk_ring_slots(ga);
+        require(own_slots >= 1u && own_slots < disk_a.size(), "stage arena: layer must regain its own ring");
+        const size_t         few_n = static_cast<size_t>(std::min<uint32_t>(3u, own_slots));
+        std::vector<int32_t> few(disk_a.begin(), disk_a.begin() + static_cast<std::ptrdiff_t>(few_n));
+        pool.prepare_disk_experts(ops, launch, ga, few.data(), few.size());
+        require(pool.live_device_bytes() == live_before, "stage arena: own-ring staging must allocate nothing");
+
+        // All non-VRAM experts (Disk + RAM) fit in the pre-budgeted area even under tight reserve floor.
+        std::vector<int32_t> all_unstaged;
+        for (uint32_t e = 0; e < NE; ++e) {
+            const ExpertTier et = pool.policy().tier(gb, e);
+            if (et == ExpertTier::Disk || et == ExpertTier::Ram) all_unstaged.push_back(static_cast<int32_t>(e));
+        }
+        ExternalVramReserve ext{};
+        ext.user_reserve_bytes      = 1ull << 30;
+        ext.reserve_covers_external = true;
+        ext.use_env_covers_flag     = false;
+        pool.set_external_reserve(ext);
+        ops.set_dev_free(0, 16ull << 20);
+        pool.prepare_disk_experts(ops, launch, gb, all_unstaged.data(), all_unstaged.size());
+        for (int32_t e : all_unstaged) {
+            const uint8_t *p = pool.wdesc(gb, 0).experts[e];
+            require(p != nullptr &&
+                        std::memcmp(p, raw_b.data() + static_cast<size_t>(e) * NOUT * NIN, exp_b) == 0,
+                    "stage arena: all-unstaged batch corrupted");
+        }
+        require(pool.live_device_bytes() == live_before, "stage arena: all-unstaged batch must allocate nothing");
+
+        pool.release();
+        require(ops.live_allocs == 0 && ops.double_frees == 0 && ops.live_event_count() == 0,
+                "stage arena: leaked allocations or events");
+    }
+
+    // B. Process-wide pageable RAM tier count across multiple SYCL pools, plus ownership compatibility.
+    {
+        constexpr uint32_t NE = 8, NIN = 64, NOUT = 32;  // 8192 B per expert
+        std::vector<float> raw(static_cast<size_t>(NE) * NOUT * NIN);
+        for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<float>((i * 17u) % 997u) * 0.01f;
+        q4::gguf_tensor gt{};
+        gt.name = "blk.0.ffn_gate_exps.weight"; gt.type = q4::T_F32;
+        gt.ne[0] = NIN; gt.ne[1] = NOUT; gt.ne[2] = NE;
+        gt.nbytes = raw.size() * sizeof(float); gt.data = reinterpret_cast<const uint8_t *>(raw.data());
+        const uint64_t exp_b = static_cast<uint64_t>(NOUT) * NIN * sizeof(float);
+
+        H24MockDevOps ops(64ull << 20, 64ull << 20, 1, /*integrated=*/false, "sycl");
+        q4_launch launch{};
+        const uint64_t held0 = ExpertPool::test_pageable_ram_tier_bytes_held();
+
+        ExpertPool first;
+        first.register_group(0, NE, {&gt});
+        first.finalize(ops, 0, launch, 0, {}, exp_b * 2u, 0u);
+        require(first.stats().vram_experts == 2u && first.stats().ram_experts == NE - 2u &&
+                    first.stats().disk_experts == 0u,
+                "RAM tier: first pool expected 2 VRAM / 6 RAM / 0 Disk");
+        require(ExpertPool::test_pageable_ram_tier_bytes_held() == held0 + first.stats().ram_bytes,
+                "RAM tier: first pool RAM must be counted");
+
+        const int64_t taken_elsewhere = static_cast<int64_t>(1ull << 40);
+        ExpertPool::test_add_pageable_ram_tier_bytes_held(taken_elsewhere);
+        ExpertPool second;
+        second.register_group(0, NE, {&gt});
+        second.finalize(ops, 0, launch, 0, {}, exp_b * 2u, 0u);
+        require(second.stats().ram_experts == 0u, "RAM tier: second pool must respect process-wide count");
+        require(second.stats().vram_experts + second.stats().ram_experts + second.stats().disk_experts == NE,
+                "RAM tier: every expert accounted for");
+        ExpertPool::test_add_pageable_ram_tier_bytes_held(-taken_elsewhere);
+        require(ExpertPool::test_pageable_ram_tier_bytes_held() == held0 + first.stats().ram_bytes,
+                "RAM tier: zero-RAM second pool adds nothing");
+
+        // Verify per-rank ownership does not inflate SYCL stage arena with Unowned experts.
+        ExpertPool owned_pool;
+        owned_pool.register_group(0, NE, {&gt}, /*owner_mod=*/4u, /*owner_rank=*/0u);
+        owned_pool.finalize(ops, 0, launch, 0, {}, exp_b * 2u, 0u);
+        require(owned_pool.stats().total_experts == 2u && owned_pool.stats().vram_experts == 2u &&
+                    owned_pool.stats().disk_experts == 0u && owned_pool.stage_arena_bytes() == 0u,
+                "stage arena: owned-only TP rank must not size arena for Unowned experts");
+        owned_pool.release();
+
+        second.release();
+        first.release();
+        require(ExpertPool::test_pageable_ram_tier_bytes_held() == held0,
+                "RAM tier: releasing pools must restore process-wide count");
+        require(ops.live_allocs == 0 && ops.double_frees == 0, "RAM tier: leaked allocations");
+    }
+
+    std::cout << "  PASS  h24_shared_stage_arena_and_ram_tier_count  SYCL arena + process RAM count + TP owner compat\n";
+}
+
 }  // namespace
 
 int main() {
@@ -3210,6 +3907,9 @@ int main() {
         test_audit_r2_expert_pool_counterexamples();
         test_vision_vram_borrow_and_restore();
         test_vision_vram_borrow_fault_injection_and_guards();
+        test_ds4_tp_per_rank_expert_ownership();
+        test_ds4_batched_resident_gpu_callback();
+        test_shared_stage_arena_and_ram_tier_count();
         std::cout << "q4_h24_expert_pool_live: ALL PASSED\n";
         return 0;
     } catch (const std::exception &e) {

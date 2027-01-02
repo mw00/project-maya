@@ -82,8 +82,9 @@ std::vector<uint8_t> make_quant_matrix(uint32_t type, int64_t n_in, int64_t n_ou
         } else if (type == q4::T_Q4_K) {
             put_le16(p, d);
             put_le16(p + 2, d);
-        } else if (type == q4::T_Q4_0 || type == q4::T_Q8_0 || type == q4::T_IQ2_XXS || type == q4::T_IQ2_XS ||
-                   type == q4::T_IQ2_S || type == q4::T_IQ3_XXS || type == q4::T_IQ3_S || type == q4::T_IQ1_S) {
+        } else if (type == q4::T_Q4_0 || type == q4::T_Q8_0 || type == q4::T_IQ4_XS || type == q4::T_IQ2_XXS ||
+                   type == q4::T_IQ2_XS || type == q4::T_IQ2_S || type == q4::T_IQ3_XXS || type == q4::T_IQ3_S ||
+                   type == q4::T_IQ1_S) {
             put_le16(p, d);
         } else if (type == q4::T_IQ1_M) {
             // IQ1_M encodes fp16 scale d across the top 4 bits of the 4 uint16 scales at bytes [48..55].
@@ -661,6 +662,7 @@ void test_prepacked_zero_skip_and_iq_fast_paths(Rng & rng, q4::thread_pool & poo
         {"MXFP4",   q4::T_MXFP4,   768, 37, 32},   // 24 blocks (16+8 tail)
         {"Q4_K",    q4::T_Q4_K,    1024, 37, 256}, // 4 superblocks
         {"Q6_K",    q4::T_Q6_K,    1024, 37, 256},
+        {"IQ4_XS",  q4::T_IQ4_XS,  1024, 37, 256},
         {"IQ2_XXS", q4::T_IQ2_XXS, 1024, 37, 256}, // exercises 2-row unroll + odd tail
         {"IQ2_XS",  q4::T_IQ2_XS,  1024, 37, 256},
         {"IQ2_S",   q4::T_IQ2_S,   1024, 37, 256},

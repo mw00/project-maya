@@ -272,7 +272,40 @@ struct DSparkXs2Config {
     uint32_t markov_rank = 256;
     uint32_t num_layers = 0;
     uint32_t num_experts = 0;
+    uint32_t num_experts_per_tok = 0;
+    uint32_t n_embd = 0;
+    uint32_t n_ff = 0;
+    uint32_t n_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t q_lora_rank = 0;
+    uint32_t out_group_count = 0;
+    uint32_t out_lora_rank = 0;
+    uint32_t hc_mult = 4;
+    uint32_t sliding_window = 128;
+    uint32_t rope_dim = 64;
+    uint32_t hc_sinkhorn_iters = 20;
+    float rms_eps = 1e-6f;
+    float hc_eps = 1e-6f;
+    float rope_theta = 10000.0f;
+    float routed_scaling_factor = 1.5f;
+    float swiglu_limit = 7.0f;
+    bool has_full_layers = false;
+    std::vector<int32_t> target_layer_ids;
     std::unordered_map<std::string, std::string> raw_config;
+};
+
+struct DSparkXs2CpuRingState {
+    uint32_t win = 0;
+    uint32_t head_dim = 0;
+    uint32_t seeded_pos = 0;
+    // Per-block sliding window rings: rings[b][(p % win) * head_dim ..]
+    std::vector<std::vector<float>> rings;
+    void reset(uint32_t n_layers, uint32_t w, uint32_t hd) {
+        win = w;
+        head_dim = hd;
+        seeded_pos = 0;
+        rings.assign(n_layers, std::vector<float>(static_cast<size_t>(w) * hd, 0.0f));
+    }
 };
 
 class DSparkXs2Loader {
@@ -285,9 +318,14 @@ public:
     static std::unique_ptr<DSparkXs2Loader> load_verified(
         const std::shared_ptr<const q4::check::verified_shard_set> &verified);
 
+    // Maps a dspark-xs2.json dtype string ("F32", "BF16", "F16", "MXFP4", "Q8_0", "Q4_K", ...)
+    // to a q4::T_* quant type id, or UINT32_MAX when unknown.
+    static uint32_t dtype_to_gguf_type(const std::string &dtype);
+
     const std::string &json_path() const { return json_path_; }
     const std::string &bin_path() const { return bin_path_; }
     const DSparkXs2Config &config() const { return cfg_; }
+    bool has_full_layers() const { return cfg_.has_full_layers; }
     const std::vector<DSparkTensorEntry> &tensors() const { return tensors_; }
     const DSparkTensorEntry *find(const std::string &name) const;
     uint64_t bin_size() const { return bin_size_; }
@@ -296,11 +334,31 @@ public:
 
     // Reads raw bytes of tensor `name` from dspark-xs2.bin.
     void read_raw(const DSparkTensorEntry &entry, std::vector<uint8_t> &out) const;
-    // Reads and decodes tensor `name` to FP32 (supports F32, BF16, F16, Q8_0, MXFP4).
+    // Reads and decodes tensor `name` to FP32 (supports F32, BF16, F16, MXFP4, Q8_0, and all GGML K/IQ quants).
     void read_f32(const DSparkTensorEntry &entry, std::vector<float> &out) const;
 
     // Estimates VRAM footprint for DSpark XS2 weights + scratch buffers.
     uint64_t estimate_vram_bytes(uint32_t n_embd) const;
+
+    // Reference CPU full-layer seeding: projects target stream-mean taps [n_rows, n_taps * E]
+    // through mtp.0.main_proj + mtp.0.main_norm into every block's sliding window ring at pos0..pos0+n_rows-1.
+    void seed_taps_cpu(DSparkXs2CpuRingState &ring, uint32_t pos0, const float *taps, uint32_t n_rows,
+                       uint32_t n_taps, uint32_t n_embd, uint32_t sliding_window, uint32_t rope_dim,
+                       float rope_theta, float rms_eps) const;
+
+    // Reference CPU full-layer DSpark-XS2 forward pass matching DeepSeek-V4.1-Flash DSparkBlock /
+    // DSparkAttention / Markov head / confidence head (used for CPU execution and GPU parity checks).
+    uint32_t propose_full_layers_cpu(const DSparkXs2CpuRingState *ring, uint32_t pos0, uint32_t last_token,
+                                     uint32_t n_max, float p_min, float cum_min,
+                                     const q4::gguf_tensor *target_tok_embd,
+                                     const q4::gguf_tensor *target_lm_head,
+                                     uint32_t hc_mult, uint32_t sliding_window, uint32_t rope_dim,
+                                     float rope_theta, float rms_eps, float hc_eps, uint32_t hc_sinkhorn_iters,
+                                     float routed_scaling, float swiglu_limit,
+                                     bool sample_drafts, float q_temp_scale, uint64_t rng_seed,
+                                     std::vector<int32_t> &tokens_out,
+                                     std::vector<float> &conf_out,
+                                     std::vector<float> *collapsed_h_out = nullptr) const;
 
     // Proposes up to n_max draft tokens + confidences from the committed hidden state
     // using loaded DSpark XS2 tensors + target shared embedding / LM head + confidence cutoff.
