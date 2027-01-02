@@ -239,3 +239,25 @@ Q4A_HD uint8_t * q4a_pool_raw_key(const q4a_state & st, int32_t s, int32_t j, ui
 Q4A_HD const int32_t * q4a_cell_pos(const q4a_kv & kv, int32_t s, int32_t c) {
     return kv.cell_pos + ((int64_t) s * kv.n_ctx + c) * 3;
 }
+
+// Sol-Exp IEEE-754 Magic-Bias FMA (1.5 * 2^23 = 12582912.0f) 0-ULP exact RNE Q8 packers.
+// For any |v * sc| <= 127, __fmaf_rn(v, sc, 12582912.0f) places the IEEE-754 round-to-nearest-even
+// signed int8 value directly in the low 8 mantissa bits with 0-ULP exact equivalence to __float2int_rn.
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__)
+__device__ __forceinline__ uint32_t q4_fast_pack_q8x4_pow2(float4 v, float sc) {
+    const uint32_t u0 = __float_as_uint(__fmaf_rn(v.x, sc, 12582912.0f));
+    const uint32_t u1 = __float_as_uint(__fmaf_rn(v.y, sc, 12582912.0f));
+    const uint32_t u2 = __float_as_uint(__fmaf_rn(v.z, sc, 12582912.0f));
+    const uint32_t u3 = __float_as_uint(__fmaf_rn(v.w, sc, 12582912.0f));
+    uint32_t p01, p23, out;
+    asm("prmt.b32 %0, %1, %2, 0x4040;" : "=r"(p01) : "r"(u0), "r"(u1));
+    asm("prmt.b32 %0, %1, %2, 0x4040;" : "=r"(p23) : "r"(u2), "r"(u3));
+    asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(out) : "r"(p01), "r"(p23));
+    return out;
+}
+
+__device__ __forceinline__ int8_t q4_fast_q8_div(float v, float sc, float am) {
+    const float qf = am > 0.0f ? (v / sc) : 0.0f;
+    return static_cast<int8_t>(__float_as_uint(__fadd_rn(qf, 12582912.0f)) & 0xffu);
+}
+#endif

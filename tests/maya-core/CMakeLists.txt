@@ -2383,6 +2383,23 @@ if(TARGET q4_core)
   add_test(NAME q4_v205_ds4_2527_2533 COMMAND q4_v205_ds4_2527_2533_test)
   set_tests_properties(q4_v205_ds4_2527_2533 PROPERTIES TIMEOUT 180)
 
+  # v2.0.3 Lv.4: Sol-Attn2 KVarN channel/offset folding, Magic-Bias Q8 packing,
+  # and Zero-Tax CPU History N-gram Continuation unit tests.
+  add_executable(q4_v203_solattn2_lv4_test "${CMAKE_CURRENT_LIST_DIR}/test_v203_solattn2_lv4.cpp")
+  target_link_libraries(q4_v203_solattn2_lv4_test PRIVATE q4_core)
+  target_include_directories(q4_v203_solattn2_lv4_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(WIN32)
+    target_compile_definitions(q4_v203_solattn2_lv4_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+  if(NOT MSVC)
+    target_compile_options(q4_v203_solattn2_lv4_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_v203_solattn2_lv4 COMMAND q4_v203_solattn2_lv4_test)
+  set_tests_properties(q4_v203_solattn2_lv4 PROPERTIES TIMEOUT 120)
+
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
     add_test(NAME q4_linux_elf_abi_floor_unit
