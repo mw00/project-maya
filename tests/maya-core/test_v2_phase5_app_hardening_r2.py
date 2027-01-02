@@ -602,7 +602,7 @@ class TestP0SecurityAndP1RuntimeServer(unittest.TestCase):
                     set(hdoc.keys()),
                     {"service", "version", "status", "running", "ui_ready", "loaded", "model_loaded", "mcp_tools"},
                 )
-                self.assertEqual(hdoc["version"], "2.0.1")
+                self.assertEqual(hdoc["version"], "2.0.3")
                 self.assertIsInstance(hdoc["mcp_tools"], bool)
                 self.assertNotIn("HEALTH_SECRET", raw.decode("utf-8"))
 
@@ -984,7 +984,7 @@ class TestP1TokenizersDialectsPricingResourcesAndP2(unittest.TestCase):
 
         # P2-02: Single canonical version across VERSION, pyproject.toml, maya_app, and MayaEngine.iss
         canon_ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(canon_ver, "2.0.1")
+        self.assertEqual(canon_ver, "2.0.3")
         self.assertIn(f'version = "{canon_ver}"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertIn(f'#define MyAppVersion "{canon_ver}"', (REPO_ROOT / "packaging" / "windows" / "MayaEngine.iss").read_text(encoding="utf-8"))
 
