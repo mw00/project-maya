@@ -1937,12 +1937,25 @@ Q4_DEV void q4k_gguf_inplace_gemv(const q4_item & it, unsigned char * lds, const
             for (uint32_t bi = 0u; bi < nblk; ++bi) {
                 const uint8_t * const blk = wrow + (size_t) bi * (size_t) BB;
                 const uint32_t        b0  = bi * (uint32_t) QK;
-                for (int base = 0; base < QK; base += 16 * STEP) {
-                    float v[STEP];
-                    q4d<TYPE>::template run<STEP>(blk, base + (int) l16 * STEP, v);
-                    Q4_UNROLL
-                    for (int j = 0; j < STEP; ++j) {
-                        acc = acc + v[j] * xr[b0 + (uint32_t) (base + (int) l16 * STEP + j)];
+                if constexpr (TYPE == q4::T_IQ4_XS) {
+                    // the loop below, not fully unrolled: ptxas 12.4 does not finish on that body for sm_61 at -O2, -O3
+                    Q4_UNROLL_N(4)
+                    for (int base = 0; base < QK; base += 16 * STEP) {
+                        float v[STEP];
+                        q4d<TYPE>::template run<STEP>(blk, base + (int) l16 * STEP, v);
+                        Q4_UNROLL
+                        for (int j = 0; j < STEP; ++j) {
+                            acc = acc + v[j] * xr[b0 + (uint32_t) (base + (int) l16 * STEP + j)];
+                        }
+                    }
+                } else {
+                    for (int base = 0; base < QK; base += 16 * STEP) {
+                        float v[STEP];
+                        q4d<TYPE>::template run<STEP>(blk, base + (int) l16 * STEP, v);
+                        Q4_UNROLL
+                        for (int j = 0; j < STEP; ++j) {
+                            acc = acc + v[j] * xr[b0 + (uint32_t) (base + (int) l16 * STEP + j)];
+                        }
                     }
                 }
             }
